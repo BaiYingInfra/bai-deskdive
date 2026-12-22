@@ -155,6 +155,9 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
     fn merge_user(&self, _last: &Value, _next: &mut Value) -> Result<bool, ModelError> {
         Ok(false)
     }
+    fn point_request(&self, _cfg: &Settings, _turn: &[Value]) -> Option<RequestBuilder> {
+        None
+    }
     fn request(
         &self,
         config: &Settings,
@@ -343,6 +346,17 @@ impl<C: Codec> Client<C> {
             tools::allow_finish_on_success(&mut tools);
         }
 
+        // Only a fresh, single-image command can use the point protocol.
+        let point = if prior.is_empty()
+            && epoch.prefix.is_empty()
+            && epoch.mode() != crate::control::ExecutionMode::Guide
+            && tools.iter().any(|t| t["name"] == "click")
+        {
+            self.codec.point_request(cfg, turn)
+        } else {
+            None
+        };
+        let compact = point.is_some();
         let mut wire = BoundedWire::start(
             ctx,
             &cfg.billing,
@@ -353,7 +367,7 @@ impl<C: Codec> Client<C> {
                     cfg.usage.record_retry();
                 }
                 epoch.count_upload(&cfg.usage);
-                self.codec.request(cfg, tools, epoch, prior, turn)
+                point.unwrap_or_else(|| self.codec.request(cfg, tools, epoch, prior, turn))
             },
         )
         .await?;
@@ -375,14 +389,18 @@ impl<C: Codec> Client<C> {
                 .absorb(&mut reply, record)
                 .map_err(|e| if offset == 0 { e } else { e.non_retryable() })?;
             let delta = &C::text(&reply)[offset..];
-            if !delta.is_empty() {
+            if !compact && !delta.is_empty() {
                 events.emit(BrainEvent::TextDelta(delta.into())).await?;
             }
             if completed && !self.codec.drain_usage() {
                 break;
             }
         }
-        Ok(self.codec.finish(reply, completed, wire.records.done)?)
+        let assistant = self.codec.finish(reply, completed, wire.records.done)?;
+        if compact {
+            return Ok(crate::models::brain::chat::point_result(assistant, turn));
+        }
+        Ok(assistant)
     }
 
     async fn respond(

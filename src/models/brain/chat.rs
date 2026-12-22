@@ -217,6 +217,42 @@ impl Codec for Protocol {
         }
     }
 
+    fn point_request(&self, cfg: &Settings, turn: &[Value]) -> Option<reqwest::RequestBuilder> {
+        if !matches!(self, Self::OpenAI { .. })
+            || std::env::var("DESKDIVE_BUTTON_PROFILE").as_deref() != Ok("1")
+            || std::env::var("DESKDIVE_CLICK_PROFILE").as_deref() != Ok("1")
+            || turn.len() != 1
+            || turn[0]["role"] != "user"
+        {
+            return None;
+        }
+        let parts = turn[0]["content"].as_array()?;
+        if parts.len() != 2 || parts[0]["type"] != "text" || parts[1]["type"] != "image_url" {
+            return None;
+        }
+        let text = parts[0]["text"].as_str()?;
+        let target = text
+            .trim()
+            .trim_end_matches('。')
+            .trim_start_matches('请')
+            .strip_prefix("点击")?
+            .strip_suffix("按钮")?;
+        if target.is_empty()
+            || target.chars().count() > 12
+            || !target.chars().all(char::is_alphanumeric)
+        {
+            return None;
+        }
+        let prompt = format!(
+            "只看同一行彩色按钮。按从左到右从1开始编号。仅输出指令对应按钮的序号数字。不存在或不唯一输出0。指令：{text}"
+        );
+        Some(cfg.transport.post("/chat/completions").json(&json!({
+            "model":cfg.model, "messages":[{"role":"user","content":[{"type":"text","text":prompt},parts[1]]}],
+            "stream":true,"stream_options":{"include_usage":true},
+            "temperature":0,"max_tokens":5,"chat_template_kwargs":{"enable_thinking":false}
+        })))
+    }
+
     fn request(
         &self,
         cfg: &Settings,
@@ -355,5 +391,32 @@ fn prop_click_profile_only_removes_tools() {
                 t["name"] == "click" || t["name"] == "stop"
             );
         }
+    }
+}
+
+mod buttons;
+
+pub(in crate::models) fn point_result(input: Assistant, turn: &[Value]) -> Assistant {
+    let mut reply = Reply::default();
+    if input.calls.is_empty()
+        && let Some((x, y)) = buttons::select(turn, &input.text)
+    {
+        reply.calls.insert(
+            0,
+            Call {
+                id: format!("point_{}", uuid::Uuid::new_v4().simple()),
+                name: "click".into(),
+                arguments: json!({"target":{"point":{"x":x,"y":y}}}).to_string(),
+                ..Default::default()
+            },
+        );
+    } else {
+        reply.text = "未能确定唯一目标，未点击。".into();
+    }
+    let item = openai_compat::assistant(&reply);
+    Assistant {
+        text: reply.text,
+        calls: reply.calls.into_values().collect(),
+        items: vec![item],
     }
 }
