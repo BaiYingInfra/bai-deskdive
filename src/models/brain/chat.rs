@@ -276,6 +276,13 @@ impl Codec for Protocol {
                 "/chat/completions"
             }
         };
+        let mut declarations = declarations;
+        // Opt in only for dedicated click sessions. Keep original schemas and validation.
+        if matches!(self, Self::OpenAI { .. })
+            && std::env::var("DESKDIVE_CLICK_PROFILE").as_deref() == Ok("1")
+        {
+            click_profile(&mut declarations);
+        }
         payload["tools"] = declarations
             .into_iter()
             .map(|f| json!({"type":"function","function":f}))
@@ -324,5 +331,29 @@ impl Codec for Protocol {
             calls: reply.calls.into_values().collect(),
             items: vec![assistant],
         })
+    }
+}
+
+fn click_profile(tools: &mut Vec<Value>) {
+    tools.retain(|t| matches!(t["name"].as_str(), Some("click" | "stop")));
+}
+
+#[test]
+fn prop_click_profile_only_removes_tools() {
+    for mask in 0..16 {
+        let mut tools: Vec<_> = ["drag", "click", "key", "stop"]
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, name)| json!({"name":name,"parameters":{"required":["target"]}}))
+            .collect();
+        let before = tools.clone();
+        click_profile(&mut tools);
+        for t in before {
+            assert_eq!(
+                tools.contains(&t),
+                t["name"] == "click" || t["name"] == "stop"
+            );
+        }
     }
 }
