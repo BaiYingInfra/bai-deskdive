@@ -1209,7 +1209,8 @@ impl Owner {
             return;
         }
         if matches!(update, Update::Block(_))
-            && (!self.config.action_block_enabled
+            && (self.config.single_click_per_turn
+                || !self.config.action_block_enabled
                 || self.config.execution_mode == ExecutionMode::Guide)
         {
             self.respond(
@@ -1353,6 +1354,22 @@ impl Owner {
         }
         if let Some(error) = self.input_error(&update) {
             self.finish_step(reply, approval, Err(error));
+            return;
+        }
+        if self.config.single_click_per_turn
+            && reply.tool.is_some()
+            && !self
+                .turn
+                .as_mut()
+                .is_some_and(|turn| turn.click.admit(&update))
+        {
+            self.finish_step(
+                reply,
+                approval,
+                Ok(ResultMsg::Failed(
+                    "Single-click limit reached. Stop and report the observed state.".into(),
+                )),
+            );
             return;
         }
         let entering = self.status.state != Running;

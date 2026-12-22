@@ -203,6 +203,8 @@ pub struct ControlSettings {
     pub model_timeout_secs: Option<u64>,
     pub monitor_id: Option<String>,
     pub verify_roi: Option<Rect>,
+    /// Limit model click attempts to one per turn. Disables action blocks.
+    pub single_click_per_turn: bool,
     pub action_block_enabled: bool,
     pub x11_repeat_key_gap_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,6 +225,7 @@ impl Default for ControlSettings {
             model_timeout_secs: None,
             monitor_id: None,
             verify_roi: None,
+            single_click_per_turn: false,
             action_block_enabled: false,
             x11_repeat_key_gap_ms: None,
             speech_eot: None,

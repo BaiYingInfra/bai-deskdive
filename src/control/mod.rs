@@ -393,6 +393,8 @@ pub struct ControlConfig {
     pub memory: crate::config::MemoryConfig,
     pub execution_mode: ExecutionMode,
     pub pacing: ActionPacing,
+    /// Limit model click attempts to one per turn. Disables action blocks.
+    pub single_click_per_turn: bool,
     pub action_block_enabled: bool,
     pub motion_trail: bool,
     pub wake_enabled: bool,
@@ -433,6 +435,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             memory: Default::default(),
             execution_mode: settings.execution_mode,
             pacing: settings.pacing,
+            single_click_per_turn: settings.single_click_per_turn,
             action_block_enabled: settings.action_block_enabled,
             motion_trail: false,
             wake_enabled: settings.wake_enabled,

@@ -508,6 +508,8 @@ impl Work {
         let mut resolved_window_id: Option<String> = None;
         let mut grounded = false;
         let mut effect = String::new();
+        let click = matches!(update, Update::Ready(Action::Click { .. }))
+            || matches!(&update, Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case("click"));
         let (receipt, target_roi) = match update {
             Update::SemanticAction {
                 intent,
@@ -675,6 +677,24 @@ impl Work {
             let grounding =
                 grounded.then(|| receipt.started_at.saturating_duration_since(started_at));
             return Ok(executed(receipt, grounding));
+        }
+        // Input delivery can precede the application's next paint. Never use the
+        // pre-click frame if cancellation or a deadline interrupts the refresh.
+        if click {
+            self.last = None;
+            let until = receipt.completed_at + Duration::from_millis(80);
+            if let Err(err) = self
+                .wait(async {
+                    tokio::time::sleep_until(until).await;
+                    Ok::<_, ModelError>(())
+                })
+                .await
+            {
+                return Ok(ResultMsg::AppliedUnverified {
+                    receipt,
+                    reason: format!("Click delivered. Refresh interrupted: {err}"),
+                });
+            }
         }
         let after = match self.after(receipt).await {
             Ok(frame) => frame,

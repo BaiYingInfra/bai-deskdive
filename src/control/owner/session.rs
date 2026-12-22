@@ -5,6 +5,7 @@ use crate::telemetry::history::{
 };
 
 pub(super) struct Turn {
+    pub(super) click: ClickBudget,
     started: Instant,
     generation_id: u64,
     steps: Vec<HistoryStep>,
@@ -400,6 +401,7 @@ impl Owner {
     pub(super) fn begin_turn(&mut self) {
         if self.turn.is_none() {
             self.turn = Some(Turn {
+                click: ClickBudget::default(),
                 started: Instant::now(),
                 generation_id: self.status.generation_id,
                 steps: Vec::new(),
@@ -594,6 +596,32 @@ pub(super) struct Step {
     confirmed: bool,
 }
 
+#[derive(Default)]
+pub(super) struct ClickBudget {
+    spent: bool,
+}
+
+impl ClickBudget {
+    pub(super) fn admit(&mut self, update: &Update) -> bool {
+        if !matches!(
+            Step::new(update, false),
+            Some(Step {
+                action: HistoryAction::Click,
+                ..
+            })
+        ) {
+            return true;
+        }
+        // Reserve before dispatch. A missing receipt cannot prove no click occurred.
+        if self.spent || matches!(update, Update::Ready(Action::Click { count, .. }) if *count != 1)
+        {
+            return false;
+        }
+        self.spent = true;
+        true
+    }
+}
+
 impl Step {
     pub(super) fn new(update: &Update, confirmed: bool) -> Option<Self> {
         use HistoryAction as A;
@@ -704,5 +732,39 @@ fn step_disposition(
         Err(ControlError::Blocked(_)) => D::Blocked,
         Err(ControlError::Model(ModelError::Cancelled)) => D::Cancelled,
         Err(_) => D::Failed,
+    }
+}
+
+#[test]
+fn prop_single_click_per_turn() {
+    use crate::desktop::MouseButton;
+    use crate::models::Target;
+    for sequence in 0..5usize.pow(5) {
+        let mut budget = ClickBudget::default();
+        let mut singles = 0;
+        for pos in 0..5 {
+            let item = sequence / 5usize.pow(pos) % 5;
+            let update = match item {
+                0 => Update::Ready(Action::Wait(Duration::ZERO)),
+                1 => Update::SemanticAction {
+                    intent: "click".into(),
+                    target: "green".into(),
+                    expected_effect: String::new(),
+                },
+                _ => Update::Ready(Action::Click {
+                    target: Target::Query(format!("button {item}")),
+                    button: MouseButton::Left,
+                    count: if item == 4 { 2 } else { 1 },
+                }),
+            };
+            if (1..=3).contains(&item) {
+                singles += 1;
+            }
+            assert_eq!(
+                budget.admit(&update),
+                item == 0 || (item != 4 && singles == 1),
+                "sequence={sequence} position={pos}"
+            );
+        }
     }
 }
