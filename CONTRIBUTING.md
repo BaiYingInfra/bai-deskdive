@@ -106,7 +106,7 @@ Every PR using AI tools must meet the same standards:
 2. Submit a working, verified change: include automated checks plus real hardware testing or a concrete before/after reproduction where applicable, rather than relying on maintainers for multi-round debugging.
 3. Write your PR description and review replies in your own words rather than pasting raw AI-generated commentary, and briefly note the tool or model used and what was tested in the PR template.
 
-Autonomous unreviewed agent PRs, untested PRs (whether human- or AI-written), or diffs padded with unrelated defensive refactors may be closed without review.
+Autonomous unreviewed agent PRs, automated agent bulk-scanning issues or comment floods, untested PRs (whether human- or AI-written), or diffs padded with unrelated defensive refactors may be closed or ignored without review. Do not direct other users in issues or PR comments to run unmerged commits or binaries from a personal fork.
 
 ## Review cadence and community testing
 
