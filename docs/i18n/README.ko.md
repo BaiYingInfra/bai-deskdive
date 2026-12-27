@@ -1,6 +1,6 @@
 ---
 name: deskdive
-description: Linux, macOS, Windows용 네이티브 Rust 데스크톱 제어 도구. 25 MiB 미만 단일 바이너리로 물리 입력 일시 정지, 로컬 Confirm, stdio MCP를 지원합니다.
+description: Linux, macOS, Windows용 OpenAI Skydive 네이티브 Rust 오픈소스 대안. 25 MiB 미만 단일 바이너리로 <6 ms 캡처, 코딩 에이전트 stdio MCP, 물리 입력 일시 정지, 로컬 Confirm을 지원합니다.
 ---
 
 <div align="center">
@@ -11,7 +11,7 @@ description: Linux, macOS, Windows용 네이티브 Rust 데스크톱 제어 도�
   <img alt="DeskDive" src="../../assets/deskdive-logo-light.png" width="260">
 </picture>
 
-<p><strong>25 MiB 미만의 단일 Rust 바이너리로 어떤 AI 모델이나 코딩 Agent에도 네이티브 데스크톱 제어 능력을 제공합니다.</strong></p>
+<p><strong>OpenAI Skydive의 네이티브 Rust 오픈소스 대안. 25 MiB 미만 단일 바이너리로 어떤 AI 모델이나 코딩 에이전트에도 네이티브 데스크톱 제어 능력을 제공합니다.</strong></p>
 
 <p><a href="../../README.md">English</a> | <a href="../../README.zh-CN.md">简体中文</a> | <a href="../../docs/i18n/README.de.md">Deutsch</a> | <a href="../../docs/i18n/README.ja.md">日本語</a> | <strong>한국어</strong> | <a href="../../docs/i18n/README.es.md">Español</a> | <a href="../../docs/i18n/README.pt-BR.md">Português</a> | <a href="../../docs/i18n/README.ru.md">Русский</a></p>
 
@@ -23,15 +23,17 @@ description: Linux, macOS, Windows용 네이티브 Rust 데스크톱 제어 도�
   <a href="https://deskdive.dev/ko/"><img alt="deskdive.dev" src="https://img.shields.io/badge/deskdive.dev-D94E28?style=flat-square"></a>
 </p>
 
+<p><a href="#빠른-시작">빠른 시작</a> · <a href="#4개-데스크톱-환경-검증-요약">실측 결과</a> · <a href="#deskdive-vs-openai-skydive">Skydive 비교</a> · <a href="#자주-묻는-질문">FAQ</a></p>
+
 <img alt="Google Chrome과 Excalidraw를 제어하는 DeskDive: HUD 제외, 로컬 Confirm, 즉시 중지" src="../../assets/deskdive-demo.gif" width="880">
 
 <sub>실제 실행 화면: HUD는 스크린샷에서 숨겨지고 위험 작업은 로컬 확인 창에서 멈추며, 중지는 약 11 ms 안에 반응합니다.</sub>
 
 </div>
 
+- **Electron 없는 네이티브 Rust 속도.** `25 MiB` 미만 단일 바이너리가 Linux, macOS, Windows OS API와 직접 통신합니다(Linux X11 1080p 캡처 `<6 ms`, Stop 응답 약 `11 ms`, 기본 GPU 불필요).
+- **코딩 에이전트와 모든 모델에 바로 연결.** `Claude Code`, `Codex`, `OpenCode`, `Cursor`, `Antigravity`, `GitHub Copilot CLI`(6개 호스트)를 stdio MCP로 연결하거나 로컬 CLI를 실행하고 `Ollama`, `DeepSeek`, `Gemini Live`와 함께 사용합니다.
 - **제어권은 항상 사용자에게 있습니다.** 마우스나 키보드를 움직이면 즉시 일시 정지하고 눌린 키를 해제합니다. `Confirm` 창은 로컬 클릭만 허용되며 MCP로 우회할 수 없습니다.
-- **브라우저 런타임 없는 네이티브 속도.** `25 MiB` 미만의 단일 Rust 바이너리가 OS와 직접 통신하며 Electron과 GPU가 필요 없습니다.
-- **기존 워크플로우에 바로 연결.** stdio MCP로 6개 호스트에 연결하거나 설치된 CLI를 실행하고, `Ollama`로 오프라인 실행할 수 있습니다.
 
 ---
 
@@ -52,13 +54,11 @@ Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SK
 - "Guide 모드에서 아무것도 클릭하지 말고 프록시 설정 위치만 화면에 표시해 줘."
 - "빌드가 실행 중인 터미널을 지켜보다가 끝나거나 오류가 나면 알려 줘."
 
-### 직접 설치 및 확인(API 키 불필요)
+### 직접 설치 (Linux, macOS, Windows)
 
 ```sh
 # Linux 또는 macOS(Linux 배포본은 Wayland 지원 포함)
 curl -fsSL https://deskdive.dev/install.sh | sh
-# 소스 빌드(v0.5.2, Rust 1.89+, Linux는 --features wayland 추가)
-cargo install --locked --git https://github.com/lymvista/DeskDive
 ```
 
 ```powershell
@@ -74,7 +74,7 @@ deskdive doctor --json
 ```
 
 <details>
-<summary>v0.5.2 직접 다운로드, SHA256SUMS 검증 및 OS 첫 실행 안내</summary>
+<summary>v0.5.2 직접 다운로드, 소스 빌드, SHA256SUMS 검증 및 OS별 첫 실행 안내</summary>
 
 | 플랫폼 | 아카이브(`SHA256SUMS` 포함) | 타깃 트리플 |
 | --- | --- | --- |
@@ -88,6 +88,11 @@ deskdive doctor --json
 - **macOS**: 아직 서명·공증되지 않았습니다. 체크섬 확인 후 `xattr -d com.apple.quarantine "$(command -v deskdive)"`를 실행하고 화면 기록·손쉬운 사용 권한을 부여하세요. [docs/macos.md](../../docs/macos.md)
 - **Linux X11 / Wayland**: `--features wayland` 포함, `GLIBC 2.39`(Ubuntu 24.04) 기준. KDE Plasma는 최초 1회 `deskdive register`가 필요합니다. [docs/wayland.md](../../docs/wayland.md)
 - 공식 다운로드는 GitHub Releases와 `deskdive.dev`뿐입니다. 서명 상태: [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status)
+
+```sh
+# 소스 빌드(v0.5.2, Rust 1.89+, Linux는 --features wayland 추가)
+cargo install --locked --git https://github.com/lymvista/DeskDive
+```
 
 </details>
 

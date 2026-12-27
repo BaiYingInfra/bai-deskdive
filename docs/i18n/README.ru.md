@@ -1,6 +1,6 @@
 ---
 name: deskdive
-description: Нативное управление рабочим столом на Rust для любой ИИ-модели или coding-агента на Linux, macOS и Windows. Один бинарник до 25 MiB с паузой при вводе, локальным Confirm и stdio MCP.
+description: Нативная open-source альтернатива OpenAI Skydive на Rust для Linux, macOS и Windows. Один бинарник до 25 MiB: захват <6 ms, stdio MCP для coding-агентов, пауза при вводе и локальный Confirm.
 ---
 
 <div align="center">
@@ -11,7 +11,7 @@ description: Нативное управление рабочим столом �
   <img alt="DeskDive" src="../../assets/deskdive-logo-light.png" width="260">
 </picture>
 
-<p><strong>Один бинарник Rust до 25 MiB даёт любой ИИ-модели или coding-агенту нативное управление рабочим столом.</strong></p>
+<p><strong>Нативная open-source альтернатива OpenAI Skydive на Rust. Один бинарник до 25 MiB даёт любой ИИ-модели или coding-агенту нативное управление рабочим столом.</strong></p>
 
 <p><a href="../../README.md">English</a> | <a href="../../README.zh-CN.md">简体中文</a> | <a href="../../docs/i18n/README.de.md">Deutsch</a> | <a href="../../docs/i18n/README.ja.md">日本語</a> | <a href="../../docs/i18n/README.ko.md">한국어</a> | <a href="../../docs/i18n/README.es.md">Español</a> | <a href="../../docs/i18n/README.pt-BR.md">Português</a> | <strong>Русский</strong></p>
 
@@ -23,15 +23,17 @@ description: Нативное управление рабочим столом �
   <a href="https://deskdive.dev/ru/"><img alt="deskdive.dev" src="https://img.shields.io/badge/deskdive.dev-D94E28?style=flat-square"></a>
 </p>
 
+<p><a href="#быстрый-старт">Быстрый старт</a> · <a href="#проверено-в-4-средах-рабочего-стола">Замеры</a> · <a href="#deskdive-vs-openai-skydive">DeskDive vs Skydive</a> · <a href="#faq">FAQ</a></p>
+
 <img alt="DeskDive управляет Google Chrome и Excalidraw: исключение HUD, локальный Confirm и мгновенная остановка" src="../../assets/deskdive-demo.gif" width="880">
 
 <sub>Живой запуск: HUD скрыт на скриншотах, рискованные действия ждут локальный Confirm, а Stop срабатывает примерно за 11 ms.</sub>
 
 </div>
 
-- **Контроль остаётся у вас.** Движение мыши или нажатие клавиши ставит работу на паузу и отпускает зажатые клавиши. Рискованные действия ждут локального клика в `Confirm` вне MCP.
-- **Нативная скорость без браузерного ядра.** Один компактный бинарник Rust до `25 MiB` работает напрямую с ОС, без Electron и без обязательного GPU.
-- **Встраивается в привычный стек.** Подключается к 6 хостам по stdio MCP, запускает локальные CLI или работает офлайн через `Ollama`.
+- **Нативная скорость Rust без Electron.** Один компактный бинарник до `25 MiB` работает напрямую с Linux, macOS и Windows (захват 1080p X11 `<6 ms`, отклик Stop `~11 ms`, без обязательного GPU).
+- **Для вашего coding-агента и любой модели.** Подключайте `Claude Code`, `Codex`, `OpenCode`, `Cursor`, `Antigravity` или `GitHub Copilot CLI` по stdio MCP (`6` хостов), запускайте локальные CLI или работайте с `Ollama`, `DeepSeek` и `Gemini Live`.
+- **Контроль остаётся у вас.** Движение мыши или нажатие клавиши мгновенно ставит работу на паузу и отпускает зажатые клавиши. Рискованные действия ждут локального клика в `Confirm` вне MCP.
 
 ---
 
@@ -52,13 +54,11 @@ Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SK
 - "В режиме Guide подсвети, где настраивается прокси, ничего не нажимая."
 - "Следи за терминалом со сборкой и сообщи, когда она завершится или выдаст ошибку."
 
-### Прямая установка и проверка (без API-ключей)
+### Прямая установка (Linux, macOS, Windows)
 
 ```sh
 # Linux или macOS (архивы Linux включают поддержку Wayland)
 curl -fsSL https://deskdive.dev/install.sh | sh
-# Из исходников (v0.5.2, Rust 1.89+; для Linux добавьте --features wayland)
-cargo install --locked --git https://github.com/lymvista/DeskDive
 ```
 
 ```powershell
@@ -74,7 +74,7 @@ deskdive doctor --json
 ```
 
 <details>
-<summary>Прямые архивы v0.5.2, проверка SHA256SUMS и заметки первого запуска</summary>
+<summary>Прямые архивы v0.5.2, сборка из исходников, SHA256SUMS и заметки по ОС</summary>
 
 | Платформа | Архив (рядом `SHA256SUMS`) | Target triple |
 | --- | --- | --- |
@@ -88,6 +88,11 @@ deskdive doctor --json
 - **macOS**: Пока без подписи и нотаризации. После проверки хеша выполните `xattr -d com.apple.quarantine "$(command -v deskdive)"` и выдайте права Запись экрана и Универсальный доступ. [docs/macos.md](../../docs/macos.md)
 - **Linux X11 / Wayland**: Включает `--features wayland`, база `GLIBC 2.39` (Ubuntu 24.04). В KDE Plasma один раз запустите `deskdive register`. [docs/wayland.md](../../docs/wayland.md)
 - Официальные загрузки только на GitHub Releases и `deskdive.dev`. Статус подписи: [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status)
+
+```sh
+# Из исходников (v0.5.2, Rust 1.89+; для Linux добавьте --features wayland)
+cargo install --locked --git https://github.com/lymvista/DeskDive
+```
 
 </details>
 

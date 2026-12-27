@@ -1,6 +1,6 @@
 ---
 name: deskdive
-description: 原生 Rust 跨平台桌面操控工具，支持 Linux、macOS 和 Windows。单个精简二进制小于 25 MiB，物理键鼠优先接管，高风险操作仅限本机确认，内置 stdio MCP。
+description: OpenAI Skydive 的原生 Rust 开源替代方案，支持 Linux、macOS 和 Windows。单个精简二进制小于 25 MiB，支持 <6 ms 截屏、编程 Agent stdio MCP、物理键鼠优先接管与本机 Confirm 确认。
 ---
 
 <div align="center">
@@ -11,7 +11,7 @@ description: 原生 Rust 跨平台桌面操控工具，支持 Linux、macOS 和 
   <img alt="DeskDive" src="assets/deskdive-logo-light.png" width="260">
 </picture>
 
-<p><strong>单个不到 25 MiB 的 Rust 二进制，让任何 AI 模型或编程 Agent 拥有原生桌面视觉与操控能力。</strong></p>
+<p><strong>OpenAI Skydive 的原生 Rust 开源替代方案。单个不到 25 MiB 的二进制，让任何 AI 模型或编程 Agent 拥有原生桌面视觉与操控能力。</strong></p>
 
 <p><a href="README.md">English</a> | <strong>简体中文</strong> | <a href="docs/i18n/README.de.md">Deutsch</a> | <a href="docs/i18n/README.ja.md">日本語</a> | <a href="docs/i18n/README.ko.md">한국어</a> | <a href="docs/i18n/README.es.md">Español</a> | <a href="docs/i18n/README.pt-BR.md">Português</a> | <a href="docs/i18n/README.ru.md">Русский</a></p>
 
@@ -23,15 +23,17 @@ description: 原生 Rust 跨平台桌面操控工具，支持 Linux、macOS 和 
   <a href="https://deskdive.dev/zh/"><img alt="deskdive.dev" src="https://img.shields.io/badge/deskdive.dev-D94E28?style=flat-square"></a>
 </p>
 
+<p><a href="#快速开始">快速开始</a> · <a href="#四大桌面环境实测汇总">实测数据</a> · <a href="#deskdive-与-openai-skydive-对比">对比 Skydive</a> · <a href="#常见问题">常见问题</a></p>
+
 <img alt="DeskDive 在 Google Chrome 与 Excalidraw 中运行：悬浮 HUD 排除、本机 Confirm 确认与即时停止" src="assets/deskdive-demo.gif" width="880">
 
 <sub>实时桌面演示：悬浮 HUD 自动从截图中隐藏，高风险操作停在本机确认框，停止按键约 11 ms 响应。</sub>
 
 </div>
 
+- **原生 Rust 速度，零浏览器壳体。** 单个不到 `25 MiB` 的精简二进制直接调用 Linux、macOS 与 Windows 原生接口（Linux X11 1080p 截图 `<6 ms`，停止响应约 `11 ms`，无 Electron 体积负担，默认不依赖显卡）。
+- **直接接入现有编程 Agent 与任意模型。** 通过 stdio MCP 一键接入 `Claude Code`、`Codex`、`OpenCode`、`Cursor`、`Antigravity` 与 `GitHub Copilot CLI`（共 6 款宿主），也可拉起本机 CLI，或搭配本地 `Ollama`、`DeepSeek` 与 `Gemini Live` 运行。
 - **控制权始终在你手里。** 移动物理鼠标或按键会立即暂停并释放按住的键位；高风险操作停在本机 `Confirm` 确认框，外部 MCP 工具无法代点或绕过。
-- **原生速度，零浏览器壳体。** 单个不到 `25 MiB` 的 Rust 二进制直接对接操作系统接口，叠加穿透悬浮层，无 Electron 体积负担，默认不依赖显卡。
-- **直接接入你现有工作流。** 可通过 stdio MCP 接入 6 款编程 Agent，也能由 DeskDive 拉起本机已装 Agent CLI，或配合本地 `Ollama` 离线运行。
 
 ---
 
@@ -52,13 +54,11 @@ description: 原生 Rust 跨平台桌面操控工具，支持 Linux、macOS 和 
 - “切到 Guide 引导模式，只在屏幕上标出代理设置在哪，不要点任何东西。”
 - “盯着跑构建的终端窗口，完成后或者报错时立刻告诉我。”
 
-### 直接安装并验机（无需 API Key）
+### 直接安装（Linux / macOS / Windows）
 
 ```sh
 # Linux 或 macOS（Linux 发行包内置 Wayland 支持）
 curl -fsSL https://deskdive.dev/install.sh | sh
-# 从源码构建（v0.5.2，Rust 1.89+；Linux 可加 --features wayland）
-cargo install --locked --git https://github.com/lymvista/DeskDive
 ```
 
 ```powershell
@@ -74,7 +74,7 @@ deskdive doctor --json
 ```
 
 <details>
-<summary>v0.5.2 官方直链归档、SHA256SUMS 校验与各系统首启说明</summary>
+<summary>v0.5.2 官方直链归档、源码构建、SHA256SUMS 校验与各系统首启说明</summary>
 
 | 平台 | 归档包（旁附 `SHA256SUMS`） | 目标三元组 |
 | --- | --- | --- |
@@ -88,6 +88,11 @@ deskdive doctor --json
 - **macOS**：暂未签名和公证。核对校验和后执行 `xattr -d com.apple.quarantine "$(command -v deskdive)"`，再授予屏幕录制与辅助功能权限。 [docs/macos.md](docs/macos.md)
 - **Linux X11 / Wayland**：内置 `--features wayland`，基线 `GLIBC 2.39`（Ubuntu 24.04）。KDE Plasma 用户首次需运行一次 `deskdive register`。 [docs/wayland.md](docs/wayland.md)
 - 官方下载仅限 GitHub Releases 与 `deskdive.dev`。签名现状： [SECURITY.md](SECURITY.md#current-signing-and-audit-status)
+
+```sh
+# 从源码构建（v0.5.2，Rust 1.89+；Linux 可加 --features wayland）
+cargo install --locked --git https://github.com/lymvista/DeskDive
+```
 
 </details>
 

@@ -1,6 +1,6 @@
 ---
 name: deskdive
-description: Controle nativo de área de trabalho em Rust para qualquer modelo de IA ou agente de código no Linux, macOS e Windows. Binário único abaixo de 25 MiB com pausa física, Confirm local e MCP stdio.
+description: Alternativa open-source nativa em Rust ao OpenAI Skydive para Linux, macOS e Windows. Binário único abaixo de 25 MiB com captura <6 ms, MCP stdio para agentes de código, pausa física e Confirm local.
 ---
 
 <div align="center">
@@ -11,7 +11,7 @@ description: Controle nativo de área de trabalho em Rust para qualquer modelo d
   <img alt="DeskDive" src="../../assets/deskdive-logo-light.png" width="260">
 </picture>
 
-<p><strong>Dê a qualquer modelo de IA ou agente de código controle nativo da área de trabalho em um único binário Rust abaixo de 25 MiB.</strong></p>
+<p><strong>Alternativa open-source nativa em Rust ao OpenAI Skydive. Dê a qualquer modelo de IA ou agente de código controle nativo da área de trabalho em um único binário abaixo de 25 MiB.</strong></p>
 
 <p><a href="../../README.md">English</a> | <a href="../../README.zh-CN.md">简体中文</a> | <a href="../../docs/i18n/README.de.md">Deutsch</a> | <a href="../../docs/i18n/README.ja.md">日本語</a> | <a href="../../docs/i18n/README.ko.md">한국어</a> | <a href="../../docs/i18n/README.es.md">Español</a> | <strong>Português</strong> | <a href="../../docs/i18n/README.ru.md">Русский</a></p>
 
@@ -23,15 +23,17 @@ description: Controle nativo de área de trabalho em Rust para qualquer modelo d
   <a href="https://deskdive.dev/pt-br/"><img alt="deskdive.dev" src="https://img.shields.io/badge/deskdive.dev-D94E28?style=flat-square"></a>
 </p>
 
+<p><a href="#início-rápido">Início rápido</a> · <a href="#verificado-em-4-ambientes-desktop">Medições</a> · <a href="#deskdive-vs-openai-skydive">DeskDive vs Skydive</a> · <a href="#perguntas-frequentes">FAQ</a></p>
+
 <img alt="DeskDive operando Google Chrome e Excalidraw com exclusão do HUD, Confirm local e parada imediata" src="../../assets/deskdive-demo.gif" width="880">
 
 <sub>Execução ao vivo: o HUD fica oculto das capturas, ações sensíveis param no diálogo local Confirm e Stop responde em ~11 ms.</sub>
 
 </div>
 
-- **O controle continua com você.** Mover o mouse ou pressionar teclas pausa a automação e solta teclas presas. Ações arriscadas param no `Confirm` local, inacessível via MCP.
-- **Velocidade nativa sem navegador.** Um único binário Rust abaixo de `25 MiB` fala direto com o sistema operacional, sem Electron e sem exigir GPU.
-- **Encaixa no seu fluxo atual.** Conecte a 6 agentes via stdio MCP, inicie CLIs locais ou rode offline com `Ollama`.
+- **Velocidade nativa em Rust sem Electron.** Um único binário abaixo de `25 MiB` fala direto com Linux, macOS e Windows (captura 1080p X11 `<6 ms`, resposta Stop `~11 ms`, sem exigir GPU).
+- **Feito para seu agente de código e qualquer modelo.** Conecte `Claude Code`, `Codex`, `OpenCode`, `Cursor`, `Antigravity` ou `GitHub Copilot CLI` via stdio MCP (`6` hosts), inicie CLIs locais ou rode com `Ollama`, `DeepSeek` e `Gemini Live`.
+- **O controle continua com você.** Mover o mouse ou pressionar teclas pausa a automação e solta teclas presas imediatamente. Ações arriscadas param no `Confirm` local, inacessível via MCP.
 
 ---
 
@@ -52,13 +54,11 @@ Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SK
 - "Use o modo Guide para destacar onde configurar o proxy sem clicar em nada."
 - "Acompanhe o terminal onde o build roda e avise quando terminar ou falhar."
 
-### Instalar diretamente e verificar (sem chave API)
+### Instalar diretamente (Linux, macOS, Windows)
 
 ```sh
 # Linux ou macOS (arquivos Linux incluem suporte Wayland)
 curl -fsSL https://deskdive.dev/install.sh | sh
-# A partir do código (v0.5.2, Rust 1.89+; adicione --features wayland no Linux)
-cargo install --locked --git https://github.com/lymvista/DeskDive
 ```
 
 ```powershell
@@ -74,7 +74,7 @@ deskdive doctor --json
 ```
 
 <details>
-<summary>Arquivos diretos v0.5.2, verificação SHA256SUMS e notas iniciais</summary>
+<summary>Arquivos diretos v0.5.2, compilação do código-fonte, SHA256SUMS e notas por sistema</summary>
 
 | Plataforma | Arquivo (`SHA256SUMS` junto) | Target triple |
 | --- | --- | --- |
@@ -88,6 +88,11 @@ deskdive doctor --json
 - **macOS**: Ainda sem assinatura ou notarização. Execute `xattr -d com.apple.quarantine "$(command -v deskdive)"` após checar o hash e libere Gravação de Tela e Acessibilidade. [docs/macos.md](../../docs/macos.md)
 - **Linux X11 / Wayland**: Inclui `--features wayland`, alvo `GLIBC 2.39` (Ubuntu 24.04). No KDE Plasma execute `deskdive register` uma vez. [docs/wayland.md](../../docs/wayland.md)
 - Downloads oficiais ficam apenas no GitHub Releases e `deskdive.dev`. Status de assinatura: [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status)
+
+```sh
+# A partir do código (v0.5.2, Rust 1.89+; adicione --features wayland no Linux)
+cargo install --locked --git https://github.com/lymvista/DeskDive
+```
 
 </details>
 
