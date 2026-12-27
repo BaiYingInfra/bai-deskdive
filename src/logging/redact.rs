@@ -110,9 +110,53 @@ fn token_end(s: &str) -> usize {
     .unwrap_or(s.len())
 }
 
+fn trim_key_quotes(mut s: &str) -> &str {
+    loop {
+        if let Some(rest) = s.strip_prefix("\\\"").or_else(|| s.strip_prefix("\\'")) {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix(['"', '\'']) {
+            s = rest;
+        } else {
+            return s;
+        }
+    }
+}
+
+fn skip_quoted(s: &str, quote: u8, escaped_delim: bool) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == quote {
+            let mut bs = 0;
+            while bs < i && bytes[i - 1 - bs] == b'\\' {
+                bs += 1;
+            }
+            if escaped_delim {
+                if bs % 2 == 0 {
+                    // Unescaped outer delimiter (e.g. closing Rust Debug quote).
+                    return &s[i..];
+                }
+                if bs % 4 == 1 {
+                    return &s[i + 1..];
+                }
+            } else if bs % 2 == 0 {
+                return &s[i + 1..];
+            }
+        }
+        i += 1;
+    }
+    ""
+}
+
 fn skip_value(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("\\\"") {
+        return skip_quoted(rest, b'"', true);
+    }
+    if let Some(rest) = s.strip_prefix("\\'") {
+        return skip_quoted(rest, b'\'', true);
+    }
     if let Some(quote @ ('"' | '\'' | '`')) = s.chars().next() {
-        return s[1..].split_once(quote).map_or("", |(_, rest)| rest);
+        return skip_quoted(&s[1..], quote as u8, false);
     }
     let end = s
         .find(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | ','))
@@ -159,7 +203,7 @@ fn scrub(s: &str, home: &str) -> String {
                 continue;
             }
             let header = HEADERS.contains(&key);
-            let assignment = after.trim_start_matches(['"', '\'']).trim_start();
+            let assignment = trim_key_quotes(after).trim_start();
             if (header || QUERY.contains(&key)) && assignment.starts_with(['=', ':']) {
                 let value = &assignment[1..];
                 clean.push_str(&rest[..n]);
@@ -341,6 +385,35 @@ mod tests {
             assert!(!s.contains("canary"), "{s}");
             assert!(s.contains("status=403"));
         }
+    }
+
+    #[test]
+    fn escaped_json_keys_and_escaped_quotes_inside_values_stay_redacted() {
+        for input in [
+            r#"Error("{\"api_key\":\"canary\",\"status\":401}")"#,
+            r#"Error("{\"password\":\"a\\\"canary\",\"status\":401}")"#,
+            r#"Error("{\"token\":\"Bearer canary\",\"status\":401}")"#,
+            "Error(\"{\\\"authorization\\\":\\\"Bearer canary\\\"}\")\nstatus=401",
+            r#"{"password":"a\"canary","status":401}"#,
+            r#"password="a\"canary" status=401"#,
+            r#"token='a\'canary' status=401"#,
+        ] {
+            let text = scrub(input, "");
+            assert!(text.contains(REDACTED), "{input} -> {text}");
+            assert!(!text.contains("canary"), "{input} -> {text}");
+            assert!(text.contains("status"), "{input} -> {text}");
+            assert!(text.contains("401"), "{input} -> {text}");
+        }
+        // A value ending with a literal backslash still closes at its quote.
+        let trailing = scrub(r#"{"api_key":"canary\\","status":401}"#, "");
+        assert!(!trailing.contains("canary"), "{trailing}");
+        assert!(trailing.contains(r#""status":401"#), "{trailing}");
+        let escaped_trailing = scrub(
+            r#"Error("{\"api_key\":\"canary\\\\\",\"status\":401}")"#,
+            "",
+        );
+        assert!(!escaped_trailing.contains("canary"), "{escaped_trailing}");
+        assert!(escaped_trailing.contains("401"), "{escaped_trailing}");
     }
 
     #[test]
