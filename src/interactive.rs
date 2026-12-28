@@ -5,8 +5,8 @@ use deskdive::{
         CommandOrigin, CommandOutcome, ControlError, ControlHandle, FailureDetail, SessionEvent,
         SessionState, TaskKind,
     },
-    daemon::{IpcResponse, ShellRequest},
-    host::{Host, IpcHost},
+    daemon::{DaemonIpc, IpcRequest, IpcResponse, ShellRequest},
+    host::{Host, HostError, IpcHost},
     i18n::{I18nCatalog, Locale, MsgKey::*},
 };
 use tokio::sync::mpsc;
@@ -178,7 +178,7 @@ fn show(
     let key = match state {
         SessionState::Ready => StatusReady,
         SessionState::Listening => StatusListening,
-        SessionState::Running => StatusRunning,
+        SessionState::Running | SessionState::Reviewing => StatusRunning,
         SessionState::Paused => cause.map_or(
             if error_pause {
                 StatusPausedError
@@ -188,7 +188,6 @@ fn show(
             |cause| cause.message_key(),
         ),
         SessionState::Editing => StatusEditing,
-        SessionState::Reviewing => StatusReviewing,
         SessionState::Terminated => StatusStopped,
     };
     stderr.line(I18nCatalog::new(locale).text(key));
@@ -418,7 +417,7 @@ pub async fn run(
                     }
                     Err(ControlError::Blocked(_)) if interactive => {
                         failed = true;
-                        stderr.line("Use /reconnect if the monitor disconnected, /resume after a pause, or finish the current review.");
+                        stderr.line("Use /reconnect if the monitor disconnected or /resume after a pause.");
                     }
                     Err(ControlError::Model(deskdive::models::ModelError::Unavailable(reason))) if interactive => {
                         failed = true;
@@ -450,7 +449,7 @@ pub fn task_name(kind: TaskKind) -> &'static str {
     }
 }
 
-async fn show_attached(host: &IpcHost, startup: bool) -> Result<bool, Error> {
+async fn show_attached(host: &IpcHost, startup: bool) -> Result<(), Error> {
     let status = host.daemon_status().await?;
     let review = status.session.supervision.as_ref().and_then(|s| s.handoff);
     let stderr = Stderr::default();
@@ -480,7 +479,7 @@ async fn show_attached(host: &IpcHost, startup: bool) -> Result<bool, Error> {
         status.settings.locale,
         &stderr,
     );
-    Ok(status.shell_v1)
+    Ok(())
 }
 
 fn failure_message(detail: FailureDetail) -> String {
@@ -497,12 +496,56 @@ fn failure_message(detail: FailureDetail) -> String {
     message
 }
 
+async fn attached_shell(
+    host: &IpcHost,
+    ipc: &dyn DaemonIpc,
+    prompt: String,
+    locale: Locale,
+) -> Result<(), Error> {
+    let request_id = uuid::Uuid::new_v4();
+    // Inspect the wire acknowledgement before a host error can erase its code
+    // or turn a dropped reply into a generic unavailability message.
+    let start = IpcRequest::Shell(ShellRequest::Start { request_id, prompt });
+    match ipc.request(start).await {
+        Ok(IpcResponse::Accepted) => {}
+        Ok(IpcResponse::Error { code, .. }) => {
+            return Err(ControlError::InvalidRequest(code).into());
+        }
+        Ok(IpcResponse::Busy { owner }) => return Err(HostError::Busy(owner).into()),
+        Err(error) if deskdive::cli::uncertain_ack(&error) => {
+            Stderr::default().line(format_args!(
+                "{} {request_id}",
+                I18nCatalog::new(locale).text(PromptChecking)
+            ));
+        }
+        Err(error) => return Err(HostError::Io(error).into()),
+        Ok(_) => {
+            return Err(
+                HostError::ProtocolMismatch("Unexpected shell acknowledgement".into()).into(),
+            );
+        }
+    }
+    // Accepted work and a missing acknowledgement both retain the original ID.
+    loop {
+        let reply = host.shell(ShellRequest::Read { request_id }).await?;
+        if show_reply(reply)? {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// IPC v2 returns a terminal acknowledgement per prompt. Closing the console
 /// detaches without stopping the resident session.
-pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Error> {
+pub async fn attached(
+    host: &IpcHost,
+    ipc: &dyn DaemonIpc,
+    shell_peer: Option<uuid::Uuid>,
+    prompt: Option<String>,
+) -> Result<(), Error> {
     let mut lines = console()?;
     let mut first = prompt;
-    let mut supports_shell = show_attached(host, true).await?;
+    show_attached(host, true).await?;
     loop {
         let line = match first.take() {
             Some(prompt) => prompt,
@@ -534,38 +577,19 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
             }
             "/reconnect" => return Err("Reconnect the monitor at the resident desktop".into()),
             _ => {
-                if supports_shell
+                if let Some(nonce) = shell_peer
                     && ControlHandle::shell_prompt(CommandOrigin::Cli, &line)
-                    && host
-                        .daemon_status()
-                        .await?
-                        .shell
-                        .is_some_and(|s| s.selected.is_some())
                 {
-                    let request_id = uuid::Uuid::new_v4();
-                    let ack = host
-                        .shell(ShellRequest::Start {
-                            request_id,
-                            prompt: line,
-                        })
-                        .await;
-                    // An uncertain acknowledgement permits only Read with the original ID.
-                    loop {
-                        let response = host.shell(ShellRequest::Read { request_id }).await;
-                        if let Err(error) = &response
-                            && ack.is_err()
-                        {
-                            return Err(format!(
-                                "Shell start unconfirmed. Read {request_id} failed ({error})"
-                            )
-                            .into());
-                        }
-                        if show_reply(response?)? {
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    let status = host.daemon_status().await?;
+                    if !status.shell_v1 || status.instance.is_none_or(|i| i.nonce != nonce) {
+                        return Err(
+                            HostError::ProtocolMismatch("daemon instance changed".into()).into(),
+                        );
                     }
-                    continue;
+                    if status.shell.is_some_and(|s| s.selected.is_some()) {
+                        attached_shell(host, ipc, line, status.settings.locale).await?;
+                        continue;
+                    }
                 }
                 let (outcome, failure, text) = host.prompt(line).await?;
                 // IPC v2 projects a blocked finish as Failed without a failure detail.
@@ -614,10 +638,10 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
                     }
                     Some(CommandOutcome::Completed) | None => {}
                 }
-                supports_shell = status?;
+                status?;
                 continue;
             }
         }
-        supports_shell = show_attached(host, false).await?;
+        show_attached(host, false).await?;
     }
 }

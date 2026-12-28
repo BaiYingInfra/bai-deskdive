@@ -17,61 +17,6 @@ use crate::desktop::{
 
 pub(super) const EXTERNAL_EVIDENCE_MAX_AGE: Duration = Duration::from_millis(250);
 
-impl ResultMsg {
-    /// Settle a complete model response once, after all sibling calls have
-    /// returned. An inconclusive dispatch has its own verification budget.
-    pub fn check_refused_batch<'a>(
-        streak: &mut u8,
-        calls: impl IntoIterator<Item = (&'a Update, &'a Self)>,
-    ) -> Result<(), ModelError> {
-        let mut refused = false;
-        let mut dispatched = false;
-        for (update, result) in calls {
-            if !gate::effect(update).is_actuation()
-                || matches!(update, Update::Block(block) if block.steps().iter().all(|s| matches!(s, ActionBlockStep::Wait { .. })))
-            {
-                continue;
-            }
-            match result {
-                Self::Nack { .. } | Self::Failed(_) => refused = true,
-                Self::Block(BlockOutcome::Aborted {
-                    completed_steps, ..
-                }) => {
-                    // A completed wait advances the ordinal, never the actuator.
-                    if matches!(update, Update::Block(block) if block.steps().iter()
-                        .take(*completed_steps).any(|s| !matches!(s, ActionBlockStep::Wait { .. })))
-                    {
-                        dispatched = true;
-                    } else {
-                        refused = true;
-                    }
-                }
-                Self::Verified(Evidence {
-                    verdict: Verdict::Confirmed { .. },
-                    ..
-                })
-                | Self::Executed { .. }
-                | Self::Block(BlockOutcome::Completed {
-                    completed_steps: 1..,
-                }) => {
-                    *streak = 0;
-                    return Ok(());
-                }
-                _ => dispatched = true,
-            }
-        }
-        if refused && !dispatched {
-            *streak = streak.saturating_add(1);
-            if *streak >= 3 {
-                return Err(ModelError::NoProgress(
-                    "Three consecutive action batches were refused".into(),
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
 pub(super) struct Policy {
     pub gate: PolicyGate,
     pub regions: Arc<crate::desktop::RegionMap>,
@@ -147,7 +92,11 @@ impl Policy {
         cfg!(windows) || self.source == EntrySource::Uia
     }
 
-    fn entry(&self, value: &TextEntryEvidence, window: Option<WindowIdentity>) -> EntryEvidence {
+    pub(super) fn entry(
+        &self,
+        value: &TextEntryEvidence,
+        window: Option<WindowIdentity>,
+    ) -> EntryEvidence {
         let (state, reason) = match value {
             TextEntryEvidence::Unavailable => {
                 (EntryState::Unavailable, Some(EntryReason::Unsupported))
@@ -740,13 +689,13 @@ impl Work {
             PolicyAction::Native(ResolvedStep::Drag { to, .. }) if Some(to.point) == anchor)
         {
             // The drop check already includes a native probe at the wheel anchor.
-            let (live, _) = self.preflight_bound(frame, anchor, drag).await?;
+            let (live, _) = self.preflight_bound(frame, anchor, drag, true).await?;
             if live != bound.request().target {
                 return Err(a.refuse(RefusalCode::StaleTarget));
             }
             Ok(live)
         } else {
-            Ok(self.preflight_bound(frame, anchor, &bound).await?.0)
+            Ok(self.preflight_bound(frame, anchor, &bound, true).await?.0)
         }
     }
 
@@ -770,7 +719,24 @@ impl Work {
             .bound
             .get()
             .ok_or_else(|| a.refuse(RefusalCode::StaleContext))?;
-        self.preflight_bound(frame, anchor, bound).await
+        self.preflight_bound(frame, anchor, bound, true).await
+    }
+
+    /// Re-verify focus, geometry, pin, and policy latch during Hold renewal
+    /// without blocking the 60 ms lease on slow accessibility tree walks.
+    pub(super) async fn preflight_live(
+        &self,
+        frame: &Observation,
+        anchor: Option<(i32, i32)>,
+    ) -> Result<TargetBinding, ControlError> {
+        let a = self.attempt.as_ref().expect("admitted step");
+        let bound = a
+            .bound
+            .get()
+            .ok_or_else(|| a.refuse(RefusalCode::StaleContext))?;
+        self.preflight_bound(frame, anchor, bound, false)
+            .await
+            .map(|(source, _)| source)
     }
 
     async fn preflight_bound(
@@ -778,6 +744,7 @@ impl Work {
         frame: &Observation,
         anchor: Option<(i32, i32)>,
         bound: &BoundDecision,
+        check_entry: bool,
     ) -> Result<(TargetBinding, Option<TargetBinding>), ControlError> {
         let a = self.attempt.as_ref().expect("admitted step");
         let mut live = bound.request().clone();
@@ -815,7 +782,7 @@ impl Work {
             })
             .await?;
         }
-        if live.action.requires_entry_check() {
+        if check_entry && live.action.requires_entry_check() {
             live.entry = Some(
                 TextEntryEvidence::with_probe(async {
                     let current = self.wait(self.desktop.text_entry_evidence()).await?;

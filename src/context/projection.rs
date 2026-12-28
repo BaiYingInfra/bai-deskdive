@@ -1,14 +1,19 @@
 //! Bounded projections carry neither authority nor raster references.
-use super::{BudgetAction, SessionContext};
+use super::{
+    Privacy, SessionContext,
+    replay::{MAX_CONTEXT, ReplaySpan, tokens},
+    session::BrainOptions,
+};
 use crate::{
     config::EpochSnapshot,
     control::{DispatchDisposition, Effect, RefusalCode, TaskKind, VerificationDisposition},
     models::{
-        CapabilityRole,
-        brain::history::{EpochId, PinnedAnchors, SessionMemory},
+        CapabilityRole, Episode, ShellSummary,
+        brain::history::{EpochId, PinnedAnchors},
     },
 };
 use serde_json::json;
+use std::sync::LazyLock;
 
 /// Only the outcome crosses exchanges. StepRef includes execution lineage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -72,26 +77,120 @@ impl LiveContext {
 pub struct ContextHandover {
     pub context_revision: u64,
     pub role: CapabilityRole,
+    pub(crate) privacy: Privacy,
+    pub(crate) prefix_revision: u64,
+    pub(crate) options: BrainOptions,
+    pub(crate) overflow: bool,
+    shell: Option<ShellSummary>,
+    prompt: PromptContext,
+}
+
+impl ContextHandover {
+    pub(crate) fn brain_snapshot(&self, limit: usize) -> EpochSnapshot {
+        let mut snapshot = self.snapshot.clone();
+        if !self.privacy.current() {
+            return snapshot;
+        }
+        if let Some(shell) = &self.shell {
+            snapshot.summary = summary_with_shell(&snapshot.summary, shell, limit);
+        }
+        let retained = super::replay::bounded_summary(&snapshot.summary, limit).len();
+        snapshot.summary.drain(..snapshot.summary.len() - retained);
+        snapshot
+    }
+}
+
+fn summary_with_shell(summary: &str, shell: &ShellSummary, limit: usize) -> String {
+    let budget = (limit / 4).min(512);
+    let mut line = format!("Shell {:?} (untrusted reference only)", shell.outcome);
+    if tokens(line.as_bytes()) > budget {
+        return summary.to_owned();
+    }
+    if let Some((_, reply)) = &shell.reply {
+        let mut end = reply.len();
+        loop {
+            let quoted = json!(&reply[..end]).to_string();
+            let suffix = if end == reply.len() { "" } else { "..." };
+            let candidate = format!("{line} {quoted}{suffix}");
+            if tokens(json!(candidate).to_string().as_bytes()) <= budget {
+                line = candidate;
+                break;
+            }
+            if end == 0 {
+                break;
+            }
+            end = reply
+                .char_indices()
+                .take_while(|(i, _)| *i <= end * 3 / 4)
+                .last()
+                .map_or(0, |(i, _)| i);
+        }
+    }
+    if summary.is_empty() {
+        line
+    } else {
+        format!("{summary}\n{line}")
+    }
+}
+
+/// The rendered data is separate from local provenance. An already-issued
+/// handover must stop exposing its summary and live facts upon revocation.
+#[derive(Clone)]
+pub struct PromptContext {
     pub snapshot: EpochSnapshot,
     pub live: LiveContext,
+}
+
+static REDACTED: LazyLock<PromptContext> = LazyLock::new(|| PromptContext {
+    snapshot: EpochSnapshot {
+        task_kind: TaskKind::default(),
+        anchors: Default::default(),
+        summary: String::new(),
+        memory: None,
+    },
+    live: LiveContext::default(),
+});
+
+impl std::ops::Deref for ContextHandover {
+    type Target = PromptContext;
+
+    fn deref(&self) -> &Self::Target {
+        if self.privacy.current() {
+            &self.prompt
+        } else {
+            &REDACTED
+        }
+    }
+}
+
+impl std::ops::DerefMut for ContextHandover {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if !self.privacy.current() {
+            self.prompt = REDACTED.clone();
+        }
+        &mut self.prompt
+    }
 }
 
 /// HTTP exchange-local replay. Each entry holds a complete encoded turn in
 /// provider order. Live input and screenshots never enter the committed part.
 pub struct HttpProjection {
+    privacy: Privacy,
     prompt_epoch: EpochId,
     prefix_revision: u64,
     snapshot: EpochSnapshot,
     committed: Vec<Vec<u8>>,
-    replay_bytes: usize,
-    low_water: usize,
-    high_water: usize,
+    replay_tokens: usize,
+    span: ReplaySpan,
 }
 
 impl HttpProjection {
     /// Check at a drained request boundary, before adding the live tail.
     pub fn prepare(&mut self, context: &SessionContext, mode: TaskKind) {
-        if self.snapshot.task_kind != mode || self.prefix_revision != context.prefix_revision {
+        if self.snapshot.task_kind != mode
+            || self.prefix_revision != context.prefix_revision
+            || !self.privacy.matches(context.privacy())
+        {
             self.rebuild(context, mode);
         }
     }
@@ -101,45 +200,53 @@ impl HttpProjection {
     }
 
     pub fn snapshot(&self) -> &EpochSnapshot {
-        &self.snapshot
+        if self.privacy.current() {
+            &self.snapshot
+        } else {
+            &REDACTED.snapshot
+        }
     }
 
     pub fn committed(&self) -> &[Vec<u8>] {
-        &self.committed
+        if self.privacy.current() {
+            &self.committed
+        } else {
+            &[]
+        }
     }
 
     /// Call after the Owner commits the turn. At high water the new fold
     /// already includes it, so no tool calls or outputs need replaying.
     pub fn append_turn(&mut self, context: &SessionContext, turn: Vec<u8>) {
-        let bytes = self.replay_bytes + turn.len();
-        if BudgetAction::per_request(bytes, self.high_water) == BudgetAction::RebuildPrompt {
+        if !self.privacy.matches(context.privacy()) {
+            self.rebuild(context, self.snapshot.task_kind);
+            return;
+        }
+        let total = self.replay_tokens.saturating_add(tokens(&turn));
+        if self.prefix_revision != context.prefix_revision || self.span.fold(total, total, false) {
             self.rebuild(context, self.snapshot.task_kind);
         } else if !turn.is_empty() {
             self.committed.push(turn);
-            self.replay_bytes = bytes;
+            self.replay_tokens = total;
         }
     }
 
     fn rebuild(&mut self, context: &SessionContext, mode: TaskKind) {
         self.prompt_epoch = EpochId(self.prompt_epoch.0 + 1);
+        self.privacy = context.privacy().clone();
         self.prefix_revision = context.prefix_revision;
-        self.snapshot = context.http_snapshot(mode, self.low_water);
+        self.snapshot = context.http_snapshot(mode, self.span);
         self.committed.clear();
-        self.replay_bytes = self.snapshot.summary.len();
+        self.replay_tokens = tokens(self.snapshot.summary.as_bytes());
     }
 }
 
 impl SessionContext {
-    // Retain whole lines only. Replay bytes exclude static instructions,
-    // durable reference data and the live tail.
-    fn http_snapshot(&self, mode: TaskKind, low_water: usize) -> EpochSnapshot {
-        let mut snapshot = self.snapshot(CapabilityRole::Brain, mode);
-        let mut tail = snapshot.summary.as_str();
-        while tail.len() > low_water {
-            tail = tail.split_once('\n').map_or("", |(_, rest)| rest);
-        }
-        let remove = snapshot.summary.len() - tail.len();
-        snapshot.summary.drain(..remove);
+    fn http_snapshot(&self, mode: TaskKind, span: ReplaySpan) -> EpochSnapshot {
+        let mut snapshot = self
+            .handover(CapabilityRole::Brain, mode)
+            .brain_snapshot(span.context);
+        snapshot.summary = span.summary(&snapshot.summary, span.target(0)).to_owned();
         snapshot
     }
 
@@ -152,15 +259,23 @@ impl SessionContext {
         if low_water >= high_water {
             return Err("HTTP replay low water must be below high water");
         }
-        let snapshot = self.http_snapshot(mode, low_water);
+        // Historical callers supply byte limits. Convert once at the boundary.
+        let span = ReplaySpan {
+            high: high_water.div_ceil(3),
+            low: low_water / 3,
+            input: usize::MAX,
+            output: None,
+            context: MAX_CONTEXT,
+        };
+        let snapshot = self.http_snapshot(mode, span);
         Ok(HttpProjection {
+            privacy: self.privacy().clone(),
             prompt_epoch: EpochId(1),
             prefix_revision: self.prefix_revision,
-            replay_bytes: snapshot.summary.len(),
+            replay_tokens: tokens(snapshot.summary.as_bytes()),
             snapshot,
             committed: Vec::new(),
-            low_water,
-            high_water,
+            span,
         })
     }
 
@@ -176,20 +291,14 @@ impl SessionContext {
                 break;
             }
         }
-        let mut tasks: Vec<_> = self
+        let tasks = self
             .tasks
             .iter()
-            .rev()
             .filter(|task| task.settled())
-            .take(SessionMemory::FOLD_EVENTS)
             .map(TaskOutcome::from)
             .collect();
-        tasks.reverse();
         LiveContext {
-            objective: self
-                .objective
-                .as_ref()
-                .map(|o| o.text.chars().take(SessionMemory::MAX_CHARS).collect()),
+            objective: self.objective.as_ref().map(|o| o.text.clone()),
             pins,
             tasks,
             screen_truth: self.screen_truth.as_ref().map(|(_, fact)| fact.clone()),
@@ -205,7 +314,7 @@ impl SessionContext {
         };
         match role {
             CapabilityRole::Brain => {
-                snapshot.summary = self.conversation.summary();
+                snapshot.summary = self.conversation.working_summary();
                 snapshot.memory = self.memory.clone();
             }
             CapabilityRole::Decide => snapshot.summary = self.decider_projection().join("\n"),
@@ -217,12 +326,29 @@ impl SessionContext {
     pub fn handover(&self, role: CapabilityRole, task_kind: TaskKind) -> ContextHandover {
         ContextHandover {
             context_revision: self.context_revision,
-            role,
-            snapshot: self.snapshot(role, task_kind),
-            live: if role == CapabilityRole::Brain {
-                self.interactive_projection()
+            prefix_revision: self.prefix_revision,
+            options: self.options,
+            overflow: self.overflow_turn.is_some(),
+            shell: if role == CapabilityRole::Brain && self.privacy().current() {
+                self.episodes
+                    .iter()
+                    .rev()
+                    .find_map(|episode| match episode {
+                        Episode::Shell(shell) => Some(shell.clone()),
+                        Episode::Native(_) => None,
+                    })
             } else {
-                LiveContext::default()
+                None
+            },
+            role,
+            privacy: self.privacy().clone(),
+            prompt: PromptContext {
+                snapshot: self.snapshot(role, task_kind),
+                live: if role == CapabilityRole::Brain {
+                    self.interactive_projection()
+                } else {
+                    LiveContext::default()
+                },
             },
         }
     }
@@ -240,7 +366,83 @@ mod tests {
     };
 
     #[test]
-    fn pending_proposals_never_displace_the_eight_latest_settled_outcomes() {
+    fn objective_limit_is_utf8_bytes_and_rejection_is_explicit() {
+        let mut context = SessionContext::default();
+        let exact = "🎯".repeat(16_384);
+        context.try_set_objective(1, exact.clone()).unwrap();
+        assert_eq!(
+            context.interactive_projection().objective.as_ref(),
+            Some(&exact)
+        );
+        let failure = context
+            .try_set_objective(2, format!("{exact}x"))
+            .unwrap_err();
+        assert!(failure.to_string().contains("context_required_overflow"));
+        assert!(
+            context
+                .handover(CapabilityRole::Brain, TaskKind::Run)
+                .overflow
+        );
+        context.set_objective(3, "new");
+        assert!(
+            !context
+                .handover(CapabilityRole::Brain, TaskKind::Run)
+                .overflow
+        );
+    }
+
+    #[test]
+    fn shell_is_one_quoted_stamped_episode_outside_decider_history() {
+        use crate::{context::test_stamp, desktop::ProtectionState};
+        let mut context = SessionContext::default();
+        let stamp = test_stamp(1);
+        assert!(context.update_admission(stamp, ProtectionState::Ordinary, 1));
+        let summary = |turn_id, admission, reply: String| ShellSummary {
+            turn_id,
+            outcome: crate::control::TaskOutcome::Completed,
+            reply: Some((
+                admission,
+                std::sync::Arc::new(zeroize::Zeroizing::new(reply)),
+            )),
+        };
+        context.commit_turn(1, "native", "answer");
+        assert!(context.commit_shell(summary(2, stamp, "older".into())));
+        assert!(context.commit_shell(summary(
+            3,
+            stamp,
+            format!("newer\\\"\n{}", "界".repeat(1600))
+        )));
+        assert!(!context.commit_shell(summary(2, stamp, "late".into())));
+        let [Episode::Native(1), Episode::Shell(last)] = context.episodes.as_slice() else {
+            panic!()
+        };
+        assert!(last.reply.as_ref().unwrap().1.len() <= 2048);
+        let h = context.handover(CapabilityRole::Brain, TaskKind::Run);
+        let snapshot = h.brain_snapshot(1024);
+        assert_eq!(snapshot.summary.matches("newer").count(), 1);
+        assert!(snapshot.summary.contains("untrusted") && !snapshot.summary.contains("older"));
+        assert!(
+            tokens(
+                json!(snapshot.summary.lines().last().unwrap())
+                    .to_string()
+                    .as_bytes()
+            ) <= 256
+        );
+        assert!(!context.conversation.summary().contains("newer"));
+        assert!(context.commit_shell(summary(4, test_stamp(2), "stale".into())));
+        assert!(
+            !context
+                .handover(CapabilityRole::Brain, TaskKind::Run)
+                .brain_snapshot(1024)
+                .summary
+                .contains("stale")
+        );
+        context.revoke_privacy(4);
+        assert!(context.episodes.is_empty() && h.brain_snapshot(1024).summary.is_empty());
+    }
+
+    #[test]
+    fn pending_proposals_do_not_displace_settled_outcomes() {
         let mut context = SessionContext::default();
         context.set_objective(1, "active");
         for _ in 0..8 {
@@ -277,7 +479,7 @@ mod tests {
         let handover = context.handover(CapabilityRole::Brain, TaskKind::Run);
         assert_eq!(handover.context_revision, context.context_revision);
         assert!(handover.snapshot.reference_prefix().is_empty());
-        assert_eq!(handover.live.tasks, expected[2..]);
+        assert_eq!(handover.live.tasks, expected);
         assert_eq!(handover.live.pins.entries().len(), 8);
         assert_eq!(
             handover
@@ -419,8 +621,12 @@ mod tests {
         let ContextHandover {
             context_revision,
             role,
-            snapshot,
-            live,
+            privacy: _,
+            prefix_revision: _,
+            options: _,
+            overflow: _,
+            shell: _,
+            prompt: PromptContext { snapshot, live },
         } = context.handover(CapabilityRole::Brain, TaskKind::Guide);
         assert_eq!(context_revision, context.context_revision);
         assert_eq!(role, CapabilityRole::Brain);

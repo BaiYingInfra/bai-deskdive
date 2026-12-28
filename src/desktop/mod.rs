@@ -32,6 +32,7 @@ pub mod x11;
 #[cfg(target_os = "linux")]
 pub(crate) mod xdg;
 
+pub use crate::config::{EffectiveVisibility, effective_visibility};
 pub use driver::FRAME_HISTORY_BYTES;
 use driver::{DesktopCore, Driver};
 pub use fake::FakeDesktop;
@@ -154,6 +155,70 @@ pub enum TextEntryEvidence {
     },
     Protected,
     Unavailable,
+}
+
+/// Latched on the current surface and window until a newer trusted clear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtectionState {
+    Ordinary,
+    Protected { sampled_mono_us: u64 },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EntryPlatform {
+    #[cfg_attr(target_os = "macos", default)]
+    MacOs,
+    #[cfg_attr(target_os = "windows", default)]
+    Windows,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), default)]
+    Linux,
+}
+
+/// Compare native app identifiers only. Registered Windows IDs can contain backslashes.
+pub fn matches_app(platform: EntryPlatform, rule: &str, identity: &str) -> bool {
+    fn windows_name(value: &str) -> Option<&str> {
+        use win32_plan::{AppTarget, app_target};
+
+        let name = match app_target(value).ok()? {
+            AppTarget::Name(id) if id.contains('\\') => return Some(id),
+            AppTarget::Name(name) => name,
+            AppTarget::Executable(path) => path.rsplit(['\\', '/']).next()?,
+        };
+        let stem = name
+            .rsplit_once('.')
+            .filter(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+            .map_or(name, |(stem, _)| stem);
+        (!stem.is_empty()).then_some(stem)
+    }
+
+    match platform {
+        EntryPlatform::Windows => windows_name(rule)
+            .zip(windows_name(identity))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)),
+        EntryPlatform::MacOs | EntryPlatform::Linux => !rule.trim().is_empty() && rule == identity,
+    }
+}
+
+#[test]
+fn app_matching_preserves_native_identifiers() {
+    use EntryPlatform::*;
+
+    assert!(matches_app(Windows, "Editor", r#""C:\Apps\EDITOR.ExE""#));
+    assert!(matches_app(Windows, "editor.EXE", "Editor"));
+    for other in [
+        "Editor.exe.exe",
+        "MyEditor.exe",
+        r"..\Editor.exe",
+        r"{12345678-1234-1234-1234-123456789abc}\Editor.exe",
+    ] {
+        assert!(!matches_app(Windows, "Editor", other));
+    }
+    for platform in [MacOs, Linux] {
+        assert!(matches_app(platform, "org.Editor", "org.Editor"));
+        assert!(!matches_app(platform, "org.Editor", "org.editor"));
+        assert!(!matches_app(platform, "Editor", "org.Editor"));
+        assert!(!matches_app(platform, "Editor", "Editor.exe"));
+    }
 }
 
 /// Explicit visibility outcome separating allowlist rules, exclusions, and coverage gaps.

@@ -1,8 +1,8 @@
 //! Shared request and session lifecycles.
 pub(super) mod bounded;
-const CONTINUE_PROMPT: &str =
-    "Continue the current task from the latest evidence. Do not repeat settled actions.";
+const CONTINUE_PROMPT: &str = "Continue the current task from the latest evidence. Do not repeat settled actions. Call finish with a short summary as soon as the task is complete or blocked.";
 pub(super) mod interactive;
+pub(crate) mod relay;
 pub mod usage;
 
 #[cfg(test)]
@@ -15,7 +15,10 @@ use super::{
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -30,9 +33,69 @@ use crate::{
         PointerState, Rect, ViewId, WindowInfo,
     },
     models::brain::transport::invalid_response,
-    surface::{SurfaceBinding, frame::FrameSequence},
+    surface::{AdmissionStamp, SurfaceBinding, frame::FrameSequence},
 };
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+/// Only a sanitized reply with its original admission stamp may be retained.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ShellSummary {
+    pub turn_id: u64,
+    pub outcome: crate::control::TaskOutcome,
+    pub reply: Option<(AdmissionStamp, Arc<Zeroizing<String>>)>,
+}
+
+impl ShellSummary {
+    pub(crate) const MAX_REPLY_BYTES: usize = 2048;
+
+    pub(crate) fn bounded_reply(text: &str) -> Arc<Zeroizing<String>> {
+        let mut end = text.len().min(Self::MAX_REPLY_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Arc::new(Zeroizing::new(text[..end].to_owned()))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Episode {
+    /// The owner's committed turn ID.
+    Native(u64),
+    Shell(ShellSummary),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum OutputState {
+    Draft,
+    OutputCommitted,
+    Settled,
+    Aborted,
+}
+
+/// One cell per response attempt. Publication and cancellation race on the same state.
+#[derive(Default)]
+pub struct AtomicOutputState(AtomicU8);
+
+impl AtomicOutputState {
+    pub fn load(&self) -> OutputState {
+        use OutputState::*;
+        [Draft, OutputCommitted, Settled, Aborted][self.0.load(Ordering::Acquire) as usize]
+    }
+
+    #[must_use]
+    pub fn transition(&self, from: OutputState, to: OutputState) -> bool {
+        use OutputState::*;
+        matches!(
+            (from, to),
+            (Draft, OutputCommitted | Aborted) | (OutputCommitted, Settled | Aborted)
+        ) && self
+            .0
+            .compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "EpochId")]
@@ -306,7 +369,18 @@ impl ExchangeContext {
         self.tool_delta.send_modify(|n| *n = n.saturating_add(1));
     }
 
-    async fn reset_for_correction(&self) -> Result<(), ModelError> {
+    pub(in crate::models) async fn reset_for_correction(
+        &self,
+        ctx: &super::Ctx,
+    ) -> Result<(), ModelError> {
+        tokio::select! {
+            biased;
+            _ = ctx.cancellation_token.cancelled() => Err(ModelError::Cancelled),
+            result = self.correction_ack() => result,
+        }
+    }
+
+    async fn correction_ack(&self) -> Result<(), ModelError> {
         // The producer runs inside events.next(). Repoll the event queue before
         // making the reset ready, even if the whole batch arrived in one read.
         tokio::task::yield_now().await;
@@ -378,15 +452,12 @@ impl ResponseBinding {
 #[derive(Default)]
 struct ToolBatch {
     pending: HashMap<String, Update>,
-    results: Vec<(Update, ResultMsg)>,
 }
 
-/// Sibling results may arrive out of order, even across overlapping batches.
-/// Only settled batches advance the refusal streak, in proposal order.
+/// Tracks pending tool calls across overlapping batches without killing on refusals.
 #[derive(Default)]
 pub(super) struct ToolBatches {
     queue: VecDeque<ToolBatch>,
-    refused: u8,
 }
 
 impl ToolBatches {
@@ -396,38 +467,25 @@ impl ToolBatches {
 
     pub(super) fn admit(&mut self, pending: HashMap<String, Update>) {
         if !pending.is_empty() {
-            self.queue.push_back(ToolBatch {
-                pending,
-                results: Vec::new(),
-            });
+            self.queue.push_back(ToolBatch { pending });
         }
     }
 
-    /// A withdrawal removes the call without counting it as a refusal.
+    /// Removes a settled or withdrawn tool call from its batch.
     pub(super) fn settle(
         &mut self,
         id: &str,
-        result: Option<&ResultMsg>,
+        _result: Option<&ResultMsg>,
     ) -> Result<bool, ModelError> {
-        let Some((batch, update)) = self
+        if !self
             .queue
             .iter_mut()
-            .find_map(|batch| batch.pending.remove(id).map(|update| (batch, update)))
-        else {
+            .any(|batch| batch.pending.remove(id).is_some())
+        {
             return Ok(false);
-        };
-        if let Some(result) = result {
-            batch.results.push((update, result.clone()));
         }
         while self.queue.front().is_some_and(|b| b.pending.is_empty()) {
-            let batch = self.queue.pop_front().unwrap();
-            ResultMsg::check_refused_batch(
-                &mut self.refused,
-                batch
-                    .results
-                    .iter()
-                    .map(|(update, result)| (update, result)),
-            )?;
+            let _ = self.queue.pop_front();
         }
         Ok(true)
     }
@@ -672,6 +730,19 @@ mod tests {
     use super::*;
     use crate::{control::ExecutionEpoch, host::ClientId};
     use std::time::Duration;
+
+    #[test]
+    fn output_commit_is_irreversible_per_attempt() {
+        use OutputState::*;
+        let state = AtomicOutputState::default();
+        assert_eq!(state.load(), Draft);
+        assert!(!state.transition(Draft, Settled));
+        assert!(state.transition(Draft, OutputCommitted));
+        assert!(!state.transition(OutputCommitted, Draft));
+        assert!(state.transition(OutputCommitted, Aborted));
+        assert!(!state.transition(OutputCommitted, Settled));
+        assert_eq!(state.load(), Aborted);
+    }
 
     #[test]
     fn continuation_needs_a_current_clean_ack_and_retires_locally() {

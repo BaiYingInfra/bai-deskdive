@@ -21,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 use thiserror::Error;
 
 use crate::control::{
-    Action, ControlTimelineEvent, ControlTimelineSink, Envelope, GrantOwner, SessionState, StepRef,
-    Update,
+    Action, ControlTimelineEvent, ControlTimelineSink, Envelope, GrantOwner, HeldInputState,
+    SessionState, StepRef, Update,
 };
 use crate::desktop::{CaptureRequest, DesktopBackend, DesktopError, NormPoint, Observation, Rect};
 use crate::host::{Assessment, Host, HostError, IpcHost, LocalHost, SubmissionOutcome};
@@ -93,6 +93,7 @@ impl ControlTimeline {
 fn missing_control_samples(samples: &mut Vec<Sample>) {
     for (metric, reason) in [
         ("ttfa", "Missing utterance end or first playback"),
+        ("takeover_release", "No takeover recorded"),
         (
             "frame_to_action",
             "Missing capture, dispatch or first effect",
@@ -201,13 +202,25 @@ fn timeline_samples(events: &[ControlTimelineEvent]) -> Vec<Sample> {
                 released_at_ns,
                 held_after,
             } => {
-                let mut row =
-                    Sample::interval("takeover_release", Some(input_at_ns), Some(released_at_ns));
-                row.details["held_after"] = json!(held_after);
-                if held_after != 0 {
-                    row.reject(Status::Failed, "Inputs still held after takeover");
-                } else if released_at_ns.saturating_sub(input_at_ns) > 100_000_000 {
-                    row.reject(Status::Failed, "Takeover release exceeded 100 ms");
+                let elapsed = released_at_ns.checked_sub(input_at_ns);
+                let known = held_after.is_some();
+                let mut row = ControlMeasurement::TakeoverRelease {
+                    release_elapsed_us: elapsed.map(|ns| ns / 1_000),
+                    held_after,
+                    state: if known {
+                        HeldInputState::Known
+                    } else {
+                        HeldInputState::Unknown
+                    },
+                    unresolved: known.then_some(0),
+                }
+                .sample();
+                row.details["input_at_ns"] = json!(input_at_ns);
+                row.details["released_at_ns"] = json!(released_at_ns);
+                row.latency_ms = elapsed.map(|ns| ms(Duration::from_nanos(ns)));
+                if elapsed.is_some_and(|ns| ns > 100_000_000) {
+                    row.status = Status::Failed;
+                    row.details["reason"] = json!("Takeover release exceeded 100 ms");
                 }
                 rows.push(row);
             }
@@ -218,6 +231,9 @@ fn timeline_samples(events: &[ControlTimelineEvent]) -> Vec<Sample> {
     playback.sort_by_key(|p| p.0);
     let mut playback = playback.into_iter().peekable();
     for (i, &start) in speech.iter().enumerate() {
+        while let Some((end, precision)) = playback.next_if(|(end, _)| *end < start) {
+            rows.push(unpaired_playback(end, precision));
+        }
         let next = speech.get(i + 1).copied();
         let in_turn = |(end, _): &(u64, PlaybackPrecision)| next.is_none_or(|t| *end < t);
         let Some((end, precision)) = playback.next_if(in_turn) else {
@@ -239,10 +255,7 @@ fn timeline_samples(events: &[ControlTimelineEvent]) -> Vec<Sample> {
         rows.push(row);
     }
     for (end, precision) in playback {
-        let mut row = Sample::unavailable("ttfa", "Missing utterance end");
-        row.details["first_render_ns"] = json!(end);
-        row.details["playback_precision"] = json!(precision);
-        rows.push(row);
+        rows.push(unpaired_playback(end, precision));
     }
     for (step, (id, dispatch, effect, conflict)) in actions {
         let capture = captures.get(&id).copied().flatten();
@@ -275,6 +288,13 @@ fn timeline_samples(events: &[ControlTimelineEvent]) -> Vec<Sample> {
     rows
 }
 
+fn unpaired_playback(end: u64, precision: PlaybackPrecision) -> Sample {
+    let mut row = Sample::unavailable("ttfa", "Missing utterance end");
+    row.details["first_render_ns"] = json!(end);
+    row.details["playback_precision"] = json!(precision);
+    row
+}
+
 /// Measurements from a single control run, using one monotonic clock.
 pub struct ControlSample {
     pub profile: String,
@@ -298,6 +318,12 @@ pub enum ControlMeasurement {
         observation_id: u64,
         scene_revision: Option<u64>,
         frame_age_ms: f64,
+    },
+    TakeoverRelease {
+        release_elapsed_us: Option<u64>,
+        held_after: Option<usize>,
+        state: HeldInputState,
+        unresolved: Option<usize>,
     },
     Ttfa {
         utterance_end_us: u64,
@@ -351,6 +377,19 @@ impl ControlMeasurement {
                 observation_id = Some(id);
                 ("observation_freshness", Some(frame_age_ms), false)
             }
+            Self::TakeoverRelease {
+                release_elapsed_us,
+                held_after,
+                state,
+                unresolved,
+            } => (
+                "takeover_release",
+                release_elapsed_us.map(|us| us as f64 / 1_000.),
+                !matches!(release_elapsed_us, Some(..=100_000))
+                    || held_after != Some(0)
+                    || state != HeldInputState::Known
+                    || unresolved != Some(0),
+            ),
             Self::Ttfa {
                 utterance_end_us,
                 first_render_us,
@@ -401,6 +440,15 @@ impl ControlMeasurement {
         let mut details = json!(self);
         if status != Status::Passed {
             details["reason"] = json!(match self {
+                Self::TakeoverRelease {
+                    release_elapsed_us: None,
+                    ..
+                } => "Missing release time",
+                Self::TakeoverRelease {
+                    release_elapsed_us: Some(us),
+                    ..
+                } if *us > 100_000 => "Takeover release exceeded 100 ms",
+                Self::TakeoverRelease { .. } => "Input release not confirmed",
                 Self::Ttfa {
                     playback_precision: PlaybackPrecision::Unknown,
                     ..
@@ -534,6 +582,8 @@ struct Summary<'a> {
     cache: Option<&'a str>,
     phase: Option<&'a str>,
     count: usize,
+    // Valid elapsed intervals, including measured releases that missed the deadline.
+    delta_count: Option<usize>,
     passed: usize,
     failed: usize,
     skipped: usize,
@@ -584,7 +634,7 @@ fn summarize(samples: &[Sample]) -> Vec<Summary<'_>> {
         .map(|((metric, profile, cache, phase), group)| {
             let times: Vec<_> = group
                 .iter()
-                .filter(|s| s.status == Status::Passed)
+                .filter(|s| s.status == Status::Passed || metric == "takeover_release")
                 .filter_map(|s| s.latency_ms)
                 .collect();
             let measured = times.len();
@@ -628,6 +678,11 @@ fn summarize(samples: &[Sample]) -> Vec<Summary<'_>> {
                 } else {
                     measured
                 },
+                delta_count: matches!(
+                    metric,
+                    "ttfa" | "takeover_release" | "frame_to_action" | "mid_action_redirection"
+                )
+                .then(|| group.iter().filter(|s| s.latency_ms.is_some()).count()),
                 passed,
                 failed,
                 skipped: count(Status::Skipped),
@@ -1726,13 +1781,96 @@ mod tests {
             ],
         ] {
             let rows = timeline_samples(&events);
-            assert_eq!(rows.len(), 4);
+            let orphan = matches!(events.first(), Some(UtteranceEnded { at_ns: 2 }));
+            assert_eq!(rows.len(), 5 + usize::from(orphan));
             for row in summarize(&rows) {
-                assert_eq!(row.failed + row.unavailable, 1);
+                assert_eq!(
+                    row.failed + row.unavailable,
+                    1 + usize::from(orphan && row.metric == "ttfa")
+                );
                 assert_eq!(row.count + row.passed + row.skipped, 0);
                 assert!(row.p50_ms.is_none() && row.reason.is_some());
             }
         }
+    }
+
+    #[test]
+    fn release_reports_keep_late_times_and_never_infer_clear_from_unknown() {
+        use ControlTimelineEvent::TakeoverReleased;
+        let event = |released_at_ns, held_after| TakeoverReleased {
+            input_at_ns: 1_000,
+            released_at_ns,
+            held_after,
+        };
+        let rows = timeline_samples(&[
+            event(100_001_000, Some(0)),
+            event(100_001_001, Some(0)),
+            event(5_000, None),
+            event(6_000, Some(1)),
+            event(999, Some(0)),
+        ]);
+        let release: Vec<_> = rows
+            .iter()
+            .filter(|row| row.metric == "takeover_release")
+            .collect();
+        assert!(release[0].status == Status::Passed);
+        assert_eq!(release[0].details["release_elapsed_us"], 100_000);
+        assert_eq!(release[0].details["state"], "known");
+        assert_eq!(release[0].details["held_after"], 0);
+        assert!(release[1..].iter().all(|row| row.status == Status::Failed));
+        assert_eq!(release[2].details["state"], "unknown");
+        assert!(release[2].details["held_after"].is_null());
+        assert_eq!(release[3].details["state"], "known");
+        assert_eq!(release[3].details["held_after"], 1);
+        assert!(release[4].details["release_elapsed_us"].is_null());
+        let summary = summarize(&rows)
+            .into_iter()
+            .find(|r| r.metric == "takeover_release")
+            .unwrap();
+        assert_eq!(
+            (summary.passed, summary.failed, summary.delta_count),
+            (1, 4, Some(4))
+        );
+        assert!(summary.max_ms.unwrap() > 100.);
+        for (state, unresolved) in [
+            (HeldInputState::ReleasePending, Some(0)),
+            (HeldInputState::Unknown, Some(0)),
+            (HeldInputState::Known, Some(1)),
+            (HeldInputState::Known, None),
+        ] {
+            let row = ControlMeasurement::TakeoverRelease {
+                release_elapsed_us: Some(10),
+                held_after: Some(0),
+                state,
+                unresolved,
+            }
+            .sample();
+            assert!(row.status == Status::Failed);
+        }
+    }
+
+    #[test]
+    fn unpaired_playback_cannot_hide_a_later_first_render() {
+        use ControlTimelineEvent::*;
+        let render = |at_ns| FirstPlayback {
+            at_ns,
+            precision: PlaybackPrecision::Confirmed,
+        };
+        let rows = timeline_samples(&[render(1), UtteranceEnded { at_ns: 2 }, render(3_000_002)]);
+        let summaries = summarize(&rows);
+        let audio = summaries.iter().find(|r| r.metric == "ttfa").unwrap();
+        assert_eq!(
+            (audio.delta_count, audio.unavailable, audio.max_ms),
+            (Some(1), 1, Some(3.))
+        );
+        let release = summaries
+            .iter()
+            .find(|r| r.metric == "takeover_release")
+            .unwrap();
+        assert_eq!(
+            (release.delta_count, release.unavailable, release.max_ms),
+            (Some(0), 1, None)
+        );
     }
 
     #[test]

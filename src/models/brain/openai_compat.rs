@@ -103,19 +103,22 @@ pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelErr
             }
         }
     }
-    match &choice["finish_reason"] {
-        Value::String(reason)
-            if reason == "stop" || (reason == "tool_calls" && !reply.calls.is_empty()) =>
-        {
-            Ok(true)
-        }
-        Value::Null => Ok(choice["message"].is_object()),
-        _ => {
-            // A terminal choice can still be followed by a usage-only chunk.
-            reply.truncated = true;
-            Ok(true)
-        }
-    }
+    use super::FinishKind::*;
+    reply.kind = Some(match &choice["finish_reason"] {
+        Value::String(reason) => match reason.as_str() {
+            "length" => Length,
+            "content_filter" => Filtered,
+            "tool_calls" if !reply.calls.is_empty() => ToolCalls,
+            "stop" if !reply.calls.is_empty() => ToolCalls,
+            "stop" => Complete,
+            _ => Invalid,
+        },
+        Value::Null if !choice["message"].is_object() => return Ok(false),
+        Value::Null if !reply.calls.is_empty() => ToolCalls,
+        Value::Null => Complete,
+        _ => Invalid,
+    });
+    Ok(true)
 }
 
 pub(super) fn assistant(reply: &Reply) -> Value {

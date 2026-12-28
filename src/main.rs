@@ -13,14 +13,16 @@ use deskdive::{
         dispatch_provider, dispatch_record, dispatch_session, ipc_error_exit,
         ipc_management_output, ipc_permission_denied_error, machine_error, print_result_localized,
     },
-    config::{AppConfig, CredentialsStore, EnvFileStore, MemoryStore, default_config_dir},
+    config::{
+        AppConfig, CredentialsStore, EnvFileStore, MemoryStore, RoleRoutes, default_config_dir,
+    },
     control::{self, ControlHandle, ControlRuntime, DesktopClaim, TaskKind},
     daemon::{
         DaemonIpc, DaemonServer, IpcRequest, IpcResponse, LocalIpcClient, spawn_ipc_listeners,
         spawn_ipc_server, watch::Watcher,
     },
     desktop::{self, DesktopBackend},
-    host::{HostError, IpcHost},
+    host::{HostError, IpcHost, ShellRouteError},
     i18n::{I18nCatalog, Locale, MsgKey},
     logging::{self, LogOverrides, LoggingSettings, ProcessRole},
     mcp,
@@ -136,17 +138,19 @@ fn desktop_claim(app: &AppConfig) -> Result<Option<DesktopClaim>, Error> {
 /// A tool server has no speech or Brain turns. The resident host can also
 /// supervise local work while an optional cloud route is unconfigured.
 fn configure_host_roles(
-    app: &mut AppConfig,
+    app: &AppConfig,
     store: &EnvFileStore,
     command: &Command,
-) -> Result<(), ModelError> {
+) -> Result<RoleRoutes, ModelError> {
     let mcp = matches!(command, Command::Mcp { .. });
     let host = mcp || matches!(command, Command::Daemon(DaemonCommand::Run));
-    if mcp {
-        app.routing.speech = "disabled".into();
-        app.routing.brain = "disabled".into();
-    }
+    let shell = matches!(command, Command::Run { .. })
+        && app.routing.prompt_target == deskdive::config::PromptTarget::AgentShell;
     let mut routing = app.routing.clone();
+    if mcp {
+        routing.speech = "disabled".into();
+        routing.brain = "disabled".into();
+    }
     for (role, route, fallback) in [
         ("brain", &mut routing.brain, "disabled"),
         ("speech", &mut routing.speech, "disabled"),
@@ -154,8 +158,8 @@ fn configure_host_roles(
         ("motor", &mut routing.motor, "direct"),
         ("verify", &mut routing.verify, "os"),
     ] {
-        // Interactive runs require their configured model and speech credentials.
-        if !host && role != "decide" {
+        // A shell can run without credentials for the dormant native Brain.
+        if !(host || role == "decide" || shell && role == "brain") {
             continue;
         }
         let Some(provider) = app.active_provider(role, route)? else {
@@ -174,14 +178,13 @@ fn configure_host_roles(
             Err(error) => return Err(error),
         }
     }
-    app.routing = routing;
-    if host
-        && app.routing.brain.provider() == "disabled"
-        && app.routing.speech.provider() == "passthrough"
+    if (host || shell)
+        && routing.brain.provider() == "disabled"
+        && routing.speech.provider() == "passthrough"
     {
-        app.routing.speech = "disabled".into();
+        routing.speech = "disabled".into();
     }
-    Ok(())
+    Ok(routing)
 }
 
 fn bind_runtime(
@@ -194,7 +197,7 @@ fn bind_runtime(
     meter.set_usage_sink(deskdive::telemetry::usage::auxiliary_usage_sink(
         ledger.clone(),
     ));
-    let mut models = plan.bind(app, store, Some(meter.clone()))?;
+    let mut models = plan.bind_with_pending(app, store, &meter, &app.shell_pending())?;
     models.speech =
         deskdive::models::speech::with_eot(models.speech, app.control.speech_eot.as_ref())?;
     let (provider, model, tariff) = match &plan.brain {
@@ -229,6 +232,22 @@ struct DesktopRuntime {
     startup: String,
 }
 
+/// Bind the full policy before the watcher, Owner or Frame Tap sees the desktop.
+/// Only this launch's config carries the merged exclusions. The backend owns the revision.
+fn bind_visibility(
+    desktop: &dyn DesktopBackend,
+    app: AppConfig,
+) -> Result<(AppConfig, u64), desktop::DesktopError> {
+    let visibility = desktop::effective_visibility(&app.privacy, &app.boundaries);
+    desktop.configure_visibility(&visibility.privacy)?;
+    desktop.configure_boundaries(&app.boundaries);
+    let app = AppConfig {
+        privacy: visibility.privacy,
+        ..app
+    };
+    Ok((app, desktop.visibility_revision()))
+}
+
 /// Acquire exclusive input ownership before constructing any acting Owner.
 /// Passive and attached benchmarks need only the capture and inference adapters.
 async fn launch(
@@ -243,12 +262,27 @@ async fn launch(
     let external = app.surface.source == deskdive::config::SurfaceSource::External;
     let resident = matches!(command, Command::Daemon(DaemonCommand::Run));
     let local = !attached && !matches!(command, Command::Bench { gui: false, .. });
-    let claim = if local { desktop_claim(&app)? } else { None };
     let root = default_config_dir().ok_or("Home directory unavailable")?;
     let store = EnvFileStore::new(root.join("env"));
     if local {
-        configure_host_roles(&mut app, &store, command)?;
+        app.bind_shell_routes(&store);
+        if matches!(
+            command,
+            Command::Run { .. } | Command::Daemon(DaemonCommand::Run)
+        ) && app.routing.prompt_target == deskdive::config::PromptTarget::AgentShell
+            && let Some(profile) = app
+                .shell
+                .selected
+                .as_ref()
+                .and_then(|id| app.shells.get(id))
+        {
+            profile.validate_route(&app, &store)?;
+        }
     }
+    let claim = if local { desktop_claim(&app)? } else { None };
+    let native = local
+        .then(|| configure_host_roles(&app, &store, command))
+        .transpose()?;
     #[cfg(target_os = "linux")]
     if let Some(gap_ms) = app.control.x11_repeat_key_gap_ms {
         deskdive::desktop::X11Desktop::set_repeat_key_gap_ms(gap_ms);
@@ -272,18 +306,13 @@ async fn launch(
         .await?
     } else {
         #[cfg(target_os = "linux")]
-        let native = if resident {
-            desktop::platform_desktop_with_settings(&app.control)?
-        } else {
-            linux_desktop(command, &app.control, stderr)?
-        };
+        let native = linux_desktop(command, &app.control, stderr)?;
         #[cfg(not(target_os = "linux"))]
         let native = desktop::platform_desktop()?;
         native
     };
-    if !local {
-        desktop.configure_visibility(&app.privacy)?;
-        desktop.configure_boundaries(&app.boundaries);
+    let (mut app, visibility_revision) = bind_visibility(&*desktop, app)?;
+    let Some(native) = native else {
         let models = deskdive::models::routing::build_models_for_app(&app, &store)?;
         return Ok(DesktopRuntime {
             desktop,
@@ -292,7 +321,10 @@ async fn launch(
             timeline: None,
             startup: String::new(),
         });
-    }
+    };
+    // Shell admission uses the configured routes. Fallbacks apply only to native adapters.
+    let owner = control::ControlConfig::from(&app);
+    app.routing = native;
     let ledger = Arc::new(JsonlLedger::new(root.join("telemetry"))?);
     let (mut models, mut runtime, decision) = bind_runtime(&app, &store, ledger.clone())?;
     let timeline = matches!(command, Command::Bench { .. })
@@ -383,7 +415,7 @@ async fn launch(
         )
     });
     let control = ControlHandle::start_with_runtime(
-        control::ControlConfig::from(&app),
+        owner,
         desktop.clone(),
         overlay.clone(),
         audio.clone(),
@@ -391,6 +423,10 @@ async fn launch(
         runtime,
     )
     .await?;
+    if desktop.visibility_revision() != visibility_revision {
+        let _ = control.stop().await;
+        return Err("Desktop visibility changed during initialization".into());
+    }
     if auto_hud && !overlay.is_visible_surface() {
         stderr.line(I18nCatalog::new(hud.locale).text(MsgKey::HudAutoHidden));
     }
@@ -850,13 +886,6 @@ fn fs_ensure_private_dir(dir: &std::path::Path) -> io::Result<()> {
     }
 }
 
-/// Whether a question may be put to the user. `deskdive mcp` never asks, even
-/// on a terminal: stdin carries the protocol, so a prompt would corrupt it.
-#[cfg(target_os = "linux")]
-fn may_ask(command: &Command, stdin_is_terminal: bool, stderr_is_terminal: bool) -> bool {
-    !matches!(command, Command::Mcp { .. }) && stdin_is_terminal && stderr_is_terminal
-}
-
 /// What to do about the session decision. Free of I/O so the policy can be tested.
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
@@ -865,9 +894,7 @@ enum Plan {
     Connect,
     /// Carry on without a display: conversation and tool discovery only.
     NoDisplay(String),
-    /// Ask the user which display server this is.
-    Ask(String),
-    /// Nobody can be asked, so use what the session itself declares.
+    /// Resolve the session declared by the desktop.
     Assume(deskdive::session::Session, String),
     Fail(String),
 }
@@ -876,17 +903,10 @@ enum Plan {
 const HOW_TO_CHOOSE: &str =
     "Choose with --session wayland or --session x11, or set DESKDIVE_SESSION.";
 
-/// `optional_display`: the command is useful without a desktop (`mcp`,
-/// `run --headless`). `explicit`: the user named the session with `--session`
-/// or `DESKDIVE_SESSION`, so a problem with it is theirs to hear about rather
-/// than something to work around. `may_ask`: a question can safely be put.
+/// Headless commands can continue without a display unless the user explicitly
+/// requested an unsupported backend.
 #[cfg(target_os = "linux")]
-fn plan(
-    outcome: &deskdive::session::Outcome,
-    optional_display: bool,
-    explicit: bool,
-    may_ask: bool,
-) -> Plan {
+fn plan(outcome: &deskdive::session::Outcome, optional_display: bool, explicit: bool) -> Plan {
     use deskdive::session::Outcome;
     match outcome {
         Outcome::Ready { .. } => Plan::Connect,
@@ -910,15 +930,10 @@ fn plan(
             Plan::NoDisplay(format!("{reason}. Desktop actions are unavailable."))
         }
         Outcome::Unsupported { reason, .. } => Plan::Fail(reason.clone()),
-        // The user's own input was wrong, for example a mistyped
-        // DESKDIVE_SESSION. Asking would paper over it.
         Outcome::NeedsChoice {
             reason,
             fallback: None,
         } => Plan::Fail(format!("{reason}. {HOW_TO_CHOOSE}")),
-        Outcome::NeedsChoice { reason, .. } if may_ask => Plan::Ask(reason.clone()),
-        // Where the signals merely disagree, do what DeskDive did before it
-        // could tell, rather than refuse to start.
         Outcome::NeedsChoice {
             reason,
             fallback: Some(session),
@@ -938,12 +953,8 @@ fn needs_wayland(outcome: &deskdive::session::Outcome) -> bool {
     }
 }
 
-/// Picks the display backend with as little user effort as possible: detect it,
-/// else use the remembered answer, else ask, else explain how to choose.
-///
-/// Only the policy lives here: when a missing display is acceptable and when
-/// asking is safe. The decision itself comes from `session::resolve`, which
-/// `platform_desktop`, `doctor` and the overlay share, so it is made once.
+/// Resolve the display without reading stdin. Report the backend that will
+/// drive the desktop, including any limits on the windows it can reach.
 #[cfg(target_os = "linux")]
 fn linux_desktop(
     command: &Command,
@@ -951,7 +962,6 @@ fn linux_desktop(
     stderr: &Stderr,
 ) -> Result<Arc<dyn DesktopBackend>, Error> {
     use deskdive::session::{self, Outcome};
-    use std::io::IsTerminal;
 
     // These can run without a display, for conversation and tool discovery.
     let optional_display = matches!(
@@ -962,13 +972,7 @@ fn linux_desktop(
                 ..
             }
     );
-    let may_ask = may_ask(
-        command,
-        io::stdin().is_terminal(),
-        io::stderr().is_terminal(),
-    );
-
-    let outcome = session::resolve();
+    let mut outcome = session::resolve();
     let named = matches!(
         &outcome,
         Outcome::Ready {
@@ -979,51 +983,36 @@ fn linux_desktop(
             ..
         }
     );
-    // A question or an assumption settles the session, and the decision is made
-    // again with it. A session settled this way was not named by the user up
-    // front, so it is not held to the strictness of `--session`.
-    let (outcome, explicit, step) = match plan(&outcome, optional_display, named, may_ask) {
-        Plan::Ask(reason) => {
-            let answer = session::ask(&reason, &mut io::stdin().lock(), &mut io::stderr())?
-                .ok_or(HOW_TO_CHOOSE)?;
-            session::set_requested(answer.session);
-            if answer.remember {
-                let path = session::remember(answer.session)?;
-                stderr.line(format_args!(
-                    "Saved to {}. To be asked again, run with --forget-session, \
-                     for example `deskdive run --forget-session`.",
-                    path.display()
-                ));
-            }
-            let outcome = session::resolve();
-            let step = plan(&outcome, optional_display, false, false);
-            (outcome, false, step)
-        }
-        Plan::Assume(session, reason) => {
-            stderr.line(format_args!("{reason}. Using {session}. {HOW_TO_CHOOSE}"));
-            session::set_requested(session);
-            let outcome = session::resolve();
-            let step = plan(&outcome, optional_display, false, false);
-            (outcome, false, step)
-        }
-        step => (outcome, named, step),
-    };
+    let mut step = plan(&outcome, optional_display, named);
+    if let Plan::Assume(session, reason) = step {
+        stderr.line(format_args!("{reason}. {HOW_TO_CHOOSE}"));
+        session::set_requested(session);
+        outcome = session::resolve();
+        step = plan(&outcome, optional_display, false);
+    }
     match step {
         Plan::NoDisplay(why) => {
             stderr.line(why);
             return Ok(Arc::new(headless::NoDisplay));
         }
-        Plan::Fail(reason) => return Err(reason.into()),
+        Plan::Fail(reason) | Plan::Assume(_, reason) => return Err(reason.into()),
         Plan::Connect => {}
-        Plan::Ask(_) | Plan::Assume(..) => unreachable!("a settled session needs no question"),
     }
-    if let Outcome::Ready { session, .. } = &outcome {
-        tracing::info!(target: "deskdive::cli", backend = %session, "display_selected");
+    if let Outcome::Ready { control, how, .. } = &outcome {
+        stderr.line(format_args!("Using {} display backend.", control.backend));
+        if let Some(note) = control.note {
+            stderr.line(note);
+        } else if matches!(how, session::How::Detected(_))
+            && std::env::var_os("WAYLAND_DISPLAY").is_some()
+        {
+            stderr.line(HOW_TO_CHOOSE);
+        }
+        tracing::info!(target: "deskdive::cli", backend = %control.backend, "display_selected");
     }
     match desktop::platform_desktop_with_settings(settings) {
         // The same courtesy once the backend was actually tried: no capture helper, a
         // compositor that went away, or a build without Wayland.
-        Err(e) if optional_display && !explicit && needs_wayland(&outcome) => {
+        Err(e) if optional_display && !named && needs_wayland(&outcome) => {
             stderr.line(format_args!("{e}. Desktop actions are unavailable."));
             Ok(Arc::new(headless::NoDisplay))
         }
@@ -1364,10 +1353,29 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap, stderr: &Stderr) -> Re
     let app = cli_app_config(&cli)?;
     let command = cli.command.take().ok_or("Missing command")?;
     let observe_only = matches!(command, Command::Bench { gui: false, .. });
+    let ipc = Arc::new(LocalIpcClient::connect_default());
+    // Pin the shell client to the same first handshake as IpcHost. Only
+    // an absent listener permits creating a standalone owner.
+    let mut shell_peer = None;
     let attached = if observe_only {
         None
     } else {
-        IpcHost::attach(Arc::new(LocalIpcClient::connect_default())).await?
+        let host = IpcHost::new(ipc.clone());
+        match host.daemon_status().await {
+            Ok(status) => {
+                shell_peer = status.instance.filter(|_| status.shell_v1).map(|i| i.nonce);
+                Some(host)
+            }
+            Err(HostError::Io(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err(error.into()),
+        }
     };
     if attached.is_some()
         && (cli.log.is_some() || cli.log_format.is_some() || cli.log_file.is_some())
@@ -1417,7 +1425,9 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap, stderr: &Stderr) -> Re
                     tracing::info!(target: "deskdive::cli", "MCP ready over resident daemon IPC");
                     Ok(mcp::serve_stdio_over_ipc(host).await?)
                 }
-                Command::Run { options, .. } => interactive::attached(host, options.prompt).await,
+                Command::Run { options, .. } => {
+                    interactive::attached(host, &*ipc, shell_peer, options.prompt).await
+                }
                 _ => unreachable!(),
             }
         };
@@ -1587,7 +1597,7 @@ fn start(cli: Cli, mut bootstrap: Bootstrap, stderr: Stderr) -> Result<(), Error
     result
 }
 
-fn dispatch(cli: Cli, stderr: Stderr) -> Result<(), Error> {
+fn dispatch(cli: Cli, stderr: Stderr, locale: &mut Option<Locale>) -> Result<(), Error> {
     // Logging, IPC, capture and input must all see the same process selection.
     #[cfg(target_os = "linux")]
     if let Some(session) = cli.session {
@@ -1667,28 +1677,33 @@ fn dispatch(cli: Cli, stderr: Stderr) -> Result<(), Error> {
     } else {
         match deskdive::config::load(cli.config.as_deref()) {
             Ok((loaded, _)) => {
+                if locale.is_none() {
+                    *locale = loaded.app.ui.locale.as_deref().and_then(Locale::from_tag);
+                }
                 if loaded.migrated
                     && matches!(
                         cli.command,
                         Some(
                             Command::Run { .. }
                                 | Command::Mcp { .. }
-                                | Command::Daemon(DaemonCommand::Run)
+                                | Command::Daemon(DaemonCommand::Run | DaemonCommand::Start)
+                                | Command::Config(_)
                                 | Command::Doctor { .. }
                                 | Command::Bench { .. }
                                 | Command::Ui
                         )
                     )
                 {
-                    stderr.line(r#"config_version=2 migrated_in_memory=true preview="deskdive config migrate --preview""#);
+                    let mode = if loaded.app.control.task_kind == TaskKind::Plan {
+                        " step_confirm maps to Plan."
+                    } else {
+                        ""
+                    };
+                    stderr.line(format_args!(
+                        r#"warning: legacy approval settings no longer apply.{mode} config_version=2 migrated_in_memory=true preview="deskdive config migrate --preview""#
+                    ));
                 }
                 loaded.app.logging
-            }
-            Err(ModelError::Config(message))
-                if message == deskdive::config::migrate::PREVIEW
-                    && matches!(cli.command, Some(Command::Daemon(DaemonCommand::Start))) =>
-            {
-                return Err(ModelError::Config(message).into());
             }
             Err(error) if daemon => {
                 bootstrap.fail(StartupStage::Config, &error);
@@ -1767,6 +1782,18 @@ fn install_logging(
         }
         result => result,
     }
+}
+
+fn shell_error(error: &(dyn std::error::Error + 'static)) -> Option<ShellRouteError> {
+    let code = match error.downcast_ref::<HostError>() {
+        Some(HostError::Invalid(code) | HostError::Unavailable(code)) => code,
+        Some(HostError::Control(control::ControlError::InvalidRequest(code))) => code,
+        _ => match error.downcast_ref::<control::ControlError>() {
+            Some(control::ControlError::InvalidRequest(code)) => code,
+            _ => return error.downcast_ref::<ShellRouteError>().copied(),
+        },
+    };
+    deskdive::ui_copy::shell_refusal(code)
 }
 
 fn main() -> ExitCode {
@@ -1875,7 +1902,8 @@ fn main() -> ExitCode {
             stderr.transcript = Some(sink);
         }
     }
-    let result = dispatch(cli, stderr.clone()).or_else(|error| {
+    let mut locale = cli.locale;
+    let result = dispatch(cli, stderr.clone(), &mut locale).or_else(|error| {
         // Attachment and every later host request use the same IPC boundary.
         if let Some(HostError::Io(io)) = error.downcast_ref::<HostError>()
             && io.kind() == io::ErrorKind::PermissionDenied
@@ -1888,7 +1916,10 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let status = e.downcast_ref::<ExitCodeError>();
-            let code = if let Some(status) = status {
+            let refusal = shell_error(e.as_ref());
+            let code = if refusal.is_some() {
+                ExitStatusCode::Config
+            } else if let Some(status) = status {
                 status.code
             } else if e.downcast_ref::<logging::InitError>().is_some_and(|e| {
                 !matches!(
@@ -1917,7 +1948,22 @@ fn main() -> ExitCode {
                     _ => ExitStatusCode::Runtime,
                 }
             };
-            if status.is_none_or(|s| s.announce) {
+            if let Some(error) = refusal {
+                let key = if error == ShellRouteError::RequiresTurnHttp {
+                    MsgKey::ShellContinuousBackend
+                } else {
+                    error.message_key()
+                };
+                let detail =
+                    I18nCatalog::new(locale.unwrap_or_else(Locale::detect_system)).text(key);
+                if json {
+                    let _ = deskdive::cli::write_json(
+                        io::stdout().lock(),
+                        &serde_json::json!({"ok":false,"error":error.code(),"detail":error.to_string()}),
+                    );
+                }
+                stderr.line(format_args!("DeskDive: {} ({})", detail, error.code()));
+            } else if status.is_none_or(|s| s.announce) {
                 if json {
                     println!(
                         "{}",
@@ -1946,6 +1992,41 @@ fn appkit_only_starts_for_commands_that_use_the_hud() {
     assert!(check(&["deskdive", "doctor"]));
     assert!(check(&["deskdive", "self-check"]));
     assert!(check(&["deskdive", "daemon", "run"]));
+}
+
+#[tokio::test]
+async fn watcher_and_owner_keep_the_initial_visibility_revision() {
+    let desktop = Arc::new(desktop::FakeDesktop::new());
+    let overlay = Arc::new(overlay::FakeOverlay::new());
+    let mut app = AppConfig::default();
+    app.privacy.allowed_apps = vec!["Fake".into()];
+    app.privacy.excluded_apps = vec!["Mail".into()];
+    app.boundaries.private_apps = vec!["Mail".into(), "Fake".into()];
+    app.boundaries.protect_password_managers = false;
+    let (app, revision) = bind_visibility(&*desktop, app).unwrap();
+    assert_eq!(app.privacy.excluded_apps, ["Mail", "Fake"]);
+    assert!(desktop.observe_passive(Default::default()).await.is_err());
+    let models = deskdive::models::routing::build_models(&Default::default()).unwrap();
+    let _watcher = Watcher::new(
+        &app,
+        DecisionPlan::Local,
+        SessionMeter::new(Some(0)),
+        models.decider.clone(),
+        desktop.clone(),
+        overlay.clone(),
+    );
+    let control = control::start_control(
+        control::ControlConfig::from(&app),
+        desktop.clone(),
+        overlay,
+        None,
+        models,
+    )
+    .await
+    .unwrap();
+    assert_eq!(desktop.visibility_revision(), revision);
+    assert!(desktop.observe(Default::default()).await.is_err());
+    control.stop().await.unwrap();
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1996,35 +2077,6 @@ mod tests {
             control.resume().await.unwrap();
         }
         server.cancellation_token().cancel();
-    }
-
-    #[test]
-    fn mcp_never_asks_even_on_a_terminal_but_interactive_commands_do() {
-        let mcp = Command::Mcp {
-            print_config: false,
-            attach_only: false,
-            headless: false,
-        };
-        let run = Command::Run {
-            options: TaskOptions::default(),
-            dev: false,
-            task_kind: None,
-        };
-        let bench = Command::Bench {
-            output: PathBuf::new(),
-            gui: false,
-        };
-        for (stdin, stderr) in [(true, true), (true, false), (false, true), (false, false)] {
-            assert!(!may_ask(&mcp, stdin, stderr), "{stdin} {stderr}");
-        }
-        for command in [&run, &bench] {
-            assert!(may_ask(command, true, true));
-            assert!(!may_ask(command, false, true), "piped stdin cannot answer");
-            assert!(
-                !may_ask(command, true, false),
-                "nowhere to show the question"
-            );
-        }
     }
 
     fn ready(session: Session, backend: Session, how: How) -> Outcome {
@@ -2080,15 +2132,10 @@ mod tests {
             unsupported(detected()),
             unsupported(How::Remembered),
         ] {
-            for may_ask in [false, true] {
-                assert!(
-                    no_display(&plan(&outcome, true, false, may_ask)),
-                    "{outcome:?}"
-                );
-            }
+            assert!(no_display(&plan(&outcome, true, false)), "{outcome:?}");
             // Commands that need a desktop say why they cannot start.
             assert!(
-                matches!(plan(&outcome, false, false, true), Plan::Fail(_)),
+                matches!(plan(&outcome, false, false), Plan::Fail(_)),
                 "{outcome:?}"
             );
         }
@@ -2097,34 +2144,28 @@ mod tests {
     #[test]
     fn naming_a_session_that_cannot_be_driven_is_an_error_even_for_mcp() {
         let named = unsupported(How::Requested("--session"));
-        assert!(matches!(plan(&named, true, true, false), Plan::Fail(_)));
+        assert!(matches!(plan(&named, true, true), Plan::Fail(_)));
         // The same decision, reached by detection, is not.
-        assert!(no_display(&plan(&named, true, false, false)));
+        assert!(no_display(&plan(&named, true, false)));
     }
 
     #[test]
-    fn a_mistyped_session_is_an_error_without_a_question_even_on_a_terminal() {
-        for may_ask in [false, true] {
-            for optional in [false, true] {
-                let Plan::Fail(message) = plan(&typo(), optional, false, may_ask) else {
-                    panic!("a typo must not be asked about");
-                };
-                assert!(message.contains("'mir'") && message.contains("--session"));
-            }
+    fn a_mistyped_session_is_an_error() {
+        for optional in [false, true] {
+            let Plan::Fail(message) = plan(&typo(), optional, false) else {
+                panic!("expected an invalid session error");
+            };
+            assert!(message.contains("'mir'") && message.contains("--session"));
         }
     }
 
     #[test]
-    fn disagreeing_signals_are_asked_about_only_when_someone_can_answer() {
-        assert!(matches!(
-            plan(&disagree(), false, false, true),
-            Plan::Ask(_)
-        ));
+    fn disagreeing_signals_use_the_declared_session_without_a_prompt() {
         for optional in [false, true] {
-            assert!(matches!(
-                plan(&disagree(), optional, false, false),
-                Plan::Assume(Session::X11, _)
-            ));
+            assert_eq!(
+                plan(&disagree(), optional, false),
+                Plan::Assume(Session::X11, "they disagree".into())
+            );
         }
     }
 
@@ -2132,7 +2173,7 @@ mod tests {
     fn a_decision_that_can_be_driven_is_connected_to() {
         let wayland = ready(Session::Wayland, Session::Wayland, How::Remembered);
         for optional in [false, true] {
-            assert_eq!(plan(&wayland, optional, true, false), Plan::Connect);
+            assert_eq!(plan(&wayland, optional, true), Plan::Connect);
         }
     }
 
@@ -2180,8 +2221,8 @@ mod tests {
             )
             .unwrap();
             app.control.task_kind = mode;
-            configure_host_roles(
-                &mut app,
+            let native = configure_host_roles(
+                &app,
                 &store,
                 &Command::Mcp {
                     headless: true,
@@ -2191,7 +2232,46 @@ mod tests {
             )
             .unwrap();
             assert_eq!(app.control.task_kind, mode);
-            assert_eq!(app.routing.decide.provider(), "local");
+            assert_eq!(native.decide.provider(), "local");
+            assert_eq!(app.routing.decide.provider(), "advice");
+        }
+    }
+
+    #[test]
+    fn native_fallback_preserves_the_shell_source_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EnvFileStore::new(dir.path().join("env"));
+        let app = AppConfig::from_toml_str(
+            r#"
+            version = 2
+            [routing]
+            prompt_target = "agent_shell"
+            brain = "original"
+            [providers.original]
+            kind = "openai-compat"
+            endpoint = "http://127.0.0.1:8181/v1"
+            model = "fixture"
+            credential_name = "missing"
+            [shell]
+            selected = "work"
+            [shells.work]
+            kind = "codex"
+            desktop = "required"
+        "#,
+        )
+        .unwrap();
+        for command in [
+            Command::Daemon(DaemonCommand::Run),
+            Cli::try_parse_from(["deskdive", "run", "--text-only"])
+                .unwrap()
+                .command
+                .unwrap(),
+        ] {
+            let native = configure_host_roles(&app, &store, &command).unwrap();
+            assert_eq!(native.brain.provider(), "disabled");
+            assert_eq!(app.routing.brain.provider(), "original");
+            assert_eq!(app.shell.selected.as_deref(), Some("work"));
+            assert_eq!(native.prompt_target, app.routing.prompt_target);
         }
     }
 
@@ -2203,7 +2283,8 @@ mod tests {
             "version=1\n[routing]\nbrain='peer'\n[providers.peer]\nkind='vllm'",
         )
         .unwrap();
-        configure_host_roles(&mut app, &store, &Command::Daemon(DaemonCommand::Run)).unwrap();
+        app.routing =
+            configure_host_roles(&app, &store, &Command::Daemon(DaemonCommand::Run)).unwrap();
         assert_eq!(app.routing.brain.provider(), "peer");
         deskdive::models::routing::build_models_for_app(&app, &store).unwrap();
     }

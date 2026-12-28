@@ -189,6 +189,33 @@ pub enum ShellKind {
     Custom,
 }
 
+impl ShellKind {
+    pub(crate) fn relay_protocol(
+        self,
+    ) -> Result<crate::models::WireProtocol, crate::shell::ShellRouteError> {
+        use crate::models::WireProtocol::*;
+        Ok(match self {
+            Self::Codex => OpenAiResponses,
+            Self::Claude => AnthropicMessages,
+            Self::OpenCode => OpenAiChat,
+            Self::Gemini => GeminiHttp,
+            Self::Agy
+            | Self::Dsh
+            | Self::Cursor
+            | Self::Copilot
+            | Self::Qwen
+            | Self::Goose
+            | Self::Droid
+            | Self::Grok
+            | Self::Cline
+            | Self::Kiro
+            | Self::Custom => {
+                return Err(crate::shell::ShellRouteError::Unsupported);
+            }
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellTransport {
@@ -278,6 +305,7 @@ pub(crate) static SHELL_DESCRIPTORS: &[ShellDescriptor] = {
                 "--output-format",
                 "stream-json",
                 "--verbose",
+                "--strict-mcp-config",
             ],
             transport: ShellTransport::Ndjson,
             mcp: McpDelivery::ClaudeConfig,
@@ -295,7 +323,7 @@ pub(crate) static SHELL_DESCRIPTORS: &[ShellDescriptor] = {
             kind: Codex,
             id: "codex",
             executable: "codex",
-            args: &["exec", "--json", "-"],
+            args: &["exec", "--skip-git-repo-check", "--json", "-"],
             transport: ShellTransport::Ndjson,
             mcp: McpDelivery::CodexOverride,
             attachment_timing: AttachmentTiming::LateAfterPrompt,

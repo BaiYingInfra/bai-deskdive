@@ -4,9 +4,9 @@ use crate::{
         ProbeStage, ProbeStatus, ProviderProbeResult, SecretValue, default_config_dir,
         persist::{save_recording_settings, save_runtime_settings_patch},
     },
-    control::SessionResetOutcome,
+    control::{CommandOutcome, SessionResetOutcome},
     daemon::{CurrentStatus, LocalIpcClient},
-    overlay::{HudOptions, companion::SkinCatalog},
+    overlay::{AssistantReply, HudOptions, companion::SkinCatalog},
     telemetry::ledger::HistoryStamp,
 };
 use crossterm::event::{self, Event, KeyEventKind, KeyModifiers};
@@ -151,16 +151,11 @@ impl Console {
         }
         page.body = Rows::new(page.width);
         page.menu(key, options, i);
-        if key == K::PanelMode {
-            if let Some(key) = MODES[i].description() {
-                page.body.blank();
-                page.body.push(page.ui.text(key));
-            }
-            if self.connection == Connection::Connected
-                && self.settings.mode.requires_local_change(MODES[i])
-            {
-                page.notice = page.ui.text(K::TuiModeLocalOnly).into()
-            }
+        if key == K::PanelMode
+            && let Some(key) = MODES[i].description()
+        {
+            page.body.blank();
+            page.body.push(page.ui.text(key));
         }
     }
     pub(super) fn system<'a>(&'a self, page: &mut Page, base: &'a Scroll) -> &'a Scroll {
@@ -358,13 +353,6 @@ impl Console {
                 let mut patch = RuntimeSettingsPatch::default();
                 match k {
                     K::PanelLanguage => patch.locale = Some(Locale::ALL[i]),
-                    K::PanelMode
-                        if self.connection == Connection::Connected
-                            && self.settings.mode.requires_local_change(MODES[i]) =>
-                    {
-                        self.notice = Some(K::TuiModeLocalOnly);
-                        return Action::None;
-                    }
                     K::PanelMode => patch.mode = Some(MODES[i]),
                     K::PanelPacing => patch.pacing = Some(PACING[i]),
                     K::HudStyle => patch.hud_style = Some(STYLES[i]),
@@ -765,9 +753,16 @@ impl Console {
             }
             return;
         }
+        if let IpcRequest::StartPrompt {
+            nonce, request_id, ..
+        } = request
+            && !self.prompt.finish_local(*nonce, *request_id)
+        {
+            return;
+        }
         let status = matches!(request, IpcRequest::Status | IpcRequest::StatusCurrent);
         if status && !matches!(result, Ok(IpcResponse::Status(_))) {
-            self.prompt = Default::default();
+            self.prompt.disconnected();
         }
         let failure = match result {
             Ok(IpcResponse::Status(data)) if status => {
@@ -812,7 +807,6 @@ impl Console {
             Ok(IpcResponse::Busy { .. }) => K::TuiBusy,
             Ok(IpcResponse::Error { code, .. }) => match code.as_str() {
                 "session_busy" | "busy" => K::TuiBusy,
-                "local_mode_change_required" => K::TuiModeLocalOnly,
                 "revision_conflict" => K::TuiMemoryConflict,
                 "invalid_data" => K::TuiMemoryRejected,
                 "history_not_found" => K::ActivityTraceMissing,
@@ -820,6 +814,13 @@ impl Console {
                 "replay_unavailable" => K::ActivityReplayUnavailable,
                 "display_missing" => K::CheckDisplayMissing,
                 "permission_denied" => K::TuiPermissionDenied,
+                _ if matches!(
+                    request,
+                    IpcRequest::StartPrompt { .. } | IpcRequest::Prompt { .. }
+                ) =>
+                {
+                    crate::overlay::foreground::shell_error_notice(&code)
+                }
                 _ if matches!(request, IpcRequest::RecordStart | IpcRequest::RecordStop) => {
                     K::RecNoticeFailed
                 }
@@ -878,9 +879,19 @@ impl Console {
                 self.prompt = Default::default();
                 K::TuiResetDone
             }
-            Ok(
-                IpcResponse::CommandOutcome(outcome) | IpcResponse::PromptReport { outcome, .. },
-            ) => {
+            Ok(IpcResponse::PromptReport {
+                outcome:
+                    CommandOutcome::Completed
+                    | CommandOutcome::Planned
+                    | CommandOutcome::AppliedUnverified,
+                failure: None,
+                text,
+            }) if matches!(request, IpcRequest::StartPrompt { .. }) => {
+                self.prompt.reply = text.as_deref().and_then(AssistantReply::from_text);
+                return;
+            }
+            Ok(IpcResponse::PromptReport { .. }) => K::ActivityFailed,
+            Ok(IpcResponse::CommandOutcome(outcome)) => {
                 if outcome.is_success() {
                     return;
                 }
@@ -900,7 +911,7 @@ impl Console {
         }
     }
     pub async fn send(&mut self, ipc: &dyn DaemonIpc, request: IpcRequest) -> io::Result<()> {
-        let (result, failed) = request_with_handoff(ipc, &request).await;
+        let (result, failed) = request_with_handoff(ipc, &request, None).await;
         self.receive_with_handoff(&request, result, failed);
         Ok(())
     }
@@ -1027,12 +1038,6 @@ impl Checks {
             }
         } else if let Ok(report) = serde_json::from_value::<HudSelfCheck>(data) {
             self.report = Some(report);
-            #[cfg(target_os = "linux")]
-            if let crate::session::Outcome::Ready { control, .. } = crate::session::resolve()
-                && control.backend == crate::session::Session::Wayland
-            {
-                self.error = Some(K::CheckWaylandLimited)
-            }
         } else {
             self.error = Some(K::CheckUnavailable)
         }
@@ -1281,15 +1286,51 @@ enum Reply {
     ),
     Process(Action, Output),
 }
-async fn ipc_call(ipc: &dyn DaemonIpc, request: IpcRequest, instance: Option<uuid::Uuid>) -> Reply {
-    let (reply, failed) = request_with_handoff(ipc, &request).await;
+async fn ipc_call(
+    ipc: &dyn DaemonIpc,
+    request: IpcRequest,
+    instance: Option<uuid::Uuid>,
+    checking: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Reply {
+    let (reply, failed) = request_with_handoff(ipc, &request, checking.as_deref()).await;
     Reply::Ipc(request, Box::new(reply), instance, failed)
+}
+
+// Start a separate connection now. Only the reply waits for the console loop.
+fn start_stop(ipc: &dyn DaemonIpc, instance: Option<uuid::Uuid>) -> BoxFuture<'_, Reply> {
+    let Some(endpoint) = ipc.endpoint() else {
+        // An in-process transport is borrowed. Poll it here before the next draw.
+        let mut call = ipc_call(ipc, IpcRequest::Stop, instance, None).boxed();
+        return match call.as_mut().now_or_never() {
+            Some(reply) => futures::future::ready(reply).boxed(),
+            None => call,
+        };
+    };
+    let client = LocalIpcClient::new(endpoint);
+    tokio::spawn(async move { client.request(IpcRequest::Stop).await })
+        .map(move |result| {
+            let reply = result.unwrap_or_else(|error| Err(io::Error::other(error)));
+            Reply::Ipc(IpcRequest::Stop, Box::new(reply), instance, None)
+        })
+        .boxed()
 }
 
 async fn request_with_handoff(
     ipc: &dyn DaemonIpc,
     request: &IpcRequest,
+    checking: Option<&std::sync::atomic::AtomicBool>,
 ) -> (io::Result<IpcResponse>, Option<bool>) {
+    if let IpcRequest::StartPrompt {
+        nonce,
+        request_id,
+        text,
+    } = request
+    {
+        return (
+            foreground::local_prompt(ipc, *nonce, *request_id, text, checking).await,
+            None,
+        );
+    }
     if *request == IpcRequest::StatusCurrent
         && let Some(endpoint) = ipc.endpoint()
     {
@@ -1418,7 +1459,7 @@ async fn run_console(
         if refresh && !status_in_flight {
             refresh = false;
             status_in_flight = true;
-            jobs.push(ipc_call(ipc, IpcRequest::StatusCurrent, None).boxed());
+            jobs.push(ipc_call(ipc, IpcRequest::StatusCurrent, None, None).boxed());
             activity_pending = true;
         }
         if activity_pending && !activity_in_flight && matches!(app.tab, Tab::Live | Tab::Activity) {
@@ -1462,8 +1503,13 @@ async fn run_console(
                     Action::None=>{}
                     Action::Request(IpcRequest::StatusCurrent)=>refresh=true,
                     Action::Request(req)=>{
-                        let instance=app.status.as_ref().and_then(|s|s.instance.as_ref().map(|i|i.nonce));
-                        jobs.push(ipc_call(ipc, req, instance).boxed())
+                        let instance = app.status.as_ref().and_then(|s| s.instance.as_ref().map(|i| i.nonce));
+                        let reply = if req == IpcRequest::Stop {
+                            start_stop(ipc, instance)
+                        } else {
+                            ipc_call(ipc, req, instance, app.prompt.checking.clone()).boxed()
+                        };
+                        jobs.push(reply);
                     }
                     _=>{
                         hud.locale=app.settings.locale;hud.anchor=app.settings.hud_anchor;
@@ -1501,9 +1547,9 @@ async fn run_console(
                         if instance!=app.status.as_ref().and_then(|s|s.instance.as_ref().map(|i|i.nonce)){continue}
                     }
                     app.receive_with_handoff(&req,result,failed);
-                    if req == IpcRequest::StatusCurrent && let Some(read) = app.prompt.read() {
+                    if req == IpcRequest::StatusCurrent && app.connection == Connection::Connected && let Some(read) = app.prompt.read() {
                         let nonce = app.status.as_ref().and_then(|s| s.instance.as_ref().map(|i| i.nonce));
-                        jobs.push(ipc_call(ipc, read, nonce).boxed());
+                        jobs.push(ipc_call(ipc, read, nonce, None).boxed());
                     }
                 }
                 Reply::Process(action,result)=>match action{
@@ -1520,6 +1566,69 @@ async fn run_console(
             },
         }
     }
+}
+
+#[tokio::test]
+async fn stop_reaches_the_daemon_before_the_console_polls_replies() {
+    use crate::{
+        control::SessionEvent,
+        daemon::{DaemonServer, spawn_ipc_server},
+        host::local::test_host,
+        overlay::FakeOverlay,
+    };
+    let (host, _) = test_host().await;
+    let mut events = host.control().events().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::new(
+        host.control().clone(),
+        std::sync::Arc::new(FakeOverlay::new()),
+        dir.path().join("app.toml"),
+        &AppConfig::default(),
+        JsonlLedger::new(dir.path().join("logs")).unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    let endpoint = dir.path().join("run/test.sock");
+    #[cfg(windows)]
+    let endpoint = PathBuf::from(format!(r"\\.\pipe\deskdive-{}", uuid::Uuid::new_v4()));
+    let task = spawn_ipc_server(&endpoint, server.clone()).unwrap();
+    let nonce = server.instance().nonce;
+    let ipc = LocalIpcClient::new(endpoint);
+    let reply = start_stop(&ipc, Some(nonce));
+    timeout(Duration::from_secs(2), async {
+        while !matches!(
+            events.recv().await.unwrap(),
+            SessionEvent::State(SessionState::Terminated)
+        ) {}
+    })
+    .await
+    .unwrap();
+    let Reply::Ipc(IpcRequest::Stop, result, Some(instance), _) = reply.await else {
+        panic!("missing Stop reply");
+    };
+    assert_eq!(instance, nonce);
+    assert_eq!(result.unwrap(), IpcResponse::Accepted);
+    server.cancellation_token().cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn stop_starts_borrowed_transport_before_the_next_draw() {
+    struct Borrowed(tokio::sync::Notify);
+    impl DaemonIpc for Borrowed {
+        fn request(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
+            Box::pin(async move {
+                assert_eq!(request, IpcRequest::Stop);
+                self.0.notify_one();
+                tokio::task::yield_now().await;
+                Ok(IpcResponse::Accepted)
+            })
+        }
+    }
+    let ipc = Borrowed(tokio::sync::Notify::new());
+    let reply = start_stop(&ipc, None);
+    assert!(ipc.0.notified().now_or_never().is_some());
+    assert!(matches!(reply.await, Reply::Ipc(_, result, _, _) if result.is_ok()));
 }
 
 #[test]

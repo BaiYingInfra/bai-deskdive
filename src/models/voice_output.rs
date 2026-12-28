@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
-    InteractiveCapabilities, ModelError, Pcm, PlaybackKey, PlaybackPrecision, SessionMeter,
+    InteractiveCapabilities, ModelError, Pcm, PlaybackKey, SessionMeter,
     brain::transport::{self, Transport, parse_endpoint},
     catalog::is_local_host,
 };
@@ -480,6 +480,10 @@ fn sentence(text: &str, finished: bool) -> Option<&str> {
     (finished && !text.trim().is_empty()).then_some(text)
 }
 
+pub(crate) fn first_sentence_ready(text: &str) -> bool {
+    sentence(&speech_text(text), false).is_some()
+}
+
 /// One immutable settlement for both conversation history and provider replay.
 #[derive(Clone)]
 pub struct HeardPrefix {
@@ -502,9 +506,9 @@ impl SentenceCursor {
     fn settle(&self, key: PlaybackKey, position: Option<PlaybackPosition>) -> HeardPrefix {
         let mut position = heard_prefix(key, self.submitted(), position);
         let mut text = String::new();
-        let limit = position.samples;
+        let limit = position.confirmed_samples(key);
         position.samples = 0;
-        if position.precision == PlaybackPrecision::Confirmed {
+        if let Some(limit) = limit {
             for (end, sentence) in &self.ends {
                 if *end > limit {
                     break;
@@ -712,7 +716,7 @@ impl SentenceSpeech {
             self.cursor
                 .lock()
                 .unwrap()
-                .settle(self.key, self.audio.playback_position())
+                .settle(self.key, self.audio.snapshot_playback(self.key))
         })
     }
 
@@ -1077,6 +1081,10 @@ mod tests {
         let heard = speech.on_late_tool_delta().await.unwrap();
         assert_eq!(heard.text, "答复。");
         assert_eq!(heard.position.samples, 2);
+        let raw = audio.raw_playback_position().unwrap();
+        assert_eq!(raw.key, KEY);
+        assert_eq!(raw.confirmed_samples(KEY), Some(3));
+        assert!(audio.playback_position().is_none());
         assert_eq!(audio.heard_prefix(), Some(heard.position));
         assert!(audio.playback().is_empty());
         assert_eq!(audio.flush_count(), 1);

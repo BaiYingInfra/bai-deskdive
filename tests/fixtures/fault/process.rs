@@ -90,7 +90,7 @@ impl Home {
     }
 
     pub async fn mcp(&self, invalid_filter: bool) -> Report {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let mut cmd = self.command(&["mcp", "--headless", "--log-format", "jsonl"]);
         if invalid_filter {
             cmd.env("RUST_LOG", "app=C3_PRIVATE_filter");
@@ -98,11 +98,9 @@ impl Home {
             cmd.args(["--log", "trace"]);
         }
         let mut child = cmd.stdin(Stdio::piped()).spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        input.write_all(
                 br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"monitor_id":"missing"}}}
@@ -111,7 +109,19 @@ impl Home {
             )
             .await
             .unwrap();
-        Report::new(bounded(child.wait_with_output()).await.unwrap())
+        // EOF cancels outstanding requests. Keep stdin open through the final reply.
+        let mut replies = Vec::new();
+        bounded(async {
+            for _ in 0..3 {
+                assert_ne!(output.read_until(b'\n', &mut replies).await.unwrap(), 0);
+            }
+            drop(input);
+            let mut out = child.wait_with_output().await.unwrap();
+            output.read_to_end(&mut replies).await.unwrap();
+            out.stdout = replies;
+            Report::new(out)
+        })
+        .await
     }
 
     // Include every backup even if a future rotation scheme changes the suffix.

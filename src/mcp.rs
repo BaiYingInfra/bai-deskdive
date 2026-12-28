@@ -32,7 +32,7 @@ use crate::{
         ActRequest, AnnotationRequest, Assessment, ClientId, ExternalAction, ExternalReply,
         ExternalRequest, Host, HostCapabilities, HostError, HostObservation, HostOperations,
         IpcHost, LocalHost, ObserveResult, ObserveToken, PostAction, Rejection, RequestId,
-        RequestState, ReviewId, SubmissionOutcome, SubmitOptions, SubmitReply,
+        RequestState, SubmissionOutcome, SubmitOptions, SubmitReply,
     },
     overlay::OverlayShape,
     ui_copy::ERR_MCP_BLOCKED,
@@ -358,6 +358,7 @@ async fn serve_client(
     let mut ordinary: Option<PacketFuture<'_>> = None;
     let mut queued = VecDeque::<Packet>::new();
     let mut holding = false;
+    let mut legacy_action = false;
     let mut waits = FuturesUnordered::new();
     let mut immediate_lookup: Option<PacketFuture<'_>> = None;
     let mut release: Option<PacketFuture<'_>> = None;
@@ -377,8 +378,8 @@ async fn serve_client(
     let mut writer = None;
     let mut eof = false;
     let mut overflow = false;
-    let mut read_error = None;
     loop {
+        let mut disconnected = None;
         if attached && isolation.as_ref().is_some_and(|rx| *rx.borrow()) {
             // Nothing from this controller can be submitted after revocation.
             // Keep admitted replies, including a priority Stop acknowledgement.
@@ -440,9 +441,22 @@ async fn serve_client(
                     && delivery.is_none()
                     && let Some(gate) = &gate
                 {
-                    delivery = Some(gate.responses.read().await);
+                    // Never block the transport on a retiring image delivery.
+                    let Ok(guard) = gate.responses.try_read() else {
+                        producing_image = false;
+                        queue_reply(
+                            &mut outbound,
+                            packet.busy(),
+                            MAX_BUSY_REPLIES,
+                            &mut overflow,
+                        );
+                        continue;
+                    };
+                    delivery = Some(guard);
                     isolation.as_mut().unwrap().borrow_and_update();
                 }
+                legacy_action = packet.calls("desktop_act")
+                    && matches!(&packet, Packet::Request(r, ..) if r["params"]["arguments"].get("request_id").is_none());
                 ordinary = Some(Box::pin(dispatcher.packet(packet)));
             }
             if holding
@@ -479,17 +493,22 @@ async fn serve_client(
                 }
             }
             done = complete(&mut writer), if writer.is_some() => {
-                let (stream, unsent) = done?;
-                output = Some(stream);
-                if let Some(reply) = unsent {
-                    outbound.push_front(reply);
+                match done {
+                    Ok((stream, unsent)) => {
+                        output = Some(stream);
+                        if let Some(reply) = unsent {
+                            outbound.push_front(reply);
+                        }
+                        writing_image = false;
+                    }
+                    Err(error) => disconnected = Some(Err(error)),
                 }
-                writing_image = false;
             }
             reply = complete(&mut immediate_lookup), if immediate_lookup.is_some() => outbound.extend(reply),
             Some(reply) = waits.next(), if !waits.is_empty() => outbound.extend(reply),
             reply = complete(&mut ordinary), if ordinary.is_some() && (!holding || release.is_none()) => {
                 holding = false;
+                legacy_action = false;
                 producing_image = false;
                 let mut reply = reply;
                 if let Some(value) = &mut reply && isolation.as_ref().is_some_and(|rx| *rx.borrow()) {
@@ -505,49 +524,67 @@ async fn serve_client(
                     tokio::task::yield_now().await;
                 }
                 reader.read_until(b'\n', &mut line).await
-            }, if !eof => {
-                match read {
-                    Ok(0) => { eof = true; continue; }
-                    Err(e) => { read_error = Some(e); eof = true; continue; }
-                    Ok(_) => {}
-                }
-                let Some(packet) = dispatcher.decode(&mut line) else { continue };
-                if let Packet::Conflict(error) = packet {
-                    // A conflicting request cannot wait behind the operation
-                    // it tried to replace, which may itself need a Release.
-                    queue_reply(&mut outbound, Some(error.into()), MAX_BUSY_REPLIES, &mut overflow);
-                } else if packet.release() || packet.calls("session_stop") {
-                    let controls = if packet.release() { &mut releases } else { &mut stops };
-                    if controls.len() < MAX_QUEUED {
-                        controls.push_back(packet);
+            }, if !eof => match read {
+                Ok(0) => disconnected = Some(Ok(())),
+                Err(e) => disconnected = Some(Err(e.into())),
+                Ok(_) => {
+                    let Some(packet) = dispatcher.decode(&mut line) else { continue };
+                    if let Packet::Conflict(error) = packet {
+                        // A conflicting request cannot wait behind the operation
+                        // it tried to replace, which may itself need a Release.
+                        queue_reply(&mut outbound, Some(error.into()), MAX_BUSY_REPLIES, &mut overflow);
+                    } else if packet.release() || packet.calls("session_stop") {
+                        let controls = if packet.release() { &mut releases } else { &mut stops };
+                        if controls.len() < MAX_QUEUED {
+                            controls.push_back(packet);
+                        } else {
+                            queue_reply(&mut outbound, packet.busy(), MAX_CONTROL_REPLIES, &mut overflow);
+                        }
+                    } else if !room || overflow {
+                        queue_reply(&mut outbound, packet.busy(), MAX_BUSY_REPLIES, &mut overflow);
+                    } else if packet.waiter() {
+                        if waits.len() >= MAX_QUEUED {
+                            outbound.extend(packet.busy());
+                        } else {
+                            waits.push(dispatcher.packet(packet));
+                        }
+                    } else if packet.lookup() && immediate_lookup.is_none()
+                        && (holding || queued.len() >= MAX_QUEUED || queued.is_empty())
+                    {
+                        immediate_lookup = Some(Box::pin(dispatcher.packet(packet)));
+                    } else if queued.len() < MAX_QUEUED {
+                        queued.push_back(packet);
                     } else {
-                        queue_reply(&mut outbound, packet.busy(), MAX_CONTROL_REPLIES, &mut overflow);
-                    }
-                } else if !room || overflow {
-                    queue_reply(&mut outbound, packet.busy(), MAX_BUSY_REPLIES, &mut overflow);
-                } else if packet.waiter() {
-                    if waits.len() >= MAX_QUEUED {
                         outbound.extend(packet.busy());
-                    } else {
-                        waits.push(dispatcher.packet(packet));
                     }
-                } else if packet.lookup() && immediate_lookup.is_none()
-                    && (holding || queued.len() >= MAX_QUEUED || queued.is_empty())
-                {
-                    immediate_lookup = Some(Box::pin(dispatcher.packet(packet)));
-                } else if queued.len() < MAX_QUEUED {
-                    queued.push_back(packet);
-                } else {
-                    outbound.extend(packet.busy());
                 }
-            }
+            },
             else => break,
+        }
+        if let Some(result) = disconnected {
+            // Drop borrowed work and delivery guards before waiting for the
+            // Owner. Draining a broken pipe could delay release indefinitely.
+            drop((
+                ordinary,
+                queued,
+                waits,
+                immediate_lookup,
+                release,
+                releases,
+                stop_call,
+                stops,
+                writer,
+                outbound,
+                delivery,
+            ));
+            dispatcher.disconnect(legacy_action).await;
+            return result;
         }
     }
     if overflow {
         return Err(io::Error::other("MCP client exceeded the reply backlog").into());
     }
-    read_error.map_or(Ok(()), |e| Err(e.into()))
+    Ok(())
 }
 
 async fn write_response<W: AsyncWrite + Unpin>(
@@ -640,6 +677,9 @@ pub struct Dispatcher<'a> {
     host: &'a dyn Host,
     session: Mutex<Option<Arc<ClientSession<'a>>>>,
     handles: Mutex<HashMap<ClientId, Arc<ClientSession<'a>>>>,
+    // A first stateless observation can be disconnected after registration
+    // but before a state handle has been returned to the client.
+    registering: Mutex<HashMap<ClientId, Arc<ClientSession<'a>>>>,
     binding: Binding,
     image_budget: Arc<Semaphore>,
 }
@@ -681,6 +721,7 @@ impl<'a> Dispatcher<'a> {
             active: Active::default(),
             session: Mutex::default(),
             handles: Mutex::default(),
+            registering: Mutex::default(),
             binding: Binding::Unbound,
             image_budget: Arc::new(Semaphore::new(MAX_QUEUED_BASE64)),
         }
@@ -911,6 +952,41 @@ impl<'a> ClientSession<'a> {
 }
 
 impl Dispatcher<'_> {
+    async fn disconnect(&self, legacy_action: bool) {
+        self.clear_view();
+        let primary = self.session.lock().unwrap().take();
+        let mut clients = std::mem::take(&mut *self.handles.lock().unwrap());
+        clients.extend(std::mem::take(&mut *self.registering.lock().unwrap()));
+        if let Some(session) = primary
+            && let Some(Some(caps)) = session.registration.get()
+        {
+            clients.insert(caps.client_scope, session);
+        }
+
+        // Owner retirement revokes client authority. Do not serialize the
+        // emergency release behind any registration or an IPC round trip.
+        let release = async {
+            if let Some(host) = self.host.external() {
+                let _ = host.request(ExternalRequest::ReleaseAll).await;
+            }
+        };
+        let revoke = async {
+            // An unnumbered legacy submission can outlive its registration.
+            if legacy_action || self.host.external().is_none() {
+                let _ = self.host.pause().await;
+            }
+        };
+        let retire = futures::future::join_all(clients.values().map(|s| s.retire()));
+        if timeout(control::STOP_DEADLINE, async {
+            tokio::join!(biased; release, revoke, retire);
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!("MCP disconnect cleanup was not confirmed before the stop deadline");
+        }
+    }
+
     pub async fn retire(self) {
         self.retire_handles().await;
         if let Some(session) = self.session.into_inner().unwrap() {
@@ -1095,6 +1171,12 @@ impl Dispatcher<'_> {
                 let mut list = json!({"tools":tools()});
                 if matches!(scope, Scope::Stateless(_)) {
                     protocol::declare_handle(&mut list["tools"]);
+                    for example in list["tools"][1]["inputSchema"]["examples"]
+                        .as_array_mut()
+                        .unwrap()
+                    {
+                        example["state_handle"] = json!(uuid::Uuid::nil());
+                    }
                 }
                 Ok(Outbound::from(list))
             }
@@ -1169,7 +1251,7 @@ fn tool_schemas() -> Value {
             "begin_turn":empty,
             "finish":{"type":"object","required":["turn_id"],"properties":{"turn_id":id}},
             "hold":{"type":"object","required":["inputs","duration_ms"],"properties":{
-                "duration_ms":{"type":"integer","minimum":1,"maximum":crate::config::HARD_MAX_HOLD_MS},"inputs":{"type":"object","properties":{
+                "duration_ms":{"type":"integer","minimum":1,"maximum":control::MAX_RENEWABLE_HOLD_MS},"inputs":{"type":"object","properties":{
                     "keys":{"type":"object","required":["keys"],"properties":{"keys":{"type":"array","items":text,"minItems":1,"maxItems":2},"modifier":text}},
                     "button":{"type":"object","required":["button","anchor"],"properties":{"button":text,"anchor":point}}
                 }}}},
@@ -1213,7 +1295,7 @@ fn tool_schemas() -> Value {
     let workflow = json!({"type":"object","required":["steps"],"properties":{
         "steps":{"type":"array","minItems":1,"maxItems":MAX_WORKFLOW_STEPS,"items":elementary,
             "contains":{"not":{"required":["wait"]}},
-            "description":"At least one input. All steps share the observed foreground window, a 12 second deadline, 2000 ms of waits and 256 text characters. Review discards later steps."},
+            "description":"At least one input. All steps share the observed foreground window, a 12 second deadline, 2000 ms of waits and 256 text characters."},
         "checkpoints":{"type":"array","items":{"type":"integer","minimum":1,"maximum":MAX_WORKFLOW_STEPS-1},
             "maxItems":MAX_WORKFLOW_CHECKPOINTS,"uniqueItems":true,
             "description":"Increasing 1-based step numbers before the last step. Images are delivered once, independently of the final observation."}
@@ -1273,7 +1355,16 @@ fn tool_schemas() -> Value {
             close(&mut schema["items"]);
         }
     }
-    close(&mut schemas[1]["inputSchema"]);
+    let act = &mut schemas[1]["inputSchema"];
+    close(act);
+    act["examples"] = json!([
+        {"action":{"click":{"target":{"point":{"x":0.5,"y":0.5}},"button":"left","count":1}}},
+        {"action":{"key":{"chord":["Ctrl","l"]}}},
+        {"action":{"text":"Notes"}},
+        {"action":{"hold":{"duration_ms":3000,"inputs":{"keys":{"keys":["Down"]}}}},"request_id":"1"},
+        {"update":{"block":[{"press_key":{"chord":["Tab"]}},{"wait":{"ms":100}}]}},
+        {"workflow":{"steps":[{"type_text":{"text":"Notes"}},{"press_key":{"chord":["Enter"]}}]},"request_id":"2"}
+    ]);
     schemas
 }
 
@@ -1602,7 +1693,7 @@ impl Dispatcher<'_> {
                     status.observation_id = status
                         .observation_id
                         .filter(|id| views.last.as_ref().is_some_and(|view| view.id == *id));
-                    status.review_id = status.review_id.filter(|id| Some(*id) == views.review_id);
+                    status.review_id = None;
                 }
                 // A remote read never clears a physical pause.
                 if name == "session_resume" && control::blocked(status.state) {
@@ -1681,15 +1772,10 @@ impl Dispatcher<'_> {
                 let Some(state) = last else {
                     return Ok(unavailable_result(request_id));
                 };
-                let mut data = if let RequestState::Submitted(reply) = &state
-                    && let SubmissionOutcome::Reviewing(id) = reply.outcome
-                {
-                    legacy_review(id, reply)
-                } else {
-                    json!({"request_id":request_id,"state":state})
-                };
-                data["timed_out"] = true.into();
-                Ok(tool_result(data, false))
+                Ok(tool_result(
+                    json!({"request_id":request_id,"state":state,"timed_out":true}),
+                    false,
+                ))
             }
         }
     }
@@ -1806,12 +1892,19 @@ impl Dispatcher<'_> {
                     .0,
             ),
         };
+        if let (true, Some(client)) = (initial, handle) {
+            self.registering
+                .lock()
+                .unwrap()
+                .insert(client, session.clone());
+        }
         let result = self
             .observe_for(request, &session, status, caps, handle)
             .await;
         let (true, Some(client)) = (initial, handle) else {
             return result;
         };
+        self.registering.lock().unwrap().remove(&client);
         // Publish only successful first observations. Failed attempts must not
         // leave unreachable registrations in the Owner.
         let published = result.and_then(|mut reply| {
@@ -2499,12 +2592,6 @@ impl ClientSession<'_> {
             RequestState::Submitted(reply) => {
                 submission_result(*reply, inline, self, receipt, Vec::new()).await
             }
-            RequestState::Refused(code @ control::RefusalCode::ConfirmationUnavailable) => {
-                let mut data = control::ResultMsg::Failed(code.label().into()).wire_payload();
-                data["request_id"] = json!(request_id);
-                data["state"] = json!(state);
-                Ok(tool_result(data, true))
-            }
             state => Ok(tool_result(
                 json!({"request_id":request_id,"state":state}),
                 matches!(state, RequestState::Refused(_)),
@@ -2516,15 +2603,6 @@ impl ClientSession<'_> {
 fn unavailable_result(request_id: RequestId) -> Outbound {
     let state = RequestState::Refused(control::RefusalCode::ResultUnavailable);
     tool_result(json!({"request_id":request_id,"state":state}), true)
-}
-
-// A legacy daemon can still report that it is waiting on the desktop.
-fn legacy_review(id: ReviewId, reply: &SubmitReply) -> Value {
-    let mut data = json!({"status":"reviewing","review_id":id,"reason":"Awaiting confirmation on the desktop"});
-    if let Some(progress) = reply.review_progress {
-        data["review_progress"] = json!(progress);
-    }
-    data
 }
 
 async fn submission_result(
@@ -2613,9 +2691,13 @@ async fn submission_result(
             }
             return Ok(tool_result(data, aborted));
         }
+        // Older IPC v2 daemons can report a review. Return the receipt once.
         SubmissionOutcome::Reviewing(id) => {
-            session.views.lock().unwrap().review_id = Some(id.0);
-            legacy_review(id, &reply)
+            let mut data = json!({"status":"reviewing","review_id":id});
+            if let Some(progress) = reply.review_progress {
+                data["review_progress"] = json!(progress);
+            }
+            data
         }
         SubmissionOutcome::Rejected(rejection) => {
             return match rejection {
@@ -2722,7 +2804,6 @@ impl ClientSession<'_> {
 #[derive(Default)]
 struct ClientViews {
     last: Option<SentView>,
-    review_id: Option<u64>,
     sources: VecDeque<(RequestId, ObservationRef)>,
 }
 
@@ -2797,7 +2878,7 @@ fn image_result(meta: &Value, data: String) -> Value {
 }
 
 fn image_content(meta: &Value, images: impl IntoIterator<Item = String>, failed: bool) -> Value {
-    // Clients such as Codex CLI drop sibling images if structuredContent is present.
+    // Keep metadata in the first text item so clients also display the JPEG.
     let mut result = json!({"content":[{"type":"text","text":meta.to_string()}],"isError":failed});
     for data in images {
         let mut image = json!({"type":"image","mimeType":"image/jpeg"});
@@ -2896,7 +2977,11 @@ mod tests {
             .observation_access(caps.client_scope)
             .await
             .unwrap();
-        let host = host.with_semantic_provider(Arc::new(Tree(access.clock_origin)));
+        // The desktop supplies focused-entry evidence for the initial image.
+        // Only the subsequent semantic reads should traverse this tree.
+        let host = host
+            .with_desktop(Some(desktop.clone()))
+            .with_semantic_provider(Arc::new(Tree(access.clock_origin)));
         let dispatcher = Dispatcher::new(&host);
         let image = dispatcher
             .dispatch(tool(1, "desktop_observe", json!({})))
@@ -3277,6 +3362,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disconnect_cancels_a_live_hold_without_draining_replies() {
+        struct FailingReader;
+        impl io::AsyncRead for FailingReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+            }
+        }
+        for (read_error, broken_writer) in [(false, false), (true, false), (false, true)] {
+            let (host, driver) = test_host().await;
+            let (mut input, reader) = io::duplex(8192);
+            let reader: Box<dyn io::AsyncRead + Send + Unpin> = if read_error {
+                Box::new(io::AsyncReadExt::chain(reader, FailingReader))
+            } else {
+                Box::new(reader)
+            };
+            let (writer, output) = io::duplex(8192);
+            let task = tokio::spawn(serve_rw(
+                host.control().clone(),
+                BufReader::new(reader),
+                writer,
+            ));
+            let mut replies = BufReader::new(output).lines();
+            for call in [
+                tool(
+                    1,
+                    "desktop_act",
+                    json!({"action":{"begin_turn":{}}, "request_id":"1"}),
+                ),
+                tool(2, "desktop_observe", json!({})),
+            ] {
+                write_response(&mut input, call, None).await.unwrap();
+                let reply = replies.next_line().await.unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&reply).unwrap()["result"]["isError"],
+                    false
+                );
+            }
+            write_response(&mut input, tool(3, "desktop_act", json!({
+                "request_id":"2", "action":{"hold":{"duration_ms":10000,"inputs":{"keys":{"keys":["a"]}}}}
+            })), None).await.unwrap();
+            timeout(Duration::from_millis(500), async {
+                while driver.held_keys().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let disconnected = Instant::now();
+            if broken_writer {
+                drop(replies);
+                write_response(
+                    &mut input,
+                    tool(4, "session_status", json!({"get_result":"2"})),
+                    None,
+                )
+                .await
+                .unwrap();
+            } else {
+                input.shutdown().await.unwrap();
+            }
+            tokio::time::timeout_at(disconnected + control::STOP_DEADLINE, async {
+                while !driver.held_keys().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("disconnect must release the live Hold");
+            let result = timeout(Duration::from_millis(250), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.is_err(), read_error || broken_writer);
+            assert!(driver.held_keys().is_empty());
+            assert_eq!(host.status().await.unwrap().state, SessionState::Paused);
+            host.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn lookup_and_release_pass_an_unfinished_hold_on_the_same_pipe() {
         use tokio::time::{Duration, timeout};
 
@@ -3290,8 +3458,10 @@ mod tests {
         ));
         let (read, mut write) = io::split(client);
         let mut lines = BufReader::new(read).lines();
-        let read = async |lines: &mut io::Lines<BufReader<io::ReadHalf<io::DuplexStream>>>| {
-            let line = timeout(Duration::from_millis(500), lines.next_line())
+        let command = Duration::from_millis(500);
+        let read = async |lines: &mut io::Lines<BufReader<io::ReadHalf<io::DuplexStream>>>,
+                          budget| {
+            let line = timeout(budget, lines.next_line())
                 .await
                 .unwrap()
                 .unwrap()
@@ -3309,7 +3479,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let begin = read(&mut lines).await;
+        let begin = read(&mut lines, command).await;
         assert!(
             begin["result"]["structuredContent"]["state"]["begun"].is_object(),
             "{begin}"
@@ -3317,9 +3487,11 @@ mod tests {
         write_response(&mut write, tool(2, "desktop_observe", json!({})), None)
             .await
             .unwrap();
-        assert_eq!(read(&mut lines).await["result"]["isError"], false);
+        // Capture has three bounded protection probes before the Hold starts.
+        let image = read(&mut lines, Duration::from_secs(2)).await;
+        assert_eq!(image["result"]["isError"], false);
         write_response(&mut write, tool(3, "desktop_act", json!({
-            "request_id":"2", "action":{"hold":{"duration_ms":1000,"inputs":{"keys":{"keys":["a"]}}}}
+            "request_id":"2", "action":{"hold":{"duration_ms":10000,"inputs":{"keys":{"keys":["a"]}}}}
         })), None).await.unwrap();
         timeout(Duration::from_millis(500), async {
             while driver.held_keys().is_empty() {
@@ -3335,7 +3507,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let state = read(&mut lines).await;
+        let state = read(&mut lines, command).await;
         assert_eq!(state["id"], 4, "{state}");
         let step = &state["result"]["structuredContent"]["state"]["in_flight"];
         assert!(step["proposal_id"].is_string(), "{state}");
@@ -3352,12 +3524,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let release = read(&mut lines).await;
+        let release = read(&mut lines, command).await;
         assert_eq!(
             release["result"]["structuredContent"]["state"], "completed",
             "{release}"
         );
-        assert_eq!(read(&mut lines).await["id"], 3);
+        assert_eq!(read(&mut lines, command).await["id"], 3);
         assert!(driver.held_keys().is_empty());
         write.shutdown().await.unwrap();
         task.await.unwrap().unwrap();
@@ -3390,6 +3562,44 @@ mod tests {
             }}}))
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn every_advertised_action_example_parses() {
+        let (host, _) = test_host().await;
+        let dispatcher = Dispatcher::new(&host);
+        for scope in [Scope::Legacy, Scope::Stateless(None)] {
+            let list = dispatcher
+                .method("tools/list", json!({}), scope)
+                .await
+                .unwrap();
+            let act = &list.value["tools"][1];
+            assert_eq!(act["name"], "desktop_act");
+            let examples = act["inputSchema"]["examples"].as_array().unwrap();
+            assert!(!examples.is_empty());
+            for example in examples {
+                let mut call = tool(1, "desktop_act", example.clone());
+                if matches!(scope, Scope::Stateless(_)) {
+                    call["params"]["_meta"] = json!({
+                        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities":{}
+                    });
+                }
+                let selected = Protocol::default().select(&mut call).unwrap();
+                assert_eq!(
+                    selected.handle().is_some(),
+                    matches!(scope, Scope::Stateless(_))
+                );
+                act_params(call["params"]["arguments"].take())
+                    .unwrap_or_else(|error| panic!("{example}: {error}"));
+            }
+        }
+        host.stop().await.unwrap();
+        let actions = &tools()[1]["inputSchema"]["properties"]["action"]["properties"];
+        let duration = &actions["hold"]["properties"]["duration_ms"];
+        assert_eq!(duration["minimum"], 1);
+        assert_eq!(duration["maximum"], 10_000);
+        assert!(actions.get("renew_hold").is_none());
     }
 
     #[test]

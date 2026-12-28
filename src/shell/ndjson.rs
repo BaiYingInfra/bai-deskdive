@@ -12,6 +12,7 @@ pub(super) struct Ndjson {
     prompt: Vec<u8>,
     expected: Option<ResumeHandle>,
     observed: Option<ResumeHandle>,
+    last_message: Option<String>,
     terminal: bool,
     _config: Option<command::PrivateConfig>,
 }
@@ -27,6 +28,7 @@ impl Ndjson {
             prompt: run.prompt.as_bytes().to_vec(),
             expected: run.resume.clone(),
             observed: None,
+            last_message: None,
             terminal: false,
             _config: file,
         }
@@ -57,9 +59,20 @@ impl Ndjson {
         if self.terminal {
             return Err(ShellProtocolError.into());
         }
+        if self.kind == ShellKind::Codex
+            && event != "thread.started"
+            && let Some(id) = frame.get("thread_id")
+        {
+            if self.observed.is_none() {
+                return Err(ShellProtocolError.into());
+            }
+            self.observe(id)?;
+        }
         match (self.kind, event) {
             (ShellKind::Claude, "result") => {
-                if frame["subtype"] != "success" || frame["is_error"] == true {
+                if frame["subtype"] != "success"
+                    || frame.get("is_error").is_some_and(|v| v != false)
+                {
                     return Err(if frame["result"].as_str().is_some_and(login_required) {
                         ShellLoginRequired
                     } else {
@@ -75,21 +88,26 @@ impl Ndjson {
             (ShellKind::Claude, "system") if frame["subtype"] == "init" => {
                 self.observe(&frame["session_id"])?;
             }
-            (ShellKind::Codex, "thread.started") => self.observe(&frame["thread_id"])?,
+            (ShellKind::Codex, "thread.started") => {
+                if self.observed.is_some() {
+                    return Err(ShellProtocolError.into());
+                }
+                self.observe(&frame["thread_id"])?;
+            }
             (ShellKind::Codex, "item.completed") if frame["item"]["type"] == "agent_message" => {
                 if self.observed.is_none() {
                     return Err(ShellProtocolError.into());
                 }
                 let text = frame["item"]["text"].as_str().ok_or(ShellProtocolError)?;
-                emit(ShellEffect::TextDelta(text.to_owned()));
+                self.last_message = Some(text.to_owned());
             }
             (ShellKind::Codex, "turn.completed") => {
                 if self.observed.is_none() {
                     return Err(ShellProtocolError.into());
                 }
-                if let Some(id) = frame.get("thread_id") {
-                    self.observe(id)?;
-                }
+                emit(ShellEffect::TextDelta(
+                    self.last_message.take().ok_or(ShellProtocolError)?,
+                ));
                 self.terminal = true;
             }
             (_, "turn.failed" | "error") => {

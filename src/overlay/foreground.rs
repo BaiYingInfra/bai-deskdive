@@ -25,19 +25,29 @@ pub(crate) fn target(status: &ShellStatus) -> PromptTarget {
     }
 }
 
+pub(crate) fn shell_error_notice(code: &str) -> MsgKey {
+    use MsgKey::*;
+    match code {
+        "shell_timeout" => TuiTimedOut,
+        "shell_busy" => TuiBusy,
+        "shell_interrupted" => ActivityCancelled,
+        _ => {
+            crate::ui_copy::shell_refusal(code).map_or(ActivityFailed, |error| error.message_key())
+        }
+    }
+}
+
 pub(crate) fn shell_notice(status: &ShellStatus) -> MsgKey {
     use MsgKey::*;
-    match status.error.as_deref() {
-        Some("shell_timeout") => TuiTimedOut,
-        Some("shell_busy") => TuiBusy,
-        Some("shell_interrupted") => ActivityCancelled,
-        Some(_) => ActivityFailed,
-        None => match status.phase.as_str() {
-            "idle" => StatusReady,
-            "starting" | "initializing" | "opening" | "loading" | "resuming" | "prompting"
-            | "settling" => StatusRunning,
-            _ => TuiUnavailable,
-        },
+    if let Some(code) = &status.error {
+        return shell_error_notice(code);
+    }
+    match status.phase.as_str() {
+        "idle" => StatusReady,
+        "polling" => PromptChecking,
+        "starting" | "initializing" | "opening" | "loading" | "resuming" | "prompting"
+        | "settling" => StatusRunning,
+        _ => TuiUnavailable,
     }
 }
 
@@ -66,6 +76,10 @@ impl AssistantReply {
         else {
             return None;
         };
+        Self::from_text(text)
+    }
+
+    pub(crate) fn from_text(text: &str) -> Option<Self> {
         const LIMIT: usize = 32 * 1024;
         let mut clean = String::with_capacity(text.len().min(LIMIT));
         for g in text.graphemes(true) {
@@ -131,4 +145,29 @@ impl Foreground {
             select,
         }
     }
+}
+
+#[test]
+fn shell_refusal_polling_and_terminal_failure_have_distinct_notices() {
+    use crate::shell::ShellRouteError::*;
+    let mut status = ShellStatus {
+        selected: Some("work".into()),
+        phase: "polling".into(),
+        attachment: "none".into(),
+        error: None,
+    };
+    assert_eq!(shell_notice(&status), MsgKey::PromptChecking);
+    for error in [
+        Unsupported,
+        Unconfigured,
+        RequiresTurnHttp,
+        UnsupportedDialect,
+        MissingCredential,
+    ] {
+        status.error = Some(error.code().into());
+        assert_eq!(shell_notice(&status), error.message_key());
+    }
+    status.phase = "idle".into();
+    status.error = Some("shell_exited".into());
+    assert_eq!(shell_notice(&status), MsgKey::ActivityFailed);
 }

@@ -405,7 +405,8 @@ impl Chrome {
         model.session_state = Some(match pill {
             PillState::Ready => SessionState::Ready,
             PillState::Listening => SessionState::Listening,
-            PillState::Running | PillState::Reviewing(_) => SessionState::Running,
+            PillState::Reviewing(prompt) => match prompt.retired {},
+            PillState::Running => SessionState::Running,
             PillState::Paused => SessionState::Paused,
             PillState::Editing => SessionState::Editing,
             PillState::Terminated => SessionState::Terminated,

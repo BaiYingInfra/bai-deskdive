@@ -59,20 +59,6 @@ pub(super) struct ImeEdit {
 #[allow(dead_code)] // Each backend produces a subset of the portable input events.
 pub(super) enum UiInput {
     Click(i32, i32, InputSource, Instant),
-    // Accepted from older platform adapters and ignored by the HUD.
-    ReviewEdge {
-        presentation_id: u64,
-        local: (i32, i32),
-        pressed: bool,
-        source: InputSource,
-        received_at: Instant,
-        order: crate::desktop::NativeEventOrder,
-    },
-    ConfirmRelease {
-        presentation_id: u64,
-        pressed_at: Instant,
-        released_at: Instant,
-    },
     RootClick {
         source: InputSource,
         local: (i32, i32),
@@ -93,7 +79,6 @@ pub(super) enum UiInput {
     PanelHover(Option<(i32, i32)>),
     PanelDrag(i32, i32, bool),
     PanelScroll(i32),
-    CardScroll(i32),
     TogglePanel,
     Text(String),
     Preedit(ImeEdit),
@@ -1833,6 +1818,8 @@ impl<S: Surfaces> Hud<S> {
         }
         match event {
             OverlayEvent::StopClicked => {
+                // Native editor cleanup and focus restoration can block or fail.
+                self.events.send(event);
                 if self.context.voice_line.take().is_some() {
                     self.deferred = true;
                 }
@@ -1843,10 +1830,7 @@ impl<S: Surfaces> Hud<S> {
                 if self.replay.take().is_some() {
                     self.deferred = true;
                 }
-                // A disappearing focus target must never swallow Stop.
-                let result = self.finish_edit();
-                self.events.send(event);
-                return result.map(drop);
+                return self.finish_edit().map(drop);
             }
             OverlayEvent::BeginEdit if self.desired_editing => return Ok(()),
             _ => {}
@@ -2366,6 +2350,7 @@ mod integration_tests {
     struct Display {
         input: Vec<UiInput>,
         focus_changes: Vec<bool>,
+        events_at_cleanup: Option<BoxStream<'static, ResultOf<OverlayEvent>>>,
         visible: bool,
         passive: bool,
         fail: bool,
@@ -2419,6 +2404,16 @@ mod integration_tests {
             self.focus_changes.push(editing);
             Ok(())
         }
+        fn editor_draft(&mut self, draft: &str, _: Option<&ImeEdit>) {
+            if draft.is_empty()
+                && let Some(mut events) = self.events_at_cleanup.take()
+            {
+                assert!(matches!(
+                    events.next().now_or_never(),
+                    Some(Some(Ok(OverlayEvent::StopClicked)))
+                ));
+            }
+        }
         fn poll(&mut self) -> ResultOf<Vec<UiInput>> {
             Ok(std::mem::take(&mut self.input))
         }
@@ -2431,6 +2426,16 @@ mod integration_tests {
             shapes: vec![],
             pill,
         }
+    }
+
+    #[test]
+    fn stop_is_delivered_before_native_editor_cleanup() {
+        let mut hud = Hud::new(Display::default(), Events::default());
+        hud.present(scene(PillState::Editing), true).unwrap();
+        hud.windows.events_at_cleanup = Some(hud.events.stream());
+        hud.emit(OverlayEvent::StopClicked).unwrap();
+        assert!(hud.windows.events_at_cleanup.is_none());
+        assert_eq!(hud.windows.focus_changes, [true, false]);
     }
 
     #[test]

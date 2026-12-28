@@ -411,8 +411,11 @@ async fn write_frames(
     let mut buffer = [0; 4096];
     let mut cursor = PlaybackCursor::default();
     loop {
-        let (key, pcm) = frame;
-        for samples in pcm.chunks(buffer.len() / 2) {
+        let (key, mut pcm) = frame;
+        for samples in pcm.chunks_mut(buffer.len() / 2) {
+            if session.ducked() {
+                samples.iter_mut().for_each(|s| *s /= 4);
+            }
             for (sample, bytes) in samples.iter().zip(buffer.as_chunks_mut::<2>().0.iter_mut()) {
                 *bytes = sample.to_le_bytes();
             }

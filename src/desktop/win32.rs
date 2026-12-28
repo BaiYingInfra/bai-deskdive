@@ -50,9 +50,6 @@ pub(crate) static VISIBILITY_HOOK: Mutex<Option<HideHook>> = Mutex::new(None);
 const TEXT_CHAR_GAP: std::time::Duration = std::time::Duration::from_millis(15);
 
 tokio::task_local! {
-    // Action runs a full preflight before type_text. Keep its cancellation
-    // and elevation reporting for each subsequent foreground-only probe.
-    static TEXT_UNIT: ();
     static ADMIT_EDITOR: AdmissionProbe;
     pub(crate) static TEXT_STEP: StepRef;
 }
@@ -701,9 +698,6 @@ impl Driver for Win32Desktop {
     }
 
     fn preflight_target<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
-        if TEXT_UNIT.try_with(|_| ()).is_ok() {
-            return Box::pin(async move { focus::preflight_text_unit(target) });
-        }
         let desktop = self.clone();
         let target = target.clone();
         driver::blocking_preflight(move || {
@@ -724,7 +718,12 @@ impl Driver for Win32Desktop {
             let Ok(monitors) = desktop.monitors() else {
                 return CheckResult::Unavailable;
             };
-            if frame.monitors != monitors {
+            if frame.monitors != monitors
+                || target.anchor.is_some_and(|(x, y)| {
+                    !frame.bounds.contains(x, y)
+                        || !monitors.iter().any(|m| m.bounds.contains(x, y))
+                })
+            {
                 return CheckResult::Changed;
             }
             focus::preflight(&target)
@@ -848,7 +847,7 @@ impl Driver for Win32Desktop {
             let element =
                 focus::live_element(self.semantics.as_deref(), &editor, &mut session).await?;
             let checked = Instant::now();
-            TEXT_UNIT.scope((), edge.preflight()).await?;
+            edge.preflight().await?;
             focus::check_editor(&mut editor, &window, element.as_ref())?;
             edge.check()?;
             let scalar = match (unit, editor.target) {

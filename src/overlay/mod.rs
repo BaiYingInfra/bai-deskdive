@@ -425,24 +425,10 @@ trait Surfaces {
     fn supports_text_entry(&self) -> bool {
         true
     }
-    // Existing platform adapters may still implement these hooks. No surface
-    // receives a button or scroll target.
-    #[allow(dead_code)]
-    fn supports_confirmation(&self) -> bool {
-        false
-    }
     #[cfg(target_os = "linux")]
     fn set_visibility_hook(&mut self, _hook: crate::desktop::x11::HideHook) -> ResultOf<()> {
         Ok(())
     }
-    #[allow(dead_code)]
-    fn review_scroll_hit(&mut self, _hit: Option<(u64, Rect)>) {}
-    #[allow(dead_code)]
-    fn confirms_on_release(&self) -> bool {
-        false
-    }
-    #[allow(dead_code)]
-    fn confirmation_hit(&mut self, _hit: Option<(&ReviewPrompt, Rect, Instant)>) {}
     fn editor_draft(&mut self, _draft: &str, _marked: Option<&native::ImeEdit>) {}
     /// Server-clock barrier for input generated before a changed layout.
     fn presentation_time(&mut self) -> ResultOf<Option<u32>> {
@@ -621,6 +607,7 @@ impl Reservation<'_> {
 pub trait Overlay: Send + Sync {
     fn presentation_slot(&self) -> &PresentationSlot;
 
+    #[doc(hidden)]
     fn active_trusted(&self) -> Option<TrustedPresentation> {
         None
     }
@@ -795,29 +782,20 @@ pub enum PillState {
     Running,
     Paused,
     Editing,
+    #[doc(hidden)]
     Reviewing(ReviewPrompt),
     Terminated,
 }
 
-// Compatibility with existing overlay adapters. These values have no rendering
-// or activation path. Never retain a prompt summary in the HUD.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReviewDetails;
-
-impl ReviewDetails {
-    pub fn from_summary(_: impl Into<String>) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self)
-    }
-}
-
+// Older overlay adapters still match this variant. No HUD can create one.
+#[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewPrompt {
-    pub review_id: u64,
     pub presentation_id: u64,
-    pub details: std::sync::Arc<ReviewDetails>,
-    pub deadline: Instant,
+    retired: std::convert::Infallible,
 }
 
+#[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrustedPresentation {
     DesktopReview {
@@ -826,6 +804,7 @@ pub enum TrustedPresentation {
     },
 }
 
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReviewActivation {
     pub review_id: u64,
@@ -837,12 +816,16 @@ pub struct ReviewActivation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayEvent {
     StopClicked,
+    #[doc(hidden)]
     ConfirmClicked(ReviewActivation),
+    #[doc(hidden)]
     CancelClicked(u64),
     BeginEdit,
     CancelEdit,
     SubmitCommand(String),
-    ResumeClicked { verified_origin: bool },
+    ResumeClicked {
+        verified_origin: bool,
+    },
 }
 
 #[derive(Debug, Error)]

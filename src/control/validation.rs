@@ -76,6 +76,7 @@ impl ControlValidation {
             Update::StillExport => Err(ControlError::InvalidRequest(
                 super::STILL_EXPORT_UNAVAILABLE.into(),
             )),
+            Update::Hold(_) => Err(ControlError::InvalidRequest("hold_unavailable".into())),
             Update::Begin(_) => Ok(()),
             Update::Delta(text) | Update::Cancelled(text) => nonblank(text),
             Update::Ready(action) => Self::action(action),

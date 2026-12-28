@@ -85,7 +85,7 @@ allow_control = true
 allow_text = true
 
 [control]
-max_hold_ms = 1000 # bounded hold
+max_hold_ms = 10000 # bounded hold
 review_policy = 'reduced'
 monitor_id = 'capture-display'
 pacing = 'fast' # operator preference
@@ -514,7 +514,7 @@ fn v05_settings_reject_unknown_fields_and_invalid_values() {
         "[surface.external]\nargs = []",
         "[surface.external]\nprogram = 'adapter'\nallow_control = 'true'",
         "[control]\nmax_hold_ms = 0",
-        "[control]\nmax_hold_ms = 1001",
+        "[control]\nmax_hold_ms = 10001",
         "[frame_tap]\nmax_fps = 0",
         "[frame_tap]\nmax_fps = 31",
         "[voice_output]\nenabled = true",
@@ -565,7 +565,7 @@ fn runtime_edits_preserve_all_v05_sections_and_comments() {
         .replace("locale = 'en'", "locale = \"de\"");
     assert_eq!(fs::read_to_string(&path).unwrap(), edited);
 
-    let invalid = edited.replace("monitor_id =", "max_hold_ms = 1001\nmonitor_id =");
+    let invalid = edited.replace("monitor_id =", "max_hold_ms = 10001\nmonitor_id =");
     fs::write(&path, &invalid).unwrap();
     assert!(save_runtime_settings_patch(&path, &patch).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
@@ -1993,18 +1993,74 @@ fn strict_v2_rejects_legacy_dials_and_invalid_regions_without_rewriting() {
         assert!(AppConfig::from_toml_str(&input).is_err(), "{input}");
         assert!(preview_legacy_toml(&input).is_err(), "{input}");
     }
+}
+
+#[test]
+fn legacy_approval_settings_normalize_without_changing_the_source_on_load() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    let input = "version=1\n[control]\nexecution_mode='step-confirm'";
-    fs::write(&path, input).unwrap();
-    assert!(save_runtime_settings_patch(&path, &Default::default()).is_err());
-    assert_eq!(fs::read_to_string(&path).unwrap(), input);
-    let preview = preview_legacy_toml(input).unwrap();
-    assert_eq!(
-        AppConfig::from_toml_str(&preview.toml)
-            .unwrap()
-            .control
-            .task_kind,
-        TaskKind::Plan
-    );
+    for (version, mode) in [("", "step_confirm"), ("version=1", "step-confirm")] {
+        let input = format!(
+            r#"{version}
+[control]
+execution_mode='{mode}' # keep
+unknown_text_focus='confirm'
+[control.background_actions]
+enabled=true
+confirm='always'
+allowed_apps=['editor']
+[policy]
+require_verified_non_protected_entry=true
+review_actions=['click','text']
+denied_apps=['mail']
+[policy.external]
+program='helper'
+args=['--stdio']
+"#
+        );
+        fs::write(&path, &input).unwrap();
+        let app = AppConfig::from_file(&path).unwrap();
+        assert_eq!(app.control.task_kind, TaskKind::Plan);
+        assert_eq!(app.background.apps, ["editor"]);
+        assert_eq!(app.boundaries.blocked_apps, ["mail"]);
+        let preview = preview_legacy_toml(&input).unwrap();
+        assert_eq!(AppConfig::from_toml_str(&preview.toml).unwrap(), app);
+        assert_eq!(fs::read_to_string(&path).unwrap(), input);
+        save_runtime_settings_patch(&path, &Default::default()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), preview.toml);
+        assert!(preview.toml.contains("# keep"));
+    }
+}
+
+#[test]
+fn invalid_legacy_settings_refuse_load_preview_and_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    for field in [
+        "control.execution_mode=true",
+        "control.execution_mode='step_confirm'\ncontrol.task_kind='run'",
+        "control.unknown_text_focus=42",
+        "control.background_actions={enabled=true, confirm=false}",
+        "control.background_actions={enabled=false, allowed_apps=[3]}",
+        "control.background_actions={enabled=true}\n[background]",
+        "policy.external={program='helper', args=[42]}",
+        "policy.external={program='helper', args=['sk-private']}",
+        "policy.require_verified_non_protected_entry='yes'",
+        "policy.review_actions='click'",
+        "policy.review_actions=['click', false]",
+        "policy.review_actions=['read_only']",
+        "policy.review_actions=['invalid']",
+        "policy.denied_apps=['mail']\n[boundaries]",
+        "control.execution_mode='step_confirm'\n[providers.bad]\napi_key='private'",
+    ] {
+        let input = format!("version=1\n{field}\n");
+        fs::write(&path, &input).unwrap();
+        assert!(AppConfig::from_file(&path).is_err(), "{field}");
+        assert!(preview_legacy_toml(&input).is_err(), "{field}");
+        assert!(
+            save_runtime_settings_patch(&path, &Default::default()).is_err(),
+            "{field}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), input);
+    }
 }

@@ -1,12 +1,12 @@
 //! Responses reasoning, messages and tool calls retain provider output order.
 use super::{
-    ModelError, ProfileConfig,
+    FinishKind, ModelError, ProfileConfig,
     chat::Call,
     history::HttpEpoch,
     media, openai_compat,
     transport::{AttemptError, Transport, invalid_response, provider_message},
 };
-use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings};
+use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings, terminal};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -26,6 +26,7 @@ struct PendingCall {
 
 #[derive(Default)]
 pub(in crate::models) struct Reply {
+    kind: Option<FinishKind>,
     text: String,
     text_index: Option<u64>,
     reasoning_bytes: usize,
@@ -285,6 +286,10 @@ fn official_openai_responses(endpoint: &url::Url) -> bool {
 impl Codec for ResponsesCodec {
     type Reply = Reply;
 
+    fn finish_kind(reply: &Reply, completed: bool, _: bool) -> FinishKind {
+        terminal(reply.kind, completed, !reply.calls.is_empty())
+    }
+
     fn user(&self, text: &str) -> Value {
         json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]})
     }
@@ -312,6 +317,7 @@ impl Codec for ResponsesCodec {
         mut tools: Vec<Value>,
         epoch: &HttpEpoch,
         messages: Vec<Value>,
+        output: Option<u32>,
     ) -> Result<reqwest::RequestBuilder, ModelError> {
         for tool in &mut tools {
             tool["type"] = json!("function");
@@ -324,6 +330,9 @@ impl Codec for ResponsesCodec {
         });
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools);
+        }
+        if let Some(limit) = output {
+            body["max_output_tokens"] = json!(limit);
         }
         body["input"] = Value::Array(messages);
         if !epoch.prefix.is_empty() {
@@ -373,6 +382,19 @@ impl Codec for ResponsesCodec {
             Some(
                 "response.function_call_arguments.delta" | "response.function_call_arguments.done",
             ) => reply.arguments(&record)?,
+            Some("response.incomplete" | "response.completed")
+                if record["type"] == "response.incomplete"
+                    || record["response"]["status"] == "incomplete" =>
+            {
+                reply.kind = Some(
+                    match record["response"]["incomplete_details"]["reason"].as_str() {
+                        Some("max_output_tokens") => FinishKind::Length,
+                        Some("content_filter") => FinishKind::Filtered,
+                        _ => FinishKind::Incomplete,
+                    },
+                );
+                return Ok(true);
+            }
             Some("response.completed") => {
                 // The terminal array can contain items absent from the stream.
                 // Reconcile calls against their deltas and replay the array once.
@@ -399,9 +421,6 @@ impl Codec for ResponsesCodec {
                     error,
                 );
                 return Err(err);
-            }
-            Some("response.incomplete") => {
-                return Err(ModelError::Protocol("Response incomplete".into()).into());
             }
             _ => {}
         }

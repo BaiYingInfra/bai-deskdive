@@ -102,10 +102,6 @@ impl ExternalRegistry {
         caps
     }
 
-    pub(crate) fn client_operations(&self, client: ClientId) -> HostOperations {
-        self.client_capabilities(client).operations
-    }
-
     /// Owner verifies the live run and controller before binding its committed Turn.
     pub fn bind_shell(
         &mut self,
@@ -532,8 +528,7 @@ impl ExternalRegistry {
         state
     }
 
-    /// Owner reports the phase of admitted work. Match the prior phase including
-    /// the ReviewId so late decisions cannot advance a different review.
+    /// Match the current turn and phase before advancing admitted work.
     pub fn transition(
         &mut self,
         client: ClientId,
@@ -550,10 +545,7 @@ impl ExternalRegistry {
             .ok_or(RefusalCode::StaleContext)?;
         if !matches!(
             (from, to),
-            (Working, Executing | Reviewing(_))
-                | (Executing, Working | Reviewing(_))
-                | (Reviewing(_), Working | Executing)
-                | (_, Cancelled)
+            (Working, Executing) | (Executing, Working) | (_, Cancelled)
         ) {
             return Err(RefusalCode::StaleContext);
         }

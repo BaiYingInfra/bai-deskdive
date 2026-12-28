@@ -396,28 +396,37 @@ pub(super) fn capture_scaled(
             DesktopError::Backend("HUD window IDs unavailable for capture".into())
         })?;
     let (excluded, generation) = before;
-    let frame = capture_displays(screens, bounds, output, excluded, generation, stream).or_else(
-        |error| {
-            // Access can be revoked while the native batch is in flight.
-            check_access()?;
-            Err(error)
-        },
-    )?;
+    // Both the resident stream and one-shot screenshots supply OCR images.
+    // Check before either can read a pixel, including on a warm stream.
+    let frame = protected::guard_capture(protected::is_protected_input_active, || {
+        let frame = capture_displays(screens, bounds, output, excluded, generation, stream)
+            .or_else(|error| {
+                // Access can be revoked while the native batch is in flight.
+                check_access()?;
+                Err(error)
+            })?;
+        if frame.dimensions() == output {
+            return Ok(frame);
+        }
+        // Quartz and composite desktops retain their native seams until composed.
+        Ok(image::imageops::resize(
+            &frame,
+            output.0,
+            output.1,
+            image::imageops::FilterType::Triangle,
+        ))
+    })
+    .inspect_err(|error| {
+        if matches!(error, DesktopError::Preflight(RefusalCode::ProtectedEntry)) {
+            stream.retire();
+        }
+    })?;
     if !HUD.lock().unwrap().post_capture_covered(before) {
         return Err(DesktopError::Backend(
             "HUD windows changed during capture".into(),
         ));
     }
-    if frame.dimensions() == output {
-        return Ok(frame);
-    }
-    // Quartz and composite desktops retain their native seams until composed.
-    Ok(image::imageops::resize(
-        &frame,
-        output.0,
-        output.1,
-        image::imageops::FilterType::Triangle,
-    ))
+    Ok(frame)
 }
 
 fn capture_displays(

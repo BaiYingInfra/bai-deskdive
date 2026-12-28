@@ -38,7 +38,7 @@ use super::{
         EpochRotation, MotorMode, PromptEpoch, Usage, UsageMeter,
         history::{EpochId, EpochRotationReason, declarations_for_mode, guide_tool},
         media::{jpeg, tool_result},
-        tools::{feedback, gateway_update, valid_point},
+        tools::{gateway_update, valid_point},
         transport::{Events, Recovery, Transport, invalid_response, output, receive, send},
     },
     exchange::{
@@ -148,6 +148,9 @@ impl Lifecycle {
             .require(LifecycleOperation::InstallSnapshot)?;
         let projection = self.latest(ctx)?;
         let handover = projection.as_ref().map(|p| &p.handover);
+        if handover.is_some_and(|h| h.overflow) {
+            return Err(crate::context::replay::overflow());
+        }
         let context_revision = handover.map_or(0, |h| h.context_revision);
         let opening = projection.as_ref().map(|p| p.response.exchange);
         let epoch = PromptEpoch {
@@ -169,12 +172,14 @@ impl Lifecycle {
                     || rotation.reason == EpochRotationReason::MemoryReloaded)
                     && let Some(h) = handover
                 {
-                    next.summary.clone_from(&h.snapshot.summary);
+                    next.summary = h
+                        .brain_snapshot(crate::context::replay::MAX_CONTEXT)
+                        .summary;
                 }
                 next
             }
             None => match handover {
-                Some(h) => h.snapshot.clone(),
+                Some(h) => h.brain_snapshot(crate::context::replay::MAX_CONTEXT),
                 None => EpochSnapshot {
                     task_kind: ctx.task_kind,
                     anchors: Default::default(),
@@ -463,7 +468,7 @@ struct GatewayStream<T> {
     lifecycle: Lifecycle,
     barrier: Option<T>,
     pending: VecDeque<Value>,
-    recovery: Recovery,
+    schema_streak: usize,
     pending_retry: Option<Result<(), ModelError>>,
     suppress_next_finished: bool,
 }
@@ -506,17 +511,23 @@ impl<T: Clone> GatewayStream<T> {
                     .prepare(ctx, item.into(), self.barrier.is_some())?
             {
                 self.barrier = None;
+                if message["type"] == "text" {
+                    self.schema_streak = 0;
+                }
                 return Ok(Some(message));
             }
         }
     }
 
-    fn before_send(&mut self, ctx: &Ctx, usage: &UsageMeter) -> Result<(), ModelError> {
+    async fn before_send(&mut self, ctx: &Ctx, usage: &UsageMeter) -> Result<(), ModelError> {
         // Report exhaustion after delivering controls, before sending any feedback.
         let retry = self.pending_retry.take().transpose()?;
         ctx.check_budget()?;
         // A rejected batch can have several results, but only one retry.
         if retry.is_some() {
+            if let Some(owner) = &self.lifecycle.owner {
+                owner.reset_for_correction(ctx).await?;
+            }
             usage.record_retry();
         }
         Ok(())
@@ -659,7 +670,7 @@ impl Gateway {
             },
             barrier: None,
             pending: VecDeque::new(),
-            recovery: Recovery::default(),
+            schema_streak: 0,
             pending_retry: None,
             suppress_next_finished: false,
         };
@@ -731,7 +742,7 @@ impl Gateway {
                         },
                     };
                     if role == CapabilityRole::Brain {
-                        state.before_send(&ctx, &client.usage)?;
+                        state.before_send(&ctx, &client.usage).await?;
                     }
                     let mut records = BoundedWire::start(
                         &ctx,
@@ -854,7 +865,7 @@ impl Gateway {
                             state.suppress_next_finished = true;
                         }
                         while let Some(feedback) = state.pending.pop_front() {
-                            state.before_send(&ctx, &client.usage)?;
+                            state.before_send(&ctx, &client.usage).await?;
                             client.billing.reserve()?;
                             send(&mut socket, request(feedback, &state.lifecycle)).await?;
                         }
@@ -918,7 +929,10 @@ async fn brain_input(
         } => return Ok(Outbound::Flush(rotation, replacement)),
         BrainInput::RotateEpoch(grant) => return Ok(Outbound::Rotate(grant)),
         BrainInput::Continue => return Ok(json!({"type":"continue"}).into()),
-        BrainInput::Text(text) => return Ok(json!({"type":"text","text":text}).into()),
+        BrainInput::Text(text) => {
+            crate::context::replay::check_objective(&text)?;
+            return Ok(json!({"type":"text","text":text}).into());
+        }
         BrainInput::Audio(pcm) => return Ok(json!({"type":"audio","pcm":pcm}).into()),
         BrainInput::ToolResult { command_id, result } => {
             return Ok(Outbound::ToolResult(command_id, result));
@@ -979,12 +993,12 @@ impl Brain for Gateway {
         let inputs = input
             .then(move |item| brain_input(item, edge, owner.clone()))
             .boxed();
-        self.exchange(
+        super::brain::history::guard_output(self.exchange(
             ctx,
             CapabilityRole::Brain,
             inputs,
             |ctx, value, state, client| state.brain_reply(ctx, client, value),
-        )
+        ))
     }
 }
 
@@ -1204,8 +1218,20 @@ fn brain_batch(
                     continue;
                 }
                 let guide = mode == TaskKind::Guide && !guide_allows(&update);
-                let restricted = guide || (!blocks && update.get("block").is_some());
-                let result = if let Some(args) = update.get("save_screenshot") {
+                let hold = update.get("hold");
+                let restricted = guide
+                    || (!blocks && update.get("block").is_some())
+                    || (hold.is_some()
+                        && !(standalone
+                            && lifecycle.batches.idle()
+                            && super::brain::history::tool_allowed("hold", mode, blocks, still)));
+                let result = if let Some(args) = hold {
+                    if restricted || !update.as_object().is_some_and(|obj| obj.len() == 1) {
+                        Err(ModelError::Protocol("Hold unavailable".into()).into())
+                    } else {
+                        super::brain::tools::checked(motor, "hold", args.clone())
+                    }
+                } else if let Some(args) = update.get("save_screenshot") {
                     if update.as_object().is_some_and(|obj| obj.len() == 1)
                         && super::brain::history::tool_allowed(
                             "save_screenshot",
@@ -1273,30 +1299,28 @@ fn brain_batch(
     }
     if calls.iter().any(|(_, result)| result.is_err()) {
         // Only ordinary calls are rejected as a batch.
-        let mut rejection = None;
+        let fresh = if corrections.lifecycle.owner.is_some() {
+            Ok(false)
+        } else {
+            Recovery::schema(&mut corrections.schema_streak)
+        };
         for (id, result) in calls {
-            corrections
-                .pending
-                .push_back(response(id, feedback(&result)));
-            if let Err(failure) = result {
-                rejection = Some(failure.error);
-            }
+            corrections.pending.push_back(response(
+                id,
+                super::brain::tools::correction(&result, matches!(fresh, Ok(true))),
+            ));
         }
-        corrections.pending_retry = Some(corrections.recovery.retry(rejection.unwrap()));
+        corrections.pending_retry = Some(fresh.map(|_| ()));
         // Validated controls may still need to stop work from an earlier turn.
         staged.retain(brain_control);
         return Ok(staged);
     }
-    // A corrected turn can end with a text answer instead of a tool call.
     if !calls.is_empty()
-        || staged.iter().any(|event| {
-            matches!(
-                event,
-                BrainEvent::UtteranceComplete | BrainEvent::Interrupted
-            )
-        })
+        || staged
+            .iter()
+            .any(|event| matches!(event, BrainEvent::TaskFinish(_)))
     {
-        corrections.recovery = Recovery::default();
+        corrections.schema_streak = 0;
     }
     // Only accepted calls have local tool results. A protocol correction
     // cannot advance the action refusal streak.
@@ -1372,10 +1396,10 @@ impl Verify for Gateway {
         Box::pin(async move {
             if roi.is_some() || check.target_roi.is_some() {
                 let local = super::motor::cancellable(&ctx, async {
-                    Ok(super::verify::evaluate(&check, roi))
+                    Ok(super::verify::local_verdict(&check, roi))
                 })
                 .await?;
-                if !matches!(local, Verdict::Uncertain { .. }) {
+                if let Some(local) = local {
                     return Ok(local);
                 }
             }
@@ -1948,12 +1972,7 @@ mod tests {
                 .map(|tool| tool["name"].as_str().unwrap())
                 .collect();
             if mode == TaskKind::Guide {
-                assert_eq!(
-                    names,
-                    HashSet::from([
-                        "inspect", "circle", "box", "arrow", "label", "annotate", "clear"
-                    ])
-                );
+                assert_eq!(names, HashSet::from(["inspect", "annotate", "clear"]));
             } else {
                 assert!(names.contains("click") && names.contains("drag"));
             }
@@ -2185,7 +2204,7 @@ mod tests {
             lifecycle: Lifecycle::default(),
             barrier: None,
             pending: VecDeque::new(),
-            recovery: Recovery::default(),
+            schema_streak: 0,
             pending_retry: None,
             suppress_next_finished: false,
         };
@@ -2224,7 +2243,7 @@ mod tests {
             },
             barrier: None,
             pending: VecDeque::new(),
-            recovery: Recovery::default(),
+            schema_streak: 0,
             pending_retry: None,
             suppress_next_finished: false,
         };

@@ -399,13 +399,13 @@ fn built_in_shell_launch_contracts_are_independent_of_host_registration() {
     let rows: &[(&str, &str, &str, &str)] = &[
         (
             "claude",
-            "claude -p --input-format stream-json --output-format stream-json --verbose",
+            "claude -p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config",
             "",
             "CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ID",
         ),
         (
             "codex",
-            "codex exec --json -",
+            "codex exec --skip-git-repo-check --json -",
             "",
             "CODEX_THREAD_ID CODEX_SESSION_ID",
         ),

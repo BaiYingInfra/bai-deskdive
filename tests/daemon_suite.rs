@@ -546,8 +546,8 @@ async fn private_socket_recovers_dead_instance_and_shuts_down() {
 }
 
 #[tokio::test]
-async fn settings_are_versioned_and_only_panel_can_relax_mode() {
-    if !isolated_home("settings_are_versioned_and_only_panel_can_relax_mode") {
+async fn ipc_and_panel_require_the_same_desktop_claim_to_enter_run() {
+    if !isolated_home("ipc_and_panel_require_the_same_desktop_claim_to_enter_run") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -565,26 +565,31 @@ async fn settings_are_versioned_and_only_panel_can_relax_mode() {
     ));
     changes.changed().await.unwrap();
     assert_eq!(changes.borrow().mode, TaskKind::Guide);
-    assert!(matches!(
-        server.request(patch(TaskKind::Run)).await,
-        IpcResponse::Error { .. }
-    ));
     let runtime = deskdive::runtime_scope::RuntimePaths::resolve()
         .unwrap()
         .root
         .clone();
     let other = deskdive::control::DesktopClaim::try_acquire(&runtime).unwrap();
+    assert!(matches!(
+        server.request(patch(TaskKind::Run)).await,
+        IpcResponse::Error { code, .. } if code == "busy"
+    ));
     assert!(
         matches!(server.panel_action(PanelAction::SetMode(TaskKind::Run)).await,
         IpcResponse::Error { code, .. } if code == "busy")
     );
     assert_eq!(changes.borrow().mode, TaskKind::Guide);
+    assert_eq!(
+        AppConfig::from_file(dir.path().join("config.toml"))
+            .unwrap()
+            .control
+            .task_kind,
+        TaskKind::Guide
+    );
     drop(other);
     assert!(matches!(
-        server
-            .panel_action(PanelAction::SetMode(TaskKind::Run))
-            .await,
-        IpcResponse::Settings(_)
+        server.request(patch(TaskKind::Run)).await,
+        IpcResponse::Settings(settings) if settings.mode == TaskKind::Run
     ));
     assert!(deskdive::control::DesktopClaim::try_acquire(&runtime).is_err());
     assert_eq!(changes.borrow().revision, 2);
@@ -595,6 +600,11 @@ async fn settings_are_versioned_and_only_panel_can_relax_mode() {
             .task_kind,
         TaskKind::Run
     );
+    assert!(matches!(
+        server.panel_action(PanelAction::SetMode(TaskKind::Plan)).await,
+        IpcResponse::Settings(settings) if settings.mode == TaskKind::Plan
+    ));
+    assert!(deskdive::control::DesktopClaim::try_acquire(&runtime).is_ok());
 }
 
 #[tokio::test]
@@ -1354,21 +1364,93 @@ async fn ipc_v2_review_is_optional_on_status_and_registration_and_absent_from_se
     server.control().stop().await.unwrap();
 }
 
+// Start with clear evidence so the first image is authorized. The test
+// switches focus to a protected field only after the response starts.
+#[cfg(unix)]
+mod handoff {
+    use super::*;
+    use deskdive::{
+        control::{ControlHandle, start_control},
+        desktop::*,
+    };
+    use futures::{future::BoxFuture, stream::BoxStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Default)]
+    pub struct Desktop {
+        pub io: Arc<support::Harness>,
+        protected: AtomicBool,
+    }
+
+    impl Desktop {
+        pub async fn start(self: &Arc<Self>) -> ControlHandle {
+            start_control(
+                support::config(),
+                self.clone(),
+                self.io.clone(),
+                None,
+                deskdive::models::routing::build_models(&Default::default()).unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+
+        pub fn protect(&self) {
+            self.protected.store(true, Ordering::Release);
+        }
+    }
+
+    impl DesktopBackend for Desktop {
+        fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+            if self.protected.load(Ordering::Acquire) {
+                Box::pin(async { Ok(TextEntryEvidence::Protected) })
+            } else {
+                self.io.text_entry_evidence()
+            }
+        }
+        fn observe(
+            &self,
+            request: CaptureRequest,
+        ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            self.io.observe(request)
+        }
+        fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+            self.io.preflight(target)
+        }
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            self.io.events()
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.io.capabilities()
+        }
+        fn apply(
+            &self,
+            id: u64,
+            action: Primitive,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            self.io.apply(id, action, cancel)
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            self.io.release_all_inputs()
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn handoff_closes_a_stalled_observation_response_before_resume() {
     use deskdive::{
         control::{Action, Update},
         daemon::ipc::IpcWireRequest,
-        desktop::{DesktopBackend, TextEntryEvidence},
+        desktop::DesktopBackend,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = tempfile::tempdir().unwrap();
     let endpoint = dir.path().join("run/daemon.sock");
-    let io = Arc::new(support::Harness {
-        entry: Some(TextEntryEvidence::Protected),
-        ..Default::default()
-    });
+    let desktop = Arc::new(handoff::Desktop::default());
+    let io = &desktop.io;
     // Use an incompressible frame larger than the socket send buffer.
     let mut frame = io.observe(Default::default()).await.unwrap();
     let mut n = 1u32;
@@ -1378,7 +1460,7 @@ async fn handoff_closes_a_stalled_observation_response_before_resume() {
         image::Rgba([r, g, b, 255])
     }));
     io.observations.lock().unwrap().push_back(frame);
-    let control = io.start().await;
+    let control = desktop.start().await;
     let server = DaemonServer::new(
         control.clone(),
         Arc::new(FakeOverlay::new()),
@@ -1398,6 +1480,8 @@ async fn handoff_closes_a_stalled_observation_response_before_resume() {
     stream.write_u32(request.len() as u32).await.unwrap();
     stream.write_all(&request).await.unwrap();
     let length = stream.read_u32().await.unwrap() as usize;
+    assert!(length > 1024 * 1024);
+    desktop.protect();
     let header = support::envelope(&control.status().await.unwrap());
     control
         .submit(header, Update::Ready(Action::Text("private".into())))
@@ -2576,12 +2660,17 @@ mod v05_ipc {
 
     impl Fixture {
         async fn start(app: &AppConfig) -> Self {
-            Self::with_io(app, Arc::new(support::Harness::default())).await
+            let io = Arc::new(support::Harness::default());
+            let control = io.start_with_config(app.into()).await;
+            Self::with_control(app, io, control)
         }
 
-        async fn with_io(app: &AppConfig, io: Arc<support::Harness>) -> Self {
+        fn with_control(
+            app: &AppConfig,
+            io: Arc<support::Harness>,
+            control: deskdive::control::ControlHandle,
+        ) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let control = io.start_with_config(app.into()).await;
             let server = DaemonServer::new(
                 control,
                 Arc::new(FakeOverlay::new()),
@@ -2700,17 +2789,14 @@ mod v05_ipc {
     async fn isolated_get_result_returns_cached_receipt_without_inline_image() {
         use deskdive::{
             control::{Action, Update},
-            desktop::TextEntryEvidence,
             host::SubmitOptions,
         };
-        let f = Fixture::with_io(
+        let desktop = Arc::new(handoff::Desktop::default());
+        let f = Fixture::with_control(
             &AppConfig::default(),
-            Arc::new(support::Harness {
-                entry: Some(TextEntryEvidence::Protected),
-                ..Default::default()
-            }),
-        )
-        .await;
+            desktop.io.clone(),
+            desktop.start().await,
+        );
         let client = f.register().await;
         f.begin(client).await;
         let observe = || {
@@ -2749,6 +2835,7 @@ mod v05_ipc {
         let ExternalReply::Image { viewport, .. } = observe().await else {
             panic!()
         };
+        desktop.protect();
         let _ = f
             .external(ExternalRequest::Act {
                 client,
@@ -2770,7 +2857,7 @@ mod v05_ipc {
     }
 
     #[tokio::test]
-    async fn ipc_tightening_and_session_reset_preserve_the_execution_ceiling() {
+    async fn ipc_mode_switches_and_session_reset_preserve_revocation() {
         use deskdive::control::{SessionResetOutcome, SessionResetReason};
         let app = AppConfig::default();
         let f = Fixture::start(&app).await;
@@ -2796,9 +2883,12 @@ mod v05_ipc {
         assert!(!handoff.local_resume_required);
         assert!(paused.grant_owner.is_none());
         assert!(matches!(
-            settings.request(mode(TaskKind::Run)).await.unwrap(),
-            IpcResponse::Error { code, .. } if code == "local_mode_change_required"
+            settings.request(mode(TaskKind::Plan)).await.unwrap(),
+            IpcResponse::Settings(settings) if settings.mode == TaskKind::Plan
         ));
+        let switched = f.status().await;
+        assert_eq!(switched.state, SessionState::Paused);
+        assert!(switched.grant_owner.is_none());
         let IpcResponse::Reset(SessionResetOutcome::Reset {
             session_id,
             reason: SessionResetReason::UserRequested,

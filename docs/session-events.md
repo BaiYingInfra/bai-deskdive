@@ -57,7 +57,7 @@ Every event is wrapped in `SessionEvent`:
   - Physical takeover, operator pause, companion pause, monitor loss, and `ExternalOperator` signals emit `intervention.paused { pause_id, origin }`, closed later by `session_resumed { pause_id, resume_observation }`.
   - `Soft Preemption` (`committed_redirect`, `scene_invalidated`) emits `intervention.superseded { reason, retired_origin }` with **no** `PauseId` and no `session_resumed`.
 
-A foreground agent turn ends when the process and any admitted desktop steps have settled. A capture alone cannot finish a turn. Workflow steps share a proposal ID and have distinct ordinals. A wait never implies input dispatch. A review can end the sequence early. Use the correlated result for final counts because a passive reader can miss events.
+A foreground agent turn ends when the process and any admitted desktop steps have settled. A capture alone cannot finish a turn. Workflow steps share a proposal ID and have distinct ordinals. A wait never implies input dispatch. A refusal can end the sequence early. A late protected-entry report keeps the original step identity even when release is pending. Use the correlated result for final counts because a passive reader can miss events.
 
 ## 4. Strict privacy exclusions
 

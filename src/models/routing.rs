@@ -386,6 +386,7 @@ impl Brain for RoutedBrain {
 }
 
 struct Selected {
+    stream_sentences: bool,
     profile: ProfileConfig,
     key: Option<SecretValue>,
     gateway: Option<Arc<aggregate::Gateway>>,
@@ -407,6 +408,7 @@ impl Transport {
 impl Selected {
     fn builtin(name: &str) -> Self {
         Self {
+            stream_sentences: false,
             profile: ProfileConfig::new(name),
             key: None,
             gateway: None,
@@ -488,7 +490,11 @@ impl Selected {
             motor,
             self.vision.clone(),
         )?;
-        Ok(Arc::new(client.routed(self.billing.clone(), blocks)))
+        Ok(Arc::new(client.routed(
+            self.billing.clone(),
+            blocks,
+            self.stream_sentences,
+        )))
     }
 }
 
@@ -517,6 +523,7 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
         active.insert(
             name,
             Selected {
+                stream_sentences: false,
                 profile,
                 key,
                 gateway,
@@ -572,15 +579,25 @@ impl super::ResolvedRoute {
 }
 
 impl super::RoutePlan {
-    pub fn bind<'a>(
-        &'a self,
+    pub fn bind(
+        &self,
         app: &crate::config::AppConfig,
         store: &dyn crate::config::CredentialsStore,
         meter: Option<SessionMeter>,
     ) -> Result<ModelBundle, ModelError> {
-        app.validate()?;
         let meter = meter.unwrap_or_else(|| SessionMeter::new(app.control.max_session_micro_usd));
-        let pending = Arc::default();
+        self.bind_with_pending(app, store, &meter, &Arc::default())
+    }
+
+    /// Pass the same meter and pending lock to the foreground relay.
+    pub fn bind_with_pending<'a>(
+        &'a self,
+        app: &crate::config::AppConfig,
+        store: &dyn crate::config::CredentialsStore,
+        meter: &SessionMeter,
+        pending: &Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<ModelBundle, ModelError> {
+        app.validate()?;
         let billing_for = |route: &super::ResolvedRoute| {
             // Compatible providers select the transcription adapter in for_role.
             let transcription = route.role == super::CapabilityRole::Speech
@@ -592,7 +609,7 @@ impl super::RoutePlan {
             if !transcription && route.transcription_language.is_some() {
                 route.to_mut().transcription_language = None;
             }
-            Billing::new(&route, &meter, &pending)
+            Billing::new(&route, meter, pending)
         };
         let mut gateways: Vec<(&super::ResolvedRoute, Arc<aggregate::Gateway>)> = Vec::new();
         let mut select = |route: &'a super::ResolvedRoute| -> Result<Selected, ModelError> {
@@ -632,6 +649,7 @@ impl super::RoutePlan {
                 None
             };
             Ok(Selected {
+                stream_sentences: app.voice_output.enabled && app.voice_output.stream_sentences,
                 profile,
                 key,
                 gateway,
@@ -855,8 +873,11 @@ fn assemble_bundle(
             brain_route.http_brain(brain_route.chat_wire()?, motor_mode, blocks)?
         }
         _ => Arc::new(
-            brain::chat::Chat::new_with_motor(&brain_profile, key, motor_mode, vision)?
-                .routed(billing, blocks),
+            brain::chat::Chat::new_with_motor(&brain_profile, key, motor_mode, vision)?.routed(
+                billing,
+                blocks,
+                brain_route.stream_sentences,
+            ),
         ),
     };
     let timeout = brain_route

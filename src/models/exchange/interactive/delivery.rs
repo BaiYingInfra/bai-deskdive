@@ -205,7 +205,8 @@ impl Session {
     }
 
     pub(super) fn restore_clean(&mut self) {
-        if let Some(clean) = self.marked_source.take()
+        if self.check_privacy().is_ok()
+            && let Some(clean) = self.marked_source.take()
             && self.surface == self.snapshot().map(|s| s.surface)
         {
             let offered = self.next_sequence();

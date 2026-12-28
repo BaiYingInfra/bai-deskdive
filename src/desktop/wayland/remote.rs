@@ -1,19 +1,25 @@
 //! Input uses its authorizing connection. The capture mutex is never
 //! acquired by admission, input delivery, takeover or compensation.
 use super::*;
-use crate::control::{HeldInput, HeldInputState, HeldInputs, RefusalCode};
-use tokio::sync::{mpsc as queue, oneshot, watch};
+use crate::control::{
+    HeldInput, HeldInputState, HeldInputs, RELEASE_IO_LIMIT, RefusalCode, STOP_DEADLINE,
+};
+use crate::desktop::driver::Held;
+use tokio::{
+    sync::{mpsc as queue, oneshot, watch},
+    time::{Instant as Clock, timeout_at},
+};
 
 type Outcome = Result<(), DesktopError>;
-const CALL_LIMIT: Duration = Duration::from_millis(100);
+const NORMAL_CALL_LIMIT: Duration = Duration::from_millis(40);
 
-// Both transports use the same evdev stream, priority release queue and
-// per-edge timeout. Monitor loss revokes the proof before any further down.
+// The takeover proof covers the entire intervention, including monitor
+// latency. Each transport call gets only part of that budget.
 pub(super) fn device_evidence(pointer: bool, keyboard: bool) -> WaylandEvidence {
     WaylandEvidence {
         live_takeover: Some(InterventionCapability {
             source: InterventionSource::Evdev,
-            relinquishment_bound: CALL_LIMIT,
+            relinquishment_bound: STOP_DEADLINE,
         }),
         pointer_verified: pointer,
         keyboard_verified: keyboard,
@@ -104,12 +110,17 @@ impl Geometry {
     }
 }
 
+// A reservation carries the deadline of its pending priority batch until
+// DesktopCore collects that edge or the compositor confirms its release.
+type Reservation = (RemoteHeld, Option<Clock>);
+
 pub(super) struct RemoteState {
     health: watch::Receiver<MonitorHealth>,
     evidence: Mutex<WaylandEvidence>,
     geometry: Mutex<Option<Geometry>>,
     reset: tokio::sync::Notify,
-    held: Mutex<Vec<RemoteHeld>>,
+    held: Mutex<Vec<Reservation>>,
+    released: std::sync::Condvar,
     stop: CancellationToken,
 }
 
@@ -130,7 +141,7 @@ impl RemoteState {
         let mut proof = *self.evidence.lock().unwrap();
         proof.live_takeover = proof
             .live_takeover
-            .filter(|p| live && p.relinquishment_bound <= CALL_LIMIT);
+            .filter(|p| live && p.relinquishment_bound <= STOP_DEADLINE);
         let ready = !self.stop.is_cancelled() && self.geometry.lock().unwrap().is_some();
         proof.compositor_authorized &= ready;
         proof.virtual_pointer_verified &= ready && live;
@@ -144,6 +155,14 @@ impl RemoteState {
         caps
     }
 
+    fn is_held(&self, input: RemoteHeld) -> bool {
+        self.held
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(key, _)| *key == input)
+    }
+
     fn reserve(&self, event: Notify) -> Outcome {
         if let Notify::Up(_) = event {
             return Ok(());
@@ -153,10 +172,10 @@ impl RemoteState {
         }
         if let Notify::Down(input) = event {
             let mut held = self.held.lock().unwrap();
-            if held.contains(&input) {
+            if held.iter().any(|(key, _)| *key == input) {
                 return Err(DesktopError::InvalidInput("duplicate Wayland down".into()));
             }
-            held.push(input);
+            held.push((input, None));
         }
         Ok(())
     }
@@ -164,20 +183,23 @@ impl RemoteState {
 
 struct Request {
     event: Notify,
+    deadline: Clock,
     reply: Box<dyn FnOnce(Outcome) + Send>,
 }
+
+type Release = (Clock, oneshot::Sender<Outcome>);
 
 #[derive(Clone)]
 pub(super) struct Remote {
     state: Arc<RemoteState>,
     ordinary: queue::Sender<Request>,
-    priority: queue::UnboundedSender<oneshot::Sender<Outcome>>,
+    priority: queue::UnboundedSender<Release>,
 }
 
 pub(super) struct Worker {
     pub state: Arc<RemoteState>,
     ordinary: queue::Receiver<Request>,
-    priority: queue::UnboundedReceiver<oneshot::Sender<Outcome>>,
+    priority: queue::UnboundedReceiver<Release>,
 }
 
 impl Remote {
@@ -195,6 +217,7 @@ impl Remote {
             geometry: Mutex::default(),
             reset: tokio::sync::Notify::new(),
             held: Mutex::default(),
+            released: std::sync::Condvar::new(),
             stop: CancellationToken::new(),
         });
         let (ordinary, input) = queue::channel(1);
@@ -228,7 +251,7 @@ impl Remote {
 
     pub fn held_inputs(&self) -> HeldInputs {
         let mut inputs = HeldInputs::default();
-        for input in self.state.held.lock().unwrap().iter() {
+        for (input, _) in self.state.held.lock().unwrap().iter() {
             inputs.state = HeldInputState::ReleasePending;
             inputs.unresolved.push(match input {
                 RemoteHeld::Button(button) => HeldInput::Button(*button),
@@ -239,20 +262,27 @@ impl Remote {
         inputs
     }
 
-    fn submit(&self, event: Notify, reply: impl FnOnce(Outcome) + Send + 'static) -> Outcome {
+    fn submit(
+        &self,
+        event: Notify,
+        reply: impl FnOnce(Outcome) + Send + 'static,
+    ) -> Result<Clock, DesktopError> {
+        let deadline = Clock::now() + NORMAL_CALL_LIMIT;
         self.ordinary
             .try_send(Request {
                 event,
+                deadline,
                 reply: Box::new(reply),
             })
-            .map_err(|_| unavailable())
+            .map_err(|_| unavailable())?;
+        Ok(deadline)
     }
 
     // Driver's button/key/motion methods are synchronous. The portal has its
     // own runtime, so waiting for one reply never needs the caller's reactor.
     fn send(&self, event: Notify) -> Outcome {
         if let Notify::Up(input) = event {
-            if !self.state.held.lock().unwrap().contains(&input) {
+            if !self.state.is_held(input) {
                 return Ok(());
             }
         } else {
@@ -267,35 +297,81 @@ impl Remote {
             }
         }
         let (tx, rx) = mpsc::sync_channel(1);
-        self.submit(event, move |answer| {
+        let deadline = self.submit(event, move |answer| {
             let _ = tx.send(answer);
         })?;
-        rx.recv_timeout(CALL_LIMIT).unwrap_or_else(|_| {
-            drop(self.release());
-            Err(uncertain())
+        rx.recv_timeout(deadline.saturating_duration_since(Clock::now()))
+            .unwrap_or_else(|_| {
+                drop(self.release());
+                Err(uncertain())
+            })
+    }
+
+    fn submit_async(&self, event: Notify) -> Result<impl Future<Output = Outcome>, DesktopError> {
+        let (tx, rx) = oneshot::channel();
+        let deadline = self.submit(event, move |answer| {
+            let _ = tx.send(answer);
+        })?;
+        Ok(async move {
+            timeout_at(deadline, rx)
+                .await
+                .map_err(|_| uncertain())?
+                .map_err(|_| uncertain())?
         })
     }
 
     async fn dispatch(&self, event: Notify) -> Outcome {
-        let (tx, rx) = oneshot::channel();
-        self.submit(event, move |answer| {
-            let _ = tx.send(answer);
-        })?;
-        rx.await.unwrap_or_else(|_| Err(uncertain()))
+        self.submit_async(event)?.await
+    }
+
+    fn enqueue_release(&self, held: &mut [Reservation], tx: oneshot::Sender<Outcome>) -> Clock {
+        let deadline = Clock::now() + RELEASE_IO_LIMIT;
+        for (_, until) in held {
+            *until = Some(deadline);
+        }
+        let _ = self.priority.send((deadline, tx));
+        deadline
     }
 
     // Enqueue before returning a future, even if the caller cannot await it.
     pub fn release(&self) -> impl Future<Output = Outcome> + Send + 'static {
         let (tx, rx) = oneshot::channel();
-        let _ = self.priority.send(tx);
+        let deadline = self.enqueue_release(&mut self.state.held.lock().unwrap(), tx);
         let state = self.state.clone();
         async move {
-            match rx.await {
-                Ok(result) => result,
-                Err(_) if state.held.lock().unwrap().is_empty() => Ok(()),
-                Err(_) => Err(uncertain()),
+            match timeout_at(deadline, rx).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) if state.held.lock().unwrap().is_empty() => Ok(()),
+                _ => Err(uncertain()),
             }
         }
+    }
+
+    // DesktopCore reconciles individual edges alongside the priority batch.
+    // Join that batch (or start one for Drop) without posting ordinary UPs.
+    fn release_input(&self, input: RemoteHeld) -> Outcome {
+        let mut held = self.state.held.lock().unwrap();
+        let Some(index) = held.iter().position(|(key, _)| *key == input) else {
+            return Ok(());
+        };
+        if held[index].1.is_none() {
+            self.enqueue_release(&mut held, oneshot::channel().0);
+        }
+        let deadline = held[index].1.take().unwrap();
+        let pending = |held: &mut Vec<Reservation>| held.iter().any(|(key, _)| *key == input);
+        let (remaining, _) = self
+            .state
+            .released
+            .wait_timeout_while(
+                held,
+                deadline.saturating_duration_since(Clock::now()),
+                pending,
+            )
+            .unwrap();
+        if remaining.iter().any(|(key, _)| *key == input) {
+            return Err(uncertain());
+        }
+        Ok(())
     }
 
     async fn type_text<D: Driver>(&self, text: &str, edge: &Action<'_, D>) -> Outcome {
@@ -316,13 +392,10 @@ impl Remote {
             if !self.state.caps().input_injection {
                 return Err(DesktopError::Preflight(RefusalCode::InputUnavailable));
             }
-            let (tx, rx) = oneshot::channel();
-            self.submit(Notify::Down(input), move |result| {
-                let _ = tx.send(result);
-            })?;
+            let down = self.submit_async(Notify::Down(input))?;
             // Cancellation after submission cannot establish non-delivery.
             edge.dispatched();
-            rx.await.unwrap_or_else(|_| Err(uncertain()))?;
+            down.await?;
             self.dispatch(Notify::Up(input)).await?;
             tokio::task::yield_now().await;
         }
@@ -360,13 +433,17 @@ impl Worker {
             while let Ok(request) = self.ordinary.try_recv() {
                 (request.reply)(Err(DesktopError::Cancelled));
             }
-            let result = Self::release_all(&self.state, &notify).await;
-            if let Some(ack) = ack {
+            let deadline = ack.as_ref().map_or_else(
+                || Clock::now() + RELEASE_IO_LIMIT,
+                |(deadline, _)| *deadline,
+            );
+            let result = Self::release_all(&self.state, &notify, deadline).await;
+            if let Some((_, ack)) = ack {
                 let _ = ack.send(result);
             }
         }
         self.state.stop.cancel();
-        let _ = Self::release_all(&self.state, &notify).await;
+        let _ = Self::release_all(&self.state, &notify, Clock::now() + RELEASE_IO_LIMIT).await;
     }
 
     async fn ordinary<F, Fut>(state: &RemoteState, queue: &mut queue::Receiver<Request>, notify: &F)
@@ -374,30 +451,44 @@ impl Worker {
         F: Fn(Notify) -> Fut,
         Fut: Future<Output = Outcome>,
     {
-        while let Some(Request { event, reply }) = queue.recv().await {
+        while let Some(Request {
+            event,
+            deadline,
+            reply,
+        }) = queue.recv().await
+        {
+            if Clock::now() >= deadline && !matches!(event, Notify::Up(_)) {
+                reply(Err(DesktopError::Cancelled));
+                continue;
+            }
             if let Err(error) = state.reserve(event) {
                 reply(Err(error));
                 continue;
             }
             let result = match event {
-                Notify::Up(input) => Self::lift(state, input, notify).await,
-                _ => Self::deliver(state, event, notify).await,
+                Notify::Up(input) => Self::lift(state, input, notify, deadline).await,
+                _ => Self::deliver(state, event, notify, deadline).await,
             };
             if result.is_err()
                 && let Notify::Down(input) = event
             {
-                let _ = Self::lift(state, input, notify).await;
+                let _ = Self::lift(state, input, notify, Clock::now() + RELEASE_IO_LIMIT).await;
             }
             reply(result);
         }
     }
 
-    async fn deliver<F, Fut>(state: &RemoteState, event: Notify, notify: &F) -> Outcome
+    async fn deliver<F, Fut>(
+        state: &RemoteState,
+        event: Notify,
+        notify: &F,
+        deadline: Clock,
+    ) -> Outcome
     where
         F: Fn(Notify) -> Fut,
         Fut: Future<Output = Outcome>,
     {
-        let result = tokio::time::timeout(CALL_LIMIT, notify(event))
+        let result = timeout_at(deadline, notify(event))
             .await
             .unwrap_or_else(|_| Err(uncertain()));
         // A timeout or transport rejection invalidates that device's proof.
@@ -415,20 +506,26 @@ impl Worker {
         result
     }
 
-    async fn lift<F, Fut>(state: &RemoteState, input: RemoteHeld, notify: &F) -> Outcome
+    async fn lift<F, Fut>(
+        state: &RemoteState,
+        input: RemoteHeld,
+        notify: &F,
+        deadline: Clock,
+    ) -> Outcome
     where
         F: Fn(Notify) -> Fut,
         Fut: Future<Output = Outcome>,
     {
-        if !state.held.lock().unwrap().contains(&input) {
+        if !state.is_held(input) {
             return Ok(());
         }
-        Self::deliver(state, Notify::Up(input), notify).await?;
-        state.held.lock().unwrap().retain(|v| *v != input);
+        Self::deliver(state, Notify::Up(input), notify, deadline).await?;
+        state.held.lock().unwrap().retain(|(key, _)| *key != input);
+        state.released.notify_all();
         Ok(())
     }
 
-    async fn release_all<F, Fut>(state: &RemoteState, notify: &F) -> Outcome
+    async fn release_all<F, Fut>(state: &RemoteState, notify: &F, deadline: Clock) -> Outcome
     where
         F: Fn(Notify) -> Fut,
         Fut: Future<Output = Outcome>,
@@ -439,7 +536,7 @@ impl Worker {
         let releases = held
             .into_iter()
             .rev()
-            .map(|input| Self::lift(state, input, notify));
+            .map(|(input, _)| Self::lift(state, input, notify, deadline));
         futures::future::join_all(releases)
             .await
             .into_iter()
@@ -553,12 +650,7 @@ impl Driver for InputDriver {
         })
     }
     fn button_needs_release(&self, button: MouseButton) -> bool {
-        self.remote
-            .state
-            .held
-            .lock()
-            .unwrap()
-            .contains(&RemoteHeld::Button(button))
+        self.remote.state.is_held(RemoteHeld::Button(button))
     }
     fn key(&self, name: &str, pressed: bool) -> Outcome {
         let held = key(name)?;
@@ -569,7 +661,13 @@ impl Driver for InputDriver {
         })
     }
     fn key_needs_release(&self, name: &str) -> bool {
-        key(name).is_ok_and(|held| self.remote.state.held.lock().unwrap().contains(&held))
+        key(name).is_ok_and(|held| self.remote.state.is_held(held))
+    }
+    fn priority_release(&self, input: &Held) -> Outcome {
+        self.remote.release_input(match input {
+            Held::Key(name) => key(name)?,
+            Held::Button(button) => RemoteHeld::Button(*button),
+        })
     }
     fn wheel(&self, delta: i32) -> Outcome {
         self.remote.send(Notify::Wheel(-delta.signum()))
@@ -592,6 +690,68 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/wayland_remote/remote.rs"
     ));
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_calls_and_priority_releases_have_distinct_deadlines() {
+        let (_health, rx) = watch::channel(MonitorHealth::Live);
+        let (remote, worker) = Remote::new(rx, proof());
+        remote.set_monitor(Some(monitor()));
+        let task = tokio::spawn(worker.run(|event| async move {
+            match event {
+                Notify::Down(_) => Ok(()),
+                _ => std::future::pending().await,
+            }
+        }));
+        for code in [29, 42, 56] {
+            remote
+                .dispatch(Notify::Down(RemoteHeld::Keycode(code)))
+                .await
+                .unwrap();
+        }
+        let started = Clock::now();
+        assert!(remote.dispatch(Notify::Motion(1., 1.)).await.is_err());
+        assert_eq!(started.elapsed(), Duration::from_millis(40));
+        let started = Clock::now();
+        assert!(remote.release().await.is_err());
+        for code in [56, 42, 29] {
+            assert!(remote.release_input(RemoteHeld::Keycode(code)).is_err());
+        }
+        assert_eq!(started.elapsed(), Duration::from_millis(20));
+        assert_eq!(remote.held_inputs().unresolved.len(), 3);
+        remote.stop();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_cleanup_alone_dispatches_one_reverse_priority_batch() {
+        let (_health, rx) = watch::channel(MonitorHealth::Live);
+        let (remote, worker) = Remote::new(rx, proof());
+        remote.set_monitor(Some(monitor()));
+        let (sent, mut ups) = queue::unbounded_channel();
+        let task = tokio::spawn(worker.run(move |event| {
+            if let Notify::Up(input) = event {
+                sent.send(input).unwrap();
+            }
+            std::future::ready(Ok(()))
+        }));
+        let inputs = [RemoteHeld::Keycode(29), RemoteHeld::Keycode(42)];
+        for input in inputs {
+            remote.dispatch(Notify::Down(input)).await.unwrap();
+        }
+        let cleanup = remote.clone();
+        tokio::task::spawn_blocking(move || {
+            cleanup.release_input(inputs[1]).unwrap();
+            cleanup.release_input(inputs[0]).unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(ups.try_recv(), Ok(inputs[1]));
+        assert_eq!(ups.try_recv(), Ok(inputs[0]));
+        assert!(ups.try_recv().is_err());
+        assert!(remote.held_inputs().clear());
+        remote.stop();
+        task.await.unwrap();
+    }
 
     #[tokio::test]
     async fn rejected_keyboard_delivery_withdraws_only_keyboard_evidence() {

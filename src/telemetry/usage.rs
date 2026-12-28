@@ -6,13 +6,13 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{TelemetryEvent, TelemetrySink};
-use crate::models::{CapabilityRole, UsageSink, brain::Usage};
+use crate::models::{UsageOrigin, UsageSink, brain::Usage};
 
-/// Attach to the same SessionMeter as the model bundle. Brain already has
-/// a cumulative owner ledger, including frame skips and saved calls.
+/// The owner's cumulative ledger already covers native Brain usage.
+/// Relay and auxiliary operations are recorded here at settlement.
 pub fn auxiliary_usage_sink(ledger: Arc<dyn TelemetrySink>) -> UsageSink {
     Arc::new(move |event| {
-        if event.role == CapabilityRole::Brain {
+        if event.origin == UsageOrigin::NativeBrain {
             return;
         }
         let record = UsageRecord {
@@ -46,6 +46,48 @@ fn ledger_id(value: &str) -> String {
         }
     }));
     id
+}
+
+#[test]
+fn relay_usage_reaches_the_brain_ledger_once_and_keeps_unknown_cost() {
+    use crate::{
+        config::ProviderConfig,
+        models::{CapabilityRole, Catalog, SessionMeter},
+        telemetry::JsonlLedger,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(JsonlLedger::new(dir.path().into()).unwrap());
+    let meter = SessionMeter::new(None).with_usage_sink(auxiliary_usage_sink(ledger.clone()));
+    let provider = ProviderConfig {
+        kind: "openai-compat".into(),
+        model: Some("unpriced".into()),
+        endpoint: Some("https://example.invalid/v1".into()),
+        ..Default::default()
+    };
+    let route = Catalog::builtin()
+        .resolve_provider("peer", &provider, CapabilityRole::Brain)
+        .unwrap();
+    assert_eq!(
+        meter.settle_with_origin(&route, None, UsageOrigin::RelayBrain),
+        None
+    );
+    assert!(meter.has_unknown());
+    let usage = Usage {
+        input_tokens: 17,
+        ..Default::default()
+    };
+    meter.settle(&route, &usage);
+    assert!(ledger.usage_records(1).unwrap().is_empty());
+    assert_eq!(
+        meter.settle_with_origin(&route, Some(&usage), UsageOrigin::RelayBrain),
+        None
+    );
+    let records = ledger.usage_records(1).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].role, "brain");
+    assert_eq!(records[0].input_tokens, 17);
+    assert_eq!(records[0].micro_usd, None);
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

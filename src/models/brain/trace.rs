@@ -113,6 +113,7 @@ impl Trace {
                     Update::SceneDelta { .. } => "scene_delta",
                     Update::SemanticAction { .. } => "semantic_action",
                     Update::StillExport => "still_export",
+                    Update::Hold(_) => "hold",
                 };
                 self.write(format_args!(
                     "event={kind} command_id={} seq={}",

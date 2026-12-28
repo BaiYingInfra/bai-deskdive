@@ -352,6 +352,52 @@ mod x11 {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn target_stability_ignores_paint_and_title_changes_but_rechecks_the_hit() -> TestResult {
+        use deskdive::desktop::preflight::TargetStability;
+        let test = "x11::target_stability_ignores_paint_and_title_changes_but_rechecks_the_hit";
+        if std::env::var(XVFB_CHILD).as_deref() != Ok(test) {
+            run_xvfb(test, &[]);
+            return Ok(());
+        }
+        let display = Display::new()?;
+        let (before, mut target) = display.target().await?;
+        let d = &display.desktop;
+        let window = target.evidence.foreground.as_ref().unwrap();
+        let id = window.id.parse()?;
+        target.anchor = Some((50, 60));
+        target.evidence.hit = d.hit_window((50, 60), window);
+        assert_eq!(d.preflight(&target).await, TargetStability::Matched);
+        let c = &display.conn;
+        c.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"12:01",
+        )?
+        .check()?;
+        c.change_window_attributes(
+            id,
+            &ChangeWindowAttributesAux::new().background_pixel(0xffcc00),
+        )?
+        .check()?;
+        // A video outside the hit, a caret, then hover paint covering the hit.
+        for (x, y, w, h) in [(105, 0, 94, 130), (10, 10, 1, 16), (30, 30, 60, 30)] {
+            c.clear_area(false, id, x, y, w, h)?.check()?;
+            assert_eq!(d.preflight(&target).await, TargetStability::Matched);
+        }
+        let after = d.observe_passive(Default::default()).await?;
+        assert_ne!(
+            before.frame.get_pixel(50, 60),
+            after.frame.get_pixel(50, 60)
+        );
+        assert_eq!(after.active_window.unwrap().title, "12:01");
+        display.window(display.root, 0, Some(b"popup\0Editor\0"))?;
+        assert_eq!(d.preflight(&target).await, TargetStability::Changed);
+        Ok(())
+    }
+
     #[test]
     fn doctor_reports_missing_display_without_claiming_input_or_preflight() -> TestResult {
         let dir = tempfile::tempdir()?;
@@ -1557,6 +1603,10 @@ mod atspi {
         const CONTROLS: [&str; 4] = ["/password", "/masked", "/editable", "/label"];
 
         fn run_private_bus(test: &str) {
+            run_bus(test, |_, _| {});
+        }
+
+        fn run_bus(test: &str, setup: impl FnOnce(&mut Command, &std::path::Path)) {
             let dir = tempfile::tempdir().unwrap();
             // A session bus with no service activation directories. Probing a
             // missing registry cannot start the workstation's accessibility bus.
@@ -1574,16 +1624,19 @@ mod atspi {
                 ),
             )
             .unwrap();
-            let result = Command::new("dbus-run-session")
+            let mut command = Command::new("dbus-run-session");
+            command
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap())
                 .env("HOME", dir.path())
+                .env("TMPDIR", std::env::temp_dir())
                 .env(CHILD, test)
                 .arg(format!("--config-file={}", config.display()))
                 .arg("--")
                 .arg(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--nocapture", "--test-threads=1"])
-                .status();
+                .args(["--exact", test, "--nocapture", "--test-threads=1"]);
+            setup(&mut command, dir.path());
+            let result = command.status();
             if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
                 eprintln!("Skipping {test}: dbus-run-session is unavailable");
                 return;
@@ -1777,6 +1830,92 @@ mod atspi {
             false
         }
 
+        #[cfg(feature = "wayland")]
+        #[tokio::test]
+        async fn wayland_protection_survives_unavailable_focus_and_capture_retirement() {
+            use deskdive::{control::RefusalCode, desktop::wayland::WaylandDesktop};
+            use std::{fs, os::unix::fs::PermissionsExt};
+            let test =
+                "atspi::bus::wayland_protection_survives_unavailable_focus_and_capture_retirement";
+            if std::env::var(CHILD).as_deref() != Ok(test) {
+                run_bus(test, |command, dir| {
+                    let grim = dir.join("grim");
+                    fs::write(
+                        &grim,
+                        r#"#!/bin/sh
+echo read >> "$HOME/calls"
+while test -e "$HOME/hold"; do /bin/sleep 0.01; done
+exec /bin/cat "$HOME/frame.png"
+"#,
+                    )
+                    .unwrap();
+                    fs::set_permissions(grim, fs::Permissions::from_mode(0o700)).unwrap();
+                    image::RgbaImage::from_pixel(12, 6, image::Rgba([12, 34, 56, 255]))
+                        .save(dir.join("frame.png"))
+                        .unwrap();
+                    let path = std::env::var_os("PATH").unwrap();
+                    let paths = std::iter::once(dir.to_owned()).chain(std::env::split_paths(&path));
+                    command
+                        .env("PATH", std::env::join_paths(paths).unwrap())
+                        .env("SWAYSOCK", dir.join("compositor"));
+                });
+                return;
+            }
+            let (_bus, state) = fixture().await;
+            let calls = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("calls");
+            let desktop = WaylandDesktop::new().unwrap();
+            let revision = desktop.visibility_revision();
+            assert_eq!(desktop.capture_backend(), Some("grim"));
+            assert!(!desktop.capabilities().input_injection);
+            assert!(matches!(
+                desktop.observe(Default::default()).await,
+                Err(DesktopError::Preflight(RefusalCode::ProtectedEntry))
+            ));
+            assert_ne!(revision, desktop.visibility_revision());
+            desktop.wait_passive_captures_idle().await;
+            state.focus.store(3, Relaxed);
+            assert!(matches!(
+                desktop.observe_passive(Default::default()).await,
+                Err(DesktopError::Preflight(RefusalCode::ProtectedEntry))
+            ));
+            assert!(!calls.exists());
+            state.focus.store(2, Relaxed);
+            let frame = desktop.observe(Default::default()).await.unwrap();
+            assert_eq!(frame.observation_id, 1);
+            assert_eq!(frame.frame.get_pixel(0, 0).0, [12, 34, 56, 255]);
+            assert!(calls.exists());
+            // Change focus between the acquisition and publication checks.
+            fs::remove_file(&calls).unwrap();
+            let hold = calls.with_file_name("hold");
+            fs::write(&hold, []).unwrap();
+            let change = async {
+                while !calls.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                state.focus.store(0, Relaxed);
+                fs::remove_file(hold).unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(desktop.observe(Default::default()), change)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                Err(DesktopError::Preflight(RefusalCode::ProtectedEntry))
+            ));
+            state.focus.store(2, Relaxed);
+            assert_eq!(
+                desktop
+                    .observe(Default::default())
+                    .await
+                    .unwrap()
+                    .observation_id,
+                2
+            );
+            assert_eq!(state.forbidden_reads.load(Relaxed), 0);
+        }
+
         #[tokio::test]
         async fn x11_protection_follows_the_live_window_across_a_cached_observation() {
             use deskdive::{
@@ -1794,6 +1933,7 @@ mod atspi {
             let (_bus, state) = fixture().await;
             let display = crate::x11::Display::new().unwrap();
             let first = display.editor(0, std::process::id()).unwrap();
+            state.focus.store(2, Relaxed); // Cache the original window while entry is clear.
             let owner = start_control(
                 ControlConfig {
                     task_kind: TaskKind::Run,
@@ -1845,7 +1985,18 @@ mod atspi {
             assert!(owner.resume().await.is_err());
             owner.resume_local().await.unwrap();
             state.focus.store(3, Relaxed);
-            owner.observe(Default::default()).await.unwrap();
+            assert_eq!(
+                display.desktop.text_entry_evidence().await.unwrap(),
+                TextEntryEvidence::Unavailable
+            );
+            let denied = owner.observe(Default::default()).await;
+            assert_eq!(
+                denied.as_ref().map_or(0, |obs| obs.frame.pixels().len()),
+                0,
+                "the protected window delivered pixels while its probe was unavailable"
+            );
+            assert!(denied.is_err(), "a protected window must deny capture");
+            assert_eq!(owner.status().await.unwrap().observation_id, None);
             assert_eq!(
                 enter(Action::Key {
                     chord: vec!["a".into()]
@@ -1989,7 +2140,22 @@ mod atspi {
             let display = crate::x11::Display::new().unwrap();
             let desktop = &display.desktop;
             let xid = display.editor(0, std::process::id()).unwrap();
+            // The initial fixture focus is a password field. No foreground
+            // or passive raster may be admitted until this XID gets a clear.
+            for result in [
+                desktop.observe(Default::default()).await,
+                desktop.observe_passive(Default::default()).await,
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(DesktopError::Preflight(
+                        deskdive::control::RefusalCode::ProtectedEntry
+                    ))
+                ));
+            }
+            state.focus.store(2, Relaxed);
             let frame = desktop.observe(Default::default()).await.unwrap();
+            assert_eq!(frame.observation_id, 1);
             let binding = desktop.binding().reference;
             let provider = semantic::platform(Instant::now()).unwrap();
             let sample = provider.snapshot(binding, 8, &[], LIMITS).await.unwrap();

@@ -70,6 +70,11 @@ impl execution::Policy {
         let Some(actions) = &self.background else {
             return Err(DesktopError::Unavailable("Background actions unavailable".into()).into());
         };
+        // Private apps also appear in the capture exclusions. Preserve the
+        // boundary refusal before applying the generic availability check.
+        if !self.permits_app(app) {
+            return Err(DesktopError::Preflight(RefusalCode::PolicyDenied).into());
+        }
         semantic::check_application(app, &actions.excluded)?;
         if !actions.settings.apps.iter().any(|allowed| allowed == app) {
             return Err(
@@ -83,7 +88,7 @@ impl execution::Policy {
 impl work::Work {
     pub(super) async fn discover_buttons(&self, app: &str) -> Result<String, ControlError> {
         let actions = self.policy.buttons(app)?;
-        if !self.policy.permits_app(app) || self.desktop.binding() != self.binding {
+        if self.desktop.binding() != self.binding {
             return Err(
                 DesktopError::Unavailable("Background application unavailable".into()).into(),
             );
@@ -101,14 +106,10 @@ impl work::Work {
         let BackgroundActionIntent::PressButton { application, label } =
             ControlValidation::background_intent(update)
                 .ok_or_else(|| ControlError::InvalidRequest("Expected press_button".into()))?;
-        let actions = self.policy.buttons(&application)?;
-        if !self.policy.permits_app(&application) {
-            let reason = PolicyReason::AppNotAllowed;
-            return Err(match &self.attempt {
-                Some(attempt) => attempt.deny(reason),
-                None => DesktopError::Preflight(reason.refusal_code()).into(),
-            });
-        }
+        let actions = self
+            .policy
+            .buttons(&application)
+            .map_err(|error| self.button_error(error))?;
         let binding = self
             .wait(
                 actions

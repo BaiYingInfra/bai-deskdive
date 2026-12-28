@@ -235,6 +235,14 @@ async fn guarded_workflow_never_queries_hyprctl_per_step() {
     const CHILD: &str = "DESKDIVE_HYPR_CALLS";
     let Some(calls) = std::env::var_os(CHILD) else {
         let dir = tempfile::tempdir().unwrap();
+        // Startup checks for a capture tool. Preflight must never invoke it.
+        let grim = dir.path().join("grim");
+        fs::write(
+            &grim,
+            "#!/bin/sh\necho capture >> \"$DESKDIVE_HYPR_CALLS\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&grim, fs::Permissions::from_mode(0o700)).unwrap();
         let command = dir.path().join("hyprctl");
         fs::write(
             &command,

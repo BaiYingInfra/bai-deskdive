@@ -726,7 +726,7 @@ async fn malformed_tool_exhaustion_stops_before_another_correction_or_response()
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     let bad = json!({"type":"response.function_call_arguments.done","call_id":"bad","name":"text","arguments":"{}"});
-    for _ in 0..2 {
+    for _ in 0..5 {
         send(&mut ws, bad.clone()).await;
         finish_calls(&mut ws, None).await;
         assert_eq!(read(&mut ws).await["item"]["call_id"], "bad");
@@ -735,9 +735,9 @@ async fn malformed_tool_exhaustion_stops_before_another_correction_or_response()
     send(&mut ws, bad).await;
     finish_calls(&mut ws, None).await;
     assert!(
-        matches!(client.events.next().await, Some(Err(ModelError::Protocol(message))) if message.contains("3 consecutive"))
+        matches!(client.events.next().await, Some(Err(ModelError::Protocol(message))) if message == "schema_recovery_exhausted")
     );
-    assert_eq!(client.brain.usage().retries, 2);
+    assert_eq!(client.brain.usage().retries, 5);
     assert!(!matches!(ws.next().await, Some(Ok(frame)) if frame.is_text()));
 }
 
@@ -798,6 +798,8 @@ async fn failed_interrupted_response_is_metered_without_ending_the_new_turn() {
         json!({"type":"response.created","response":{"id":"old"}}),
         json!({"type":"input_audio_buffer.speech_started"}),
         json!({"type":"response.created","response":{"id":"current"}}),
+        json!({"type":"response.done","response":{"id":"old","status":"failed"}}),
+        json!({"type":"response.done","response":{"id":"old","status":"failed","usage":{"input_tokens":96000}}}),
         json!({"type":"response.done","response":{"id":"old","status":"failed","usage":{"input_tokens":96000}}}),
         json!({"type":"response.done","response":{"id":"other","status":"incomplete","usage":{"input_tokens":3}}}),
         json!({"type":"response.text.delta","response_id":"current","delta":"ok"}),
@@ -811,12 +813,12 @@ async fn failed_interrupted_response_is_metered_without_ending_the_new_turn() {
     assert_eq!(client.next().await, BrainEvent::Interrupted);
     assert_eq!(client.next().await, BrainEvent::TextDelta("ok".into()));
     assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
-    assert!(matches!(client.next().await, BrainEvent::BarrierReady(_)));
     assert_eq!(
         client.next().await,
         BrainEvent::TextDelta("still live".into())
     );
     assert_eq!(client.brain.usage().input_tokens, 96003);
+    assert_eq!(client.brain.usage().rotations, 0);
 }
 
 #[tokio::test]
@@ -1482,7 +1484,7 @@ async fn dashscope_text_turn_sends_the_screen_before_each_response() {
 async fn owner_rebinds_the_warm_response_and_retires_the_old_desktop_job() {
     use deskdive::{
         control::{SessionState, start_control},
-        models::{ModelBundle, ModelCapabilities, NoopDecider, speech},
+        models::{ModelBundle, ModelCapabilities, speech},
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let brain = brain::build(&profile(&listener), Some("loopback")).unwrap();
@@ -1493,7 +1495,7 @@ async fn owner_rebinds_the_warm_response_and_retires_the_old_desktop_job() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
-            decider: Arc::new(NoopDecider),
+            decider: Arc::new(deskdive::models::LocalDecider::default()),
             brain,
             speech: speech::build(
                 &ProfileConfig {
@@ -1516,12 +1518,11 @@ async fn owner_rebinds_the_warm_response_and_retires_the_old_desktop_job() {
     .await
     .unwrap();
     let mic = io.microphones.lock().unwrap()[0].clone();
-    mic.unbounded_send(vec![2048; 4800]).unwrap();
+    owner.command("describe the screen".into()).await.unwrap();
     let (mut ws, _) = handshake(&listener).await;
-    assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+    assert_eq!(read(&mut ws).await["type"], "conversation.item.create");
     assert_eq!(read(&mut ws).await["type"], "input_image_buffer.append");
     let previous = owner.status().await.unwrap();
-    send(&mut ws, json!({"type":"input_audio_buffer.speech_stopped"})).await;
     assert_eq!(read(&mut ws).await["type"], "response.create");
     send(
         &mut ws,
@@ -1539,6 +1540,14 @@ async fn owner_rebinds_the_warm_response_and_retires_the_old_desktop_job() {
     .unwrap();
     let old_job = io.tokens.lock().unwrap()[0].clone();
     send(&mut ws, json!({"type":"input_audio_buffer.speech_started"})).await;
+    mic.unbounded_send(vec![2048; 4800]).unwrap();
+    assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+    assert!(!old_job.is_cancelled());
+    assert_eq!(
+        owner.status().await.unwrap().generation_id,
+        previous.generation_id
+    );
+    send(&mut ws, json!({"type":"conversation.item.input_audio_transcription.completed","transcript":"open settings"})).await;
     timeout(Duration::from_secs(2), old_job.cancelled())
         .await
         .unwrap();

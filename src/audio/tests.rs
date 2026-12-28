@@ -66,6 +66,17 @@ fn only_confirmed_playback_is_exact_and_unknown_has_no_heard_prefix() {
         let heard = heard_prefix(key, 20, Some(pos));
         assert_eq!(heard.precision, precision);
         assert_eq!(
+            heard.confirmed_samples(key),
+            (precision == PlaybackPrecision::Confirmed).then_some(20)
+        );
+        assert_eq!(
+            pos.confirmed_samples(PlaybackKey {
+                output_id: OutputId(3),
+                ..key
+            }),
+            None
+        );
+        assert_eq!(
             heard.samples,
             if precision == PlaybackPrecision::Unknown {
                 0
@@ -75,6 +86,33 @@ fn only_confirmed_playback_is_exact_and_unknown_has_no_heard_prefix() {
         );
     }
     assert_eq!(cursor.next_ns, 125_000);
+    assert_eq!(heard_prefix(key, 0, None).confirmed_samples(key), None);
+    let audio = MockAudio::new();
+    for precision in [PlaybackPrecision::Confirmed, PlaybackPrecision::Unknown] {
+        audio.set_playback_position(Some(PlaybackPosition {
+            key,
+            samples: 0,
+            precision,
+        }));
+        assert_eq!(
+            audio
+                .snapshot_playback(key)
+                .and_then(|pos| pos.confirmed_samples(key)),
+            (precision == PlaybackPrecision::Confirmed).then_some(0)
+        );
+    }
+    assert_eq!(audio.raw_playback_position(), None);
+}
+
+#[tokio::test]
+async fn ducking_expires_without_dropping_samples() {
+    let audio = MockAudio::new();
+    audio.duck_playback();
+    audio.play_24k(vec![400; 4]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(310)).await;
+    audio.play_24k(vec![400; 4]).await.unwrap();
+    assert_eq!(audio.playback(), [vec![100; 4], vec![400; 4]]);
+    assert_eq!(audio.flush_count(), 0);
 }
 
 #[tokio::test]

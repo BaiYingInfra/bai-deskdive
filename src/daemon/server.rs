@@ -81,7 +81,7 @@ impl From<HostError> for Failure {
             HostError::Control(e) => e.into(),
             HostError::Busy(owner) => Self::Busy(owner),
             HostError::Blocked(_) => Self::Invalid("blocked"),
-            HostError::Invalid(_) => Self::Invalid("invalid_request"),
+            HostError::Invalid(code) => Self::invalid_request(&code),
             HostError::ProtocolMismatch(_) => Self::Invalid("protocol_mismatch"),
             _ => Self::Invalid("control_unavailable"),
         }
@@ -94,14 +94,18 @@ enum Failure {
     Busy(GrantOwner),
     Invalid(&'static str),
 }
+impl Failure {
+    fn invalid_request(code: &str) -> Self {
+        Self::Invalid(crate::ui_copy::shell_refusal(code).map_or("invalid_request", |e| e.code()))
+    }
+}
 impl From<ControlError> for Failure {
     fn from(error: ControlError) -> Self {
         match error {
             ControlError::Busy(owner) => Self::Busy(owner),
             ControlError::Blocked(_) => Self::Invalid("blocked"),
-            ControlError::InvalidRequest(_) | ControlError::InvalidRoi { .. } => {
-                Self::Invalid("invalid_request")
-            }
+            ControlError::InvalidRequest(code) => Self::invalid_request(&code),
+            ControlError::InvalidRoi { .. } => Self::Invalid("invalid_request"),
             _ => Self::Invalid("control_unavailable"),
         }
     }
@@ -122,7 +126,8 @@ impl From<Failure> for IpcResponse {
             Failure::Busy(owner) => Self::Busy { owner },
             Failure::Invalid(code) => Self::Error {
                 code: code.into(),
-                message: code.replace('_', " "),
+                message: crate::ui_copy::shell_refusal(code)
+                    .map_or_else(|| code.replace('_', " "), |error| error.to_string()),
             },
         }
     }
@@ -452,13 +457,49 @@ impl DaemonServer {
             .await;
     }
 
+    fn panel_input(&self) -> impl Future<Output = ()> + Send + 'static {
+        let server = self.clone();
+        let mut actions =
+            futures::stream::select(self.0.overlay.panel_actions(), self.0.tray.actions());
+        async move {
+            loop {
+                let action = tokio::select! {
+                    biased;
+                    _ = server.0.cancel.cancelled() => break,
+                    action = actions.next() => match action {
+                        Some(action) => action,
+                        None => break,
+                    },
+                };
+                // Submit controls in input order, without waiting for a previous
+                // acknowledgement, panel refresh or settings update to finish.
+                let control = matches!(
+                    action,
+                    PanelAction::Stop
+                        | PanelAction::Pause
+                        | PanelAction::Resume
+                        | PanelAction::Quit
+                );
+                let target = server.clone();
+                let mut dispatch = Box::pin(async move {
+                    if let IpcResponse::Error { code, .. } = target.panel_action(action).await {
+                        tracing::warn!(%code, "Panel action failed");
+                    }
+                });
+                if !control || futures::poll!(&mut dispatch).is_pending() {
+                    tokio::spawn(dispatch);
+                }
+            }
+        }
+    }
+
     pub fn run_background(&self) -> tokio::task::JoinHandle<()> {
         let server = self.clone();
         let mut handoff_rx = server.control().handoff_isolation();
         // Even a daemon without passive channels can have an IPC frame in flight.
         server.control().manage_handoff();
-        let mut actions =
-            futures::stream::select(self.0.overlay.panel_actions(), self.0.tray.actions());
+        // Subscribe before returning so initial clicks survive the first disk scan.
+        let input = self.panel_input();
         let mut tray_avail = self.0.tray.availability();
         let mut watch_tray = true;
         let mut recording = self
@@ -467,6 +508,8 @@ impl DaemonServer {
             .as_ref()
             .map(RecordingController::subscribe);
         tokio::spawn(async move {
+            let mut workers = tokio::task::JoinSet::new();
+            workers.spawn(input);
             let Ok(mut changes) = server.control().events().await else {
                 server.0.cancel.cancel();
                 server.shutdown().await;
@@ -477,10 +520,10 @@ impl DaemonServer {
                 .overlay
                 .set_tray_availability(*tray_avail.borrow_and_update());
             let mut watched = server.0.watcher.as_deref().map(Watcher::subscribe);
-            let worker = server.0.watcher.clone().map(|watcher| {
+            if let Some(watcher) = server.0.watcher.clone() {
                 let cancel = server.cancellation_token();
-                tokio::spawn(async move { watcher.run(cancel).await })
-            });
+                workers.spawn(async move { watcher.run(cancel).await });
+            }
             server.refresh_panel().await;
             loop {
                 tokio::select! {
@@ -490,20 +533,6 @@ impl DaemonServer {
                         if *handoff_rx.borrow_and_update() {
                             let target = server.clone();
                             tokio::spawn(async move { target.stop_for_handoff().await });
-                        }
-                    }
-                    Some(action) = actions.next() => {
-                        let urgent = matches!(action, PanelAction::Stop | PanelAction::Pause | PanelAction::Quit | PanelAction::TogglePanel);
-                        let target = server.clone();
-                        let dispatch = async move {
-                            if let IpcResponse::Error {code, ..} = target.panel_action(action).await {
-                                tracing::warn!(%code, "Panel action failed");
-                            }
-                        };
-                        if urgent {
-                            dispatch.await;
-                        } else {
-                            tokio::spawn(dispatch);
                         }
                     }
                     res = tray_avail.changed(), if watch_tray => match res {
@@ -532,17 +561,17 @@ impl DaemonServer {
                 }
             }
             server.shutdown().await;
-            if let Some(worker) = worker
-                && let Err(e) = worker.await
-            {
-                tracing::warn!(panic = e.is_panic(), "watcher_stopped");
+            while let Some(result) = workers.join_next().await {
+                if let Err(e) = result {
+                    tracing::warn!(panic = e.is_panic(), "daemon_worker_stopped");
+                }
             }
         })
     }
 
     async fn shutdown(&self) {
         // Revoke authority and release synthetic inputs before waiting for the encoder.
-        if self.stop().await.is_err() {
+        if self.priority_stop().await.is_err() {
             tracing::error!("host_shutdown_failed");
         }
         if let Some(recording) = &self.0.recording {
@@ -658,10 +687,12 @@ impl DaemonServer {
         self.0.overlay.set_quick_panel(panel.clone());
     }
 
-    async fn stop(&self) -> Result<(), Failure> {
+    // Go straight to the Owner. Its state event drives the normal panel refresh.
+    async fn priority_stop(&self) -> Response {
         let stopped = self.control().stop().await;
         self.0.overlay.cancel_visual_replay();
-        stopped.map_err(Into::into)
+        stopped?;
+        Ok(IpcResponse::Accepted)
     }
 
     /// Origin is chosen by an in-process caller. Wire prompts are always CLI.
@@ -925,7 +956,7 @@ impl DaemonServer {
                 control.pause().await?;
             }
             Resume => control.resume().await?,
-            Stop => self.stop().await?,
+            Stop => return self.priority_stop().await,
             Shutdown => return Ok(IpcResponse::Accepted),
             ResetSession => {
                 let outcome = control
@@ -934,7 +965,7 @@ impl DaemonServer {
                 self.refresh_panel().await;
                 return Ok(IpcResponse::Reset(outcome));
             }
-            UpdateSettings(patch) => return self.update_settings(patch, false, false).await,
+            UpdateSettings(patch) => return self.update_settings(patch, false).await,
             ReplayHistory {
                 session_id,
                 timestamp_ms,
@@ -1090,24 +1121,19 @@ impl DaemonServer {
             SetHudAnchor(v) => patch.hud_anchor = Some(v),
             ToggleMute => {
                 return self
-                    .update_settings(patch, true, true)
+                    .update_settings(patch, true)
                     .await
                     .unwrap_or_else(Into::into);
             }
             StartRecording => return self.request(IpcRequest::RecordStart).await,
             StopRecording => return self.request(IpcRequest::RecordStop).await,
         }
-        self.update_settings(patch, true, false)
+        self.update_settings(patch, false)
             .await
             .unwrap_or_else(Into::into)
     }
 
-    async fn update_settings(
-        &self,
-        p: RuntimeSettingsPatch,
-        local: bool,
-        toggle: bool,
-    ) -> Response {
+    async fn update_settings(&self, p: RuntimeSettingsPatch, toggle: bool) -> Response {
         let mut claim = self.0.updates.lock().await;
         let old = self.0.settings.borrow().clone();
         let mut s = RuntimeSettings {
@@ -1121,9 +1147,6 @@ impl DaemonServer {
             hud_style: p.hud_style.unwrap_or(old.hud_style),
             muted: old.muted,
         };
-        if !local && old.mode.requires_local_change(s.mode) {
-            return Err(Failure::Invalid("local_mode_change_required"));
-        }
         // Acquire before persisting or exposing a more permissive mode. A
         // failed settings write drops this provisional claim.
         let entering = if old.mode != TaskKind::Run && s.mode == TaskKind::Run {
@@ -1288,6 +1311,120 @@ mod tests {
         ExternalReply, ExternalRequest, HostError, IpcHost, RequestId, RequestState,
         local::test_host,
     };
+
+    #[test]
+    fn only_shell_refusals_keep_their_prelaunch_codes() {
+        use ShellRouteError::*;
+        for error in [
+            Unsupported,
+            Unconfigured,
+            RequiresTurnHttp,
+            UnsupportedDialect,
+            MissingCredential,
+        ] {
+            let failure = Failure::from(ControlError::InvalidRequest(error.code().into()));
+            assert_eq!(
+                IpcResponse::from(failure),
+                IpcResponse::Error {
+                    code: error.code().into(),
+                    message: error.to_string(),
+                }
+            );
+        }
+        assert!(matches!(
+            Failure::from(HostError::Invalid("private detail".into())),
+            Failure::Invalid("invalid_request")
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn stop_bypasses_stalled_panel_updates_and_prompt_locks() {
+        use crate::{
+            control::{STOP_DEADLINE, SessionEvent},
+            tray::{TrayAvailability, TrayHost},
+        };
+        use tokio::{sync::Notify, time::timeout};
+
+        struct StalledTray {
+            updating: Notify,
+            click: Arc<Notify>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl TrayHost for StalledTray {
+            fn availability(&self) -> watch::Receiver<TrayAvailability> {
+                watch::channel(TrayAvailability::Available).1
+            }
+            fn actions(&self) -> futures::stream::BoxStream<'static, PanelAction> {
+                let click = self.click.clone();
+                futures::stream::once(async move {
+                    click.notified().await;
+                    PanelAction::Pause
+                })
+                .chain(futures::stream::iter([PanelAction::Stop]))
+                .boxed()
+            }
+            fn update(&self, _: QuickPanel) -> io::Result<()> {
+                self.updating.notify_one();
+                assert_eq!(
+                    self.release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                );
+                Ok(())
+            }
+        }
+
+        let (release, wait) = std::sync::mpsc::channel();
+        let tray = Arc::new(StalledTray {
+            updating: Notify::new(),
+            click: Arc::new(Notify::new()),
+            release: std::sync::Mutex::new(wait),
+        });
+        let (host, _) = test_host().await;
+        let mut events = host.control().events().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let server = DaemonServer::new_with_options(
+            host.control().clone(),
+            Arc::new(crate::overlay::FakeOverlay::new()),
+            dir.path().join("app.toml"),
+            &AppConfig::default(),
+            Arc::new(JsonlLedger::new(dir.path().join("logs")).unwrap()),
+            None,
+            Some(tray.clone()),
+            None,
+            None,
+        )
+        .unwrap();
+        let background = server.run_background();
+        timeout(Duration::from_secs(2), tray.updating.notified())
+            .await
+            .unwrap();
+        let _prompts = server.0.prompts.lock().await;
+        let _updates = server.0.updates.lock().await;
+        tray.click.notify_one();
+        timeout(STOP_DEADLINE, async {
+            while !matches!(
+                events.recv().await.unwrap(),
+                SessionEvent::State(SessionState::Terminated)
+            ) {}
+        })
+        .await
+        .unwrap();
+        host.control().resume().await.unwrap();
+        let reply = timeout(STOP_DEADLINE, server.request(IpcRequest::Stop))
+            .await
+            .unwrap();
+        assert_eq!(reply, IpcResponse::Accepted);
+        assert_eq!(
+            host.control().status().await.unwrap().state,
+            SessionState::Terminated
+        );
+        drop(release);
+        server.cancellation_token().cancel();
+        background.await.unwrap();
+    }
 
     #[test]
     fn open_console_forwards_only_an_explicit_config() {

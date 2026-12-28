@@ -1,4 +1,9 @@
 use super::*;
+use crate::models::OutputState;
+
+use crate::context::replay::{
+    OBJECTIVE_BYTES as MAX_OBJECTIVE_BYTES, OVERFLOW as OBJECTIVE_OVERFLOW,
+};
 
 impl Owner {
     pub(in crate::control::owner) fn has_work(&self) -> bool {
@@ -67,6 +72,13 @@ impl Owner {
         reply: Option<CommandReply>,
         addressed: bool,
     ) {
+        if text.len() > MAX_OBJECTIVE_BYTES {
+            self.reject_command(
+                reply,
+                ControlError::InvalidRequest(OBJECTIVE_OVERFLOW.into()),
+            );
+            return;
+        }
         let instant = if origin == CommandOrigin::CommittedSpeech
             && let Some(literal) = dictation(&text)
         {
@@ -244,8 +256,7 @@ impl Owner {
             && self.dialogue.as_ref().is_some_and(|brain| brain.dormant)
         {
             self.partial(String::new());
-            self.repeats.reset();
-            self.progress = gate::ProgressGuard::default();
+            self.deferred_capture = None;
             self.status.state = Running;
         } else if let Err(error) = self.interrupt(Running).await {
             if let Some(reply) = reply {
@@ -267,8 +278,11 @@ impl Owner {
         // objective is shared with live exchanges and later conversation.
         let private = self.config.aliases.matches(&text)
             || matches!(instant, Some(Update::Ready(Action::Text(_))));
-        if !private {
-            self.context.set_objective(self.turn_id, text.clone());
+        if !private && let Err(error) = self.context.try_set_objective(self.turn_id, text.clone()) {
+            self.speech = mic;
+            self.reject_command(reply, error.into());
+            let _ = self.end_task().await;
+            return;
         }
         self.command_origin = Some(origin);
         self.command_acted = false;
@@ -411,9 +425,13 @@ impl Owner {
             .turn
             .as_ref()
             .and_then(|task| task.deadlines.response_end)
-            .unwrap_or_else(Instant::now);
+            .unwrap_or_else(|| Instant::now() + self.brain_timeout);
         let mut ctx = self.stream_context(deadline);
-        ctx.command_origin = self.command_origin;
+        ctx.command_origin = if self.turn.is_none() {
+            Some(CommandOrigin::ProvisionalSpeech)
+        } else {
+            self.command_origin
+        };
         self.next_exchange += 1;
         let exchange = ExchangeRef {
             connection_id: ConnectionId(self.next_exchange),
@@ -433,10 +451,22 @@ impl Owner {
             }
             item
         });
-        let still_enabled = self.still_enabled();
+        let still_enabled = self.turn.is_some() && self.still_enabled();
         let audio = self.audio.clone();
+        let mut handover = self.context.handover(CapabilityRole::Brain, ctx.task_kind);
+        if self
+            .turn
+            .as_ref()
+            .is_some_and(|task| task.schema_streak == brain::MAX_SCHEMA_CORRECTIONS + 1)
+        {
+            handover.snapshot.summary.push('\n');
+            handover
+                .snapshot
+                .summary
+                .push_str(r#"{"error":"invalid_tool_batch","consecutive":4,"executed":false}"#);
+        }
         let snapshot = ExchangeSnapshot {
-            handover: Arc::new(self.context.handover(CapabilityRole::Brain, ctx.task_kind)),
+            handover: Arc::new(handover),
             response: ResponseBinding {
                 exchange,
                 origin: self.proposal_origin(),
@@ -454,7 +484,7 @@ impl Owner {
         let (projection, tool_delta, correction_reset, events) =
             ExchangeContext::open_with_tool_delta(
                 snapshot,
-                move || audio.as_ref()?.playback_position(),
+                move || audio.as_ref()?.raw_playback_position(),
                 || {
                     brain::STILL_EXPORT.sync_scope(still_enabled, || {
                         self.models.brain.open(ctx, inputs.boxed())
@@ -494,7 +524,7 @@ impl Owner {
         }
     }
 
-    fn record_heard_prefix(&mut self) {
+    pub(in crate::control::owner) fn record_heard_prefix(&mut self) {
         if let Some(playing) = self
             .dialogue
             .as_mut()
@@ -504,7 +534,7 @@ impl Owner {
             audio.interrupted(crate::audio::heard_prefix(
                 playing.key,
                 playing.submitted,
-                audio.playback_position(),
+                audio.snapshot_playback(playing.key),
             ));
         }
     }
@@ -515,39 +545,31 @@ impl Owner {
         };
         if let Some(turn) = &mut self.turn {
             turn.utterance.speech_interrupted = true;
-            turn.utterance.clear_answer();
         }
         if self.playback.is_some() {
             self.clear_playback();
         }
-        match speech.interrupt().await {
-            Ok(heard) => {
-                if self.protected_input || self.shell.running() {
-                    return;
-                }
-                self.heard_revision = self.heard_revision.saturating_add(1);
-                if let Some(turn) = &mut self.turn
-                    && !heard.text.is_empty()
-                {
-                    let remaining = SessionMemory::MAX_CHARS
-                        .saturating_sub(turn.utterance.heard.chars().count());
-                    let separator = if turn.utterance.heard.is_empty() {
-                        ""
-                    } else {
-                        " "
-                    };
-                    turn.utterance
-                        .heard
-                        .extend(separator.chars().chain(heard.text.chars()).take(remaining));
-                }
+        let heard = match speech.interrupt().await {
+            Ok(heard) => heard,
+            Err(error) => {
+                self.report_error(error);
+                speech.confirmed_prefix()
             }
-            Err(error) => self.report_error(error),
+        };
+        self.retain_heard_prefix(&heard.text);
+    }
+
+    fn candidate_speech(&mut self) {
+        if let Some(mic) = &mut self.speech {
+            mic.started_in = Some(self.status.generation_id);
+            if let Some(audio) = &self.audio {
+                audio.duck_playback();
+            }
         }
     }
 
-    async fn barge_in(&mut self) {
+    async fn barge_in(&mut self, objective: String) {
         self.record_heard_prefix();
-        self.cancel_stream_speech().await;
         if self.models.capabilities.brain_audio_input
             && let Some(mut brain) = self.dialogue.take()
         {
@@ -563,12 +585,21 @@ impl Owner {
             if brain.epoch.is_some() {
                 brain.frames.begin_epoch(None, self.status.scene_revision);
             }
-            brain.finishing = 0;
+            brain.advance_finished_turns();
             // A redirect can retain the existing voice grant, never mint one.
             let voice = self.voice_grant.take();
             if self.interrupt(Running).await.is_ok() {
                 self.voice_grant = voice;
                 self.begin_turn();
+                if let Err(error) = self.context.try_set_objective(self.turn_id, objective) {
+                    self.speech = microphone;
+                    self.brain_error(error.into()).await;
+                    return;
+                }
+                // An interactive socket already retired its interrupted response.
+                if brain.epoch.is_none() {
+                    brain.exchange.stream_turn += 1;
+                }
                 brain.deadline = self
                     .turn
                     .as_mut()
@@ -590,17 +621,7 @@ impl Owner {
                 }
                 let _ = self.present().await;
             }
-            return;
         }
-        self.interrupt_speech().await;
-    }
-
-    async fn interrupt_speech(&mut self) {
-        self.record_heard_prefix();
-        self.cancel_stream_speech().await;
-        // Local STT owns the start of the next utterance, even after closing
-        // the previous HTTP brain.
-        let _ = self.end_task().await;
     }
 
     pub(in crate::control::owner) fn respond(
@@ -750,6 +771,24 @@ impl Owner {
                 FailureDetail::new(FailureStage::Brain, FailureKind::Rejected)
             }
         };
+        if self
+            .turn
+            .as_ref()
+            .is_some_and(|task| task.utterance.output.load() == OutputState::OutputCommitted)
+            && matches!(
+                self.report.outcome,
+                CommandOutcome::Incomplete | CommandOutcome::AppliedUnverified
+            )
+            && !matches!(error, DialogueError::Model(ModelError::Cancelled))
+        {
+            let task = self.turn.as_mut().unwrap();
+            task.utterance.close(true);
+            task.utterance.speech_interrupted = false;
+            self.report.failure = Some(detail);
+            self.report_error(error);
+            let _ = self.end_task().await;
+            return;
+        }
         self.fail_task(error, detail).await;
     }
 
@@ -757,9 +796,11 @@ impl Owner {
     fn reset_response(&mut self) {
         if let Some(mut speech) = self.stream_speech.take() {
             speech.abort_now();
+            self.retain_heard_prefix(&speech.confirmed_prefix().text);
         }
         self.stream_speech_closed = false;
         if let Some(turn) = &mut self.turn {
+            turn.utterance.close(false);
             let heard = std::mem::take(&mut turn.utterance.heard);
             turn.utterance = session::Utterance::default();
             turn.utterance.heard = heard;
@@ -770,6 +811,38 @@ impl Owner {
         &mut self,
         step: Result<BrainStep, DialogueError>,
     ) {
+        // The first PCM opens only recognition. A provisional stream owns
+        // no observation, execution grant or committed turn.
+        let provisional = self
+            .dialogue
+            .as_ref()
+            .is_some_and(|d| d.committed.turn_id == 0);
+        if provisional {
+            match &step {
+                Ok(BrainStep::Event(
+                    BrainEvent::InputTranscript(_) | BrainEvent::EpochStarted { .. },
+                    _,
+                )) => {}
+                Err(_)
+                | Ok(
+                    BrainStep::Disconnected
+                    | BrainStep::Cancelled
+                    | BrainStep::Event(
+                        BrainEvent::UtteranceComplete
+                        | BrainEvent::Update { .. }
+                        | BrainEvent::TaskFinish(_),
+                        _,
+                    ),
+                ) => {
+                    self.dialogue = None;
+                    if let Err(error) = step {
+                        self.report_error(error);
+                    }
+                    return;
+                }
+                _ => return,
+            }
+        }
         if self.turn.as_ref().is_some_and(|task| task.finished) {
             match &step {
                 Ok(BrainStep::Event(
@@ -798,14 +871,35 @@ impl Owner {
             Ok(BrainStep::ToolDelta) => {
                 self.stream_speech_closed = true;
                 self.cancel_stream_speech().await;
-                if let Some(turn) = &mut self.turn {
+                if let Some(turn) = &mut self.turn
+                    && turn.utterance.output.load() == OutputState::Draft
+                {
                     turn.utterance.clear_answer();
                 }
                 return;
             }
             Ok(BrainStep::CorrectionReset(ack)) => {
+                let Some(task) = &mut self.turn else { return };
+                if task.utterance.output.load() != OutputState::Draft {
+                    self.brain_error(ModelError::Protocol("incomplete".into()).into())
+                        .await;
+                    return;
+                }
+                let rotate = match brain::Recovery::schema(&mut task.schema_streak) {
+                    Ok(rotate) => rotate,
+                    Err(error) => {
+                        self.brain_error(error.into()).await;
+                        return;
+                    }
+                };
                 self.reset_response();
-                let _ = ack.send(());
+                if rotate {
+                    // Drop the original exchange before opening one bounded continuation.
+                    self.dialogue = None;
+                    self.start_turn(BrainInput::Continue);
+                } else {
+                    let _ = ack.send(());
+                }
                 return;
             }
             Ok(BrainStep::Event(event, origin)) => (event, origin),
@@ -875,13 +969,45 @@ impl Owner {
                 if let Some(emit) = &self.runtime.transcript {
                     emit(TranscriptEntry::Final(&text));
                 }
-                if self.permits(&origin) && self.context.objective.is_none() {
-                    self.context.set_objective(
-                        self.turn_id,
-                        text.chars()
-                            .take(SessionMemory::MAX_CHARS)
-                            .collect::<String>(),
-                    );
+                if text.len() > MAX_OBJECTIVE_BYTES {
+                    if provisional {
+                        self.dialogue = None;
+                        self.report_error(OBJECTIVE_OVERFLOW);
+                    } else if self.permits(&origin) && self.context.objective.is_none() {
+                        self.brain_error(ModelError::Protocol(OBJECTIVE_OVERFLOW.into()).into())
+                            .await;
+                    } else {
+                        self.report_error(OBJECTIVE_OVERFLOW);
+                    }
+                    return;
+                }
+                if self.models.capabilities.brain_audio_input
+                    && self.speech.is_some()
+                    && (provisional || self.permits(&origin))
+                {
+                    if self.spoken_control(&text).await {
+                        return;
+                    }
+                    if provisional {
+                        if let Some(brain) = self.dialogue.as_mut().filter(|b| b.epoch.is_some()) {
+                            // A completed recognition turn has no tool authority.
+                            // Reuse its idle socket only after addressability passes.
+                            brain.exchange.stream_turn += 1;
+                            brain.dormant = true;
+                            brain.deadline = None;
+                        } else {
+                            self.dialogue = None;
+                        }
+                    }
+                    let command = addressed(&self.config, &text)
+                        .unwrap_or_default()
+                        .to_owned();
+                    self.check_address(text, command, true);
+                } else if self.permits(&origin)
+                    && self.context.objective.is_none()
+                    && let Err(error) = self.context.try_set_objective(self.turn_id, text)
+                {
+                    self.brain_error(error.into()).await;
                 }
             }
             BrainEvent::FrameDelivery { epoch, delivery } => {
@@ -955,54 +1081,16 @@ impl Owner {
                 }
             }
             BrainEvent::Update { envelope, update } => {
-                if !matches!(update, Update::Cancelled(_))
-                    && (self.stream_speech.is_some() || !self.stream_speech_closed)
-                    && self
-                        .runtime
-                        .voice_output
-                        .as_ref()
-                        .is_some_and(|v| v.stream_sentences())
-                {
-                    self.stream_speech_closed = true;
-                    self.cancel_stream_speech().await;
-                }
-                if matches!(update, Update::Cancelled(_))
-                    && self
-                        .dialogue
-                        .as_mut()
-                        .is_some_and(|brain| brain.prune(&envelope))
-                {
-                    self.deferred_withdrawn();
-                    return;
-                }
-                let tool = (!matches!(
-                    update,
-                    Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_)
-                ))
-                .then(|| envelope.command_id.clone());
-                if tool.is_some()
-                    && let Some(task) = &mut self.turn
-                {
-                    task.response.tool = true;
-                    task.deadlines.response_end = None;
-                    let brain = self.dialogue.as_mut().unwrap();
-                    brain.deadline = Some(task.deadlines.task_end);
-                }
-                self.submit(
-                    envelope,
-                    update,
-                    Destination {
-                        tool,
-                        exchange: Some(exchange),
-                        ..Destination::new(origin)
-                    },
-                )
-                .await;
+                self.submit_brain_tool(envelope, update, origin, exchange)
+                    .await;
             }
             BrainEvent::Audio(pcm) => {
                 if !pcm.is_empty()
                     && let Some(task) = &mut self.turn
                 {
+                    if !task.utterance.commit() {
+                        return;
+                    }
                     task.utterance.audio = true;
                 }
                 if self.audio.is_none() {
@@ -1041,24 +1129,34 @@ impl Owner {
                     .await;
                     return;
                 }
-                self.reset_response();
-                let task = self.turn.as_mut().unwrap();
-                let Some(summary) = task
-                    .utterance
-                    .append_visible(&finish.summary, self.config.visible_reply_bytes)
-                    .filter(|text| !text.trim().is_empty())
-                else {
-                    self.brain_error(ModelError::Protocol("Empty finish summary".into()).into())
+                let utterance = &self.turn.as_ref().unwrap().utterance;
+                let published = utterance.output.load() == OutputState::OutputCommitted
+                    && utterance.answer.trim() == finish.summary.trim();
+                if !published {
+                    self.reset_response();
+                    let utterance = &mut self.turn.as_mut().unwrap().utterance;
+                    let Some(summary) = utterance
+                        .append_visible(&finish.summary, self.config.visible_reply_bytes)
+                        .filter(|text| !text.trim().is_empty())
+                    else {
+                        self.brain_error(
+                            ModelError::Protocol("Empty finish summary".into()).into(),
+                        )
                         .await;
-                    return;
-                };
+                        return;
+                    };
+                    utterance.commit();
+                    let _ = self.events.send(SessionEvent::Text(summary));
+                }
+                let task = self.turn.as_mut().unwrap();
+                task.schema_streak = 0;
+                task.utterance.speech_interrupted = false;
                 task.finished = true;
                 task.deadlines.response_end = None;
                 self.record_outcome(match finish.status {
                     FinishDisposition::Completed => CommandOutcome::Completed,
                     FinishDisposition::Blocked => CommandOutcome::Blocked,
                 });
-                let _ = self.events.send(SessionEvent::Text(summary));
                 self.dialogue.as_mut().unwrap().finishing = 1;
             }
             BrainEvent::UtteranceComplete => {
@@ -1068,14 +1166,27 @@ impl Owner {
                 }
                 if let Some(task) = &mut self.turn {
                     task.deadlines.response_end = None;
+                    if !task.utterance.answer.is_empty()
+                        && task
+                            .utterance
+                            .output
+                            .transition(OutputState::Draft, OutputState::OutputCommitted)
+                    {
+                        let _ = self
+                            .events
+                            .send(SessionEvent::Text(task.utterance.visible_text()));
+                    }
                 }
                 self.dialogue.as_mut().unwrap().finishing += 1;
             }
+            // Some providers emit this on VAD alone. A transcript still has to
+            // pass addressability before it can supersede an active task.
             BrainEvent::Interrupted => {
-                let brain = self.dialogue.as_mut().unwrap();
-                brain.advance_finished_turns();
-                brain.exchange.stream_turn += 1;
-                self.barge_in().await;
+                self.candidate_speech();
+                // Match the wire's retired turn without retiring the Task.
+                if let Some(brain) = self.dialogue.as_mut().filter(|b| b.epoch.is_some()) {
+                    brain.exchange.stream_turn += 1;
+                }
             }
             BrainEvent::ToolWithdrawn {
                 command_id,
@@ -1114,6 +1225,7 @@ impl Owner {
                         .retain(|(chunk_turn, _)| *chunk_turn != turn_id);
                     let stop_audio = self.playing_turn == Some(turn_id);
                     if stop_audio {
+                        self.record_heard_prefix();
                         self.clear_playback();
                     }
                     if let Err(error) = self
@@ -1141,7 +1253,10 @@ impl Owner {
                 }
             }
             BrainEvent::TextDelta(text) => {
-                let Some(delta) = self
+                if self.stream_speech_closed {
+                    return;
+                }
+                let Some(mut delta) = self
                     .turn
                     .as_mut()
                     .filter(|turn| turn.origin == origin)
@@ -1152,16 +1267,27 @@ impl Owner {
                 else {
                     return;
                 };
-                if !self.stream_speech_closed
+                let utterance = &self.turn.as_ref().unwrap().utterance;
+                let streaming = self
+                    .runtime
+                    .voice_output
+                    .as_ref()
+                    .is_some_and(|v| v.stream_sentences())
+                    && !self.models.capabilities.brain_audio_output
+                    && self.audio.is_some();
+                if streaming && utterance.output.load() == OutputState::Draft {
+                    if !crate::models::voice_output::first_sentence_ready(&utterance.answer) {
+                        return;
+                    }
+                    delta = utterance.visible_text();
+                }
+                if !utterance.commit() {
+                    return;
+                }
+                if streaming
                     && !blocked(self.status.state)
                     && !self.protected_input
                     && !self.shell.running()
-                    && !self.models.capabilities.brain_audio_output
-                    && self
-                        .runtime
-                        .voice_output
-                        .as_ref()
-                        .is_some_and(|v| v.stream_sentences())
                     && let Some(audio) = self.audio.clone()
                 {
                     if self.stream_speech.is_none() {
@@ -1185,6 +1311,93 @@ impl Owner {
                 let _ = self.events.send(SessionEvent::Text(delta));
             }
         }
+    }
+
+    // The codec validates the whole batch before passing a standalone HoldSpec.
+    // Its ordinary key or click form is for admission only.
+    async fn submit_brain_tool(
+        &mut self,
+        envelope: Envelope,
+        tool: Update,
+        origin: ProposalOrigin,
+        exchange: ExchangeRef,
+    ) {
+        let (update, brain_hold) = match tool {
+            Update::Hold(spec) => {
+                if self.config.task_kind != TaskKind::Run
+                    || self.block.is_some()
+                    || self.job.is_some()
+                    || self.attempt.is_some()
+                    || self.active_command.is_some()
+                    || !self.permits(&origin)
+                    || self.spending_limit_reached()
+                    || !self.desktop.supports_hold()
+                    || !spec.authorized(self.remote.registry.max_hold_ms())
+                    || !crate::surface::external::valid_hold(&spec.inputs)
+                    || self.dialogue.as_ref().is_none_or(|brain| {
+                        brain.dormant
+                            || brain.exchange != exchange
+                            || brain.deferred.iter().any(|step| step.envelope().is_some())
+                    })
+                {
+                    self.respond(
+                        Destination {
+                            tool: Some(envelope.command_id),
+                            exchange: Some(exchange),
+                            ..Destination::new(origin)
+                        },
+                        Ok(ResultMsg::Failed("hold_unavailable".into())),
+                    );
+                    return;
+                }
+                (spec.safety_update(), Some(Box::new(spec)))
+            }
+            update => (update, None),
+        };
+        if !matches!(update, Update::Cancelled(_))
+            && (self.stream_speech.is_some() || !self.stream_speech_closed)
+            && self
+                .runtime
+                .voice_output
+                .as_ref()
+                .is_some_and(|v| v.stream_sentences())
+        {
+            self.stream_speech_closed = true;
+            self.cancel_stream_speech().await;
+        }
+        if matches!(update, Update::Cancelled(_))
+            && self
+                .dialogue
+                .as_mut()
+                .is_some_and(|brain| brain.prune(&envelope))
+        {
+            self.deferred_withdrawn();
+            return;
+        }
+        let tool = (!matches!(
+            update,
+            Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_)
+        ))
+        .then(|| envelope.command_id.clone());
+        if tool.is_some()
+            && let Some(task) = &mut self.turn
+        {
+            task.response.tool = true;
+            task.deadlines.response_end = None;
+            let brain = self.dialogue.as_mut().unwrap();
+            brain.deadline = Some(task.deadlines.task_end);
+        }
+        self.submit(
+            envelope,
+            update,
+            Destination {
+                tool,
+                brain_hold,
+                exchange: Some(exchange),
+                ..Destination::new(origin)
+            },
+        )
+        .await;
     }
 
     fn playback_key(&self) -> PlaybackKey {
@@ -1323,12 +1536,49 @@ impl Owner {
                 .await;
             return false;
         }
-        let task = self.turn.as_mut().unwrap();
-        if let Err(reason) = task.end_response() {
-            self.brain_error(ModelError::NoProgress(reason.into()).into())
-                .await;
-            return false;
+        let decision = self.turn.as_mut().unwrap().end_response();
+        match decision {
+            Ok(session::ResponseDecision::Continue) => {}
+            Ok(session::ResponseDecision::Settle) => {
+                let (answered, commit_text) = {
+                    let task = self.turn.as_mut().unwrap();
+                    let has_text = !task.utterance.answer.trim().is_empty();
+                    let commit_text = if has_text
+                        && task
+                            .utterance
+                            .output
+                            .transition(OutputState::Draft, OutputState::OutputCommitted)
+                    {
+                        Some(task.utterance.visible_text())
+                    } else {
+                        None
+                    };
+                    task.utterance.speech_interrupted = false;
+                    task.finished = true;
+                    task.deadlines.response_end = None;
+                    (
+                        task.utterance.audio || has_text || self.command_acted,
+                        commit_text,
+                    )
+                };
+                if let Some(text) = commit_text {
+                    let _ = self.events.send(SessionEvent::Text(text));
+                }
+                if self.report.outcome == CommandOutcome::Incomplete
+                    && self.report.failure.is_none()
+                    && answered
+                {
+                    self.record_outcome(CommandOutcome::Completed);
+                }
+                return true;
+            }
+            Err(reason) => {
+                self.brain_error(ModelError::NoProgress(reason.into()).into())
+                    .await;
+                return false;
+            }
         }
+        let task = self.turn.as_mut().unwrap();
         let Some(deadline) = task.start_response(self.brain_timeout) else {
             self.brain_error(ModelError::DeadlineExceeded.into()).await;
             return false;
@@ -1355,8 +1605,7 @@ impl Owner {
     }
 
     pub(in crate::control::owner) fn retire_dialogue(&mut self) {
-        // Standalone submissions keep the client's observation, work generation
-        // and progress guard across calls, including a series of queued steps.
+        // Standalone submissions keep the client's observation and any pending capture.
         if !self.instant_turn && self.dialogue.as_ref().is_none_or(|brain| brain.dormant) {
             return;
         }
@@ -1376,7 +1625,6 @@ impl Owner {
             brain.finishing = 0;
             brain.dormant = true;
             brain.deadline = None;
-            self.progress = gate::ProgressGuard::default();
         } else if self.dialogue.is_some() {
             // The recognizer owns the next utterance, even as the old turn ends.
             let microphone = self.speech.take();
@@ -1384,8 +1632,7 @@ impl Owner {
             self.speech = microphone;
         } else if self.instant_turn {
             self.status.generation_id += 1;
-            self.repeats.reset();
-            self.progress = gate::ProgressGuard::default();
+            self.deferred_capture = None;
             self.hud_command = None;
         }
         self.instant_turn = false;
@@ -1420,26 +1667,21 @@ impl Owner {
             .filter_map(|chunk| futures::future::ready(chunk.ok()))
             .boxed();
         let ctx = self.context(CancellationToken::new());
-        let (signal, stop) = mpsc::channel(1);
-        self.stop = stop;
         self.speech = Some(Microphone {
             _cancel: ctx.cancellation_token.clone().drop_guard(),
             started_in: None,
-            interrupted_running: None,
             check: None,
             transcript: self.runtime.transcript.clone(),
 
             onset: SpeechOnset::default(),
-            events: SPEECH_STOP.sync_scope(signal, || {
-                crate::models::speech::open_microphone(
-                    self.models.speech.as_ref(),
-                    ctx,
-                    pcm,
-                    &self.config,
-                    None,
-                    (!duplex).then_some(audio),
-                )
-            }),
+            events: crate::models::speech::open_microphone(
+                self.models.speech.as_ref(),
+                ctx,
+                pcm,
+                &self.config,
+                None,
+                (!duplex).then_some(audio),
+            ),
         });
         if self.status.state == Ready {
             self.status.state = Listening;
@@ -1496,7 +1738,11 @@ impl Owner {
         self.voice(|g, r| crate::overlay::VoiceLine::ignored(g, r, key));
     }
 
-    fn check_address(&mut self, check_text: String, command_text: String) {
+    fn check_address(&mut self, check_text: String, command_text: String, duplex: bool) {
+        if command_text.len() > MAX_OBJECTIVE_BYTES {
+            self.report_error(OBJECTIVE_OVERFLOW);
+            return;
+        }
         if command_text.trim().is_empty() {
             self.speech
                 .as_ref()
@@ -1533,6 +1779,7 @@ impl Owner {
                 VoiceInput::Decided {
                     origin,
                     destination_generation,
+                    duplex,
                     text: command_text,
                     outcome,
                 }
@@ -1540,16 +1787,40 @@ impl Owner {
         });
     }
 
+    async fn spoken_control(&mut self, text: &str) -> bool {
+        match addressed(&self.config, text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(text)
+            .trim()
+            .trim_end_matches(['.', '!', '。', '！'])
+            .to_lowercase()
+            .as_str()
+        {
+            "stop"
+            | "emergency stop"
+            | "停止"
+            | "停"
+            | "стоп"
+            | "остановись"
+            | "экстренная остановка" => {
+                let _ = self.interrupt(Terminated).await;
+                true
+            }
+            "cancel" | "取消" | "отмена" | "отмени" | "отменить" => {
+                let _ = self.end_task().await;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(in crate::control::owner) async fn speech_event(&mut self, input: VoiceInput) {
         let event = match input {
-            VoiceInput::Raw(Some(Ok(SpeechEvent::EmergencyStop))) => {
-                let _ = self.interrupt(Terminated).await;
-                return;
-            }
             VoiceInput::Raw(event) => event,
             VoiceInput::Decided {
                 origin,
                 destination_generation,
+                duplex,
                 text,
                 outcome,
             } => {
@@ -1565,7 +1836,12 @@ impl Owner {
                     Some("interrupted")
                 } else {
                     match outcome {
-                        AddressOutcome::Uncertain if self.shell_selected() || alias => {
+                        AddressOutcome::Uncertain
+                            if self.shell_selected()
+                                || alias
+                                || self.turn.is_some()
+                                || self.job.is_some() =>
+                        {
                             Some("not_addressed")
                         }
                         AddressOutcome::Command | AddressOutcome::Uncertain => None,
@@ -1588,6 +1864,10 @@ impl Owner {
                     && !browser_candidate(&text)
                     && !matches!(instant::parse(&text), Some(Update::SemanticAction { .. }));
                 let spoken = show.then(|| text.clone());
+                if duplex && self.turn.is_some() {
+                    self.barge_in(text).await;
+                    return;
+                }
                 if alias
                     || self.shell_selected()
                     || brain::is_disabled(&self.models.brain)
@@ -1602,7 +1882,10 @@ impl Owner {
                         return;
                     }
                     self.begin_turn();
-                    self.context.set_objective(self.turn_id, text.clone());
+                    if let Err(error) = self.context.try_set_objective(self.turn_id, text.clone()) {
+                        self.brain_error(error.into()).await;
+                        return;
+                    }
                     self.command_acted = false;
                     self.command_origin = Some(CommandOrigin::CommittedSpeech);
                     self.status.state = Running;
@@ -1622,39 +1905,15 @@ impl Owner {
             }
         }
         if (self.status.state == Running
-            || self
-                .speech
-                .as_ref()
-                .is_some_and(|mic| mic.interrupted_running == Some(self.status.generation_id)))
+            || self.playback.is_some()
+            || self.audio.as_ref().is_some_and(|a| a.is_playing()))
             && let Some(Ok(speech)) = &event
             && let SpeechEvent::Partial(text) | SpeechEvent::Final(text) = speech
+            && self.spoken_control(text).await
         {
-            match addressed(&self.config, text)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(text)
-                .trim()
-                .trim_end_matches(['.', '!', '。', '！'])
-                .to_lowercase()
-                .as_str()
-            {
-                "stop"
-                | "emergency stop"
-                | "停止"
-                | "停"
-                | "стоп"
-                | "остановись"
-                | "экстренная остановка" => {
-                    let _ = self.interrupt(Terminated).await;
-                    return;
-                }
-                "cancel" | "取消" | "отмена" | "отмени" | "отменить" => {
-                    let _ = self.end_task().await;
-                    return;
-                }
-                _ => {}
-            }
+            return;
         }
-        let prompt = match event {
+        match event {
             Some(Ok(SpeechEvent::Partial(text))) => {
                 let generation = self.status.generation_id;
                 let mic = self.speech.as_mut().unwrap();
@@ -1665,12 +1924,10 @@ impl Owner {
                     .unwrap_or_default()
                     .to_owned();
                 self.partial(command);
-                return;
             }
             Some(Ok(SpeechEvent::Final(text))) => {
                 self.partial(String::new());
                 let mic = self.speech.as_mut().unwrap();
-                mic.interrupted_running = None;
                 mic.clear_check("superseded");
                 if mic
                     .started_in
@@ -1684,13 +1941,11 @@ impl Owner {
                     .unwrap_or_default()
                     .to_owned();
                 if RememberIntent::parse(&command).is_some() || dictation(&command).is_some() {
-                    self.record_heard_prefix();
                     self.command(CommandOrigin::CommittedSpeech, command, None)
                         .await;
                 } else {
-                    self.check_address(text, command);
+                    self.check_address(text, command, false);
                 }
-                return;
             }
             Some(Ok(SpeechEvent::SpeechEnded)) => {
                 self.emit_timeline(ControlTimelineEvent::UtteranceEnded {
@@ -1698,92 +1953,71 @@ impl Owner {
                 });
                 let mic = self.speech.as_mut().unwrap();
                 mic.started_in = None;
-                mic.interrupted_running = None;
                 // The recognizer emits SpeechEnded immediately after Final.
-                // The final still owns its pending decision until the next onset.
+                // Only another final or an authority change can supersede the decision.
                 self.partial(String::new());
-                return;
             }
             Some(Ok(SpeechEvent::Audio(pcm)))
                 if self.models.capabilities.brain_audio_input
                     && !self.shell_selected()
                     && !self.config.wake_enabled =>
             {
-                if self.dialogue.as_ref().is_some_and(|brain| !brain.dormant)
-                    && self.spending_limit_reached()
+                if self.spending_limit_reached()
+                    || self.shell.running()
+                    || !matches!(
+                        self.authority.current_owner(),
+                        None | Some(GrantOwner::Voice)
+                    )
                 {
-                    self.fail_control("Session spending limit reached").await;
                     return;
-                }
-                let audio_playing = self.audio.as_ref().is_some_and(|audio| audio.is_playing());
-                if self.job.is_none()
-                    && self.playback.is_none()
-                    && !audio_playing
-                    && let Some(brain) = &mut self.dialogue
-                    && brain.finished_now()
-                {
-                    brain.finishing = brain.finishing.max(1);
-                    let _ = self.settle_turn().await;
                 }
                 if let Some(brain) = &mut self.dialogue
                     && !brain.dormant
                     && !brain.eof
-                    && matches!(
-                        self.authority.current_owner(),
-                        None | Some(crate::control::GrantOwner::Voice)
-                    )
                 {
+                    if let Some(audio) = self.audio.as_ref().filter(|a| a.is_playing()) {
+                        let onset = &mut self.speech.as_mut().unwrap().onset;
+                        if onset.detect(&pcm).is_some() {
+                            onset.recent.clear();
+                            audio.duck_playback();
+                        }
+                    }
                     brain.send_audio(pcm);
                     return;
                 }
-                let gate = &mut self.speech.as_mut().unwrap().onset;
-                if audio_playing {
-                    *gate = SpeechOnset::default();
-                    return;
-                }
-                let Some(onset) = gate.push(pcm) else {
+                let Some(onset) = self.speech.as_mut().unwrap().onset.push(pcm) else {
                     return;
                 };
-                if self.voice_grant.is_none() && self.authority.current_owner().is_some() {
+                self.candidate_speech();
+                if self.job.is_some() || self.turn.is_some() || blocked(self.status.state) {
                     return;
                 }
-                self.partial(String::new());
-                if self.job.is_some() || self.dialogue.as_ref().is_some_and(|brain| !brain.dormant)
+                let origin = self.proposal_origin();
+                if let Some(brain) = self
+                    .dialogue
+                    .as_mut()
+                    .filter(|b| b.dormant && b.connected())
                 {
-                    let microphone = self.speech.take();
-                    if self.interrupt(Running).await.is_err() {
-                        return;
-                    }
-                    self.speech = microphone;
+                    brain.committed = origin;
+                    brain.dormant = false;
+                    brain.deadline = Some(Instant::now() + self.brain_timeout);
+                    brain.refresh_projection(
+                        &self.context,
+                        self.config.task_kind,
+                        self.heard_revision,
+                    );
+                } else {
+                    self.dialogue = Some(self.open_brain());
                 }
-                if self.acquire_voice_grant().is_err() {
-                    return;
-                }
-                self.begin_turn();
-                BrainInput::Audio(onset)
+                self.dialogue.as_mut().unwrap().send_audio(onset);
             }
             Some(Ok(SpeechEvent::SpeechStarted)) => {
-                self.clear_voice();
-                self.speech.as_mut().unwrap().clear_check("superseded");
-                let audio_playing = self.audio.as_ref().is_some_and(|audio| audio.is_playing());
-                let interrupted =
-                    (self.status.state == Running || self.playback.is_some() || audio_playing)
-                        && !self.shell.running()
-                        && !self.config.wake_enabled;
-                if interrupted {
-                    self.interrupt_speech().await;
-                }
-                if let Some(mic) = &mut self.speech {
-                    mic.interrupted_running = interrupted.then_some(self.status.generation_id);
-                    mic.started_in = Some(self.status.generation_id);
-                }
-                return;
+                self.candidate_speech();
             }
             Some(Err(ModelError::DeadlineExceeded)) => {
                 self.partial(String::new());
                 self.speech = None;
                 self.listen();
-                return;
             }
             None | Some(Err(_)) => {
                 self.partial(String::new());
@@ -1798,14 +2032,9 @@ impl Owner {
                     self.status.state = Ready;
                     let _ = self.present().await;
                 }
-                return;
             }
-            _ => return,
-        };
-        self.command_acted = false;
-        self.command_origin = None;
-        self.status.state = Running;
-        self.prepare_brain(prompt, None);
+            _ => {}
+        }
     }
 }
 
@@ -2067,6 +2296,268 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schema_streak_rotates_once_and_refuses_the_sixth_batch() {
+        use crate::models::exchange::http_reply;
+        use serde_json::json;
+        let (listener, brain) = http_brain().await;
+        let (mut owner, _) = speaking_owner_with("Inspect", brain, Arc::new(Voice::default()));
+        let initial = owner.dialogue.as_ref().unwrap().exchange;
+        let deadline = owner.turn.as_ref().unwrap().deadline;
+        let mut events = owner.events.subscribe();
+        let server = async {
+            for count in 1..=6 {
+                let calls = [0, 1].map(|i| {
+                    json!({"index":i, "id":format!("bad-{count}-{i}"),
+                    "function":{"name":"inspect","arguments":"{"}})
+                });
+                let body = http_reply(
+                    &listener,
+                    &[json!({"choices":[{
+                        "delta":{"tool_calls":calls},"finish_reason":"tool_calls"
+                    }]})],
+                )
+                .await;
+                if count == 5 {
+                    let messages = body["messages"].to_string();
+                    assert!(messages.contains("invalid_tool_batch"), "{messages}");
+                    assert!(!messages.contains("bad-1-0"));
+                }
+            }
+        };
+        let run = async {
+            for count in 1..=6 {
+                loop {
+                    let step = owner
+                        .dialogue
+                        .as_mut()
+                        .unwrap()
+                        .next_event(false, false, &owner.status)
+                        .await;
+                    let rejected = matches!(step, Ok(BrainStep::CorrectionReset(_)));
+                    owner.brain_event(step).await;
+                    assert!(owner.job.is_none());
+                    if rejected {
+                        break;
+                    }
+                }
+                if count < 6 {
+                    let task = owner.turn.as_mut().unwrap();
+                    assert_eq!(task.schema_streak, count);
+                    assert_eq!(task.deadline, deadline);
+                    task.verified_progress();
+                    let brain = owner.dialogue.as_ref().unwrap();
+                    assert_eq!(
+                        brain.exchange.exchange_id,
+                        initial.exchange_id + u64::from(count >= 4)
+                    );
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, server) })
+            .await
+            .unwrap();
+        assert!(owner.turn.is_none());
+        assert!(
+            matches!(events.try_recv(), Ok(SessionEvent::Error(s)) if s.contains("schema_recovery_exhausted"))
+        );
+    }
+
+    #[tokio::test]
+    async fn objective_limit_is_utf8_bytes_and_refusal_preserves_the_previous_turn() {
+        let (mut owner, _) = speaking_owner("", false);
+        let full = "é".repeat(MAX_OBJECTIVE_BYTES / 2);
+        emit(&mut owner, BrainEvent::InputTranscript(full.clone())).await;
+        assert_eq!(owner.context.objective.as_ref().unwrap().text, full);
+        let before = owner.proposal_origin();
+        let (tx, rx) = oneshot::channel();
+        owner
+            .command(
+                CommandOrigin::CommittedSpeech,
+                full.clone() + "x",
+                Some(CommandReply::Accepted(tx)),
+            )
+            .await;
+        assert!(
+            matches!(rx.await.unwrap(), Err(ControlError::InvalidRequest(reason)) if reason == OBJECTIVE_OVERFLOW)
+        );
+        assert_eq!(owner.proposal_origin(), before);
+        assert_eq!(owner.context.objective.as_ref().unwrap().text, full);
+    }
+
+    #[tokio::test]
+    async fn committed_voice_refuses_correction_and_preserves_the_visible_prefix() {
+        let (mut owner, audio) = speaking_owner("", true);
+        let mut events = owner.events.subscribe();
+        delta(&mut owner, "A draft").await;
+        assert!(events.try_recv().is_err());
+        assert_eq!(
+            owner.turn.as_ref().unwrap().utterance.output.load(),
+            OutputState::Draft
+        );
+        delta(&mut owner, ".").await;
+        assert!(matches!(events.try_recv(), Ok(SessionEvent::Text(s)) if s == "A draft."));
+        tokio::task::yield_now().await;
+        audio.set_playback_position(Some(PlaybackPosition {
+            key: audio.playback_key().unwrap(),
+            precision: PlaybackPrecision::Confirmed,
+            samples: 480,
+        }));
+        let (tx, report) = oneshot::channel();
+        owner.terminal = Some(tx);
+        let (ack, rx) = oneshot::channel();
+        owner.brain_event(Ok(BrainStep::CorrectionReset(ack))).await;
+        assert!(rx.await.is_err());
+        let report = report.await.unwrap().unwrap();
+        assert_eq!(report.outcome, TaskOutcome::Incomplete);
+        assert_eq!(report.text.as_deref(), Some("A draft."));
+        assert_eq!(owner.context.conversation.summary(), "assistant: A draft.");
+        assert_eq!(audio.raw_playback_position().unwrap().samples, 480);
+    }
+
+    #[tokio::test]
+    async fn speech_onset_never_retires_a_task_but_a_spoken_stop_does() {
+        for stop in [
+            SpeechEvent::Partial("STOP".into()),
+            SpeechEvent::Final("停止".into()),
+            SpeechEvent::Partial("стоп".into()),
+        ] {
+            let (mut owner, audio) = speaking_owner("In progress.", true);
+            owner.listen();
+            next_reply(&mut owner).await;
+            let origin = owner.proposal_origin();
+            let revision = owner.context.context_revision;
+            owner
+                .speech_event(VoiceInput::Raw(Some(Ok(SpeechEvent::SpeechStarted))))
+                .await;
+            emit(&mut owner, BrainEvent::Interrupted).await;
+            assert!(owner.permits(&origin));
+            assert_eq!(owner.context.context_revision, revision);
+            assert_eq!(audio.flush_count(), 0);
+            owner.speech_event(VoiceInput::Raw(Some(Ok(stop)))).await;
+            assert_eq!(owner.status.state, Terminated);
+            assert!(!owner.permits(&origin));
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_summary_uses_owner_evidence_and_original_admission() {
+        use crate::models::ShellSummary;
+        let (mut owner, _) = autonomous_owner();
+        owner.record_outcome(TaskOutcome::AppliedUnverified);
+        let mut summary = ShellSummary {
+            turn_id: owner.turn_id,
+            outcome: TaskOutcome::Completed,
+            reply: Some((
+                owner.admission,
+                Arc::new(zeroize::Zeroizing::new("文".repeat(800))),
+            )),
+        };
+        owner.commit_shell_summary(summary.clone(), |ctx, summary| {
+            assert_eq!(summary.outcome, TaskOutcome::AppliedUnverified);
+            assert!(ctx.commit_shell(summary));
+            let [crate::models::Episode::Shell(saved)] = ctx.episodes.as_slice() else {
+                panic!()
+            };
+            assert_eq!(saved.reply.as_ref().unwrap().1.len(), 2046);
+            assert!(ctx.conversation.summary().is_empty());
+        });
+        summary.reply.as_mut().unwrap().0.focus_generation += 1;
+        owner.commit_shell_summary(summary.clone(), |_, summary| {
+            assert!(summary.reply.is_none());
+        });
+        owner.revoke_observations();
+        owner.commit_shell_summary(summary, |_, _| panic!("revoked summary"));
+    }
+
+    #[tokio::test]
+    async fn explicit_shell_timeout_can_exceed_the_native_task_default() {
+        let (mut owner, _) = autonomous_owner();
+        owner.finish_command();
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        owner.begin_turn_until(deadline);
+        assert_eq!(owner.turn.as_ref().unwrap().deadline, deadline);
+    }
+
+    async fn http_brain() -> (tokio::net::TcpListener, Arc<dyn Brain>) {
+        use crate::models::ProfileConfig;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let brain = brain::build(
+            &ProfileConfig {
+                adapter: "openai-compat".into(),
+                endpoint: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
+                model: Some("local".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        (listener, brain)
+    }
+
+    #[tokio::test]
+    async fn brain_hold_reserves_and_releases_a_standalone_run_step() {
+        use crate::models::exchange::http_reply;
+        use serde_json::json;
+        let (listener, brain) = http_brain().await;
+        let (mut owner, _) = speaking_owner_with("Hold a", brain, Arc::new(Voice::default()));
+        let spec = HoldSpec {
+            inputs: HeldGroup::Keys {
+                keys: HeldKeys::One(["a".into()]),
+                modifier: None,
+            },
+            duration_ms: std::num::NonZeroU16::new(30).unwrap(),
+        };
+        let server = async {
+            let hold = json!({"index":0,"id":"press","function":{"name":"hold","arguments":serde_json::to_string(&spec).unwrap()}});
+            let other =
+                json!({"index":1,"id":"other","function":{"name":"inspect","arguments":"{}"}});
+            for calls in [json!([hold, other]), json!([hold])] {
+                let request = http_reply(
+                    &listener,
+                    &[json!({"choices":[{
+                        "finish_reason":"tool_calls","delta":{"tool_calls":calls}
+                    }]})],
+                )
+                .await;
+                let tools = request["tools"].as_array().unwrap();
+                let find = |name: &str| tools.iter().find(|t| t["function"]["name"] == name);
+                assert_eq!(
+                    find("hold").unwrap()["function"]["parameters"]["properties"]["duration_ms"]["maximum"],
+                    10_000
+                );
+                assert!(find("renew_hold").is_none());
+            }
+        };
+        let run = async {
+            while owner.job.is_none() {
+                let step = owner
+                    .dialogue
+                    .as_mut()
+                    .unwrap()
+                    .next_event(false, false, &owner.status)
+                    .await;
+                owner.brain_event(step).await;
+                assert!(owner.turn.is_some());
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, server) })
+            .await
+            .unwrap();
+        assert_eq!(owner.turn.as_ref().unwrap().schema_streak, 0);
+        assert_eq!(owner.attempt.as_ref().unwrap().hold, Some(spec));
+        let (mut work, completion) = owner.job.take().unwrap().await;
+        owner.record_work(&work);
+        owner.last = work.last.take();
+        owner.complete(completion).await;
+        assert_eq!(owner.hold_state(), HoldState::Reserved);
+        let (work, completion) = owner.job.take().unwrap().await;
+        owner.record_work(&work);
+        owner.complete(completion).await;
+        assert!(owner.held.clear());
+        assert!(owner.desktop.held_inputs().unwrap().clear());
+    }
+
+    #[tokio::test]
     async fn synchronous_sibling_refusals_consume_one_decision() {
         let (mut owner, _) = autonomous_owner();
         let before = owner.turn.as_ref().unwrap().deadlines.responses_left;
@@ -2097,7 +2588,6 @@ mod tests {
             next_reply(&mut owner).await;
         }
         let task = owner.turn.as_ref().unwrap();
-        assert_eq!(task.no_progress, 1);
         assert_eq!(task.deadlines.responses_left, before - 1);
         assert!(task.stop_reason.is_none());
     }
@@ -2143,30 +2633,133 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_seam_three_decisions_exclude_wait_motion_and_thinking_and_reset_on_progress() {
-        let (mut owner, _) = autonomous_owner();
+    async fn task_seam_repeated_responses_continue_under_the_same_task_budget() {
+        let (mut owner, requests) = autonomous_owner();
+        let origin = owner.proposal_origin();
+        let before = owner.turn.as_ref().unwrap().deadlines.responses_left;
         for index in 0..9 {
             match index {
-                1..=3 => {
+                1..=3 | 7 => {
                     let task = owner.turn.as_mut().unwrap();
                     task.response.observing = true;
                     task.response.tool = index == 1;
                 }
                 4 => delta(&mut owner, "<reasoning>private</reasoning>").await,
-                5 => {
-                    let task = owner.turn.as_mut().unwrap();
-                    assert_eq!(task.no_progress, 1);
-                    task.verified_progress();
-                    assert_eq!(task.no_progress, 0);
-                }
                 _ => delta(&mut owner, "Checking.").await,
             }
             next_reply(&mut owner).await;
             owner.settle_turn().await;
-            assert_eq!(owner.turn.is_some(), index < 8);
+            let task = owner.turn.as_ref().unwrap();
+            assert_eq!(task.origin, origin);
+            assert_eq!(task.deadlines.responses_left, before - index - 1);
+            assert_eq!(task.empty_retries, 0);
         }
-        assert!(matches!(owner.status.state, Ready | Listening));
+        assert_eq!(requests.lock().unwrap().len(), 9);
         assert!(owner.authority.is_active());
+    }
+
+    #[tokio::test]
+    async fn task_seam_working_multistep_tool_task_resets_text_only_streak_past_ten_steps() {
+        let (mut owner, requests) = autonomous_owner();
+        let origin = owner.proposal_origin();
+        for index in 0..12 {
+            match index % 4 {
+                0 => {
+                    delta(&mut owner, "Narration 1.").await;
+                    next_reply(&mut owner).await;
+                    owner.settle_turn().await;
+                    assert_eq!(owner.turn.as_ref().unwrap().text_only_streak, 1);
+                }
+                1 => {
+                    delta(&mut owner, "Narration 2.").await;
+                    next_reply(&mut owner).await;
+                    owner.settle_turn().await;
+                    assert_eq!(owner.turn.as_ref().unwrap().text_only_streak, 2);
+                }
+                2 => {
+                    owner.turn.as_mut().unwrap().response.tool = true;
+                    delta(&mut owner, "Acting.").await;
+                    next_reply(&mut owner).await;
+                    owner.settle_turn().await;
+                    assert_eq!(owner.turn.as_ref().unwrap().text_only_streak, 0);
+                }
+                _ => {
+                    let task = owner.turn.as_mut().unwrap();
+                    if index == 3 {
+                        task.verified_progress();
+                    } else {
+                        task.response.observing = true;
+                    }
+                    next_reply(&mut owner).await;
+                    owner.settle_turn().await;
+                    assert_eq!(owner.turn.as_ref().unwrap().text_only_streak, 0);
+                }
+            }
+            let task = owner.turn.as_ref().unwrap();
+            assert_eq!(task.origin, origin);
+        }
+        assert_eq!(requests.lock().unwrap().len(), 12);
+        assert!(owner.authority.is_active());
+    }
+
+    #[tokio::test]
+    async fn task_seam_plain_text_only_replies_nudge_and_settle_cleanly() {
+        for unverified in [false, true] {
+            let (mut owner, requests) = autonomous_owner();
+            let mut events = owner.events.subscribe();
+            let (tx, rx) = oneshot::channel();
+            owner.terminal = Some(tx);
+            if unverified {
+                owner.record_outcome(TaskOutcome::AppliedUnverified);
+            }
+            owner.turn.as_mut().unwrap().utterance.heard = "Spoken prefix".into();
+            for attempt in 0..3 {
+                delta(&mut owner, &format!("Summary {attempt}.")).await;
+                next_reply(&mut owner).await;
+                owner.settle_turn().await;
+                if attempt < 2 {
+                    let task = owner.turn.as_ref().unwrap();
+                    assert_eq!(task.text_only_streak, (attempt + 1) as u8);
+                }
+            }
+            assert!(owner.turn.is_none());
+            assert_eq!(requests.lock().unwrap().len(), 3);
+            let report = rx.await.unwrap().unwrap();
+            assert_eq!(
+                report.outcome,
+                if unverified {
+                    TaskOutcome::AppliedUnverified
+                } else {
+                    TaskOutcome::Completed
+                }
+            );
+            assert_eq!(report.text.as_deref(), Some("Summary 2."));
+            assert!(matches!(owner.status.state, Ready | Listening));
+            assert!(
+                owner
+                    .context
+                    .conversation
+                    .summary()
+                    .contains("Spoken prefix Summary 2.")
+                    || owner
+                        .context
+                        .conversation
+                        .working_summary()
+                        .contains("Spoken prefix Summary 2.")
+            );
+            let errors: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    SessionEvent::Error(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                errors
+                    .iter()
+                    .all(|text| !text.contains("DeadlineExceeded") && !text.contains("NoProgress")),
+                "{errors:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2232,7 +2825,7 @@ mod tests {
         let step = owner.dialogue.as_mut().unwrap().end_stream();
         owner.brain_event(Ok(step)).await;
         let report = rx.await.unwrap().unwrap();
-        assert_eq!(report.outcome, TaskOutcome::Failed);
+        assert_eq!(report.outcome, TaskOutcome::Incomplete);
         assert_eq!(report.text.as_deref(), Some("Committed answer"));
         assert!(matches!(owner.status.state, Ready | Listening));
     }
@@ -2259,7 +2852,7 @@ mod tests {
             tokio::time::advance(Duration::from_secs(1)).await;
         }
         assert!(!owner.observing());
-        assert_eq!(owner.turn.as_ref().unwrap().no_progress, 0);
+        assert!(owner.turn.as_ref().unwrap().response.observing);
     }
 
     #[tokio::test]
@@ -2343,10 +2936,13 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         owner.terminal = Some(tx);
         owner.finish_command();
-        assert_eq!(rx.await.unwrap().unwrap().text, Some(answer));
-        let summary = owner.context.conversation.summary();
-        assert!(summary.starts_with("assistant: aaa"));
-        assert_eq!(summary.chars().count(), 2000);
+        assert_eq!(
+            rx.await.unwrap().unwrap().text.as_deref(),
+            Some(answer.as_str())
+        );
+        let history = &owner.context.conversation;
+        assert_eq!(history.working_summary(), format!("assistant: {answer}"));
+        assert!(history.summary().is_empty());
     }
 
     #[tokio::test]
@@ -2388,6 +2984,52 @@ mod tests {
         owner.finish_command();
         owner.playback.take().unwrap().await.unwrap();
         assert_eq!(*voice.spoken.lock().unwrap(), ["First.", "Second.", "Tail"]);
+    }
+
+    #[tokio::test]
+    async fn disconnected_draft_is_neither_published_nor_remembered() {
+        let (mut owner, audio) = speaking_owner("", true);
+        let mut events = owner.events.subscribe();
+        let (tx, report) = oneshot::channel();
+        owner.terminal = Some(tx);
+        delta(&mut owner, "An unfinished sentence").await;
+        owner.brain_event(Ok(BrainStep::Disconnected)).await;
+        assert_eq!(report.await.unwrap().unwrap().text, None);
+        assert!(owner.context.conversation.summary().is_empty());
+        assert!(audio.playback().is_empty());
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, SessionEvent::Text(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn matching_finish_does_not_repeat_published_speech() {
+        let voice = Arc::new(Voice {
+            stream_sentences: true,
+            ..Default::default()
+        });
+        let (mut owner, audio) = speaking_owner_with("", Arc::new(Replies), voice.clone());
+        owner.models.capabilities.declared.structured_tools =
+            crate::models::StructuredTools::Declared;
+        let mut events = owner.events.subscribe();
+        delta(&mut owner, "Ready.").await;
+        tokio::task::yield_now().await;
+        assert_eq!(audio.take_playback().len(), 1);
+        emit(
+            &mut owner,
+            BrainEvent::TaskFinish(TaskFinish {
+                status: FinishDisposition::Completed,
+                summary: "Ready.".into(),
+            }),
+        )
+        .await;
+        owner.finish_command();
+        if let Some(playback) = owner.playback.take() {
+            playback.await.unwrap();
+        }
+        assert_eq!(*voice.spoken.lock().unwrap(), ["Ready."]);
+        assert!(matches!(events.try_recv(), Ok(SessionEvent::Text(text)) if text == "Ready."));
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -2438,19 +3080,9 @@ mod tests {
 
     #[tokio::test]
     async fn corrected_tool_batch_replaces_buffered_narration_in_report_history_and_speech() {
-        use crate::models::{ProfileConfig, exchange::http_reply};
+        use crate::models::exchange::http_reply;
         use serde_json::json;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let brain = brain::build(
-            &ProfileConfig {
-                adapter: "openai-compat".into(),
-                endpoint: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
-                model: Some("local".into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .unwrap();
+        let (listener, brain) = http_brain().await;
         let voice = Arc::new(Voice {
             stream_sentences: true,
             ..Default::default()
@@ -2519,7 +3151,7 @@ mod tests {
         }));
         let (tx, rx) = oneshot::channel();
         owner.terminal = Some(tx);
-        owner.interrupt_speech().await;
+        owner.end_task().await.unwrap();
         let report = rx.await.unwrap().unwrap();
         assert_eq!(report.outcome, CommandOutcome::AppliedUnverified);
         assert_eq!(owner.context.conversation.summary(), "assistant: First.");
@@ -2542,6 +3174,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         owner.terminal = Some(tx);
         owner.interrupt(Paused).await.unwrap();
+        owner.media_drain.take().unwrap().await.unwrap();
         let report = rx.await.unwrap().unwrap();
         assert_eq!(report.outcome, CommandOutcome::AppliedUnverified);
         assert_eq!(owner.context.conversation.summary(), "assistant: First.");
@@ -2584,7 +3217,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn speech_started_flushes_device_after_playback_submission_finishes() {
+    async fn speech_started_preserves_submitted_playback() {
         let (mut owner, audio) = final_playback(true).await;
         owner.playback.take().unwrap().await.unwrap();
         assert!(audio.is_playing());
@@ -2592,13 +3225,13 @@ mod tests {
         owner
             .speech_event(VoiceInput::Raw(Some(Ok(SpeechEvent::SpeechStarted))))
             .await;
-        assert!(!audio.is_playing());
+        assert!(audio.is_playing());
         assert!(owner.speech.is_some());
         assert_eq!(owner.status.state, Listening);
     }
 
     #[tokio::test]
-    async fn speech_started_stops_final_playback_after_returning_to_listening() {
+    async fn speech_started_preserves_pending_playback_after_returning_to_listening() {
         let (mut owner, audio) = final_playback(false).await;
         assert!(owner.playback.as_mut().unwrap().now_or_never().is_none());
         assert!(audio.is_playing());
@@ -2606,8 +3239,8 @@ mod tests {
         owner
             .speech_event(VoiceInput::Raw(Some(Ok(SpeechEvent::SpeechStarted))))
             .await;
-        assert!(!audio.is_playing());
-        assert!(owner.playback.is_none());
+        assert!(audio.is_playing());
+        assert!(owner.playback.is_some());
         assert!(owner.speech.is_some());
         assert_eq!(owner.status.state, Listening);
     }

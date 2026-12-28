@@ -192,7 +192,7 @@ fn permission_request_latches_and_preserves_exact_id_in_setup_prompt_and_cancel(
 }
 
 #[test]
-fn negotiated_resume_has_priority_and_only_safe_load_versions_can_replay() {
+fn negotiated_resume_has_priority_and_load_is_version_independent() {
     use ShellFailure::*;
     for (kind, version, caps, expected) in [
         (
@@ -211,15 +211,20 @@ fn negotiated_resume_has_priority_and_only_safe_load_versions_can_replay() {
             ShellKind::Gemini,
             "0.42.0",
             json!({"loadSession":true}),
-            None,
+            Some("session/load"),
         ),
         (
             ShellKind::Gemini,
             "0.67.9",
             json!({"loadSession":true}),
-            None,
+            Some("session/load"),
         ),
-        (ShellKind::Gemini, "", json!({"loadSession":true}), None),
+        (
+            ShellKind::Gemini,
+            "",
+            json!({"loadSession":true}),
+            Some("session/load"),
+        ),
         (
             ShellKind::Gemini,
             "0.68.0",
@@ -361,14 +366,14 @@ mod processes {
 
     struct Turn {
         task: JoinHandle<Result<ShellReply, ShellFailure>>,
-        bound: watch::Sender<bool>,
+        bound: watch::Sender<crate::connect::McpState>,
         revoked: watch::Receiver<Option<ShellFailure>>,
         cancel: CancellationToken,
     }
 
     impl Turn {
         fn start(invocation: ShellRun, profile: ShellProfile, limit: Duration) -> Self {
-            let (bound, rx) = watch::channel(false);
+            let (bound, rx) = watch::channel(crate::connect::McpState::Pending);
             let (failure, revoked) = watch::channel(None);
             let (progress, _) = mpsc::channel(16);
             let cancel = CancellationToken::new();
@@ -376,10 +381,15 @@ mod processes {
                 invocation,
                 profile,
                 Instant::now() + limit,
-                rx,
                 cancel.clone(),
-                progress,
-                failure,
+                crate::connect::ShellLink {
+                    bound: rx,
+                    completion: Default::default(),
+                    progress,
+                    revoked: failure,
+                    permissions: mpsc::channel(1).0,
+                    relay: None,
+                },
             ));
             Self {
                 task,
@@ -447,7 +457,10 @@ if [ -f fail ]; then exit 7; fi
         );
         let prompt: Value = serde_json::from_str(&wait_file(&root.join("prompts")).await).unwrap();
         assert_eq!(prompt["method"], "session/prompt");
-        turn.bound.send_replace(true);
+        turn.bound
+            .send_replace(crate::connect::McpState::Bound(crate::host::ClientId(
+                uuid::Uuid::new_v4(),
+            )));
         assert!(!end_turn.load(std::sync::atomic::Ordering::Acquire));
         fs::write(root.join("proceed"), "yes").unwrap();
         let reply = turn.result().await.unwrap();
@@ -458,7 +471,10 @@ if [ -f fail ]; then exit 7; fi
         assert_eq!(missing.result().await.unwrap_err(), ShellMcpMissing);
         fs::write(root.join("fail"), "yes").unwrap();
         let turn = Turn::start(invocation(root, true), profile, LIMIT);
-        turn.bound.send_replace(true);
+        turn.bound
+            .send_replace(crate::connect::McpState::Bound(crate::host::ClientId(
+                uuid::Uuid::new_v4(),
+            )));
         assert_eq!(turn.result().await.unwrap_err(), ShellExited);
         assert_eq!(
             fs::read_to_string(root.join("prompts"))
@@ -490,7 +506,10 @@ exec sleep 5
 "#,
         );
         let mut turn = Turn::start(invocation(root, true), custom(&program, "acp", true), LIMIT);
-        turn.bound.send_replace(true);
+        turn.bound
+            .send_replace(crate::connect::McpState::Bound(crate::host::ClientId(
+                uuid::Uuid::new_v4(),
+            )));
         timeout(Duration::from_secs(2), turn.revoked.changed())
             .await
             .unwrap()
@@ -572,11 +591,12 @@ cat
         );
         let mut request = invocation(root, false);
         request.prompt = format!("{}界", "x".repeat(32767));
+        let request_prompt = request.prompt.clone();
         let reply = Turn::start(request, custom(&program, "text", false), LIMIT)
             .result()
             .await
             .unwrap();
-        assert_eq!(reply.text, "x".repeat(32767));
+        assert_eq!(reply.text, request_prompt);
         for body in [
             "dd if=/dev/zero bs=1024 count=257 2>/dev/null",
             "echo malformed",
@@ -797,7 +817,10 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"turn.
             .unwrap();
         let args: Vec<_> = spec.args.iter().map(|s| s.to_str().unwrap()).collect();
         assert_eq!(&args[..2], ["exec", "-c"]);
-        assert_eq!(&args[3..], ["--json", "resume", "thread-1", "-"]);
+        assert_eq!(
+            &args[3..],
+            ["--skip-git-repo-check", "--json", "resume", "thread-1", "-"]
+        );
         let parsed: toml::Value = toml::from_str(args[2]).unwrap();
         let server = &parsed["mcp_servers"]["deskdive"];
         assert_eq!(
@@ -828,7 +851,11 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"turn.
         );
         let bound = Turn::start(request, profile("codex", true), LIMIT);
         assert_eq!(wait_file(&root.join("prompt")).await, "one prompt");
-        bound.bound.send_replace(true);
+        bound
+            .bound
+            .send_replace(crate::connect::McpState::Bound(crate::host::ClientId(
+                uuid::Uuid::new_v4(),
+            )));
         fs::write(root.join("proceed"), "yes").unwrap();
         let reply = bound.result().await.unwrap();
         assert_eq!(reply.text, "answer");
@@ -891,9 +918,9 @@ printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}' '{"type":"turn.
     }
 
     #[tokio::test]
-    async fn claude_private_file_removed_on_all_exits_and_ambient_desktop_off_refused() {
+    async fn claude_uses_only_the_injected_mcp_config_and_removes_it_on_all_exits() {
         let Some(root) =
-            isolated("claude_private_file_removed_on_all_exits_and_ambient_desktop_off_refused")
+            isolated("claude_uses_only_the_injected_mcp_config_and_removes_it_on_all_exits")
         else {
             return;
         };
@@ -929,7 +956,10 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-Y"}' \
             let prompt: Value =
                 serde_json::from_str(&fs::read_to_string(root.join("prompt")).unwrap()).unwrap();
             assert_eq!(prompt["message"]["content"], "one prompt");
-            turn.bound.send_replace(true);
+            turn.bound
+                .send_replace(crate::connect::McpState::Bound(crate::host::ClientId(
+                    uuid::Uuid::new_v4(),
+                )));
             if outcome == "cancel" {
                 turn.cancel.cancel();
             } else {
@@ -956,11 +986,10 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-Y"}' \
         let ambient = root.join(".claude.json");
         let managed=json!({"mcpServers":{"deskdive":{"command":std::env::current_exe().unwrap(),"args":["mcp"]}}}).to_string();
         fs::write(&ambient, &managed).unwrap();
-        let result = Turn::start(invocation(&root, false), profile("claude", false), LIMIT)
-            .result()
-            .await;
-        assert_eq!(result.unwrap_err(), ShellAttachFailed);
-        assert!(!root.join("prompt").exists());
+        let spec = Driver::New(profile("claude", false))
+            .prepare(&invocation(&root, false))
+            .unwrap();
+        assert!(spec.args.iter().any(|arg| arg == "--strict-mcp-config"));
         assert_eq!(fs::read_to_string(&ambient).unwrap(), managed);
         fs::write(
             &ambient,
@@ -970,11 +999,7 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-Y"}' \
         let off = Driver::New(profile("claude", false))
             .prepare(&invocation(&root, false))
             .unwrap();
-        assert!(
-            !off.args
-                .iter()
-                .any(|arg| arg == "--mcp-config" || arg == "--strict-mcp-config")
-        );
+        assert!(!off.args.iter().any(|arg| arg == "--mcp-config"));
         assert!(
             !off.env
                 .iter()

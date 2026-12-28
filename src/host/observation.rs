@@ -11,12 +11,13 @@ use super::{
     LocalHost, ObservationAccess, ObserveToken,
 };
 use crate::{
-    control::{ControlError, ControlHandle},
+    control::{ControlError, ControlHandle, ProtectionState},
     desktop::{
-        CaptureRequest, MonitorInfo, Observation, ObservationRef, Rect, ViewId, WindowInfo,
+        CaptureRequest, EntryEvidence, EntryPlatform, MonitorInfo, Observation, ObservationRef,
+        Rect, TextEntryEvidence, ViewId, WindowIdentity, WindowInfo, matches_app,
         semantic::{self, SemanticCoordinator, SemanticProvider, SemanticSnapshot, SnapshotLimits},
     },
-    surface::SurfaceKind,
+    surface::{AdmissionStamp, SurfaceBindingRef, SurfaceKind},
 };
 
 #[cfg(any(all(test, unix), target_os = "macos"))]
@@ -27,6 +28,16 @@ use crate::{
 #[cfg(any(all(test, unix), target_os = "macos"))]
 use tokio::time::{Instant, timeout_at};
 
+/// A missing identity can only be isolated for the current uninterrupted
+/// focus. Known windows retain their own protection across focus changes.
+#[derive(Default)]
+pub(crate) struct ProtectionLedger {
+    pub(crate) targets: Vec<(SurfaceBindingRef, Option<WindowIdentity>, ProtectionState)>,
+    pub(crate) foreground: Option<(SurfaceBindingRef, WindowIdentity)>,
+    pub(crate) focus_generation: u64,
+    pub(crate) revision: u64,
+}
+
 // Owner retains just the current client observation. A crop may borrow its
 // pixels while resident, but must never extend the lifetime of the raster pool.
 #[derive(Debug)]
@@ -34,6 +45,7 @@ struct ClientImage {
     client: ClientId,
     source: ObservationRef,
     access: ObservationAccess,
+    admission: AdmissionStamp,
     #[cfg(any(all(test, unix), target_os = "macos"))]
     view_id: ViewId,
     captured_at: tokio::time::Instant,
@@ -211,6 +223,97 @@ impl Observations {
         Ok(ExternalReply::Semantic(snapshot))
     }
 
+    fn admit(
+        &self,
+        control: &ControlHandle,
+        access: &ObservationAccess,
+        foreground: Option<&WindowIdentity>,
+        entry: Option<&EntryEvidence>,
+    ) -> Result<AdmissionStamp, HostError> {
+        let trusted = ProtectionLedger::trusted_source(self.desktop.as_deref());
+        let stamp = control
+            .image_admission(access, foreground, entry, trusted)
+            .ok_or_else(|| {
+                self.latest.lock().unwrap().take();
+                HostError::Unavailable("protected_entry".into())
+            })?;
+        if foreground.and_then(|w| w.app.as_ref()).is_some_and(|app| {
+            access
+                .excluded_apps
+                .iter()
+                .any(|rule| matches_app(EntryPlatform::default(), rule, app))
+        }) {
+            self.latest.lock().unwrap().take();
+            return Err(HostError::Unavailable("policy_denied".into()));
+        }
+        if *control.handoff_isolation().borrow()
+            || self.desktop.as_ref().is_some_and(|d| {
+                d.binding() != access.binding
+                    || d.visibility_revision() != access.visibility_revision
+            })
+        {
+            return Err(HostError::Unavailable("stale_context".into()));
+        }
+        Ok(stamp)
+    }
+
+    async fn check_image(
+        &self,
+        control: &ControlHandle,
+        access: &ObservationAccess,
+        expected: Option<&WindowIdentity>,
+        ocr: bool,
+    ) -> Result<AdmissionStamp, HostError> {
+        let desktop = self.desktop.as_deref();
+        if access.binding.kind != SurfaceKind::Native {
+            return self.admit(control, access, expected, None);
+        }
+        // OCR adds a semantic check. It must never bypass a native positive
+        // or clear a latch after a failed native probe on the same capture.
+        let native = if let Some(desktop) = desktop {
+            TextEntryEvidence::probe(desktop, access.clock_origin).await
+        } else {
+            None
+        };
+        let mut expected = expected;
+        let entry = if (ocr || desktop.is_none())
+            && let Some(provider) = self.provider(access)
+        {
+            if desktop.is_some() {
+                let window = native.as_ref().and_then(|entry| entry.window.as_ref());
+                self.admit(control, access, expected.or(window), native.as_ref())?;
+                if expected.is_some() && window.is_some() && expected != window {
+                    return Err(HostError::Unavailable("stale_context".into()));
+                }
+                expected = expected.or(window);
+            }
+            provider.focused_entry().await.ok()
+        } else {
+            native
+        };
+        let sampled = entry
+            .as_ref()
+            .filter(|e| e.sample.source == ProtectionLedger::trusted_source(desktop))
+            .and_then(|e| e.window.as_ref());
+        // Without a local desktop, WindowInfo lacks process and lifetime.
+        // Preserve the full native identity when the visible fields agree.
+        let matched = match (expected, sampled) {
+            (Some(frame), Some(probe)) if desktop.is_some() => frame == probe,
+            (Some(frame), Some(probe)) => frame.id == probe.id && frame.app == probe.app,
+            _ => true,
+        };
+        let foreground = if matched {
+            sampled.or(expected)
+        } else {
+            expected
+        };
+        let stamp = self.admit(control, access, foreground, entry.as_ref())?;
+        if !matched {
+            return Err(HostError::Unavailable("stale_context".into()));
+        }
+        Ok(stamp)
+    }
+
     pub(super) async fn image(
         &self,
         host: &LocalHost,
@@ -231,11 +334,31 @@ impl Observations {
         }
         let control = host.control();
         let access = control.observation_access(client).await?;
+        #[cfg(any(all(test, unix), target_os = "macos"))]
+        let ocr_enabled = self.native_ocr.is_some()
+            && access.binding.kind == SurfaceKind::Native
+            && access.excluded_apps.is_empty();
+        #[cfg(not(any(all(test, unix), target_os = "macos")))]
+        let ocr_enabled = false;
+        let mut isolation = control.handoff_isolation();
+        if *isolation.borrow_and_update() {
+            return Err(HostError::Unavailable("stale_context".into()));
+        }
+        // Probe before touching a retained raster or requesting new pixels.
+        let admission = self
+            .check_image(control, &access, None, ocr_enabled)
+            .await?;
+        if control.observation_access(client).await? != access
+            || !control.image_admission_current(admission)
+            || isolation.has_changed().unwrap_or(true)
+        {
+            return Err(HostError::Unavailable("stale_context".into()));
+        }
         let (retained, since) = {
             let latest = self.latest.lock().unwrap();
             let view = latest
                 .as_ref()
-                .filter(|v| v.client == client && v.access == access);
+                .filter(|v| v.client == client && v.access == access && v.admission == admission);
             if let (Some(source), Some(roi)) = (source, roi) {
                 // Only fresh native captures can re-prove app coverage.
                 if access.binding.kind == SurfaceKind::Native && !access.excluded_apps.is_empty() {
@@ -255,12 +378,6 @@ impl Observations {
         };
         // Forward only the client's explicit full-display maximum. Fresh ROIs,
         // OCR and adapter region seams need the original source until render.
-        #[cfg(any(all(test, unix), target_os = "macos"))]
-        let ocr_enabled = self.native_ocr.is_some()
-            && access.binding.kind == SurfaceKind::Native
-            && access.excluded_apps.is_empty();
-        #[cfg(not(any(all(test, unix), target_os = "macos")))]
-        let ocr_enabled = false;
         let size_at_delivery = (access.binding.kind != SurfaceKind::Native || ocr_enabled)
             && roi.is_none()
             && request.max_size.is_some();
@@ -274,6 +391,19 @@ impl Observations {
                 host.capture(capture, roi).await?
             }
         };
+        let foreground = match &self.desktop {
+            Some(desktop) => desktop.window_identity(&obs),
+            None => obs.active_window.as_ref().map(WindowIdentity::from),
+        };
+        // Do not even hash the viewport if protection changed during capture.
+        if self
+            .check_image(control, &access, foreground.as_ref(), ocr_enabled)
+            .await?
+            != admission
+            || isolation.has_changed().unwrap_or(true)
+        {
+            return Err(HostError::Unavailable("stale_context".into()));
+        }
         let render_roi = if size_at_delivery {
             Some(obs.bounds)
         } else {
@@ -288,12 +418,20 @@ impl Observations {
                 access.visibility_revision,
             )
             .await?;
+        if self
+            .check_image(control, &access, foreground.as_ref(), ocr_enabled)
+            .await?
+            != admission
+        {
+            return Err(HostError::Unavailable("stale_context".into()));
+        }
         let current = control.observation_access(client).await?;
         if current.visibility_revision != access.visibility_revision
             || current.generation_id != access.generation_id
             || current.binding != access.binding
             || current.session_id != access.session_id
             || (source.is_some() && current != access)
+            || isolation.has_changed().unwrap_or(true)
         {
             return Err(HostError::Unavailable("stale_context".into()));
         }
@@ -310,6 +448,7 @@ impl Observations {
             client,
             source: viewport.source,
             access: current.clone(),
+            admission,
             #[cfg(any(all(test, unix), target_os = "macos"))]
             view_id: viewport.view_id,
             captured_at: obs.captured_at,
@@ -345,9 +484,26 @@ impl Observations {
                 crop: crop_bounds(&obs.frame, obs.bounds, delivered.roi),
                 captured_at: obs.captured_at,
             };
-            if let Some(rows) = self.recognize(control, &image).await? {
+            let rows = self.recognize(control, &image).await?;
+            // Recognition can time out or return no rows. Recheck the image
+            // even on those paths before making the JPEG available.
+            if self
+                .check_image(control, &current, foreground.as_ref(), true)
+                .await?
+                != admission
+            {
+                return Err(HostError::Unavailable("stale_context".into()));
+            }
+            if let Some(rows) = rows {
                 attach(frame, rows);
             }
+        }
+        if control.observation_access(client).await? != current
+            || isolation.has_changed().unwrap_or(true)
+            || !control.image_admission_current(admission)
+        {
+            self.latest.lock().unwrap().take();
+            return Err(HostError::Unavailable("stale_context".into()));
         }
         Ok(ExternalReply::Image { result, viewport })
     }
@@ -413,8 +569,11 @@ impl Observations {
         };
         current().await?;
         // Neither query publishes semantic authority or captures a frame.
-        let (snapshot, entry) = tokio::try_join!(
-            provider.snapshot(
+        let entry = provider.focused_entry().await.ok()?;
+        self.admit(control, image.access, entry.window.as_ref(), Some(&entry))
+            .ok()?;
+        let snapshot = provider
+            .snapshot(
                 image.access.binding.reference,
                 image.access.topology_revision,
                 &[],
@@ -425,10 +584,9 @@ impl Observations {
                     timeout: SEMANTIC_SNAPSHOT_TIMEOUT
                         .min(deadline.saturating_duration_since(Instant::now())),
                 },
-            ),
-            provider.focused_entry()
-        )
-        .ok()?;
+            )
+            .await
+            .ok()?;
         if !image.eligible(&snapshot, &entry) {
             return None;
         }
@@ -437,6 +595,8 @@ impl Observations {
         // A new positive clearance is required after recognition. A failed or
         // protected entry never reaches the helper and is never retried.
         let after = provider.focused_entry().await.ok()?;
+        self.admit(control, image.access, Some(&snapshot.window), Some(&after))
+            .ok()?;
         current().await?;
         image.clear(&after, &snapshot.window).then_some(rows)
     }
@@ -586,6 +746,112 @@ mod tests {
     };
     use futures::future::BoxFuture;
     use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn protection_denies_before_capture_and_before_delivery_even_after_timeout() {
+        use crate::desktop::EntryState;
+        struct Probe(Mutex<std::collections::VecDeque<EntryEvidence>>);
+        impl SemanticProvider for Probe {
+            fn snapshot<'a>(
+                &'a self,
+                _: SurfaceBindingRef,
+                _: u64,
+                _: &'a [String],
+                _: SnapshotLimits,
+            ) -> BoxFuture<'a, Result<SemanticSnapshot, DesktopError>> {
+                panic!("image protection must not request a tree")
+            }
+            fn focused_entry(&self) -> BoxFuture<'_, Result<EntryEvidence, DesktopError>> {
+                let entry = self.0.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { Ok(entry) })
+            }
+        }
+
+        let (host, desktop) = test_host().await;
+        let control = host.control();
+        let ExternalReply::Registered(caps) = control
+            .request(ExternalRequest::RegisterClient)
+            .await
+            .unwrap()
+        else {
+            panic!("registration")
+        };
+        let entry = |state, sampled_mono_us| EntryEvidence {
+            window: Some(WindowIdentity {
+                id: "fake".into(),
+                app: Some("Fake".into()),
+                process_id: None,
+                lifetime: None,
+            }),
+            sample: crate::control::EntryEvidenceRef {
+                source: ProtectionLedger::trusted_source(None),
+                state,
+                reason: None,
+                sampled_mono_us,
+            },
+        };
+        let probe = Arc::new(Probe(Mutex::new(
+            [
+                entry(EntryState::Protected, 10),
+                entry(EntryState::Unavailable, 11),
+                entry(EntryState::Clear, 10),
+                entry(EntryState::Clear, 12),
+                entry(EntryState::Protected, 13),
+                entry(EntryState::Clear, 14),
+                entry(EntryState::Clear, 15),
+                entry(EntryState::Protected, 16),
+                entry(EntryState::Unavailable, 17),
+            ]
+            .into(),
+        )));
+        let state = Observations::new(Some(probe), false);
+        let read = || {
+            state.image(
+                &host,
+                caps.client_scope,
+                Default::default(),
+                None,
+                None,
+                None,
+            )
+        };
+        for _ in 0..3 {
+            assert!(read().await.is_err());
+            assert!(desktop.observation_metadata().is_empty());
+        }
+        assert!(read().await.is_err());
+        assert_eq!(desktop.observation_metadata().len(), 1);
+        assert_eq!(host.jpeg_encodes(), 0);
+        assert!(read().await.is_err());
+        assert!(read().await.is_err());
+        assert_eq!(desktop.observation_metadata().len(), 2);
+        assert_eq!(host.jpeg_encodes(), 1);
+        assert!(state.latest.lock().unwrap().is_none());
+        #[cfg(unix)]
+        {
+            // Losing native focus cannot let an OCR clear lift the prior latch.
+            desktop.set_active_window(None);
+            let clear = Arc::new(Probe(Mutex::new([entry(EntryState::Clear, 18)].into())));
+            let mut ocr = Observations::new(Some(clear.clone()), true);
+            ocr.desktop = Some(desktop.clone());
+            assert!(
+                ocr.image(
+                    &host,
+                    caps.client_scope,
+                    Default::default(),
+                    None,
+                    None,
+                    None
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(clear.0.lock().unwrap().len(), 1);
+            assert_eq!(desktop.observation_metadata().len(), 2);
+            assert_eq!(host.jpeg_encodes(), 1);
+        }
+        control.stop().await.unwrap();
+    }
 
     #[derive(Default)]
     struct Provider {

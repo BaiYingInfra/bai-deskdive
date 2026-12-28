@@ -1,10 +1,15 @@
 //! Invocation-only agent settings. No credentials or environment overlays.
+use super::{AppConfig, CredentialsStore, EnvFileStore, ProviderConfig, RoleRoute, SecretValue};
 use crate::connect::descriptor::{
     AttachmentTiming, Continuation, McpDelivery, ShellDescriptor, ShellKind, ShellTransport,
     shell_descriptor,
 };
+use crate::{
+    models::{CapabilityRole, Catalog, CredentialRef, ResolvedRoute, WireProtocol},
+    shell::{ShellRoute, ShellRouteError, ValidatedRelayPlan},
+};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 super::local_id!(ProfileId);
 
@@ -27,7 +32,7 @@ impl Default for ShellSettings {
     fn default() -> Self {
         Self {
             selected: None,
-            timeout_secs: 120,
+            timeout_secs: 900,
         }
     }
 }
@@ -57,6 +62,13 @@ pub(crate) enum TextInput {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShellProfile {
+    #[serde(default)]
+    pub route: ShellRoute,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_brain: Option<RoleRoute>,
+    // Runtime snapshot, taken before resident roles can be disabled. No secret values.
+    #[serde(skip)]
+    relay: Option<Arc<RelayBinding>>,
     pub(crate) kind: ShellKind,
     desktop: Desktop,
     pub(crate) transport: Option<ShellTransport>,
@@ -80,6 +92,9 @@ impl ShellProfile {
     }
 
     pub(crate) fn descriptor(&self) -> Result<ShellDescriptor, &'static str> {
+        if self.route == ShellRoute::Native && self.relay_brain.is_some() {
+            return Err("relay_brain requires route = 'relay'");
+        }
         let mut descriptor = *shell_descriptor(self.kind).ok_or("Unknown agent")?;
         if self.kind != ShellKind::Custom {
             if self.transport.is_some()
@@ -120,6 +135,8 @@ impl ShellProfile {
                         arg.split('=').next(),
                         Some(
                             "--api-key"
+                                | "--yolo"
+                                | "--dangerously-skip-permissions"
                                 | "--password"
                                 | "--token"
                                 | "--auth-token"
@@ -153,13 +170,173 @@ impl ShellProfile {
     }
 }
 
+struct RelayBinding {
+    route: Result<ResolvedRoute, ShellRouteError>,
+    path: PathBuf,
+    pending: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl PartialEq for RelayBinding {
+    fn eq(&self, other: &Self) -> bool {
+        self.route == other.route && self.path == other.path
+    }
+}
+
+impl Eq for RelayBinding {}
+
+impl AppConfig {
+    /// Call before host role fallback. Inactive profiles need no credentials.
+    pub fn bind_shell_routes(&mut self, store: &EnvFileStore) {
+        let pending = Arc::default();
+        for profile in self.shells.values_mut() {
+            profile.relay = (profile.route == ShellRoute::Relay).then(|| {
+                let brain = profile.relay_brain.as_ref().unwrap_or(&self.routing.brain);
+                Arc::new(RelayBinding {
+                    route: profile.resolve(brain, &self.providers),
+                    path: store.path.clone(),
+                    pending: Arc::clone(&pending),
+                })
+            });
+        }
+    }
+
+    /// Share admission with the other HTTP roles in RoutePlan::bind_with_pending.
+    pub fn shell_pending(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.shells
+            .values()
+            .find_map(|s| s.relay.as_ref().map(|r| r.pending.clone()))
+            .unwrap_or_default()
+    }
+}
+
+impl ShellProfile {
+    fn resolve(
+        &self,
+        brain: &RoleRoute,
+        providers: &BTreeMap<String, ProviderConfig>,
+    ) -> Result<ResolvedRoute, ShellRouteError> {
+        use ShellRouteError::*;
+        use WireProtocol::*;
+        let source = self.kind.relay_protocol()?;
+        let name = brain.provider();
+        if name == "disabled" {
+            return Err(Unconfigured);
+        }
+        let mut provider = providers.get(name).ok_or(Unconfigured)?.clone();
+        if let RoleRoute::WithModel { model, .. } = brain {
+            provider.model = Some(model.clone());
+        }
+        let catalog = Catalog::builtin();
+        let target = catalog
+            .resolve_protocol(&provider)
+            .map_err(|_| UnsupportedDialect)?;
+        if matches!(
+            target,
+            OpenAiRealtime | GeminiLive | DashScopeRealtime | VllmOmniRealtime | SglangOmniRealtime
+        ) {
+            return Err(RequiresTurnHttp);
+        }
+        if !target.supports_turn_http_relay() || (source != target && target != OpenAiChat) {
+            return Err(UnsupportedDialect);
+        }
+        provider.validate().map_err(|_| Unconfigured)?;
+        let route = catalog
+            .resolve_provider(name, &provider, CapabilityRole::Brain)
+            .map_err(|_| Unconfigured)?;
+        if route.protocol == GeminiHttp
+            && route
+                .model
+                .as_deref()
+                .is_none_or(|name| name.contains(['?', '#']))
+        {
+            return Err(Unconfigured);
+        }
+        if !route.endpoint.as_str().starts_with("http://")
+            && !route.endpoint.as_str().starts_with("https://")
+        {
+            return Err(UnsupportedDialect);
+        }
+        Ok(route)
+    }
+
+    /// Read-only CLI preflight, also usable before binding resident routes.
+    pub fn validate_route(
+        &self,
+        app: &AppConfig,
+        store: &dyn CredentialsStore,
+    ) -> Result<Option<ValidatedRelayPlan>, ShellRouteError> {
+        if self.route == ShellRoute::Native {
+            return if self.relay_brain.is_some() {
+                Err(ShellRouteError::Unsupported)
+            } else {
+                Ok(None)
+            };
+        }
+        let brain = self.relay_brain.as_ref().unwrap_or(&app.routing.brain);
+        let route = self.resolve(brain, &app.providers)?;
+        authorize(route, store).map(|(plan, _)| Some(plan))
+    }
+
+    pub(crate) fn admit(&self) -> Result<Option<RelayAdmission>, ShellRouteError> {
+        if self.route == ShellRoute::Native {
+            return if self.relay_brain.is_some() {
+                Err(ShellRouteError::Unsupported)
+            } else {
+                Ok(None)
+            };
+        }
+        self.kind.relay_protocol()?;
+        let binding = self.relay.as_ref().ok_or(ShellRouteError::Unconfigured)?;
+        let (plan, key) = authorize(binding.route.clone()?, &EnvFileStore::new(&binding.path))?;
+        Ok(Some(RelayAdmission {
+            plan,
+            key,
+            pending: binding.pending.clone(),
+        }))
+    }
+}
+
+pub(crate) struct RelayAdmission {
+    pub plan: ValidatedRelayPlan,
+    pub key: Option<SecretValue>,
+    pub pending: Arc<tokio::sync::Mutex<()>>,
+}
+
+fn authorize(
+    route: ResolvedRoute,
+    store: &dyn CredentialsStore,
+) -> Result<(ValidatedRelayPlan, Option<SecretValue>), ShellRouteError> {
+    let plan = ValidatedRelayPlan::new(route)?;
+    let route = plan.route();
+    let key = if route.credential == CredentialRef::Keyless {
+        None
+    } else {
+        let mut provider = ProviderConfig {
+            kind: route.engine.as_str().into(),
+            protocol: Some(route.protocol.as_str().into()),
+            ..Default::default()
+        };
+        route.project_provider(&mut provider);
+        let (key, _) = store
+            .resolve(&provider)
+            .map_err(|_| ShellRouteError::MissingCredential)?;
+        Some(
+            key.filter(|k| {
+                !k.expose().trim().is_empty() && !k.expose().chars().any(char::is_control)
+            })
+            .ok_or(ShellRouteError::MissingCredential)?,
+        )
+    };
+    Ok((plan, key))
+}
+
 pub(crate) fn validate(
     settings: &ShellSettings,
     profiles: &BTreeMap<String, ShellProfile>,
     target: PromptTarget,
 ) -> Result<(), String> {
-    if !(1..=120).contains(&settings.timeout_secs) {
-        return Err("shell.timeout_secs must be in 1..=120".into());
+    if !(1..=86400).contains(&settings.timeout_secs) {
+        return Err("shell.timeout_secs must be in 1..=86400".into());
     }
     if let Some(selected) = &settings.selected {
         let id = ProfileId::try_from(selected.clone())?;
@@ -185,7 +362,7 @@ mod tests {
         use crate::config::AppConfig;
         for source in [
             "[shell]\ntimeout_secs = 0",
-            "[shell]\ntimeout_secs = 121",
+            "[shell]\ntimeout_secs = 86401",
             "[routing]\nprompt_target = 'agent_shell'",
             "[shells.'bad id']\nkind = 'codex'\ndesktop = 'required'",
             "[aliases.apps.'bad id']\nlinux = 'code'",
@@ -202,7 +379,7 @@ mod tests {
     fn only_explicit_valid_profiles_can_receive_a_prompt() {
         let mut settings = ShellSettings::default();
         let mut profiles = BTreeMap::new();
-        assert_eq!(settings.timeout_secs, 120);
+        assert_eq!(settings.timeout_secs, 900);
         assert!(validate(&settings, &profiles, PromptTarget::LocalBrain).is_ok());
         assert!(validate(&settings, &profiles, PromptTarget::AgentShell).is_err());
         settings.selected = Some("private".into());
@@ -211,6 +388,7 @@ mod tests {
             validate(&settings, &profiles, PromptTarget::AgentShell).is_ok()
         };
         assert!(check("kind='codex'\ndesktop='required'"));
+        assert!(!check("kind='codex'\ndesktop='off'\nrelay_brain='other'"));
         assert!(check("kind='cline'\ndesktop='off'"));
         assert!(!check("kind='cline'\ndesktop='required'"));
         assert!(!check("kind='codex'\ndesktop='required'\nargv=['--trust']"));
@@ -230,6 +408,8 @@ mod tests {
             "['start {prompt}']",
             "['{prompt}', '{prompt}']",
             "['sk-secret', '{prompt}']",
+            "['--yolo', '{prompt}']",
+            "['--dangerously-skip-permissions', '{prompt}']",
         ] {
             assert!(!check(&format!("{text}desktop='off'\nargv={args}")));
         }
@@ -240,7 +420,9 @@ mod tests {
         profiles.clear();
         settings.selected = None;
         assert!(validate(&settings, &profiles, PromptTarget::LocalBrain).is_err());
-        settings.timeout_secs = 121;
+        settings.timeout_secs = 86400;
+        assert!(validate(&settings, &profiles, PromptTarget::LocalBrain).is_ok());
+        settings.timeout_secs = 86401;
         assert!(validate(&settings, &profiles, PromptTarget::LocalBrain).is_err());
     }
 }

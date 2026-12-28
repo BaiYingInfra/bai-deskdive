@@ -723,6 +723,46 @@ fn playback_needs_the_real_key_and_position_and_respects_strict_precision() {
     }
 }
 
+#[test]
+fn raw_playback_keeps_three_samples_and_rejects_unknown_zero() {
+    let key = PlaybackKey {
+        epoch: EpochId(7),
+        output_id: OutputId(41),
+    };
+    let caps = InteractiveCapabilities {
+        audio_output: true,
+        truncate: true,
+        ..Default::default()
+    };
+    let pos = PlaybackPosition {
+        key,
+        samples: 3,
+        precision: PlaybackPrecision::Confirmed,
+    };
+    let report = |p| PlaybackReport::from_raw_position(caps, key, p, 4, true);
+    assert_eq!(report(pos), Some(PlaybackReport::Truncate(pos)));
+    let zero = PlaybackPosition { samples: 0, ..pos };
+    assert_eq!(report(zero), Some(PlaybackReport::Truncate(zero)));
+    assert_eq!(
+        report(PlaybackPosition {
+            precision: PlaybackPrecision::Unknown,
+            ..zero
+        }),
+        None
+    );
+    assert_eq!(report(PlaybackPosition { samples: 5, ..pos }), None);
+    assert_eq!(
+        report(PlaybackPosition {
+            key: PlaybackKey {
+                epoch: EpochId(6),
+                ..key
+            },
+            ..pos
+        }),
+        None
+    );
+}
+
 const WAIT: Duration = Duration::from_secs(3);
 type Peer = WebSocketStream<TcpStream>;
 
@@ -1887,7 +1927,7 @@ async fn only_live_occupancy_at_the_declared_high_water_offers_rotation() {
         (8192, 6144),
         (16384, 12288),
         (32768, 24576),
-        (256000, 96000),
+        (256000, 192000),
     ] {
         let mut session = live.session(&connection, SessionMemory::default());
         session.epoch = Some(PromptEpoch {
@@ -2065,7 +2105,7 @@ async fn go_away_drains_revoked_work_once_and_freezes_the_latest_owner_handover(
                 .contains("settled answer")
         );
         let tail = parts[1]["text"].as_str().unwrap();
-        assert_eq!(tail.matches("Task outcome:").count(), 8);
+        assert_eq!(tail.matches("Task outcome:").count(), 10);
         assert_eq!(tail.matches("pinned-").count(), 8);
         assert_eq!(tail.matches("locate invoice").count(), 1);
         for (index, line) in tail

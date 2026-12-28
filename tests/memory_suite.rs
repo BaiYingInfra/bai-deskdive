@@ -594,7 +594,7 @@ fn memory_reload_and_both_non_reset_flush_forms_keep_late_commits_once() {
             next.snapshot.summary,
             "user: earlier — assistant: ready\nuser: committed text — assistant: late answer"
         );
-        assert_eq!(next.snapshot.memory.unwrap().text, "new reference");
+        assert_eq!(next.snapshot.memory.as_ref().unwrap().text, "new reference");
         assert_eq!(
             next.live.pins.entries(),
             &[(AnchorKind::Constraint, "keep pinned".into())]

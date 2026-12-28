@@ -1045,7 +1045,8 @@ impl Renderer {
                 }
                 StatusPausedShort
             }
-            PillState::Running | PillState::Reviewing(_) => {
+            PillState::Reviewing(prompt) => match prompt.retired {},
+            PillState::Running => {
                 fill(
                     &mut p,
                     &PathBuilder::from_circle(x, y, 6. * s).unwrap(),

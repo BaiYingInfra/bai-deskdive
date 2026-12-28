@@ -66,7 +66,10 @@ async fn attached_hud_auto_reports_resident_visibility_even_with_local_headless_
         telemetry::JsonlLedger,
     };
     use std::process::Stdio;
-    use tokio::{io::AsyncWriteExt, process::Command};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        process::Command,
+    };
 
     for visible in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -111,15 +114,23 @@ async fn attached_hud_auto_reports_resident_visibility_even_with_local_headless_
             cmd.arg("--headless");
         }
         let mut client = cmd.spawn().unwrap();
-        client.stdin.take().unwrap().write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"session_status\"}}\n").await.unwrap();
-        let output = tokio::time::timeout(Duration::from_secs(10), client.wait_with_output())
-            .await
-            .unwrap()
-            .unwrap();
+        let mut input = client.stdin.take().unwrap();
+        input.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"session_status\"}}\n").await.unwrap();
+        let mut line = String::new();
+        let output = tokio::time::timeout(Duration::from_secs(10), async {
+            BufReader::new(client.stdout.take().unwrap())
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            drop(input);
+            client.wait_with_output().await.unwrap()
+        })
+        .await
+        .unwrap();
         server.cancellation_token().cancel();
         task.await.unwrap().unwrap();
         assert!(output.status.success(), "{output:?}");
-        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
         let data = &response["result"]["structuredContent"];
         assert_eq!(
             data["session_id"],
@@ -847,12 +858,13 @@ async fn duplex_onset_has_no_transcript_and_the_final_owns_the_next_generation()
         .push(Ok(SpeechEvent::Audio(vec![2048; 4800])));
     until(|| !hud.io.brains.lock().unwrap().is_empty()).await;
     let (scene, onset) = hud.last();
-    assert_eq!(scene.pill, PillState::Running);
+    assert_eq!(scene.pill, PillState::Listening);
     assert!(onset.command.is_none());
     hud.recognition
         .push(Ok(SpeechEvent::Final("check the inbox".into())));
     until(|| hud.io.brains.lock().unwrap().len() == 2).await;
-    let (_, accepted) = hud.last();
+    let (scene, accepted) = hud.last();
+    assert_eq!(scene.pill, PillState::Running);
     assert!(accepted.command.is_none());
     assert!(
         hud.cues
@@ -861,7 +873,22 @@ async fn duplex_onset_has_no_transcript_and_the_final_owns_the_next_generation()
             .iter()
             .all(|cue| !matches!(cue.kind, HudCueKind::Voice(_) | HudCueKind::Partial(_)))
     );
-    assert!(accepted.generation_id > onset.generation_id);
+    assert_eq!(accepted.generation_id, onset.generation_id);
+    let origins = hud
+        .io
+        .brains
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(ctx, _)| ctx.command_origin)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        origins,
+        [
+            Some(CommandOrigin::ProvisionalSpeech),
+            Some(CommandOrigin::CommittedSpeech)
+        ]
+    );
     let cues = hud.cues.lock().unwrap().clone();
     assert_eq!(cues.last().unwrap().generation_id, accepted.generation_id);
     assert!(cues.windows(2).all(|pair| pair[0].seq < pair[1].seq));

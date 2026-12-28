@@ -159,6 +159,7 @@ pub fn ipc_error_exit(code: &str) -> ExitStatusCode {
         "blocked" | "busy" | "session_busy" | "revision_conflict" | "already_active"
         | "not_active" | "disk_full" | "permission_denied" => ExitStatusCode::Blocked,
         "config" | "invalid_data" | "invalid_request" => ExitStatusCode::Config,
+        _ if crate::ui_copy::shell_refusal(code).is_some() => ExitStatusCode::Config,
         "unavailable" | "control_unavailable" | "no_ffmpeg" | "clean_unsupported" => {
             ExitStatusCode::Unavailable
         }

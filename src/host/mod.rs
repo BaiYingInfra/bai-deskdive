@@ -3,6 +3,7 @@ pub mod ipc;
 pub mod local;
 pub mod observation;
 
+pub use crate::shell::ShellRouteError;
 pub use external::*;
 pub use ipc::IpcHost;
 pub use local::LocalHost;
@@ -452,6 +453,19 @@ mod review_tests {
         outcome: SubmissionOutcome,
         review_progress: Option<ReviewProgress>,
         observation: Option<HostObservation>,
+    }
+
+    #[test]
+    fn ipc_v2_decodes_legacy_review_without_metadata() {
+        let wire = rmp_serde::to_vec_named(&json!({
+            "outcome": {"reviewing": 12},
+            "review_progress": {"completed_steps": 1, "planned_steps": 3}
+        }))
+        .unwrap();
+        let reply: SubmitReply = rmp_serde::from_slice(&wire).unwrap();
+        assert_eq!(reply.outcome, SubmissionOutcome::Reviewing(ReviewId(12)));
+        assert_eq!(reply.review_progress.unwrap().completed_steps, 1);
+        assert!(reply.review_metadata.is_none());
     }
 
     #[test]

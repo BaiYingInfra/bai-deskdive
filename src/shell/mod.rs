@@ -11,10 +11,128 @@ use crate::{
     config::{ShellProfile, shell::TextInput},
     connect::descriptor::ShellTransport,
     control::{ProposalOrigin, SurfaceBindingRef},
+    models::{CapabilityRole, ExchangeKind, ResolvedRoute},
 };
 pub(crate) use session::run;
-use std::{ffi::OsString, path::PathBuf, process::ExitStatus as ProcessExit};
+use std::{
+    ffi::OsString,
+    path::PathBuf,
+    process::ExitStatus as ProcessExit,
+    sync::atomic::{AtomicU8, Ordering},
+};
 use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellRoute {
+    #[default]
+    Native,
+    Relay,
+}
+
+/// Definitive refusals issued before a shell invocation starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ShellRouteError {
+    #[error("This shell does not support model relay.")]
+    Unsupported,
+    #[error("Choose a model profile for shell relay.")]
+    Unconfigured,
+    #[error(
+        "This backend runs a continuous realtime session. Run it directly in DeskDive's native mode, or choose a turn-based HTTP model profile for shell relay."
+    )]
+    RequiresTurnHttp,
+    #[error("This shell and model profile use incompatible request formats.")]
+    UnsupportedDialect,
+    #[error("Set up the credentials for the shell relay model profile.")]
+    MissingCredential,
+}
+
+impl ShellRouteError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Unsupported => "shell_relay_unsupported",
+            Self::Unconfigured => "shell_relay_unconfigured",
+            Self::RequiresTurnHttp => "shell_relay_requires_turn_http",
+            Self::UnsupportedDialect => "shell_relay_unsupported_dialect",
+            Self::MissingCredential => "shell_relay_missing_credential",
+        }
+    }
+}
+
+/// An invocation's resolved Brain route. Only shell validation may issue a plan.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ValidatedRelayPlan(ResolvedRoute);
+
+impl ValidatedRelayPlan {
+    /// The caller checks shell support, dialect compatibility and credentials.
+    pub(crate) fn new(route: ResolvedRoute) -> Result<Self, ShellRouteError> {
+        if route.role != CapabilityRole::Brain {
+            return Err(ShellRouteError::Unsupported);
+        }
+        if !route.protocol.supports_turn_http_relay() {
+            return Err(match route.protocol.exchange_kind() {
+                ExchangeKind::Interactive => ShellRouteError::RequiresTurnHttp,
+                ExchangeKind::Bounded => ShellRouteError::UnsupportedDialect,
+            });
+        }
+        Ok(Self(route))
+    }
+
+    pub(crate) fn route(&self) -> &ResolvedRoute {
+        &self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Completion {
+    Starting,
+    Negotiating,
+    Prompting,
+    TerminalSeen,
+    Settled,
+    Cancelled,
+    Failed,
+}
+
+/// One supervisor and its transport share the terminal decision for a single run.
+#[derive(Default)]
+pub struct ShellCompletion(AtomicU8);
+
+impl ShellCompletion {
+    pub fn load(&self) -> Completion {
+        use Completion::*;
+        [
+            Starting,
+            Negotiating,
+            Prompting,
+            TerminalSeen,
+            Settled,
+            Cancelled,
+            Failed,
+        ][self.0.load(Ordering::Acquire) as usize]
+    }
+
+    /// Only success requires a protocol terminal. Cancellation and failure can end setup.
+    #[must_use]
+    pub fn transition(&self, from: Completion, to: Completion) -> bool {
+        use Completion::*;
+        matches!(
+            (from, to),
+            (Starting, Negotiating)
+                | (Negotiating, Prompting)
+                | (Prompting, TerminalSeen)
+                | (TerminalSeen, Settled)
+                | (
+                    Starting | Negotiating | Prompting | TerminalSeen,
+                    Cancelled | Failed
+                )
+        ) && self
+            .0
+            .compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ShellProfileId(pub String);
@@ -268,6 +386,7 @@ macro_rules! redacted {
 }
 
 redacted!(
+    ValidatedRelayPlan,
     ShellProfileId,
     ResumeHandle,
     ShellRun,
@@ -277,6 +396,54 @@ redacted!(
     ShellEffect,
     ShellReply
 );
+
+#[test]
+fn relay_plan_requires_a_turn_http_brain() {
+    use crate::models::{Catalog, WireProtocol};
+    let provider = crate::config::ProviderConfig {
+        kind: "openai-compat".into(),
+        model: Some("example".into()),
+        endpoint: Some("http://localhost:8080/v1".into()),
+        ..Default::default()
+    };
+    let mut route = Catalog::builtin()
+        .resolve_provider("local", &provider, CapabilityRole::Brain)
+        .unwrap();
+    let plan = ValidatedRelayPlan::new(route.clone()).unwrap();
+    assert_eq!(plan.route(), &route);
+    route.protocol = WireProtocol::OllamaChat;
+    assert_eq!(
+        ValidatedRelayPlan::new(route.clone()),
+        Err(ShellRouteError::UnsupportedDialect)
+    );
+    route.protocol = WireProtocol::OpenAiRealtime;
+    assert_eq!(
+        ValidatedRelayPlan::new(route.clone()),
+        Err(ShellRouteError::RequiresTurnHttp)
+    );
+    route.protocol = WireProtocol::OpenAiChat;
+    route.role = CapabilityRole::Motor;
+    assert_eq!(
+        ValidatedRelayPlan::new(route),
+        Err(ShellRouteError::Unsupported)
+    );
+}
+
+#[test]
+fn shell_success_requires_terminal_and_only_one_closer_wins() {
+    use Completion::*;
+    let run = ShellCompletion::default();
+    assert_eq!(run.load(), Starting);
+    assert!(run.transition(Starting, Negotiating));
+    assert!(run.transition(Negotiating, Prompting));
+    assert!(!run.transition(Prompting, Settled));
+    assert!(run.transition(Prompting, TerminalSeen));
+    assert!(!run.transition(Prompting, Cancelled));
+    assert!(run.transition(TerminalSeen, Settled));
+    assert!(!run.transition(TerminalSeen, Failed));
+    assert!(!run.transition(Settled, Cancelled));
+    assert_eq!(run.load(), Settled);
+}
 
 #[test]
 fn transport_debug_omits_turn_content() {

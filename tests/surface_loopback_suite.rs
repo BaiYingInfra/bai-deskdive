@@ -121,7 +121,7 @@ fn hold() -> ExternalAction {
             keys: HeldKeys::One([adapter::HOLD_KEY.into()]),
             modifier: None,
         },
-        duration_ms: 250.try_into().unwrap(),
+        duration_ms: 10_000.try_into().unwrap(),
     })
 }
 
@@ -772,7 +772,6 @@ host_gates!(real: [
     gate_12_pointer_hint_f8_precedence,
     gate_12_expired_hint_repaints_clean,
     gate_12_active_hint_invalidated_by_new_topology,
-    gate_13_owner_warm_continuity,
     gate_14_reload_during_owner_turn,
     gate_16_delayed_frame_ordering,
     gate_16_unchanged_frame_and_local_first_barge_in,
@@ -788,6 +787,7 @@ host_gates!(real: [
     gate_05_companion_status_and_stop,
     gate_09_concurrent_duplicate_changed_payload_lost_reply,
     gate_10_external_semantic_only_never_falls_back_to_pixels,
+    gate_13_owner_warm_continuity,
     gate_15_disconnect_pause_reconnect_fresh_evidence,
     gate_17_capture_only,
     gate_19_external_no_native_input,
@@ -840,6 +840,7 @@ async fn semantic_rig(path: Path) -> (Rig, Arc<fixtures::semantic::Provider>) {
 
 async fn gate_10_semantic_selectors_and_stale_node(path: Path) {
     let (rig, provider) = semantic_rig(path).await;
+    provider.entry_mode.store(2, Ordering::SeqCst);
     provider.snapshot_mode.store(2, Ordering::SeqCst);
     let caps = rig.register().await;
     assert!(caps.operations.semantic_only);
@@ -1593,7 +1594,10 @@ async fn gate_22_stop_or_redirect_during_hold(path: Path) {
             )
             .await;
             let rig = external_rig(path, &wire, TaskKind::Run, false).await;
-            let client = rig.register().await.client_scope;
+            let caps = rig.register().await;
+            assert!(caps.surface.gestures.hold);
+            assert_eq!(caps.surface.max_hold_ms, 10_000);
+            let client = caps.client_scope;
             let origin = rig.begin(client, 1).await;
             let view = rig.observe(client).await;
             let host = rig.host.clone();
@@ -1609,6 +1613,16 @@ async fn gate_22_stop_or_redirect_during_hold(path: Path) {
                 "held"
             })
             .await;
+            if fault == Fault::Held {
+                // The original observation can age out for new dispatches while
+                // the current gesture keeps a single continuous down edge.
+                sleep(Duration::from_millis(300)).await;
+                assert_eq!(wire.count("up"), 0);
+                assert_eq!(
+                    rig.host.status().await.unwrap().supervision.unwrap().hold,
+                    deskdive::control::HoldState::Held
+                );
+            }
             let mut early_release = None;
             if fault == Fault::Releasing {
                 let ExternalReply::Result(RequestState::InFlight(step)) = rig
@@ -1635,6 +1649,7 @@ async fn gate_22_stop_or_redirect_during_hold(path: Path) {
             }
             let host = rig.host.clone();
             let owner = rig.owner.clone();
+            let interrupted_at = Instant::now();
             let interruption = tokio::spawn(async move {
                 if redirect {
                     owner
@@ -1659,6 +1674,10 @@ async fn gate_22_stop_or_redirect_during_hold(path: Path) {
                 timeout(WAIT, task).await.unwrap().unwrap().ok();
             }
             wire.wait("up").await;
+            assert!(interrupted_at.elapsed() <= deskdive::control::STOP_DEADLINE);
+            if fault == Fault::Held {
+                assert!(rig.facts(client).await.iter().any(held_clear));
+            }
             assert_eq!(
                 wire.count("down"),
                 wire.count("up"),
@@ -2489,8 +2508,10 @@ fn start_failing_snapshot(rig: &Rig, client: ClientId) -> tokio::task::JoinHandl
 
 async fn gate_10_blocked_snapshot_crash_and_protection(path: Path) {
     let (rig, provider) = semantic_rig(path).await;
+    provider.entry_mode.store(2, Ordering::SeqCst);
     let client = rig.register().await.client_scope;
     let source = rig.observe(client).await;
+    provider.entry_mode.store(0, Ordering::SeqCst);
     let snapshot = start_failing_snapshot(&rig, client);
     timeout(WAIT, provider.entered.notified()).await.unwrap();
     let text = Update::Ready(Action::Text("fixture text".into()));
@@ -2514,9 +2535,22 @@ async fn gate_10_blocked_snapshot_crash_and_protection(path: Path) {
     assert!(rig.io.applied.lock().unwrap().is_empty());
     rig.owner.resume_local().await.unwrap();
     assert_eq!(rig.host.status().await.unwrap().observation_id, None);
+    // A protected window stays denied on unavailable probe until a newer trusted Clear.
+    let before = rig.io.captures.load(Ordering::SeqCst);
+    assert!(
+        rig.host
+            .external()
+            .unwrap()
+            .request(observe(client))
+            .await
+            .is_err()
+    );
+    assert_eq!(rig.io.captures.load(Ordering::SeqCst), before);
+    provider.entry_mode.store(2, Ordering::SeqCst);
+    // The timed-out entry helper and snapshot worker each have a restart delay.
+    sleep(deskdive::subprocess::STATELESS_TIMEOUT).await;
     let fresh = rig.observe(client).await;
     assert!(fresh.source.observation_id > source.source.observation_id);
-    sleep(Duration::from_millis(260)).await;
     provider.snapshot_mode.store(1, Ordering::SeqCst);
     let host = rig.host.external().unwrap();
     for _ in 0..2 {
@@ -2591,9 +2625,11 @@ async fn assert_protected_isolation(rig: &Rig, client: ClientId, reply: &Externa
 }
 
 async fn protected_entry_retires_the_payload_and_redacts_client_reports(path: Path) {
-    let (rig, _provider) = semantic_rig(path).await;
+    let (rig, provider) = semantic_rig(path).await;
+    provider.entry_mode.store(2, Ordering::SeqCst);
     let client = rig.register().await.client_scope;
     let view = rig.observe(client).await;
+    provider.entry_mode.store(0, Ordering::SeqCst);
     let action = ExternalAction::Update(Update::Ready(Action::Text(ENTRY_CANARY.into())));
     let reply = rig.request(act(client, 1, view.source, action)).await;
     assert_protected_isolation(&rig, client, &reply).await;
@@ -2617,6 +2653,17 @@ async fn protected_entry_retires_the_payload_and_redacts_client_reports(path: Pa
     );
     assert_eq!(rig.io.captures.load(Ordering::SeqCst), before);
     rig.owner.resume_local().await.unwrap();
+    // Local Resume is never a Clear signal; a protected window stays denied until a newer trusted Clear.
+    assert!(
+        rig.host
+            .external()
+            .unwrap()
+            .request(observe(client))
+            .await
+            .is_err()
+    );
+    assert_eq!(rig.io.captures.load(Ordering::SeqCst), before);
+    provider.entry_mode.store(2, Ordering::SeqCst);
     let ExternalReply::Image {
         result: ObserveResult::Full(image),
         viewport,
@@ -2644,6 +2691,7 @@ async fn release_during_snapshot(
     let duration_ms = if worker.is_some() { 1000 } else { 250 };
     let provider = Arc::new(fixtures::semantic::Provider {
         snapshot_worker: worker,
+        entry_mode: std::sync::atomic::AtomicU8::new(2),
         ..Default::default()
     });
     let desktop = fake();
@@ -2826,6 +2874,7 @@ async fn gate_03_local_duplex_without_tools(path: Path) {
     until(|| rig.io.trace.lock().unwrap().contains(&"play")).await;
     until(|| !rig.io.microphones.lock().unwrap().is_empty()).await;
     let mic = rig.io.microphones.lock().unwrap().last().unwrap().clone();
+    rig.io.trace.lock().unwrap().clear();
     mic.unbounded_send(vec![2048; 4800]).unwrap();
     let message = read(&mut ws).await;
     assert!(
@@ -2843,7 +2892,11 @@ async fn gate_03_local_duplex_without_tools(path: Path) {
             .any(|e| matches!(e, BrainEvent::Interrupted))
     })
     .await;
-    until(|| rig.io.trace.lock().unwrap().contains(&"flush")).await;
+    assert_eq!(
+        rig.host.status().await.unwrap().state,
+        SessionState::Running
+    );
+    assert!(!rig.io.trace.lock().unwrap().contains(&"flush"));
     assert!(
         tap.inputs()
             .iter()
@@ -2951,7 +3004,10 @@ fn gate_13_220_mixed_events_keep_append_only_prefix() {
         assert_eq!(task.dispatch, Some(DispatchDisposition::Dispatched));
         assert_eq!(task.verification, Some(verdict(task.step.origin.turn_id)));
     }
-    let live = context.handover(CapabilityRole::Brain, TaskKind::Run).live;
+    let live = context
+        .handover(CapabilityRole::Brain, TaskKind::Run)
+        .live
+        .clone();
     for (task, outcome) in context.tasks.iter().rev().zip(live.tasks.iter().rev()) {
         assert_eq!(outcome.dispatch, task.dispatch);
         assert_eq!(outcome.verification, task.verification);
@@ -3279,13 +3335,17 @@ async fn gate_16_delayed_frame_ordering(path: Path) {
         let peer = Peer::new(dialect, true).await;
         let (rig, _, tap, mut ws, _) = inference_owner(path, &peer, false).await;
         let is_gemini = dialect == Dialect::Gemini;
-        if dialect == Dialect::Qwen {
+        // Drain the opening audio too. The initial image and trigger may
+        // already be on the wire when this sample is injected.
+        let mut opening_audio = dialect == Dialect::Qwen;
+        if opening_audio {
             tap.inject(BrainInput::Audio(vec![1, 2]));
         }
         let mut saw_image = false;
         let mut saw_trigger = false;
-        while !saw_image || !saw_trigger {
+        while !saw_image || !saw_trigger || opening_audio {
             let packet = read(&mut ws).await;
+            opening_audio &= !audio(&packet);
             saw_image |= image(&packet);
             saw_trigger |= if is_gemini {
                 packet["realtimeInput"]["text"].is_string()
@@ -3309,7 +3369,11 @@ async fn gate_16_delayed_frame_ordering(path: Path) {
         assert_eq!(rig.io.applied.lock().unwrap().len(), 1);
         if !is_gemini {
             let packet = read(&mut ws).await;
-            assert_eq!(packet["item"]["call_id"], "c");
+            assert_eq!(
+                packet["item"]["call_id"], "c",
+                "{dialect:?} expected a tool result, received {} ({})",
+                packet["type"], packet["item"]["type"]
+            );
         }
         tap.inject(BrainInput::Audio(vec![1, 2]));
         assert!(
@@ -3370,7 +3434,13 @@ async fn gate_16_unchanged_frame_and_local_first_barge_in(path: Path) {
                     .any(|event| matches!(event, BrainEvent::Interrupted))
             })
             .await;
-            until(|| rig.io.trace.lock().unwrap().contains(&"release")).await;
+            // A provider can retire its pending response on VAD alone. The
+            // Owner keeps the task and its generation until a confirmed redirect.
+            assert_eq!(
+                rig.host.status().await.unwrap().state,
+                SessionState::Running
+            );
+            assert!(!rig.io.trace.lock().unwrap().contains(&"release"));
             tap.release_frames();
             let until = Instant::now() + Duration::from_millis(80);
             while let Ok(Some(Ok(message))) = tokio::time::timeout_at(until, ws.next()).await {
@@ -3713,11 +3783,17 @@ async fn gate_13_owner_warm_continuity(path: Path) {
             format!("operator-{turn:03} {}", "x".repeat(30))
         };
         if turn != 0 {
+            // Gemini sends the opening screen before text and caps uploads at 1 FPS.
+            // Advance between settled turns, keeping real socket and Owner delivery.
+            tokio::time::advance(Duration::from_secs(1)).await;
             send_prompt(&rig, client, turn + 1, prompt.clone()).await;
         }
+        let mut saw_screen = false;
         loop {
             let packet = read(&mut ws).await;
+            saw_screen |= fixtures::inference::image(&packet);
             if let Some(text) = packet["realtimeInput"]["text"].as_str() {
+                assert!(saw_screen, "turn {turn} missed its opening screen");
                 assert_eq!(text, prompt);
                 break;
             }

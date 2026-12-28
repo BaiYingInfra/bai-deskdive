@@ -18,6 +18,7 @@ use zbus::{Fd, OwnedVariant, Variant};
 
 use super::kwin::{self, LogicalOutput};
 use super::{driver::Action, *};
+use crate::{host::observation::ProtectionLedger, surface::AdmissionStamp};
 
 mod hyprland;
 mod niri;
@@ -49,14 +50,54 @@ pub struct WaylandDesktop {
 
 #[derive(Default)]
 struct CaptureEpoch {
+    protection: Arc<WaylandProtection>,
     driver: tokio::sync::OnceCell<CaptureDriver>,
     stop: CancellationToken,
     workers: TaskTracker,
 }
 
+// AT-SPI object paths and compositor window IDs are different namespaces.
+// Keep the native entry evidence across portal retirement. It cannot attest
+// a pointer hit or authorize input.
+#[derive(Default)]
+struct WaylandProtection {
+    entry: std::sync::OnceLock<Option<semantic::SemanticCoordinator>>,
+    ledger: Mutex<ProtectionLedger>,
+}
+
+impl WaylandProtection {
+    async fn check(&self, desktop: &CaptureDriver) -> Result<AdmissionStamp, DesktopError> {
+        use semantic::SemanticProvider;
+        let provider = self.entry.get_or_init(|| {
+            semantic::atspi::provider_for(tokio::time::Instant::now(), false)
+                .map(semantic::SemanticCoordinator::new)
+        });
+        let entry = match provider {
+            Some(provider) => provider.focused_entry().await.ok(),
+            None => None,
+        };
+        let window = entry.as_ref().and_then(|e| e.window.as_ref());
+        let revision = desktop.visibility_revision();
+        self.ledger
+            .lock()
+            .unwrap()
+            .admit(
+                desktop.binding().reference,
+                revision,
+                window,
+                entry.as_ref(),
+                EntrySource::AtSpi,
+            )
+            .ok_or(DesktopError::Preflight(
+                crate::control::RefusalCode::ProtectedEntry,
+            ))
+    }
+}
+
 #[derive(Clone)]
 struct CaptureDriver {
     core: Arc<DesktopCore>,
+    admission: Option<(Arc<WaylandProtection>, AdmissionStamp)>,
     input: Option<remote::InputDriver>,
     capture: Arc<Mutex<CaptureSession>>,
     // Cancellation must not queue behind Session::frame's blocking wait.
@@ -65,6 +106,7 @@ struct CaptureDriver {
 
 enum CaptureSession {
     Pending,
+    UnmeasuredGrim,
     Single { tool: CaptureTool, bounds: Rect },
     Plasma(Box<Plasma>),
     Hyprland(Vec<WaylandMonitor>),
@@ -1566,6 +1608,9 @@ impl WaylandDesktop {
         }
         let epoch = self.epoch();
         let mut capture = std::pin::pin!(async {
+            // Opening a portal or calibrating a display can itself read pixels.
+            let protection = &epoch.protection;
+            let admission = protection.check(&self.visibility_driver()).await?;
             let driver = epoch
                 .driver
                 .get_or_try_init(|| async {
@@ -1589,6 +1634,8 @@ impl WaylandDesktop {
                     Ok::<_, DesktopError>(driver)
                 })
                 .await?;
+            let mut driver = driver.clone();
+            driver.admission = Some((protection.clone(), admission));
             if passive {
                 driver.observe_passive(request).await
             } else {
@@ -1632,6 +1679,7 @@ impl DesktopBackend for WaylandDesktop {
 
     fn visibility_revision(&self) -> u64 {
         self.visibility_driver().visibility_revision()
+            + self.epoch().protection.ledger.lock().unwrap().revision
     }
 
     fn source_revision(&self, id: u64) -> u64 {
@@ -1688,7 +1736,10 @@ impl DesktopBackend for WaylandDesktop {
             epoch.stop.cancel();
             epoch.workers.close();
             epoch.workers.wait().await;
-            let next = CaptureEpoch::default();
+            let next = CaptureEpoch {
+                protection: epoch.protection.clone(),
+                ..Default::default()
+            };
             if let Some(driver) = epoch.driver.get() {
                 driver.wait_passive_captures_idle().await;
                 // Only a portal has a continuous producer to retire. Keep
@@ -1835,6 +1886,7 @@ impl CaptureDriver {
         };
         Self {
             core,
+            admission: None,
             input,
             capture: Arc::new(Mutex::new(session)),
             portal: None,
@@ -1878,6 +1930,12 @@ impl CaptureDriver {
     }
 
     fn new_grim() -> Result<CaptureSession, DesktopError> {
+        // Check availability without taking pixels before protection is known.
+        if kwin::resolve_exec_token("grim", std::env::var_os("PATH").as_deref()).is_none() {
+            return Err(DesktopError::Unavailable(
+                CaptureTool::Grim.install_hint().into(),
+            ));
+        }
         // Prefer the compositor's xdg-output sizes, shared with layer-shell.
         // hyprctl prints scale with limited precision.
         if let Ok(mut watcher) = kwin::OutputWatcher::connect()
@@ -1897,10 +1955,7 @@ impl CaptureDriver {
         {
             return Ok(CaptureSession::Hyprland(monitors));
         }
-        Ok(CaptureSession::Single {
-            tool: CaptureTool::Grim,
-            bounds: extent(&grim_frame()?),
-        })
+        Ok(CaptureSession::UnmeasuredGrim)
     }
 
     fn new_kwin(init: portal::Init) -> Result<CaptureSession, DesktopError> {
@@ -2008,6 +2063,7 @@ impl Driver for CaptureDriver {
     fn capture_backend(&self) -> Option<&'static str> {
         let tool = match &*self.capture.try_lock().ok()? {
             CaptureSession::Pending => return None,
+            CaptureSession::UnmeasuredGrim => CaptureTool::Grim,
             CaptureSession::Single { tool, .. } => *tool,
             CaptureSession::Hyprland(_) => CaptureTool::Grim,
             CaptureSession::Plasma(session) => match session.source {
@@ -2022,9 +2078,15 @@ impl Driver for CaptureDriver {
 
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
         let mut capture = self.capture.lock().unwrap();
+        if matches!(*capture, CaptureSession::UnmeasuredGrim) {
+            *capture = CaptureSession::Single {
+                tool: CaptureTool::Grim,
+                bounds: extent(&grim_frame()?),
+            };
+        }
         let single;
         let outputs: &[WaylandMonitor] = match &mut *capture {
-            CaptureSession::Pending => {
+            CaptureSession::Pending | CaptureSession::UnmeasuredGrim => {
                 return Err(DesktopError::Unavailable("Wayland capture pending".into()));
             }
             CaptureSession::Single { bounds, .. } => {
@@ -2059,8 +2121,18 @@ impl Driver for CaptureDriver {
     }
 
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
-        match &mut *self.capture.lock().unwrap() {
-            CaptureSession::Pending => {
+        let Some((protection, stamp)) = &self.admission else {
+            return Err(DesktopError::Preflight(
+                crate::control::RefusalCode::PreflightUnavailable,
+            ));
+        };
+        if self.visibility_revision() != stamp.visibility_revision
+            || protection.ledger.lock().unwrap().revision != stamp.protection_revision
+        {
+            return Err(DesktopError::Cancelled);
+        }
+        let image = match &mut *self.capture.lock().unwrap() {
+            CaptureSession::Pending | CaptureSession::UnmeasuredGrim => {
                 Err(DesktopError::Unavailable("Wayland capture pending".into()))
             }
             CaptureSession::Single {
@@ -2081,7 +2153,17 @@ impl Driver for CaptureDriver {
             }
             CaptureSession::Hyprland(monitors) => capture_grim_region(monitors, bounds),
             CaptureSession::Plasma(session) => session.capture(bounds),
+        }?;
+        // This is the native blocking reader. Release the capture lock before
+        // the second probe and reject drift before DesktopCore can publish.
+        let current = tokio::runtime::Handle::current().block_on(protection.check(self));
+        if current.as_ref().ok() != Some(stamp) {
+            use zeroize::Zeroize;
+            image.into_raw().zeroize();
+            current?;
+            return Err(DesktopError::Cancelled);
         }
+        Ok(image)
     }
 
     fn active_window(

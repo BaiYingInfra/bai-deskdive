@@ -136,7 +136,7 @@ pub(in crate::models) fn optional_limit(
     ))
 }
 
-fn fit_dimensions(
+pub(in crate::models) fn fit_dimensions(
     width: u32,
     height: u32,
     (limit_w, limit_h): (u32, u32),

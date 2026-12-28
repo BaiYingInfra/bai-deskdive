@@ -711,7 +711,7 @@ mod tests {
         let d = FakeDesktop::with_monitors(pair()).unwrap();
         let policy = crate::config::PrivacyConfig {
             allowed_apps: vec!["Editor".into(), "Viewer".into()],
-            excluded_apps: vec!["editor".into()],
+            excluded_apps: vec!["Editor".into()],
             ..Default::default()
         };
         d.configure_exclusions(&policy.excluded_apps).unwrap();

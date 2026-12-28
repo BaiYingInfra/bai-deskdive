@@ -15,7 +15,7 @@ use deskdive::{
 use futures::{future::BoxFuture, stream::BoxStream};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -28,6 +28,7 @@ pub struct Provider {
     pub snapshots: AtomicUsize,
     /// 0 = protected, 1 = timeout, 2 = clear.
     pub entry_mode: AtomicU8,
+    pub sample_clock: AtomicU64,
     pub entered: Notify,
 }
 
@@ -110,7 +111,7 @@ impl SemanticProvider for Provider {
             Ok(EntryEvidence {
                 window: Some(identity()),
                 sample: EntryEvidenceRef {
-                    sampled_mono_us: 1,
+                    sampled_mono_us: self.sample_clock.fetch_add(1, Ordering::SeqCst) + 1,
                     source: EntrySource::AtSpi,
                     state,
                     reason: None,
@@ -174,13 +175,14 @@ impl DesktopBackend for Native {
     }
     fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
         Box::pin(async move {
-            Ok(
-                match self.semantics.focused_entry().await.map(|e| e.sample.state) {
-                    Ok(EntryState::Protected) => TextEntryEvidence::Protected,
-                    Ok(EntryState::Clear) => TextEntryEvidence::Clear,
-                    _ => TextEntryEvidence::Unavailable,
+            Ok(match self.semantics.focused_entry().await {
+                Ok(entry) => match entry.sample.state {
+                    EntryState::Protected => TextEntryEvidence::Protected.sampled_in(entry.window),
+                    EntryState::Clear => TextEntryEvidence::Clear.sampled_in(entry.window),
+                    _ => TextEntryEvidence::Unavailable.sampled_in(entry.window),
                 },
-            )
+                Err(_) => TextEntryEvidence::Unavailable,
+            })
         })
     }
     fn check_app_exclusion(&self, _: Rect, _: &[String]) -> CheckResult {

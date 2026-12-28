@@ -296,6 +296,9 @@ async fn wrong_scope_exclusion_retirement_or_unrelated_pixels_fail_closed() {
     f.viewport.crop.x += 1;
     assert!(!f.image().matches(&f.caps, &f.access));
     f.viewport.crop.x -= 1;
+    let mut shifted = f.image();
+    shifted.roi.x += 1;
+    assert!(!shifted.matches(&f.caps, &f.access));
     f.frame.observation_id += 1;
     assert!(!f.image().matches(&f.caps, &f.access));
     f.frame.observation_id -= 1;
@@ -415,8 +418,14 @@ async fn sparse_controls_require_fresh_clear_ax_and_the_verified_foreground() {
             2 => node.bounds = None,
             _ => node.bounds = Some(Rect { x: -80, ..ROI }),
         }
-        assert!(image.eligible(&partial, &entry));
+        assert_eq!(image.eligible(&partial, &entry), change != 1);
     }
+    let node = &mut snapshot.nodes[3];
+    node.protected = true;
+    node.bounds = None;
+    assert!(!image.eligible(&snapshot, &entry));
+    snapshot.nodes[3].bounds = Some(Rect { x: -80, ..ROI });
+    assert!(image.eligible(&snapshot, &entry));
     // No helper entry point was registered in the test executable.
     assert!(
         ocr::recognize(&image, Instant::now() + ocr::BUDGET, Arc::default())

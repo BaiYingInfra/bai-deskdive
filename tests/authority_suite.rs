@@ -1592,6 +1592,9 @@ mod bounded_hold {
     struct HoldDesktop {
         io: Arc<Harness>,
         stall_down: bool,
+        stall_renewal: bool,
+        protected: AtomicBool,
+        renewal_checks: Mutex<Vec<MonoInstant>>,
         stall_release: bool,
         press_started: Notify,
         down_gate: Notify,
@@ -1621,7 +1624,20 @@ mod bounded_hold {
             self.io.apply(id, primitive, token)
         }
         fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+            if self.pressed.load(Ordering::SeqCst) {
+                self.renewal_checks.lock().unwrap().push(MonoInstant::now());
+                if self.stall_renewal {
+                    return Box::pin(std::future::pending());
+                }
+            }
             self.io.preflight(target)
+        }
+        fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+            if self.protected.load(Ordering::SeqCst) {
+                Box::pin(async { Ok(TextEntryEvidence::Protected) })
+            } else {
+                self.io.text_entry_evidence()
+            }
         }
         fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
             self.io.events()
@@ -1670,8 +1686,9 @@ mod bounded_hold {
                 if self.fail_release.load(Ordering::SeqCst) {
                     return Err(DesktopError::Backend("up failed".into()));
                 }
-                self.pressed.store(false, Ordering::SeqCst);
-                self.released_at.lock().unwrap().push(MonoInstant::now());
+                if self.pressed.swap(false, Ordering::SeqCst) {
+                    self.released_at.lock().unwrap().push(MonoInstant::now());
+                }
                 Ok(())
             })
         }
@@ -1725,6 +1742,7 @@ mod bounded_hold {
             panic!()
         };
         assert!(caps.surface.gestures.hold);
+        assert_eq!(caps.surface.max_hold_ms, 10_000);
         let client = caps.client_scope;
         assert!(matches!(
             owner
@@ -1817,6 +1835,120 @@ mod bounded_hold {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn renewable_hold_has_one_down_and_one_up_at_each_requested_end() {
+        for ms in [1, 999, 1000, 1001, 3000, 10_000] {
+            let desktop = Arc::new(HoldDesktop::default());
+            let owner = start(&desktop, config()).await;
+            let reader = owner.session_events().await.unwrap();
+            let (client, source) = client(&owner).await;
+            let start = MonoInstant::now();
+            let result = owner.request(hold(client, 2, source, ms)).await.unwrap();
+            assert!(
+                matches!(result, ExternalReply::Result(RequestState::Submitted(_))),
+                "{ms}: {result:?}"
+            );
+            let end = start + Duration::from_millis(ms.into());
+            assert_eq!(*desktop.released_at.lock().unwrap(), [end]);
+            assert_eq!(desktop.downs.load(Ordering::SeqCst), 1);
+            assert!(desktop.held_inputs().unwrap().clear());
+            let (_, dispatch, held) = settlement(&reader);
+            assert_eq!(dispatch, DispatchDisposition::Dispatched);
+            assert_eq!(held, (&HeldInputs::default()).into());
+            let checks = desktop.renewal_checks.lock().unwrap();
+            let expected = (25..ms)
+                .step_by(25)
+                .map(|n| start + Duration::from_millis(n.into()));
+            assert!(checks.iter().copied().eq(expected), "{ms}: {checks:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_renewal_cannot_delay_the_watchdog_or_claim_full_execution() {
+        let desktop = Arc::new(HoldDesktop {
+            stall_renewal: true,
+            ..Default::default()
+        });
+        let owner = start(&desktop, config()).await;
+        let reader = owner.session_events().await.unwrap();
+        let (client, source) = client(&owner).await;
+        let start = MonoInstant::now();
+        let result = timeout(
+            STOP_DEADLINE,
+            owner.request(hold(client, 2, source, 10_000)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            matches!(result, ExternalReply::Result(RequestState::Submitted(reply))
+            if matches!(reply.outcome, SubmissionOutcome::Applied { verification: Assessment::Unavailable(_), .. }))
+        );
+        assert_eq!(
+            *desktop.renewal_checks.lock().unwrap(),
+            [start + Duration::from_millis(25)]
+        );
+        assert_eq!(
+            *desktop.released_at.lock().unwrap(),
+            [start + Duration::from_millis(60)]
+        );
+        assert!(desktop.held_inputs().unwrap().clear());
+        let (_, dispatch, held) = settlement(&reader);
+        assert_eq!(dispatch, DispatchDisposition::Partial);
+        assert_eq!(held, (&HeldInputs::default()).into());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn returning_the_grant_interrupts_a_hold_before_lease_expiry() {
+        let desktop = Arc::new(HoldDesktop::default());
+        let owner = start(&desktop, config()).await;
+        let (client, source) = client(&owner).await;
+        let active = owner.clone();
+        let task = tokio::spawn(async move { active.request(hold(client, 2, source, 3000)).await });
+        let held = wait_phase(&owner, HoldState::Held).await;
+        assert_eq!(held.grant_owner, Some(GrantOwner::Mcp));
+        let start = MonoInstant::now();
+        // The fresh Owner issued its first grant to this Hold.
+        owner.release_grant(GrantId(1)).await.unwrap();
+        timeout(HOLD_LEASE_TTL, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(desktop.held_inputs().unwrap().clear());
+        assert!(desktop.released_at.lock().unwrap()[0] - start < HOLD_RENEW_INTERVAL);
+        assert_eq!(owner.status().await.unwrap().grant_owner, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn protection_during_a_hold_releases_before_the_next_lease() {
+        let desktop = Arc::new(HoldDesktop::default());
+        let owner = start(&desktop, config()).await;
+        let (client, source) = client(&owner).await;
+        let active = owner.clone();
+        let task = tokio::spawn(async move { active.request(hold(client, 2, source, 3000)).await });
+        wait_phase(&owner, HoldState::Held).await;
+        desktop.protected.store(true, Ordering::SeqCst);
+        timeout(HOLD_LEASE_TTL, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(desktop.held_inputs().unwrap().clear());
+        assert_eq!(desktop.released_at.lock().unwrap().len(), 1);
+        assert_eq!(owner.status().await.unwrap().state, SessionState::Paused);
+        assert_eq!(
+            owner
+                .request(ExternalRequest::GetResult {
+                    client,
+                    request_id: RequestId(2)
+                })
+                .await
+                .unwrap(),
+            ExternalReply::Result(RequestState::Refused(RefusalCode::ResultUnavailable))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn takeover_during_down_keeps_release_pending_until_the_late_edge_is_released() {
         use deskdive::logging::{self, LogFormat, LogOverrides, LoggingSettings, ProcessRole};
         const TEST: &str = "bounded_hold::takeover_during_down_keeps_release_pending_until_the_late_edge_is_released";
@@ -1886,15 +2018,20 @@ mod bounded_hold {
         let reader = owner.session_events().await.unwrap();
         let (client, source) = client(&owner).await;
         assert!(matches!(
-            owner.request(hold(client, 2, source, 1001)).await.unwrap(),
+            owner
+                .request(hold(client, 2, source, 10_001))
+                .await
+                .unwrap(),
             ExternalReply::Result(RequestState::Refused(RefusalCode::InputUnavailable))
         ));
         assert_eq!(desktop.downs.load(Ordering::SeqCst), 0);
         let active = owner.clone();
-        let task =
-            tokio::spawn(
-                async move { active.request(hold(client, 3, source, 250)).await.unwrap() },
-            );
+        let task = tokio::spawn(async move {
+            active
+                .request(hold(client, 3, source, 10_000))
+                .await
+                .unwrap()
+        });
         timeout(Duration::from_secs(2), desktop.press_started.notified())
             .await
             .unwrap();
@@ -2004,17 +2141,19 @@ mod bounded_hold {
             let reader = owner.session_events().await.unwrap();
             let (client, source) = client(&owner).await;
             let active = owner.clone();
-            let task =
-                tokio::spawn(
-                    async move { active.request(hold(client, 2, source, 250)).await.unwrap() },
-                );
+            let task = tokio::spawn(async move {
+                active
+                    .request(hold(client, 2, source, 10_000))
+                    .await
+                    .unwrap()
+            });
             timeout(Duration::from_secs(1), desktop.down_finished.notified())
                 .await
                 .unwrap();
             let held = wait_phase(&owner, HoldState::Held).await;
             assert!(desktop.pressed.load(Ordering::SeqCst));
             if during_release {
-                tokio::time::advance(Duration::from_millis(250)).await;
+                owner.release_all().await.unwrap();
                 timeout(Duration::from_secs(1), desktop.release_started.notified())
                     .await
                     .unwrap();
@@ -2050,7 +2189,8 @@ mod bounded_hold {
                 if matches!(reply.outcome, SubmissionOutcome::Applied { verification: Assessment::Unavailable(_), .. }))
             );
             let t2 = *desktop.released_at.lock().unwrap().last().unwrap();
-            assert!(t2 - t0 <= bound);
+            assert!(t2 - t0 <= bound.min(STOP_DEADLINE));
+            assert!(t2 - t0 < HOLD_LEASE_TTL);
             assert_eq!(desktop.releases.load(Ordering::SeqCst), 1);
             assert_eq!(desktop.downs.load(Ordering::SeqCst), 1);
             assert!(desktop.held_inputs().unwrap().clear());
@@ -2138,7 +2278,10 @@ mod bounded_hold {
         let (client, source) = client(&owner).await;
         let refused = ExternalReply::Result(RequestState::Refused(RefusalCode::InputUnavailable));
         assert_eq!(
-            owner.request(hold(client, 2, source, 1001)).await.unwrap(),
+            owner
+                .request(hold(client, 2, source, 10_001))
+                .await
+                .unwrap(),
             refused
         );
         let active = owner.clone();
@@ -2148,13 +2291,19 @@ mod bounded_hold {
             );
         wait_phase(&owner, HoldState::Held).await;
         assert_eq!(
-            owner.request(hold(client, 2, source, 1001)).await.unwrap(),
+            owner
+                .request(hold(client, 2, source, 10_001))
+                .await
+                .unwrap(),
             refused
         );
         sleep(Duration::from_millis(10)).await;
         assert!(desktop.pressed.load(Ordering::SeqCst));
         assert_eq!(
-            owner.request(hold(client, 4, source, 1001)).await.unwrap(),
+            owner
+                .request(hold(client, 4, source, 10_001))
+                .await
+                .unwrap(),
             refused
         );
         timeout(Duration::from_millis(60), task)
@@ -2168,7 +2317,7 @@ mod bounded_hold {
 
     #[tokio::test(start_paused = true)]
     async fn invalid_button_anchor_releases_only_on_a_fresh_hold() {
-        for ms in [250, 1001] {
+        for ms in [250, 10_001] {
             let desktop = Arc::new(HoldDesktop::default());
             let owner = start(&desktop, config()).await;
             let (client, source) = client(&owner).await;
@@ -2216,11 +2365,11 @@ mod bounded_hold {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn task_seam_three_ineffective_holds_retire_only_the_task() {
+    async fn unverified_holds_keep_the_turn_open_and_preserve_each_receipt() {
         let desktop = Arc::new(HoldDesktop::default());
         let owner = start(&desktop, config()).await;
         let (client, mut source) = client(&owner).await;
-        for id in 2..=4 {
+        for id in 2..=5 {
             if id > 2 {
                 source = observe(&owner, client).await;
             }
@@ -2241,10 +2390,11 @@ mod bounded_hold {
                 result
             );
         }
-        assert_eq!(desktop.downs.load(Ordering::SeqCst), 3);
+        assert_eq!(desktop.downs.load(Ordering::SeqCst), 4);
         let status = owner.status().await.unwrap();
-        assert_eq!(status.state, SessionState::Ready);
+        assert_eq!(status.state, SessionState::Running);
         assert_eq!(status.pause_cause, None);
+        owner.stop().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -2331,7 +2481,7 @@ impl Verify for OfflineVerifier {
 }
 
 #[tokio::test]
-async fn lost_verification_preserves_the_receipt_and_caps_repeated_failures_per_turn() {
+async fn lost_verification_preserves_the_receipt_and_allows_followup_actions() {
     let io = Arc::new(Harness::default());
     let owner = start_control(
         config(),
@@ -2358,7 +2508,7 @@ async fn lost_verification_preserves_the_receipt_and_caps_repeated_failures_per_
 
     owner.command("open the file".into()).await.unwrap();
     let brain = io.brains.lock().unwrap()[0].1.clone();
-    for i in 0..3 {
+    for i in 0..4 {
         io.pixel.store(40 + i * 40, Ordering::Relaxed);
         let status = owner.status().await.unwrap();
         brain
@@ -2375,6 +2525,7 @@ async fn lost_verification_preserves_the_receipt_and_caps_repeated_failures_per_
         .await
         .unwrap();
     }
-    wait_for(SessionState::Ready, &owner).await;
-    assert_eq!(io.applied.lock().unwrap().len(), 4);
+    assert_eq!(io.applied.lock().unwrap().len(), 5);
+    assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
+    owner.stop().await.unwrap();
 }

@@ -127,8 +127,6 @@ macro_rules! msg_keys {
 }
 
 msg_keys! {
-    // 44 preserved keys
-    Confirm,
     Cancel,
     Ready,
     StatusReady,
@@ -136,19 +134,14 @@ msg_keys! {
     StatusRunning,
     StatusPaused,
     StatusStopped,
-    BtnConfirm,
-    BtnCancel,
     BtnStop,
     BtnPause,
     BtnResume,
     HintDoubleEsc,
-    HintAutoCancel,
-    ErrDrift,
     ModeGuide,
     ModeStandard,
     ModeGuideDesc,
     ModeDryRunDesc,
-    ModeStepDesc,
     PacingCalm,
     PacingStandard,
     PacingFast,
@@ -172,15 +165,12 @@ msg_keys! {
     TuiMemoryAdd,
     TuiMemoryForget,
     TuiMemoryReload,
-    // 32 updated keys
     StatusEditing,
-    StatusReviewing,
     PanelMicMute,
     PanelSkinDefault,
     PanelQuit,
     BtnReplay,
     ReplayHint,
-    ModeStepConfirm,
     ModeDryRun,
     ModeStdDesc,
     SetupTitle,
@@ -203,7 +193,7 @@ msg_keys! {
     TabHistory,
     TabDiagnostics,
     TabMemory,
-    // 249 added keys — Desktop chrome and selectors
+    // Desktop chrome and selectors
     StatusPausedShort,
     StatusMicMuted,
     PanelTitle,
@@ -229,28 +219,11 @@ msg_keys! {
     HudBottomRight,
     SkinUnavailable,
     SkinDiscoveryFailed,
-    // Trusted cards and action names
+    // Action names
     ReviewMove,
-    ReviewClick,
     ReviewDrag,
-    ReviewScroll,
-    ReviewKey,
-    ReviewText,
-    ReviewPaste,
-    ReviewPasteText,
-    ReviewWait,
-    ReviewLaunchApp,
-    ReviewOpenUrl,
     ReviewFocusWindow,
-    ReviewBlock,
-    ReviewLeftButton,
-    ReviewRightButton,
-    ReviewMiddleButton,
     ReviewDisplay,
-    ReviewPoint,
-    ReviewVector,
-    ReviewEffect,
-    ReviewClickHint,
     // Navigation, editing and state
     TabModels,
     TabModelsCompact,
@@ -390,13 +363,11 @@ msg_keys! {
     CheckHud,
     CheckExclusion,
     CheckMonitor,
-    CheckApproval,
     CheckPassed,
     CheckFailed,
     CheckUnavailable,
     CheckRunning,
     CheckDisplayMissing,
-    CheckWaylandLimited,
     CheckGnomeLimited,
     CheckDesktopAccess,
     CheckAuthPassed,
@@ -554,7 +525,6 @@ msg_keys! {
     ExternalWorking,
     ExternalHeld,
     ExternalReleasePending,
-    ConfirmationUnavailable,
     HudAutoHidden,
     CompanionConnected,
     CompanionDisconnected,
@@ -595,31 +565,27 @@ msg_keys! {
     CliLabelSampleRateHz,
     CliLabelPackets,
     CliLabelPeak,
-    // Review posture, app scope, and manual entry handoff (20)
-    ReviewPolicyStandard,
-    ReviewPolicyReduced,
-    ReviewPolicyUnattended,
+    // App scope and manual entry handoff
     AppScopeUnrestricted,
     AppScopeDenylist,
     AppScopeAllowlist,
     AppScopeAllowlistAndDenylist,
-    ReviewBadgeReduced,
-    ReviewBadgeUnattendedUnrestricted,
-    ReviewBadgeUnattendedScoped,
-    ReviewStatusUnknown,
-    ReviewUnattendedStartupError,
-    ReviewUnattendedStartupNotice,
-    ReviewAttachedFlagHint,
     ReviewLocalResumeRequired,
     HandoffPendingNotice,
     HandoffReadyNotice,
     HandoffStopFailedNotice,
-    ReviewStrictEntry,
     TuiClientConfigPath,
     ShellDestination,
     ShellLocalBrain,
     ShellAgentShell,
     ShellAssistant,
+    ShellRelayUnsupported,
+    ShellRelayUnconfigured,
+    ShellRelayRequiresTurnHttp,
+    ShellRelayUnsupportedDialect,
+    ShellRelayMissingCredential,
+    ShellContinuousBackend,
+    PromptChecking,
     ShellScopeDisclosure,
     SpeechNotAddressed,
     DoctorCheckSupervisedActions,
@@ -627,7 +593,6 @@ msg_keys! {
     ObservationAllowlistActive,
     ObservationCoverageIncomplete,
     DisplaySwitchedNotice,
-    ReviewEnterLocalConfirm,
     AudioTopologyIsolated,
     AudioTopologyConservative,
     SpeechEotFallbackNotice,
@@ -659,11 +624,6 @@ impl I18nCatalog {
 
     pub fn ascii_text(&self, key: MsgKey) -> &'static str {
         catalog::lookup_ascii(self.locale, key)
-    }
-
-    pub fn format_auto_cancel(&self, secs: u64) -> String {
-        self.text(MsgKey::HintAutoCancel)
-            .replacen("{}", &secs.to_string(), 1)
     }
 }
 
@@ -697,9 +657,9 @@ mod tests {
     }
 
     #[test]
-    fn all_485_keys_have_clean_translations_and_ascii_fallbacks() {
+    fn all_keys_have_clean_translations_and_ascii_fallbacks() {
         assert_eq!(Locale::ALL.len(), 9);
-        assert_eq!(MsgKey::ALL.len(), 486);
+        assert_eq!(MsgKey::ALL.len(), 453);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {

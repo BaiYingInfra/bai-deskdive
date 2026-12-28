@@ -141,9 +141,12 @@ impl std::fmt::Debug for HeldInputs {
     }
 }
 
+#[cfg(test)]
+use super::StepRef;
 use super::{
-    Action, ControlError, DesktopBackend, DesktopError, DispatchDisposition, Instant, Observation,
-    Receipt, RefusalCode, ResultMsg, StepRef, SurfaceBinding, SurfaceKind, Target, Update,
+    Action, ControlError, DesktopBackend, DesktopError, DispatchDisposition, HOLD_LEASE_TTL,
+    HOLD_RENEW_INTERVAL, Instant, LateProtected, MAX_RENEWABLE_HOLD_MS, Observation,
+    RELEASE_IO_LIMIT, Receipt, RefusalCode, ResultMsg, SurfaceKind, Target, Update,
     execution::{Attempt, EXTERNAL_EVIDENCE_MAX_AGE},
     work::{self, Work},
 };
@@ -152,6 +155,7 @@ use crate::surface::{
     external::{AdapterMessage, Dispatch},
 };
 use std::{sync::Arc, time::Duration};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 impl Modifier {
@@ -200,18 +204,23 @@ impl HeldGroup {
 
 impl HoldSpec {
     pub(super) fn authorized(&self, adapter_limit_ms: u16) -> bool {
-        self.duration_ms.get() <= adapter_limit_ms.min(crate::config::HARD_MAX_HOLD_MS)
+        self.duration_ms.get() <= adapter_limit_ms.min(MAX_RENEWABLE_HOLD_MS)
     }
 
-    // Admission already capped the attempt by Turn and Grant, and rejected
-    // durations above the local limit. The worker never consults a later lease.
+    // The Owner fixes the task and grant deadlines at admission. Renewal
+    // can only move the shorter liveness deadline inside this interval.
     fn hard_end(
         &self,
         start: Instant,
         attempt_deadline: Instant,
         work_deadline: Instant,
+        adapter_limit_ms: u16,
     ) -> Instant {
-        let duration = self.duration_ms.get().min(crate::config::HARD_MAX_HOLD_MS);
+        let duration = self
+            .duration_ms
+            .get()
+            .min(adapter_limit_ms)
+            .min(MAX_RENEWABLE_HOLD_MS);
         attempt_deadline
             .min(work_deadline)
             .min(start + Duration::from_millis(duration.into()))
@@ -254,7 +263,11 @@ pub(super) async fn release(desktop: &Arc<dyn DesktopBackend>) -> Result<(), Des
             _ => Err(DesktopError::Unavailable("release_pending".into())),
         }
     } else {
-        desktop.release_all_inputs().await
+        desktop.release_all_inputs().await?;
+        if desktop.held_inputs().is_some_and(|held| !held.clear()) {
+            return Err(DesktopError::Unavailable("release_pending".into()));
+        }
+        Ok(())
     }
 }
 
@@ -281,25 +294,31 @@ async fn retry_release(desktop: &Arc<dyn DesktopBackend>) -> Result<(), DesktopE
     .unwrap_or(Err(DesktopError::Cancelled))
 }
 
-// An independent live check while down is pending or held. Release and the
-// hard deadline never wait for the check to finish.
-async fn target_lost(
-    desktop: &dyn DesktopBackend,
-    binding: super::SurfaceBinding,
-    pin: &crate::desktop::TargetBinding,
-) {
+// Only the Owner holds the sender. A dropped job withdraws the lease, even
+// if the input driver is still waiting for DOWN to complete.
+async fn lease_expired(mut lease: watch::Receiver<Instant>, hard_end: Instant) -> bool {
     loop {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        if desktop.binding() != binding
-            || desktop.external().is_some_and(|(s, _)| s.revoked())
-            || desktop
-                .layout_revision(pin.observation.observation_id.get())
-                .is_some_and(|r| r != pin.evidence.layout_revision)
-            || (binding.kind == SurfaceKind::Native
-                && desktop.preflight(pin).await != crate::desktop::CheckResult::Matched)
-        {
-            return;
+        let until = *lease.borrow_and_update();
+        match tokio::time::timeout_at(until, lease.changed()).await {
+            Ok(Ok(())) => continue,
+            Ok(Err(_)) => return until.min(Instant::now()) < hard_end,
+            Err(_) => return until < hard_end,
         }
+    }
+}
+
+// A cancelled press can report protection after its caller received a receipt.
+// Keep this notification independent of the compensating UP and its retries.
+async fn late_press(
+    down: tokio::task::JoinHandle<Result<(), DesktopError>>,
+    event: LateProtected,
+    notify: impl FnOnce(LateProtected),
+) {
+    if matches!(
+        down.await,
+        Ok(Err(DesktopError::Preflight(RefusalCode::ProtectedEntry)))
+    ) {
+        notify(event);
     }
 }
 
@@ -323,6 +342,17 @@ impl Attempt {
         });
         *phase = HoldState::Pressing;
         Ok(())
+    }
+
+    // Publish the phase and the receipt together, in settle_attempt's lock order.
+    fn finish_release(&self, held: HeldInputs) {
+        let mut progress = self.progress.lock().unwrap();
+        *self.phase.lock().unwrap() = if held.clear() {
+            HoldState::Released
+        } else {
+            HoldState::ReleasePending
+        };
+        progress.held = Some(held);
     }
 
     // The writer and interruption path decide under one lock. The helper
@@ -369,11 +399,117 @@ impl Attempt {
 }
 
 impl Work {
+    // Polled by the Owner, independently of the worker driving DOWN and UP.
+    // Retiring a grant or generation cancels the child work token.
+    async fn renew(
+        &self,
+        frame: &Observation,
+        a: &Attempt,
+        visibility: u64,
+        started_at: Instant,
+        hard_end: Instant,
+        lease: watch::Sender<Instant>,
+    ) {
+        let request = a.bound.get().unwrap().request();
+        let pin = &request.target;
+        let tick_loop = async {
+            let mut ticks =
+                tokio::time::interval_at(started_at + HOLD_RENEW_INTERVAL, HOLD_RENEW_INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                if a.release.is_cancelled()
+                    || self.ctx.cancellation_token.is_cancelled()
+                    || Instant::now() >= *lease.borrow()
+                {
+                    return;
+                }
+                let origin = &a.step.origin;
+                if origin.session_id != self.ctx.session_id
+                    || origin.generation_id != self.ctx.generation_id
+                    || request.step != a.step
+                    || self.desktop.binding() != self.binding
+                    || self.desktop.visibility_revision() != visibility
+                {
+                    a.refuse(RefusalCode::StaleContext);
+                    return;
+                }
+                if let Some((surface, _)) = self.desktop.external() {
+                    // The observation age limit applies to the first write. Continuing
+                    // the same press still requires its exact target and live adapter.
+                    if a.dispatch
+                        .get()
+                        .is_none_or(|d| surface.validate_dispatch(d).is_err())
+                        || self.target(frame, pin.anchor).await.as_ref().ok() != Some(pin)
+                    {
+                        a.refuse(RefusalCode::StaleTarget);
+                        return;
+                    }
+                } else if self.preflight_live(frame, pin.anchor).await.is_err() {
+                    return;
+                }
+                // Never revive an expired lease after a slow probe.
+                if !lease.send_if_modified(|until| {
+                    let now = Instant::now();
+                    if now >= *until
+                        || a.release.is_cancelled()
+                        || self.ctx.cancellation_token.is_cancelled()
+                    {
+                        return false;
+                    }
+                    *until = hard_end.min(now + HOLD_LEASE_TTL);
+                    true
+                }) {
+                    return;
+                }
+            }
+        };
+        let watch_entry = async {
+            if self.desktop.external().is_some() {
+                std::future::pending::<()>().await;
+                return;
+            }
+            loop {
+                tokio::time::sleep(HOLD_RENEW_INTERVAL).await;
+                if a.release.is_cancelled()
+                    || self.ctx.cancellation_token.is_cancelled()
+                    || Instant::now() >= *lease.borrow()
+                {
+                    return;
+                }
+                if let Ok(Ok(current)) = tokio::time::timeout(
+                    crate::subprocess::STATELESS_TIMEOUT,
+                    self.desktop.text_entry_evidence(),
+                )
+                .await
+                {
+                    let entry = self.policy.entry(&current, pin.evidence.foreground.clone());
+                    if entry.sample.state == crate::desktop::EntryState::Protected {
+                        if let Some(window) =
+                            entry.window.or_else(|| pin.evidence.foreground.clone())
+                        {
+                            self.policy
+                                .remember_protected(self.binding.reference, window);
+                        }
+                        a.refuse(RefusalCode::ProtectedEntry);
+                        a.release.cancel();
+                        return;
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = tick_loop => {}
+            () = watch_entry => {}
+        }
+    }
+
     pub(super) async fn fixed_gesture(
         &self,
         frame: &Observation,
         a: &Arc<Attempt>,
-        late_protected: impl FnOnce(StepRef, SurfaceBinding) + Send + 'static,
+        late_protected: impl FnOnce(LateProtected) + Send + 'static,
     ) -> Result<ResultMsg, ControlError> {
         use DispatchDisposition::*;
         let bound = a
@@ -383,18 +519,29 @@ impl Work {
         if a.release.is_cancelled() {
             return Err(DesktopError::Cancelled.into());
         }
+        let adapter_limit = self
+            .desktop
+            .external()
+            .map_or(MAX_RENEWABLE_HOLD_MS, |(surface, _)| {
+                surface.capabilities().max_hold_ms
+            });
+        if a.hold
+            .as_ref()
+            .is_some_and(|spec| !spec.authorized(adapter_limit))
+        {
+            return Err(a.refuse(RefusalCode::InputUnavailable));
+        }
+        let visibility = self.desktop.visibility_revision();
+        let pin = self.preflight(frame, bound.request().target.anchor).await?;
         let started_at = Instant::now();
         let hard_end = match &a.hold {
-            Some(spec) if spec.authorized(crate::config::HARD_MAX_HOLD_MS) => {
-                spec.hard_end(started_at, a.deadline, self.ctx.deadline)
-            }
-            Some(_) => return Err(a.refuse(RefusalCode::InputUnavailable)),
+            Some(spec) => spec.hard_end(started_at, a.deadline, self.ctx.deadline, adapter_limit),
             None => a.deadline.min(self.ctx.deadline),
         };
-        let pin = self.preflight(frame, bound.request().target.anchor).await?;
         let id = frame.observation_id;
         let captured_at = frame.captured_at;
         if hard_end <= Instant::now()
+            || self.desktop.visibility_revision() != visibility
             || a.release.is_cancelled()
             || self.ctx.cancellation_token.is_cancelled()
         {
@@ -409,16 +556,48 @@ impl Work {
         let policy = self.policy.clone();
         #[cfg(target_os = "macos")]
         let entry = self.entry.clone();
-        tokio::spawn(async move {
+        let first = if a.hold.is_some() {
+            hard_end.min(started_at + HOLD_LEASE_TTL)
+        } else {
+            hard_end
+        };
+        let (renewals, lease) = watch::channel(first);
+        let mut worker = tokio::spawn(async move {
             let a = &attempt;
             let bound = a.bound.get().unwrap();
-            if cancel.is_cancelled() || a.release.is_cancelled() || Instant::now() >= hard_end {
+            if cancel.is_cancelled()
+                || a.release.is_cancelled()
+                || lease.has_changed().is_err()
+                || Instant::now() >= *lease.borrow()
+            {
                 return Err(DesktopError::Cancelled.into());
             }
             let mut late: Option<futures::future::BoxFuture<'static, ()>> = None;
-            let mut failed = false;
+            let mut failed;
             let mut cleanup = a.hold.is_some();
-            let mut loss = std::pin::pin!(target_lost(desktop.as_ref(), binding, &pin));
+            let mut end = std::pin::pin!(async {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => false,
+                    _ = a.release.cancelled() => a.progress.lock().unwrap().refusal.is_some(),
+                    _ = async {
+                        if let Some((surface, _)) = desktop.external() {
+                            surface.disconnected().await;
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        a.refuse(RefusalCode::SurfaceRevoked);
+                        true
+                    }
+                    expired = lease_expired(lease.clone(), hard_end) => {
+                        if expired {
+                            a.refuse(RefusalCode::StreamStalled);
+                        }
+                        expired
+                    }
+                }
+            });
             if let Some((surface, actuator)) = desktop.external() {
                 let super::policy::PolicyAction::External(gesture) = &bound.request().action else {
                     return Err(a.refuse(RefusalCode::InputUnavailable));
@@ -434,30 +613,29 @@ impl Work {
                     .map_err(|code| a.refuse(code))?;
                 let _ = a.dispatch.set(dispatch.clone());
                 if cleanup {
-                    a.begin_press(hard_end)?;
+                    a.begin_press(*lease.borrow())?;
                 }
                 let adapter = desktop.clone();
                 let request = dispatch.clone();
                 let writer = a.clone();
                 let cancelled = cancel.clone();
+                let clock = lease.clone();
                 let mut delivery = Box::pin(async move {
                     let (_, actuator) = adapter.external().ok_or(RefusalCode::SurfaceRevoked)?;
                     let eligible = move || {
-                        writer.begin_external_write(
-                            request.observation,
-                            captured_at,
-                            hard_end,
-                            &cancelled,
-                        )
+                        clock.has_changed().is_ok()
+                            && writer.begin_external_write(
+                                request.observation,
+                                captured_at,
+                                *clock.borrow(),
+                                &cancelled,
+                            )
                     };
                     actuator.dispatch_if(request, Box::new(eligible)).await
                 });
                 let result = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => None,
-                    _ = a.release.cancelled() => None,
-                    _ = tokio::time::sleep_until(hard_end) => None,
-                    _ = &mut loss, if a.hold.is_some() => None,
+                    _ = &mut end => None,
                     reply = &mut delivery => Some(reply),
                 };
                 if let Some(Ok(reply)) = &result
@@ -481,12 +659,7 @@ impl Work {
                     cleanup |= failed || !reply.held_inputs.clear();
                     if !failed && a.hold.is_some() && !reply.held_inputs.clear() {
                         *a.phase.lock().unwrap() = HoldState::Held;
-                        tokio::select! {
-                            _=cancel.cancelled()=>{},
-                            _=a.release.cancelled()=>{},
-                            _=tokio::time::sleep_until(hard_end)=>{},
-                            _=&mut loss=>{},
-                        }
+                        failed = end.await;
                     }
                 } else {
                     failed = true;
@@ -517,10 +690,13 @@ impl Work {
                 let press_binding = desktop.binding();
                 let group = spec.inputs.clone();
                 let token = a.release.clone();
-                a.begin_press(hard_end)?;
-                let pin = pin.clone();
+                a.begin_press(*lease.borrow())?;
+                let clock = lease.clone();
                 let press = async move {
-                    if token.is_cancelled() || Instant::now() >= hard_end {
+                    if token.is_cancelled()
+                        || clock.has_changed().is_err()
+                        || Instant::now() >= *clock.borrow()
+                    {
                         return Err(DesktopError::Cancelled);
                     }
                     policy
@@ -540,22 +716,14 @@ impl Work {
                 let mut down = tokio::spawn(press);
                 let result = tokio::select! {
                     biased;
-                    _=a.release.cancelled()=>None,
-                    _=cancel.cancelled()=>None,
-                    _=tokio::time::sleep_until(hard_end)=>None,
-                    reply=&mut down=>Some(reply),
-                    _=&mut loss=>None,
+                    _ = &mut end => None,
+                    reply = &mut down => Some(reply),
                 };
                 match result {
                     Some(Ok(Ok(()))) => {
                         *a.phase.lock().unwrap() = HoldState::Held;
                         a.mark(id, Dispatched);
-                        tokio::select! {
-                            _=a.release.cancelled()=>{},
-                            _=cancel.cancelled()=>{},
-                            _=tokio::time::sleep_until(hard_end)=>{},
-                            _=&mut loss=>{},
-                        }
+                        failed = end.await;
                     }
                     Some(Ok(Err(DesktopError::Preflight(code)))) => {
                         failed = true;
@@ -567,17 +735,13 @@ impl Work {
                     other => {
                         failed = true;
                         if other.is_none() {
-                            // Report protection independently of the compensating up.
-                            // The original request can have settled before either one.
-                            let step = a.step.clone();
-                            let settled = tokio::spawn(async move {
-                                if matches!(
-                                    down.await,
-                                    Ok(Err(DesktopError::Preflight(RefusalCode::ProtectedEntry)))
-                                ) {
-                                    late_protected(step, press_binding);
-                                }
-                            });
+                            // The Owner callback binds the numbered request, if any.
+                            let event = LateProtected {
+                                step: a.step.clone(),
+                                binding: press_binding,
+                                external: None,
+                            };
+                            let settled = tokio::spawn(late_press(down, event, late_protected));
                             late = Some(Box::pin(async move {
                                 let _ = settled.await;
                             }));
@@ -589,10 +753,11 @@ impl Work {
             if cleanup {
                 *a.phase.lock().unwrap() = HoldState::Releasing;
                 a.release.cancel();
-                let released = release(&desktop).await;
+                let released = tokio::time::timeout(RELEASE_IO_LIMIT, release(&desktop))
+                    .await
+                    .unwrap_or(Err(DesktopError::Cancelled));
                 if released.is_err() || late.is_some() {
                     failed = true;
-                    *a.phase.lock().unwrap() = HoldState::ReleasePending;
                     let mut pending = desktop
                         .held_inputs()
                         .or_else(|| a.progress.lock().unwrap().held.clone())
@@ -601,7 +766,7 @@ impl Work {
                     if let Some(spec) = &a.hold {
                         pending.unresolved = spec.inputs.edges();
                     }
-                    a.progress.lock().unwrap().held = Some(pending);
+                    a.finish_release(pending);
                     if released.as_ref().is_err_and(transport_lost) {
                         a.reconciled.notify_one();
                     } else {
@@ -614,10 +779,7 @@ impl Work {
                             loop {
                                 match retry_release(&desktop).await {
                                     Ok(()) => {
-                                        // Publish both fields in settle_attempt's lock order.
-                                        let mut progress = attempt.progress.lock().unwrap();
-                                        progress.held = Some(HeldInputs::default());
-                                        *attempt.phase.lock().unwrap() = HoldState::Released;
+                                        attempt.finish_release(HeldInputs::default());
                                         break;
                                     }
                                     Err(error) if transport_lost(&error) => break,
@@ -628,8 +790,7 @@ impl Work {
                         });
                     }
                 } else {
-                    *a.phase.lock().unwrap() = HoldState::Released;
-                    a.progress.lock().unwrap().held = Some(HeldInputs::default());
+                    a.finish_release(HeldInputs::default());
                 }
             }
             let receipt = Receipt {
@@ -651,9 +812,17 @@ impl Work {
                 });
             }
             Ok(work::executed(receipt, None))
-        })
-        .await
-        .map_err(|_| ControlError::Unavailable)?
+        });
+        let result = if a.hold.is_some() {
+            tokio::select! {
+                biased;
+                result = &mut worker => result,
+                () = self.renew(frame, a, visibility, started_at, hard_end, renewals) => worker.await,
+            }
+        } else {
+            worker.await
+        };
+        result.map_err(|_| ControlError::Unavailable)?
     }
 }
 
@@ -706,6 +875,42 @@ async fn stale_context_and_the_queued_writer_cannot_both_win() {
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn late_protected_keeps_the_brain_step_or_numbered_mcp_request() {
+    let binding = crate::desktop::FakeDesktop::new().binding();
+    for external in [
+        None,
+        Some((
+            crate::host::ClientId(uuid::Uuid::new_v4()),
+            crate::host::RequestId(7),
+        )),
+    ] {
+        let event = LateProtected {
+            step: StepRef {
+                origin: super::ProposalOrigin {
+                    session_id: "old".into(),
+                    epoch: super::ExecutionEpoch(2),
+                    turn_id: 4,
+                    generation_id: 8,
+                },
+                proposal_id: 3,
+                step_index: 0,
+            },
+            binding,
+            external,
+        };
+        let down = tokio::spawn(async {
+            tokio::task::yield_now().await;
+            Err(DesktopError::Preflight(RefusalCode::ProtectedEntry))
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        late_press(down, event.clone(), move |report| tx.send(report).unwrap()).await;
+        assert_eq!(rx.recv().await, Some(event));
+        assert_eq!(rx.recv().await, None);
+    }
+}
+
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn hold_reservation_is_consumed_once_and_cannot_extend_the_grant() {
     let start = Instant::now();
@@ -720,13 +925,29 @@ async fn hold_reservation_is_consumed_once_and_cannot_extend_the_grant() {
     };
     assert!(!spec.authorized(250));
     assert!(spec.authorized(1000));
+    for ms in [1, 999, 1000, 1001, 3000, 10_000] {
+        let mut request = spec.clone();
+        request.duration_ms = NonZeroU16::new(ms).unwrap();
+        assert!(request.authorized(10_000));
+        assert!(!request.authorized(ms - 1));
+    }
+    assert_eq!(
+        spec.hard_end(start, turn, turn, 250),
+        start + Duration::from_millis(250)
+    );
     let mut over = spec.clone();
-    over.duration_ms = NonZeroU16::new(1001).unwrap();
+    over.duration_ms = NonZeroU16::new(10_001).unwrap();
     assert!(!over.authorized(u16::MAX));
-    let end = spec.hard_end(start, turn.min(grant), turn);
+    let task = start + Duration::from_secs(20);
+    assert_eq!(
+        over.hard_end(start, task, task, u16::MAX),
+        start + Duration::from_secs(10)
+    );
+    assert_eq!(over.hard_end(start, task, turn, u16::MAX), turn);
+    let end = spec.hard_end(start, turn.min(grant), turn, 1000);
     assert_eq!(end, grant);
     assert_eq!(
-        spec.hard_end(start, turn, turn),
+        spec.hard_end(start, turn, turn, 1000),
         start + Duration::from_millis(800)
     );
     let mut attempt = Attempt::new(
@@ -775,4 +996,249 @@ async fn hold_reservation_is_consumed_once_and_cannot_extend_the_grant() {
         )
         .is_err()
     );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn slow_entry_probe_never_starves_hold_lease_and_cancels_when_protected() {
+    use crate::desktop::{
+        Capabilities, CaptureRequest, DesktopError, InputEvent, Primitive, Receipt, TargetBinding,
+        TextEntryEvidence, WindowGeometry, WindowIdentity,
+    };
+    use crate::models::{Ctx, routing::build_models};
+    use futures::stream::BoxStream;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SlowEntryDesktop {
+        inner: Arc<crate::desktop::FakeDesktop>,
+        protect_after: usize,
+        probes: AtomicUsize,
+    }
+
+    impl DesktopBackend for SlowEntryDesktop {
+        fn binding(&self) -> crate::surface::SurfaceBinding {
+            self.inner.binding()
+        }
+        fn supports_hold(&self) -> bool {
+            true
+        }
+        fn press_group(
+            &self,
+            inputs: HeldGroup,
+            target: TargetBinding,
+            token: CancellationToken,
+        ) -> futures::future::BoxFuture<'_, Result<(), DesktopError>> {
+            self.inner.press_group(inputs, target, token)
+        }
+        fn held_inputs(&self) -> Option<HeldInputs> {
+            self.inner.held_inputs()
+        }
+        fn window_identity(&self, frame: &Observation) -> Option<WindowIdentity> {
+            self.inner.window_identity(frame)
+        }
+        fn window_geometry(&self, observation_id: u64) -> Option<WindowGeometry> {
+            self.inner.window_geometry(observation_id)
+        }
+        fn preflight<'a>(
+            &'a self,
+            target: &'a TargetBinding,
+        ) -> futures::future::BoxFuture<'a, crate::desktop::CheckResult> {
+            self.inner.preflight(target)
+        }
+        fn observe(
+            &self,
+            request: CaptureRequest,
+        ) -> futures::future::BoxFuture<'_, Result<Observation, DesktopError>> {
+            self.inner.observe(request)
+        }
+        fn apply(
+            &self,
+            observation_id: u64,
+            primitive: Primitive,
+            cancellation_token: CancellationToken,
+        ) -> futures::future::BoxFuture<'_, Result<Receipt, DesktopError>> {
+            self.inner
+                .apply(observation_id, primitive, cancellation_token)
+        }
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            self.inner.events()
+        }
+        fn text_entry_evidence(
+            &self,
+        ) -> futures::future::BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+            let n = self.probes.fetch_add(1, Ordering::Relaxed) + 1;
+            let protect = n >= self.protect_after;
+            Box::pin(async move {
+                // Exceeds HOLD_LEASE_TTL (60 ms) to mimic slow AT-SPI/UIA/AX walks.
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let state = if protect {
+                    TextEntryEvidence::Protected
+                } else {
+                    TextEntryEvidence::Clear
+                };
+                Ok(state)
+            })
+        }
+        fn release_all_inputs(&self) -> futures::future::BoxFuture<'_, Result<(), DesktopError>> {
+            self.inner.release_all_inputs()
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    for (protect_after, expect_protected) in [(usize::MAX, false), (2, true)] {
+        let fake = Arc::new(crate::desktop::FakeDesktop::new());
+        fake.set_active_window(Some(crate::desktop::WindowInfo {
+            id: "1".into(),
+            title: "HoldWin".into(),
+            app: Some("Demo".into()),
+            editable: None,
+            bounds: Some(crate::desktop::Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            }),
+        }));
+        let desktop = Arc::new(SlowEntryDesktop {
+            inner: fake.clone(),
+            protect_after,
+            probes: AtomicUsize::new(0),
+        });
+        let frame = desktop.observe(CaptureRequest::default()).await.unwrap();
+        let models = build_models(&Default::default()).unwrap();
+        let config = super::ControlConfig::default();
+        let policy = Arc::new(super::execution::Policy::new(&config, desktop.as_ref()));
+        let spec = HoldSpec {
+            inputs: HeldGroup::Keys {
+                keys: HeldKeys::One(["space".into()]),
+                modifier: None,
+            },
+            duration_ms: NonZeroU16::new(300).unwrap(),
+        };
+        let origin = super::ProposalOrigin {
+            session_id: "hold-slow-probe".into(),
+            epoch: super::ExecutionEpoch(1),
+            turn_id: 1,
+            generation_id: 1,
+        };
+        let step = StepRef {
+            origin: origin.clone(),
+            proposal_id: 1,
+            step_index: 0,
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut attempt = Attempt::new(
+            step.clone(),
+            super::Effect::DesktopInput,
+            Default::default(),
+            deadline,
+        );
+        attempt.hold = Some(spec.clone());
+        let attempt = Arc::new(attempt);
+        let work = Work {
+            ctx: Ctx {
+                budget: None,
+                memory: Default::default(),
+                task_kind: super::TaskKind::Run,
+                command_origin: None,
+                session_id: origin.session_id.clone(),
+                generation_id: origin.generation_id,
+                deadline,
+                cancellation_token: CancellationToken::new(),
+            },
+            attempt: Some(attempt.clone()),
+            binding: desktop.binding(),
+            topology: 0,
+            semantic: None,
+            policy,
+            pacing: super::ActionPacing::Fast,
+            options: super::SubmitOptions::default(),
+            entry: Some(TextEntryEvidence::Clear),
+            desktop: desktop.clone(),
+            verify: models.verify,
+            motor: models.motor,
+            decider: models.decider,
+            decider_calls_saved: 0,
+            continuous: false,
+            marker: None,
+            location: None,
+            overlay: Arc::new(crate::overlay::FakeOverlay::new()),
+            capture_request: CaptureRequest::default(),
+            capture_failed: AtomicBool::new(false),
+            client_frame: false,
+            last: Some(frame.clone()),
+        };
+        let decision = work
+            .evaluate_action(&frame, super::policy::PolicyAction::Hold(spec), None)
+            .await
+            .unwrap();
+        assert_eq!(decision, super::policy::BoundaryDecision::Allow);
+        *attempt.phase.lock().unwrap() = HoldState::Reserved;
+        let start = Instant::now();
+        let result = work.fixed_gesture(&frame, &attempt, |_| {}).await.unwrap();
+        let elapsed = start.elapsed();
+        assert!(fake.held_inputs().unwrap().clear());
+        if expect_protected {
+            assert_eq!(
+                attempt.progress.lock().unwrap().refusal,
+                Some(RefusalCode::ProtectedEntry)
+            );
+            assert!(
+                matches!(result, ResultMsg::AppliedUnverified { .. })
+                    || matches!(result, ResultMsg::Failed(_))
+            );
+            let follow_attempt = Arc::new(Attempt::new(
+                StepRef {
+                    proposal_id: 2,
+                    ..step
+                },
+                super::Effect::DesktopInput,
+                Default::default(),
+                deadline,
+            ));
+            let follow_work = Work {
+                attempt: Some(follow_attempt),
+                entry: Some(TextEntryEvidence::Unavailable),
+                ctx: work.ctx.clone(),
+                binding: work.binding,
+                topology: work.topology,
+                semantic: None,
+                policy: work.policy.clone(),
+                pacing: work.pacing,
+                options: work.options,
+                desktop: work.desktop.clone(),
+                verify: work.verify.clone(),
+                motor: work.motor.clone(),
+                decider: work.decider.clone(),
+                decider_calls_saved: 0,
+                continuous: false,
+                marker: None,
+                location: None,
+                overlay: work.overlay.clone(),
+                capture_request: CaptureRequest::default(),
+                capture_failed: AtomicBool::new(false),
+                client_frame: false,
+                last: Some(frame.clone()),
+            };
+            let follow = follow_work
+                .evaluate_action(
+                    &frame,
+                    super::policy::PolicyAction::Native(super::ResolvedStep::Text("secret".into())),
+                    None,
+                )
+                .await;
+            assert!(
+                matches!(follow, Err(ControlError::InvalidRequest(ref code)) if code == "protected_entry"),
+                "expected protected_entry refusal, got {follow:?}"
+            );
+        } else {
+            assert!(
+                elapsed >= Duration::from_millis(280),
+                "hold ended early: {elapsed:?}, result={result:?}"
+            );
+            assert!(matches!(result, ResultMsg::Executed { .. }), "{result:?}");
+        }
+    }
 }

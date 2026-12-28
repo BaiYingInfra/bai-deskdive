@@ -31,10 +31,12 @@ verify = { provider = "shared", model = "deepseek-reasoner" }
 # Optional foreground agent. Install and sign in to the CLI separately.
 # [shell]
 # selected = "work"
-# timeout_secs = 120
+# timeout_secs = 900  # 1 to 86400 seconds.
 # [shells.work]
 # kind = "codex"
 # desktop = "required"
+# route = "native"  # Set to "relay" to use a compatible turn-based HTTP Brain.
+# relay_brain = "openai_compat"  # Optional override for relay only.
 
 # Optional local shortcuts for complete operator phrases.
 # [aliases.apps.editor]
@@ -52,7 +54,7 @@ model_timeout_secs = 60
 # default_capture_source = "foreground_display"  # Or "full_desktop".
 # visual_history = "luma"  # Single memory-only ring: "luma", "i420", or "off" (<= 4 MiB, <= 5 s).
 # color_change_detection = false  # Advisory equal-luma tile color change detector.
-# visible_reply_bytes = 32768     # UTF-8 visible reply cap (2000..=262144); summary stays 2000 chars.
+# visible_reply_bytes = 32768     # UTF-8 visible reply cap (2000..=262144).
 # [control.audio_topology]
 # profile = "unknown"             # "unknown", "shared_acoustic", or verified "isolated".
 # verified_input_id = "<mic-id>"

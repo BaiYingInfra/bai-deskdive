@@ -16,8 +16,7 @@ use crate::{
 mod visual;
 pub(super) use visual::Visual;
 
-/// Targeted checks use local evidence first. Without a target region,
-/// `os_then_vlx` also tries OS predicates before asking SystemOne.
+/// Evaluate explicit predicates locally before requesting visual evidence.
 pub fn build(
     profile: &ProfileConfig,
     api_key: Option<&str>,
@@ -62,6 +61,10 @@ pub fn build_with_decider(decider: Arc<dyn Decider>, roi: Option<Rect>) -> Arc<d
 pub(crate) struct Os(pub Option<Rect>);
 
 impl Verify for Os {
+    fn local_receipts(&self) -> bool {
+        self.0.is_none()
+    }
+
     fn assess(&self, ctx: Ctx, check: Check) -> BoxFuture<'static, Result<Verdict, ModelError>> {
         let roi = self.0;
         Box::pin(async move { cancellable(&ctx, async { Ok(evaluate(&check, roi)) }).await })
@@ -82,9 +85,75 @@ fn unknown() -> Verdict {
     }
 }
 
+// An automatic target region is a hint. Only a requested predicate
+// (including an explicit region-change test) can settle the local check.
+enum ActionOutcome {
+    Predicate(Verdict),
+    AppliedUnverified(RoiComparison),
+}
+
+impl ActionOutcome {
+    fn verdict(self) -> Verdict {
+        match self {
+            Self::Predicate(verdict) => verdict,
+            Self::AppliedUnverified(change) => Verdict::Uncertain {
+                reason: receipt_reason(change),
+            },
+        }
+    }
+}
+
+pub(crate) fn receipt_reason(change: RoiComparison) -> String {
+    match change {
+        RoiComparison::MeaningfulChange => {
+            "Target pixels changed. The requested effect is unverified"
+        }
+        RoiComparison::Inconclusive => "Insufficient local evidence",
+        _ => "No clear target change. The effect may be outside the region",
+    }
+    .into()
+}
+
 pub(super) fn evaluate(check: &Check, roi: Option<Rect>) -> Verdict {
-    match &check.predicate {
-        Some(OsPredicate::WindowTitleContains(needle)) => {
+    outcome(check, roi).verdict()
+}
+
+/// A visible change at an inferred target is ambiguous. Never upgrade it
+/// using a second comparison of the same pixels.
+pub(super) fn local_verdict(check: &Check, roi: Option<Rect>) -> Option<Verdict> {
+    match outcome(check, roi) {
+        ActionOutcome::Predicate(Verdict::Uncertain { .. }) => None,
+        ActionOutcome::Predicate(verdict) => Some(verdict),
+        result @ ActionOutcome::AppliedUnverified(RoiComparison::MeaningfulChange) => {
+            Some(result.verdict())
+        }
+        ActionOutcome::AppliedUnverified(_) => None,
+    }
+}
+
+fn outcome(check: &Check, explicit: Option<Rect>) -> ActionOutcome {
+    if let Some(predicate) = &check.predicate {
+        return ActionOutcome::Predicate(evaluate_predicate(check, predicate));
+    }
+    let change = explicit
+        .or(check.target_roi)
+        .map_or(RoiComparison::Inconclusive, |roi| {
+            FrameGate::default().compare_roi(&check.before, &check.after, roi)
+        });
+    if explicit.is_some() && change != RoiComparison::Inconclusive {
+        ActionOutcome::Predicate(verdict(
+            change == RoiComparison::MeaningfulChange,
+            "Region changed",
+            "Region did not change",
+        ))
+    } else {
+        ActionOutcome::AppliedUnverified(change)
+    }
+}
+
+fn evaluate_predicate(check: &Check, predicate: &OsPredicate) -> Verdict {
+    match predicate {
+        OsPredicate::WindowTitleContains(needle) => {
             let Some(window) = &check.after.active_window else {
                 return unknown();
             };
@@ -97,19 +166,20 @@ pub(super) fn evaluate(check: &Check, roi: Option<Rect>) -> Verdict {
                 "Window title does not match",
             )
         }
-        Some(OsPredicate::FocusChanged) => {
+        OsPredicate::FocusChanged => {
             let (Some(before), Some(after)) =
                 (&check.before.active_window, &check.after.active_window)
             else {
                 return unknown();
             };
-            let window =
-                (!before.id.is_empty() && !after.id.is_empty()).then(|| before.id != after.id);
+            let window = (!before.id.trim().is_empty() && !after.id.trim().is_empty())
+                .then(|| before.id != after.id);
             let app = before
                 .app
                 .as_ref()
                 .zip(after.app.as_ref())
-                .map(|(a, b)| a != b);
+                .filter(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty())
+                .map(|(a, b)| a != b && !crate::desktop::matches_app(Default::default(), a, b));
             if window.is_none() && app.is_none() {
                 return unknown();
             }
@@ -119,37 +189,14 @@ pub(super) fn evaluate(check: &Check, roi: Option<Rect>) -> Verdict {
                 "Focus did not change",
             )
         }
-        Some(OsPredicate::ClipboardMatches {
+        OsPredicate::ClipboardMatches {
             expected_digest,
             actual_digest,
-        }) => verdict(
+        } => verdict(
             expected_digest == actual_digest,
             "Clipboard matches",
             "Clipboard does not match",
         ),
-        None => pixel_change(check, roi),
-    }
-}
-
-fn pixel_change(check: &Check, explicit: Option<Rect>) -> Verdict {
-    let Some(roi) = explicit.or(check.target_roi) else {
-        return unknown();
-    };
-    let gate = FrameGate::default();
-    match gate.compare_roi(&check.before, &check.after, roi) {
-        RoiComparison::MeaningfulChange => Verdict::Confirmed {
-            reason: "Region changed".into(),
-        },
-        RoiComparison::Inconclusive => unknown(),
-        RoiComparison::Unchanged | RoiComparison::CursorFlickerOnly if explicit.is_some() => {
-            Verdict::Contradicted {
-                reason: "Region did not change".into(),
-            }
-        }
-        // A target hint does not require the effect to appear inside it.
-        RoiComparison::Unchanged | RoiComparison::CursorFlickerOnly => Verdict::Uncertain {
-            reason: "No clear target change. The effect may be outside the region".into(),
-        },
     }
 }
 
@@ -207,11 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dot_edit_confirms_but_a_caret_blink_does_not() {
-        // Pixel verification trusts compare_roi for both an explicit region
-        // and the implicit target region: a 4x4 dot appearing confirms the
-        // change either way, while a caret blink contradicts an explicit
-        // region and stays uncertain for a mere target hint.
+    fn a_dot_can_confirm_an_explicit_change_test_but_not_an_action() {
         use crate::desktop::Observation;
         use image::{Rgba, RgbaImage};
         let roi = Rect {
@@ -258,7 +301,7 @@ mod tests {
             evaluate(&dot, Some(roi)),
             Verdict::Confirmed { .. }
         ));
-        assert!(matches!(evaluate(&dot, None), Verdict::Confirmed { .. }));
+        assert!(matches!(evaluate(&dot, None), Verdict::Uncertain { .. }));
         let caret = check_with(&[(50, 40, 2, 16)]);
         assert!(matches!(
             evaluate(&caret, Some(roi)),

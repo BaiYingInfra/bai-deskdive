@@ -6,7 +6,7 @@ pub mod server;
 pub mod watch;
 
 pub use crate::control::GrantOwner;
-pub use crate::host::IPC_PROTOCOL_VERSION;
+pub use crate::host::{IPC_PROTOCOL_VERSION, ShellRouteError};
 pub use ipc::{
     DaemonIpc, IpcRequest, IpcResponse, LocalIpcClient, ShellRequest, default_ipc_endpoint,
     spawn_ipc_listeners, spawn_ipc_server,

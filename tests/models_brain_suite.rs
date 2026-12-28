@@ -732,9 +732,14 @@ async fn missing_reasoning_or_malformed_batch_never_publishes_an_action() {
                 .chat(std::slice::from_ref(&delta), "tool_calls")
                 .await;
             if !missing {
-                for _ in 0..2 {
+                for round in 1..6 {
                     let retry = Request::read(&listener).await;
                     let body = retry.json();
+                    if round == 4 {
+                        assert!(body.to_string().contains("Previous tool batch rejected"));
+                        retry.chat(std::slice::from_ref(&delta), "tool_calls").await;
+                        continue;
+                    }
                     let messages = body["messages"].as_array().unwrap();
                     let answers = &messages[messages.len() - 2..];
                     assert_eq!(answers[0]["tool_call_id"], "ok");
@@ -764,7 +769,7 @@ async fn missing_reasoning_or_malformed_batch_never_publishes_an_action() {
 }
 
 #[tokio::test]
-async fn openai_and_cerebras_stream_before_the_response_finishes() {
+async fn openai_and_cerebras_hold_fragmented_drafts_until_terminal_validation() {
     for adapter in ["openai-compat", "cerebras"] {
         let listener = bind().await;
         let model = brain::build(&profile(&listener, adapter), Some("test")).unwrap();
@@ -800,11 +805,16 @@ async fn openai_and_cerebras_stream_before_the_response_finishes() {
             context(),
             stream::iter([BrainInput::Text("hi".into())]).boxed(),
         );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), events.try_next())
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
         assert_eq!(
             events.try_next().await.unwrap(),
             Some(BrainEvent::TextDelta("面".into()))
         );
-        release.send(()).unwrap();
         assert_eq!(
             events.try_next().await.unwrap(),
             Some(BrainEvent::UtteranceComplete)
@@ -2142,7 +2152,7 @@ async fn gemini_duplex_pcm_transcripts_and_tool_round_trip() {
 }
 
 #[tokio::test]
-async fn live_counts_overlapping_refused_batches_once_after_all_siblings_return() {
+async fn live_returns_every_refused_sibling_without_stopping_the_task() {
     let listener = bind().await;
     let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
     let (tx, rx) = unbounded();
@@ -2158,13 +2168,11 @@ async fn live_counts_overlapping_refused_batches_once_after_all_siblings_return(
         ] {
             send(&mut ws, json!({"toolCall":{"functionCalls":calls}})).await;
         }
-        for id in ["b", "c", "a", "wait", "e"] {
+        for id in ["b", "c", "a", "wait", "e", "d"] {
             let answer = receive(&mut ws).await;
             assert_eq!(answer["toolResponse"]["functionResponses"][0]["id"], id);
         }
-        if let Some(Ok(message)) = ws.next().await {
-            assert!(message.is_close(), "{message:?}");
-        }
+        send(&mut ws, json!({"toolCall":{"functionCalls":[key("next")]}})).await;
     });
     for id in ["a", "b", "c", "wait", "d", "e"] {
         let Some(BrainEvent::Update { envelope, .. }) = events.try_next().await.unwrap() else {
@@ -2177,7 +2185,7 @@ async fn live_counts_overlapping_refused_batches_once_after_all_siblings_return(
     }
     assert!(matches!(
         events.try_next().await,
-        Err(ModelError::NoProgress(_))
+        Ok(Some(BrainEvent::Update { envelope, .. })) if envelope.command_id == "next"
     ));
     server.await.unwrap();
 }
@@ -2601,8 +2609,20 @@ async fn deepseek_prunes_only_after_a_valid_reply_and_preserves_reasoning() {
                 rejected
                     .chat(std::slice::from_ref(&invalid), "tool_calls")
                     .await;
-                for _ in 0..2 {
+                for round in 1..6 {
                     let correction = Request::read(&listener).await;
+                    if round == 4 {
+                        assert!(
+                            correction
+                                .json()
+                                .to_string()
+                                .contains("Previous tool batch rejected")
+                        );
+                        correction
+                            .chat(std::slice::from_ref(&invalid), "tool_calls")
+                            .await;
+                        continue;
+                    }
                     assert_eq!(
                         correction.json()["messages"]
                             .as_array()
@@ -2619,7 +2639,19 @@ async fn deepseek_prunes_only_after_a_valid_reply_and_preserves_reasoning() {
 
             let retry = Request::read(&listener).await;
             committed.push(json!({"role":"user","content":"retry"}));
-            assert_eq!(retry.json()["messages"], json!(committed));
+            if http_error {
+                assert_eq!(retry.json()["messages"], json!(committed));
+            } else {
+                let body = retry.json();
+                let messages = body["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), 3);
+                let summary = messages[1]["content"].as_str().unwrap();
+                for prompt in ["first", "second", "retry"] {
+                    assert!(summary.contains(prompt));
+                }
+                assert!(!summary.contains("discarded") && !summary.contains("replace"));
+                assert_eq!(messages[2]["content"], "retry");
+            }
             retry.chat(&reply, "stop").await;
             committed.push(assistant.clone());
         }
@@ -2908,7 +2940,7 @@ async fn rejects_invalid_desktop_coordinates_and_zero_clicks_before_ready() {
         let listener = bind().await;
         let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..6 {
                 Request::read(&listener)
                     .await
                     .chat(&[chat_tool("a", "click", &args.to_string())], "tool_calls")
@@ -3076,7 +3108,7 @@ async fn annotate_rejects_invalid_shape_batches() {
         let listener = bind().await;
         let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..6 {
                 Request::read(&listener)
                     .await
                     .chat(&[chat_tool("draw", "annotate", &arguments)], "tool_calls")
@@ -3533,7 +3565,7 @@ async fn task_seam_invalid_or_mixed_finish_never_admits_siblings() {
 }
 
 #[tokio::test]
-async fn chat_stops_on_the_third_fully_refused_batch_since_progress() {
+async fn chat_returns_refused_batches_without_stopping_the_task() {
     let listener = bind().await;
     let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
     let batches: &[&[&str]] = &[
@@ -3563,6 +3595,9 @@ async fn chat_stops_on_the_third_fully_refused_batch_since_progress() {
                 .chat(&[json!({"tool_calls":calls})], "tool_calls")
                 .await;
         }
+        let last = Request::read(&listener).await;
+        assert!(last.json().to_string().contains("tool_call_id"));
+        last.chat(&[json!({"content":"done"})], "stop").await;
     });
     let (tx, rx) = unbounded();
     tx.unbounded_send(BrainInput::Text("go".into())).unwrap();
@@ -3580,7 +3615,7 @@ async fn chat_stops_on_the_third_fully_refused_batch_since_progress() {
     }
     assert!(matches!(
         events.try_next().await,
-        Err(ModelError::NoProgress(_))
+        Ok(Some(BrainEvent::TextDelta(text))) if text == "done"
     ));
     server.await.unwrap();
 }
@@ -4604,7 +4639,7 @@ fn live_defers_tool_result_until_cancellation_behind_transcription_is_processed(
 }
 
 #[tokio::test]
-async fn grounded_chat_corrects_twice_or_fails_without_partial_dispatch() {
+async fn grounded_chat_correction_and_schema_exhaustion_are_batch_atomic() {
     for correct in [false, true] {
         let listener = bind().await;
         let model = brain::build_with_vision(
@@ -4615,7 +4650,7 @@ async fn grounded_chat_corrects_twice_or_fails_without_partial_dispatch() {
         )
         .unwrap();
         let server = tokio::spawn(async move {
-            for round in 0..3 {
+            for round in 0..if correct { 3 } else { 6 } {
                 let request = Request::read(&listener).await;
                 let body = request.json();
                 let click = body["tools"]
@@ -4628,7 +4663,7 @@ async fn grounded_chat_corrects_twice_or_fails_without_partial_dispatch() {
                 assert_eq!(target["required"], json!(["query"]));
                 assert!(target["properties"].get("point").is_none());
                 assert_eq!(body["stream_options"]["include_usage"], true);
-                if round > 0 {
+                if round > 0 && round != 4 {
                     assert_target_mismatch(&body, &format!("call-{}", round - 1));
                 }
                 let mut args = json!({"target":{"query":"Save"}});
@@ -4663,7 +4698,7 @@ async fn grounded_chat_corrects_twice_or_fails_without_partial_dispatch() {
             );
         } else {
             assert!(
-                matches!(result,Err(ModelError::Protocol(s)) if s.contains("TARGET_MODE_MISMATCH"))
+                matches!(result,Err(ModelError::Protocol(s)) if s == "schema_recovery_exhausted")
             );
         }
     }
@@ -4684,11 +4719,11 @@ async fn chat_keeps_reported_usage_when_a_stream_is_dropped_cancelled_or_times_o
             socket
         };
         let mut events = model.open(ctx, stream::iter([BrainInput::Text("go".into())]).boxed());
-        let (_socket, first) = tokio::join!(server, events.try_next());
-        assert_eq!(
-            first.unwrap(),
-            Some(BrainEvent::TextDelta("partial".into()))
+        let (_socket, first) = tokio::join!(
+            server,
+            tokio::time::timeout(Duration::from_millis(200), events.try_next())
         );
+        assert!(first.is_err(), "partial draft became visible");
         match end {
             "cancel" => {
                 cancel.cancel();
@@ -4761,10 +4796,12 @@ async fn anthropic_accounts_for_cache_reads_and_creation_without_message_stop() 
                 let delta = json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":5}});
                 data.push_str(&format!("data: {delta}\n\n"));
             }
-            Request::read(&listener)
-                .await
-                .respond("text/event-stream", &data)
-                .await;
+            for _ in 0..=usize::from(max_tokens) {
+                Request::read(&listener)
+                    .await
+                    .respond("text/event-stream", &data)
+                    .await;
+            }
         };
         let input = stream::iter([BrainInput::Text("hello".into())]).boxed();
         let ((), result) =
@@ -4777,7 +4814,7 @@ async fn anthropic_accounts_for_cache_reads_and_creation_without_message_stop() 
                 usage.cached_input_tokens,
                 usage.output_tokens
             ),
-            (18, 9, if max_tokens { 5 } else { 1 })
+            if max_tokens { (36, 18, 10) } else { (18, 9, 1) }
         );
     }
 }
@@ -4792,23 +4829,27 @@ async fn incomplete_chat_finish_drains_trailing_usage_before_rejecting_the_call(
             let finish = json!({"choices":[{"delta":call,"finish_reason":reason}]});
             let usage = json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":5}});
             let data = format!("data: {finish}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
-            Request::read(&listener)
-                .await
-                .respond("text/event-stream", &data)
-                .await;
+            for _ in 0..=usize::from(reason == "length") {
+                Request::read(&listener)
+                    .await
+                    .respond("text/event-stream", &data)
+                    .await;
+            }
         };
         let mut events = model.open(
             context(),
             stream::iter([BrainInput::Text("go".into())]).boxed(),
         );
         let ((), result) = tokio::join!(server, events.try_next());
-        assert!(
-            matches!(result, Err(ModelError::Protocol(message)) if message == "Incomplete chat completion")
-        );
+        assert!(matches!(result, Err(ModelError::Protocol(message)) if message.contains(reason)));
         let usage = model.usage();
         assert_eq!(
             (usage.input_tokens, usage.output_tokens),
-            (12, 5),
+            if reason == "length" {
+                (24, 10)
+            } else {
+                (12, 5)
+            },
             "{reason}"
         );
     }
@@ -4836,17 +4877,20 @@ async fn truncated_chat_replies_still_account_for_reported_usage() {
     ] {
         let listener = bind().await;
         let model = brain::build(&profile(&listener, adapter), Some("test")).unwrap();
+        let attempts = if record["choices"] == json!([]) { 1 } else { 2 };
         let server = async {
-            Request::read(&listener)
-                .await
-                .respond("application/x-ndjson", &format!("{record}\n"))
-                .await;
+            for _ in 0..attempts {
+                Request::read(&listener)
+                    .await
+                    .respond("application/x-ndjson", &format!("{record}\n"))
+                    .await;
+            }
         };
         let input = stream::iter([BrainInput::Text("hello".into())]).boxed();
         let ((), result) =
             tokio::join!(server, model.open(context(), input).try_collect::<Vec<_>>());
         assert!(matches!(result, Err(ModelError::Protocol(_))), "{adapter}");
-        assert_eq!(model.usage().output_tokens, 5, "{adapter}");
+        assert_eq!(model.usage().output_tokens, 5 * attempts, "{adapter}");
     }
 }
 
@@ -5554,14 +5598,16 @@ async fn chat_folds_completed_turns_and_keeps_private_reasoning_out_of_memory() 
     let listener = bind().await;
     let mut config = profile(&listener, "deepseek-chat");
     config.thinking = Some(true);
+    config.context_window = Some(8192);
     let model = brain::build(&config, None).unwrap();
     let server = tokio::spawn(async move {
         let mut requests = vec![];
-        for _ in 0..10 {
+        for turn in 1..=10 {
             let req = Request::read(&listener).await;
             requests.push(req.json()["messages"].clone());
+            let reasoning = "private reasoning".repeat(if turn == 8 { 1100 } else { 1 });
             req.chat(
-                &[json!({"content":"visible answer","reasoning_content":"private reasoning"})],
+                &[json!({"content":"visible answer","reasoning_content":reasoning})],
                 "stop",
             )
             .await;
@@ -6459,6 +6505,7 @@ async fn anthropic_thinking_preserves_signed_and_redacted_blocks_across_tool_res
     let listener = bind().await;
     let mut p = profile(&listener, "anthropic");
     p.thinking = Some(true);
+    p.context_window = Some(16_384);
     p.reasoning_effort = Some("medium".into());
     let model = brain::build(&p, Some("test")).unwrap();
     let server = tokio::spawn(async move {
@@ -6474,7 +6521,7 @@ async fn anthropic_thinking_preserves_signed_and_redacted_blocks_across_tool_res
             body["thinking"],
             json!({"type": "enabled", "budget_tokens": 2048})
         );
-        assert_eq!(body["max_tokens"], json!(6144));
+        assert_eq!(body["max_tokens"], json!(4096));
         assert_eq!(body["stream"], json!(true));
         assert!(body.get("reasoning_effort").is_none());
         first
@@ -6545,11 +6592,20 @@ async fn anthropic_thinking_effort_maps_budgets_and_rejects_unknown_values() {
         (Some("HIGH"), 4096, 8192),
         (Some("max"), 8192, 12288),
     ];
-    for (effort, budget, max_tokens) in cases {
+    for ((effort, budget, default_max), window) in cases
+        .into_iter()
+        .flat_map(|case| [(case, None), (case, Some(16_384))])
+    {
         let listener = bind().await;
         let mut p = profile(&listener, "anthropic");
         p.thinking = Some(true);
         p.reasoning_effort = effort.map(str::to_owned);
+        p.context_window = window;
+        let max_tokens = if window.is_some() {
+            budget + 2048
+        } else {
+            default_max
+        };
         let model = brain::build(&p, Some("test")).unwrap();
         let server = tokio::spawn(async move {
             let req = Request::read(&listener).await;
@@ -6598,6 +6654,7 @@ async fn anthropic_thinking_effort_maps_budgets_and_rejects_unknown_values() {
         let listener = bind().await;
         let mut p = profile(&listener, "anthropic");
         p.thinking = thinking;
+        p.context_window = Some(8192);
         p.reasoning_effort = Some("high".into());
         let model = brain::build(&p, Some("test")).unwrap();
         let server = tokio::spawn(async move {
@@ -6608,7 +6665,7 @@ async fn anthropic_thinking_effort_maps_budgets_and_rejects_unknown_values() {
                 body.get("thinking"),
                 thinking.map(|_| json!({"type":"disabled"})).as_ref()
             );
-            assert_eq!(body["max_tokens"], json!(4096));
+            assert_eq!(body["max_tokens"], json!(1024));
             req.respond(
             "text/event-stream",
             "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
@@ -6796,6 +6853,7 @@ async fn anthropic_thinking_routed_v1_config_builds_extended_thinking_requests()
         endpoint="http://{}/v1"
         api_key_env="CARGO_PKG_NAME"
         thinking=true
+        context_window=16384
         reasoning_effort="medium"
     "#,
         listener.local_addr().unwrap()
@@ -6818,7 +6876,7 @@ async fn anthropic_thinking_routed_v1_config_builds_extended_thinking_requests()
             body["thinking"],
             json!({"type": "enabled", "budget_tokens": 2048})
         );
-        assert_eq!(body["max_tokens"], json!(6144));
+        assert_eq!(body["max_tokens"], json!(4096));
         req.respond(
             "text/event-stream",
             r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}

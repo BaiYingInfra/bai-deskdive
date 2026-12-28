@@ -26,8 +26,12 @@ max_file_bytes=4096
 }
 
 pub async fn reject(listener: &TcpListener, code: u16, label: &str) {
-    // A rate limit consumes both retry slots before the terminal error.
-    let attempts = if code == 429 { 3 } else { 1 };
+    // Retryable HTTP failures consume both transport slots.
+    let attempts = if code == 429 || (500..600).contains(&code) {
+        3
+    } else {
+        1
+    };
     for attempt in 0..attempts {
         let req = Request::read(listener, CHAT).await;
         assert!(req.body.to_string().contains(PROMPT));
@@ -147,7 +151,7 @@ impl Fault {
             return reject(listener, code, &format!("ghp_C3_PRIVATE_code_{code}")).await;
         }
         let attempts = match self {
-            Self::Invalid => 3,
+            Self::Invalid => 6,
             Self::Mixed => 2,
             _ => 1,
         };
@@ -182,10 +186,16 @@ impl Fault {
                         .iter()
                         .filter(|m| m["role"] == "tool")
                         .collect();
-                    if attempt == 0 {
+                    if attempt == 0 || attempt == 4 {
+                        if attempt == 4 {
+                            assert!(req.body.to_string().contains("invalid_tool_batch"));
+                        }
                         committed = messages.len();
                     } else {
-                        assert_eq!(messages.len() - committed, if mixed { 2 } else { attempt });
+                        assert_eq!(
+                            messages.len() - committed,
+                            if mixed { 2 } else { attempt % 4 }
+                        );
                         let last = messages.len() - 1;
                         let check = |i: usize, id: &str, status: &str| {
                             let msg = messages[i];

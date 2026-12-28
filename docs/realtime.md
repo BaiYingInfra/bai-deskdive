@@ -46,9 +46,10 @@ After an action executes, `PendingVisualContinuation` coordinates the model's co
 
 ## 3. Local-first cancellation and `Soft Preemption`
 
+- Microphone onset and provisional speech can briefly lower playback volume. A confirmed command can redirect the task. A verified spoken Stop interrupts immediately.
 - Spoken Stop, physical takeover, and cancel clear local playback and execution authority **before** sending upstream cancel frames.
 - Stale responses from retired exchanges are fenced so delayed deltas or tool calls cannot mutate the new turn.
-- `Soft Preemption` (`committed_redirect` or `scene_invalidated`) retires the superseded origin while keeping deadlines and progress guards intact, without synthesizing a physical pause.
+- `Soft Preemption` (`committed_redirect` or `scene_invalidated`) retires the superseded origin while keeping the task deadline intact, without synthesizing a physical pause.
 
 ## 4. Per-recipient adaptive frame pacing
 
@@ -59,6 +60,10 @@ Each frame recipient maintains its own `FrameMailbox` (`1` in-flight frame + `1`
 Setting `tools = false` under `[providers.<name>]` disables structured tool-execution routes cleanly so conversational voice/vision sessions can operate without triggering tool-capability validation errors.
 
 ## 6. Native Direct continuity and `supports_store_false`
+
+A known realtime context window triggers rotation at three quarters of capacity, rounded down. For 256,000 tokens the threshold is 192,000. Late usage from a retired session belongs to that session.
+
+Objectives accept up to 64 KiB of UTF-8. Overflow returns `context_required_overflow`. Repeated inspections and uncertain effects do not end a task. The fourth consecutive invalid tool batch starts a fresh response and the sixth returns `schema_recovery_exhausted`.
 
 Bounded HTTP and Native Direct exchanges project `Owner`-managed `SessionContext` onto append-only prompt epochs (no mid-epoch merge or pruning that would break prefix stability).
 
@@ -74,6 +79,8 @@ Bounded HTTP and Native Direct exchanges project `Owner`-managed `SessionContext
 - `Confirmed`: actual audio hardware/output render confirmation reached the cursor.
 - `Estimated`: wall-clock estimate only.
 - `Unknown` (default): unconfirmed output.
+
+Playback reports use the raw position for the matching output before device flush. Speech history counts only complete sentences. An unknown cursor with zero samples supplies no evidence of playback.
 
 Setting `strict_confirmed_playback = true` on a provider fails validation unless the route reports `PlaybackPrecision::Confirmed`.
 

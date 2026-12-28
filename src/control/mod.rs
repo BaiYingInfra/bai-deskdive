@@ -24,9 +24,11 @@ pub mod policy;
 pub mod validation;
 mod work;
 
+pub use crate::desktop::ProtectionState;
 pub use crate::models::ExchangeRef;
 pub use crate::surface::{
-    SceneInvalidated, SurfaceBinding, SurfaceBindingRef, SurfaceGesture, SurfaceKind,
+    AdmissionStamp, SceneInvalidated, SurfaceBinding, SurfaceBindingRef, SurfaceGesture,
+    SurfaceKind,
 };
 pub use block::{ActionBlock, ActionBlockStep, BlockOutcome, Workflow, WorkflowStep};
 pub use canvas::{AnnotationLayer, AnnotationLifecycle, AnnotationOwner};
@@ -50,11 +52,25 @@ use crate::desktop::{
     CaptureRequest, DesktopBackend, DesktopError, MouseButton, NormPoint, Observation, Receipt,
     Rect,
 };
-use crate::host::{PostAction, SubmitOptions};
+use crate::host::{ClientId, PostAction, RequestId, SubmitOptions};
 use crate::models::{ModelBundle, ModelError, Target, Verdict};
 use crate::overlay::{HudTarget, Overlay, OverlayError, OverlayShape, PlanPreview};
 
 pub(crate) const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+pub const HOLD_RENEW_INTERVAL: Duration = Duration::from_millis(25);
+pub const HOLD_LEASE_TTL: Duration = Duration::from_millis(60);
+pub const RELEASE_IO_LIMIT: Duration = Duration::from_millis(20);
+pub const STOP_DEADLINE: Duration = Duration::from_millis(100);
+pub const MAX_RENEWABLE_HOLD_MS: u16 = crate::config::HARD_MAX_HOLD_MS;
+
+/// Protection discovered after dispatch, optionally tied to a numbered client request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LateProtected {
+    pub step: StepRef,
+    pub binding: SurfaceBinding,
+    pub external: Option<(ClientId, RequestId)>,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -439,6 +455,8 @@ impl StillExportNotice {
 pub enum Update {
     #[serde(skip)]
     StillExport,
+    #[serde(skip)]
+    Hold(HoldSpec),
     Begin(Kind),
     Delta(Fragment),
     Ready(Action),
@@ -459,6 +477,7 @@ impl std::fmt::Debug for Update {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::StillExport { .. } => "Update::StillExport",
+            Self::Hold(_) => "Update::Hold",
             Self::Begin { .. } => "Update::Begin",
             Self::Delta { .. } => "Update::Delta",
             Self::Ready { .. } => "Update::Ready",
@@ -1244,7 +1263,7 @@ pub enum ControlTimelineEvent {
     TakeoverReleased {
         input_at_ns: u64,
         released_at_ns: u64,
-        held_after: usize,
+        held_after: Option<usize>,
     },
 }
 

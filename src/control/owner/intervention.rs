@@ -216,7 +216,7 @@ impl Owner {
         self.emit_timeline(ControlTimelineEvent::TakeoverReleased {
             input_at_ns: released_at_ns.saturating_sub(elapsed_ns),
             released_at_ns,
-            held_after: held_after_known.unwrap_or(1),
+            held_after: held_after_known,
         });
         if let Some(pause) = self.pause {
             tracing::debug!(target: "deskdive::control", session_tag, epoch, pause = pause.0, "takeover_pause");
@@ -364,6 +364,8 @@ impl Owner {
     }
 
     pub(super) fn settle_pointing(&mut self) {
+        // Check input ownership on every control message, before polling the job.
+        self.check_hold_authority();
         let deadline = self
             .motion
             .drag

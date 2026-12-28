@@ -12,11 +12,12 @@ use std::{
 
 use super::*;
 use crate::{
-    config::{DefaultCaptureSource, PrivacyConfig},
+    config::{BoundariesConfig, DefaultCaptureSource, PrivacyConfig},
     control::{
         ActionPacing,
         policy::{ObservationAllowlist, WindowSurface},
     },
+    host::observation::ProtectionLedger,
 };
 
 struct Edge {
@@ -42,6 +43,45 @@ tokio::task_local! {
 impl TextEntryEvidence {
     pub(crate) async fn with_probe<T>(probe: impl Future<Output = T>) -> T {
         ENTRY_WINDOW.scope(Default::default(), probe).await
+    }
+
+    pub(crate) async fn probe(
+        desktop: &dyn DesktopBackend,
+        origin: Instant,
+    ) -> Option<EntryEvidence> {
+        let sampled_mono_us = origin.elapsed().as_micros() as u64;
+        Self::with_probe(async {
+            let value = tokio::time::timeout(
+                crate::subprocess::STATELESS_TIMEOUT,
+                desktop.text_entry_evidence(),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            Some(value.entry(
+                ProtectionLedger::trusted_source(Some(desktop)),
+                sampled_mono_us,
+            ))
+        })
+        .await
+    }
+
+    fn entry(&self, source: EntrySource, sampled_mono_us: u64) -> EntryEvidence {
+        let state = match self {
+            Self::Clear => EntryState::Clear,
+            Self::Protected => EntryState::Protected,
+            Self::Unavailable => EntryState::Unavailable,
+            Self::UnknownFocus { .. } => EntryState::UnknownFocus,
+        };
+        EntryEvidence {
+            window: self.sampled_window(None),
+            sample: crate::control::EntryEvidenceRef {
+                source,
+                state,
+                sampled_mono_us,
+                reason: None,
+            },
+        }
     }
 
     /// Associate a native entry probe with the foreground it actually sampled.
@@ -245,27 +285,19 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn password_manager_visible(&self, _source: Rect) -> bool {
         false
     }
-    fn replace_visibility(&self, current: &mut Arc<PrivacyConfig>, privacy: PrivacyConfig) {
-        self.retire_native_captures();
-        self.core().history.lock().unwrap().clear();
-        *current = Arc::new(privacy);
-        self.core()
-            .visibility_revision
-            .fetch_add(1, Ordering::Release);
-        self.register_visibility(current);
+    fn refresh_visibility(&self, state: &mut VisibilityState) {
+        if state.refresh() {
+            self.retire_native_captures();
+            self.core().history.lock().unwrap().clear();
+        }
+        self.register_visibility(&state.current);
     }
-    fn register_visibility(&self, current: &Arc<PrivacyConfig>) {
+    fn register_visibility(&self, current: &Visibility) {
         if Self::NATIVE_SEMANTICS {
             let mut policies = NATIVE_POLICIES.lock().unwrap();
-            let privacy = Arc::downgrade(current);
-            policies.retain(|p| p.privacy.strong_count() != 0 && !p.privacy.ptr_eq(&privacy));
-            policies.push(NativePolicy {
-                privacy,
-                protect_password_managers: !self
-                    .core()
-                    .allow_password_managers
-                    .load(Ordering::Acquire),
-            });
+            let policy = Arc::downgrade(&current.policy);
+            policies.retain(|p| p.strong_count() != 0 && !p.ptr_eq(&policy));
+            policies.push(policy);
         }
     }
     fn probe_app_exclusion(
@@ -354,6 +386,14 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn priority_release(&self, input: &Held) -> Result<(), DesktopError> {
         input.send(self, false)
     }
+    /// Inputs are already in reverse press order. Backends with a native
+    /// queue can submit the whole batch before awaiting any confirmations.
+    fn priority_release_batch(&self, inputs: &[Held]) -> Vec<Result<(), DesktopError>> {
+        inputs
+            .iter()
+            .map(|input| self.priority_release(input))
+            .collect()
+    }
     fn type_text(
         &self,
         text: &str,
@@ -389,19 +429,14 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
 // Native semantic-only providers are opened independently of the capture
 // driver. They must respect every live policy on the local desktop. Never
 // select a policy by process name or let one session overwrite another.
-struct NativePolicy {
-    privacy: std::sync::Weak<PrivacyConfig>,
-    protect_password_managers: bool,
-}
-
-static NATIVE_POLICIES: Mutex<Vec<NativePolicy>> = Mutex::new(Vec::new());
+static NATIVE_POLICIES: Mutex<Vec<std::sync::Weak<EffectiveVisibility>>> = Mutex::new(Vec::new());
 
 pub(super) fn semantic_protected(app: &str) -> bool {
     if !is_password_manager(app) {
         return false;
     }
     let policies = NATIVE_POLICIES.lock().unwrap();
-    let mut live = policies.iter().filter(|p| p.privacy.strong_count() != 0);
+    let mut live = policies.iter().filter_map(std::sync::Weak::upgrade);
     live.next().is_none_or(|p| p.protect_password_managers)
         || live.any(|p| p.protect_password_managers)
 }
@@ -409,24 +444,85 @@ pub(super) fn semantic_protected(app: &str) -> bool {
 #[cfg(any(windows, target_os = "macos", feature = "tray", feature = "wayland"))]
 pub(super) fn semantic_privacy() -> Option<Arc<PrivacyConfig>> {
     let mut policies = NATIVE_POLICIES.lock().unwrap();
-    policies.retain(|p| p.privacy.strong_count() != 0);
-    let mut live = policies.iter().filter_map(|p| p.privacy.upgrade());
-    let policy = live.next().unwrap_or_default();
-    live.all(|other| *other == *policy).then_some(policy)
+    policies.retain(|p| p.strong_count() != 0);
+    let mut live = policies.iter().filter_map(std::sync::Weak::upgrade);
+    let policy = live.next().map(|p| p.privacy.clone()).unwrap_or_default();
+    live.all(|other| other.privacy == policy)
+        .then(|| Arc::new(policy))
+}
+
+// Never feed a derived exclusion list back into either configuration source.
+#[derive(Default)]
+pub(super) struct VisibilityState {
+    base: PrivacyConfig,
+    boundaries: BoundariesConfig,
+    current: Visibility,
+    protection: ProtectionLedger,
+}
+
+#[derive(Clone)]
+pub(super) struct Visibility {
+    policy: Arc<EffectiveVisibility>,
+    revision: u64,
+}
+
+impl Default for Visibility {
+    fn default() -> Self {
+        Self {
+            policy: Arc::new(effective_visibility(
+                &Default::default(),
+                &Default::default(),
+            )),
+            revision: 0,
+        }
+    }
+}
+
+impl std::ops::Deref for Visibility {
+    type Target = PrivacyConfig;
+    fn deref(&self) -> &PrivacyConfig {
+        &self.policy.privacy
+    }
+}
+
+impl Visibility {
+    fn protects(&self, app: Option<&str>) -> bool {
+        self.policy.protect_password_managers && app.is_some_and(is_password_manager)
+    }
+
+    fn excluded(&self, app: Option<&str>) -> bool {
+        app.is_some_and(|id| {
+            self.excluded_apps
+                .iter()
+                .any(|rule| matches_app(EntryPlatform::default(), rule, id))
+        })
+    }
+}
+
+impl VisibilityState {
+    fn refresh(&mut self) -> bool {
+        let next = effective_visibility(&self.base, &self.boundaries);
+        if *self.current.policy == next {
+            return false;
+        }
+        self.current = Visibility {
+            policy: Arc::new(next),
+            revision: self.current.revision + 1,
+        };
+        true
+    }
 }
 
 #[derive(Default)]
 pub(super) struct DesktopCore {
     history: Mutex<VecDeque<Slot>>,
     capture_workers: tokio::sync::watch::Sender<usize>,
-    privacy: Mutex<Arc<PrivacyConfig>>,
-    allow_password_managers: AtomicBool,
-    visibility_revision: AtomicU64,
+    visibility: Mutex<VisibilityState>,
+    probe_origin: std::sync::OnceLock<Instant>,
     default_capture_source: DefaultCaptureSource,
     sequence: AtomicU64,
     actions: tokio::sync::Mutex<()>,
-    interrupt: Mutex<CancellationToken>,
-    held: Mutex<Vec<Held>>,
+    held: Mutex<InputLedger>,
     scroll: AtomicI32,
 }
 
@@ -442,6 +538,58 @@ impl Drop for CaptureWorker {
 pub(super) enum Held {
     Button(MouseButton),
     Key(String),
+}
+
+#[derive(Default)]
+struct InputLedger {
+    interrupt: CancellationToken,
+    generation: u64,
+    records: Vec<HeldRecord>,
+}
+
+struct HeldRecord {
+    generation: u64,
+    input: Held,
+    phase: InputPhase,
+}
+
+#[derive(PartialEq)]
+enum InputPhase {
+    Pressing,
+    Held,
+    CancelledDown,
+    Releasing,
+}
+
+impl InputLedger {
+    fn register(&mut self, input: Held, phase: InputPhase) -> u64 {
+        self.generation += 1;
+        self.records.push(HeldRecord {
+            generation: self.generation,
+            input,
+            phase,
+        });
+        self.generation
+    }
+}
+
+enum Release<'a> {
+    All,
+    Interrupt,
+    Chord(&'a [String]),
+    Button(MouseButton, Option<(i32, i32)>),
+    Compensate(u64),
+}
+
+impl Release<'_> {
+    fn includes(&self, record: &HeldRecord) -> bool {
+        match self {
+            Self::All | Self::Interrupt => true,
+            Self::Chord(keys) => matches!(&record.input, Held::Key(k) if keys.contains(k)),
+            Self::Button(button, _) => record.input == Held::Button(*button),
+            Self::Compensate(generation) => record.generation == *generation,
+        }
+    }
 }
 
 impl Held {
@@ -461,20 +609,49 @@ impl DesktopCore {
         })
     }
 
-    fn protects(&self, app: Option<&str>) -> bool {
-        !self.allow_password_managers.load(Ordering::Acquire)
-            && app.is_some_and(is_password_manager)
+    fn probe_origin(&self) -> Instant {
+        *self.probe_origin.get_or_init(Instant::now)
     }
 
-    pub(super) fn privacy(&self) -> Arc<PrivacyConfig> {
-        self.privacy.lock().unwrap().clone()
+    fn admit_capture(
+        &self,
+        binding: crate::surface::SurfaceBindingRef,
+        window: Option<&WindowIdentity>,
+        entry: Option<&EntryEvidence>,
+    ) -> Result<(), DesktopError> {
+        if let Some(probe) = entry
+            && probe.sample.state == EntryState::Clear
+            && probe.window.is_some()
+            && probe.window.as_ref() != window
+        {
+            return Err(DesktopError::Cancelled);
+        }
+        let mut state = self.visibility.lock().unwrap();
+        let revision = state.current.revision;
+        let trusted = ProtectionLedger::trusted_source(None);
+        let stamp = state
+            .protection
+            .admit(binding, revision, window, entry, trusted);
+        if entry.is_some_and(|entry| entry.sample.state == EntryState::Protected) {
+            state.current.revision += 1;
+            self.history.lock().unwrap().clear();
+        }
+        stamp.map(drop).ok_or(DesktopError::Preflight(
+            crate::control::RefusalCode::ProtectedEntry,
+        ))
+    }
+
+    pub(super) fn privacy(&self) -> Visibility {
+        self.visibility.lock().unwrap().current.clone()
     }
 
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     pub(super) fn refuse_visibility(&self, privacy: &PrivacyConfig) {
-        *self.privacy.lock().unwrap() = Arc::new(privacy.clone());
-        self.visibility_revision.fetch_add(1, Ordering::Release);
-        self.history.lock().unwrap().clear();
+        let mut state = self.visibility.lock().unwrap();
+        state.base.clone_from(privacy);
+        if state.refresh() {
+            self.history.lock().unwrap().clear();
+        }
     }
 
     pub(super) fn source_revision(&self, id: u64) -> Option<u64> {
@@ -529,29 +706,93 @@ impl DesktopCore {
     }
 
     pub(super) fn held(&self) -> Vec<Held> {
-        self.held.lock().unwrap().clone()
+        self.held
+            .lock()
+            .unwrap()
+            .records
+            .iter()
+            .map(|r| r.input.clone())
+            .collect()
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(super) fn retain_key(&self, key: &str) {
-        self.held.lock().unwrap().push(Held::Key(key.into()));
+        self.held
+            .lock()
+            .unwrap()
+            .register(Held::Key(key.into()), InputPhase::Held);
     }
 
-    fn release(&self, driver: &impl Driver) -> Result<(), DesktopError> {
-        let mut held = self.held.lock().unwrap();
+    fn release(&self, driver: &impl Driver, scope: Release<'_>) -> Result<(), DesktopError> {
+        let (generations, inputs): (Vec<_>, Vec<_>) = {
+            let mut ledger = self.held.lock().unwrap();
+            if matches!(scope, Release::Interrupt) {
+                std::mem::take(&mut ledger.interrupt).cancel();
+            }
+            ledger
+                .records
+                .iter_mut()
+                .rev()
+                .filter(|r| scope.includes(r))
+                .filter_map(|r| {
+                    r.phase = match r.phase {
+                        InputPhase::Pressing => InputPhase::CancelledDown,
+                        InputPhase::Held => InputPhase::Releasing,
+                        InputPhase::CancelledDown | InputPhase::Releasing => return None,
+                    };
+                    Some((r.generation, r.input.clone()))
+                })
+                .unzip()
+        };
+
+        // Never hold the ledger across native calls (including click state).
+        // A normal button UP still needs its endpoint and click validation.
+        let receipts = match scope {
+            Release::Button(button, point) if !inputs.is_empty() => vec![match point {
+                Some(point) => driver.button_at(button, false, point),
+                None => driver.button(button, false),
+            }],
+            _ => driver.priority_release_batch(&inputs),
+        };
+        if matches!(scope, Release::All | Release::Interrupt) {
+            driver.click_count(0);
+        }
+
+        let mut ledger = self.held.lock().unwrap();
         let mut error = None;
-        // Release in reverse press order. A failed release must not strand the
-        // other inputs, and stays tracked for a subsequent release attempt.
-        for i in (0..held.len()).rev() {
-            match driver.priority_release(&held[i]) {
+        let mut receipts = receipts.into_iter();
+        for generation in generations {
+            let receipt = receipts.next().unwrap_or_else(|| {
+                Err(DesktopError::Unavailable("missing release receipt".into()))
+            });
+            let Some(i) = ledger
+                .records
+                .iter()
+                .position(|r| r.generation == generation)
+            else {
+                continue;
+            };
+            // An UP sent during DOWN cannot confirm its eventual disposition.
+            // The returning press owns compensation under a fresh generation.
+            if ledger.records[i].phase == InputPhase::CancelledDown {
+                continue;
+            }
+            match receipt {
                 Ok(()) => {
-                    held.remove(i);
+                    ledger.records.remove(i);
                 }
-                Err(e) => error = Some(e),
+                Err(e) => {
+                    ledger.records[i].phase = InputPhase::Held;
+                    error = Some(e);
+                }
             }
         }
-        driver.click_count(0);
-        error.map_or(Ok(()), Err)
+        if ledger.records.iter().any(|r| scope.includes(r)) {
+            return Err(
+                error.unwrap_or_else(|| DesktopError::Unavailable("release_pending".into()))
+            );
+        }
+        Ok(())
     }
 
     fn resolve(&self, id: u64, monitors: &[MonitorInfo]) -> Result<(Rect, bool), DesktopError> {
@@ -569,33 +810,70 @@ impl DesktopCore {
 }
 
 struct Capture {
-    privacy: Arc<PrivacyConfig>,
+    privacy: Visibility,
     monitor_id: Option<String>,
     observation: Observation,
     identity: Option<WindowIdentity>,
     geometry: Option<WindowGeometry>,
 }
 
-async fn capture(driver: &impl Driver, request: CaptureRequest) -> Result<Capture, DesktopError> {
+async fn capture<D: Driver>(driver: &D, request: CaptureRequest) -> Result<Capture, DesktopError> {
+    // Direct and passive captures do not necessarily pass through LocalHost.
+    let probe = async || {
+        let entry = TextEntryEvidence::probe(driver, driver.core().probe_origin()).await;
+        if entry
+            .as_ref()
+            .is_some_and(|e| e.sample.state == EntryState::Protected)
+        {
+            // The native probe already latched the positive result.
+            return Err(DesktopError::Preflight(
+                crate::control::RefusalCode::ProtectedEntry,
+            ));
+        }
+        Ok(entry)
+    };
+    let entry = if D::NATIVE_SEMANTICS {
+        probe().await?
+    } else {
+        None
+    };
     // Count queued work too. Dropping a JoinHandle cannot stop a running capture.
     let worker = CaptureWorker(driver.core().capture_workers.clone());
     worker.0.send_modify(|workers| *workers += 1);
-    let driver = driver.clone();
-    tokio::task::spawn_blocking(move || {
+    let capture_driver = driver.clone();
+    let capture = tokio::task::spawn_blocking(move || {
         let _worker = worker;
-        capture_frame(&driver, request)
+        capture_frame(&capture_driver, request, entry.as_ref())
     })
     .await
-    .map_err(|e| DesktopError::Backend(e.to_string()))?
+    .map_err(|e| DesktopError::Backend(e.to_string()))??;
+    if D::NATIVE_SEMANTICS {
+        let entry = probe().await?;
+        driver.core().admit_capture(
+            driver.binding().reference,
+            capture.identity.as_ref(),
+            entry.as_ref(),
+        )?;
+    }
+    Ok(capture)
 }
 
-fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Capture, DesktopError> {
+fn capture_frame(
+    driver: &impl Driver,
+    request: CaptureRequest,
+    entry: Option<&EntryEvidence>,
+) -> Result<Capture, DesktopError> {
     let monitors = driver.monitors()?;
     let mapper = CoordinateMapper::new(monitors.clone())?;
     let core = driver.core();
     let privacy = core.privacy();
     let apps = &privacy.excluded_apps;
     let before = driver.active_window(apps)?;
+    core.admit_capture(
+        driver.binding().reference,
+        before.as_ref().map(|(_, w)| w),
+        entry,
+    )?;
     let monitor_id = match request.monitor_id {
         None if !request.full_desktop
             && core.default_capture_source == DefaultCaptureSource::ForegroundDisplay =>
@@ -614,13 +892,19 @@ fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Captur
     }
 
     let coverage = |sample: &Option<(WindowInfo, WindowIdentity)>| {
-        if !core.allow_password_managers.load(Ordering::Acquire)
+        if privacy.policy.protect_password_managers
             && (driver.password_manager_visible(bounds)
                 || sample.as_ref().is_some_and(|(window, id)| {
-                    core.protects(id.app.as_deref())
+                    privacy.protects(id.app.as_deref())
                         && window.bounds.is_none_or(|b| b.overlap_area(bounds) > 0)
                 }))
         {
+            return VisibilityOutcome::Excluded.require_coverage();
+        }
+        if sample.as_ref().is_some_and(|(window, id)| {
+            privacy.excluded(id.app.as_deref())
+                && window.bounds.is_none_or(|b| b.overlap_area(bounds) > 0)
+        }) {
             return VisibilityOutcome::Excluded.require_coverage();
         }
         if privacy.is_default() {
@@ -638,7 +922,7 @@ fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Captur
                 !id.id.trim().is_empty()
                     && w.id == id.id
                     && w.app == id.app
-                    && !core.protects(id.app.as_deref())
+                    && !privacy.protects(id.app.as_deref())
                     && (privacy.is_default()
                         || (!semantic::app_excluded(apps, || w.app.as_deref())
                             && driver.window_visibility(
@@ -664,6 +948,9 @@ fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Captur
     let scaled = |n| (f64::from(n) * scale).round().max(1.0) as u32;
     let output = (scaled(bounds.width), scaled(bounds.height));
     let captured_at = Instant::now();
+    if core.privacy().revision != privacy.revision {
+        return Err(DesktopError::Cancelled);
+    }
     let frame = driver.capture_scaled(bounds, output)?;
     let after = driver.active_window(apps)?;
     coverage(&after)?;
@@ -709,8 +996,8 @@ fn publish(core: &DesktopCore, capture: Capture) -> Result<Observation, DesktopE
         identity,
         geometry,
     } = capture;
-    let current = core.privacy.lock().unwrap();
-    if !Arc::ptr_eq(&current, &privacy) {
+    let state = core.visibility.lock().unwrap();
+    if state.current.revision != privacy.revision {
         return Err(DesktopError::Cancelled);
     }
     let mut history = core.history.lock().unwrap();
@@ -789,7 +1076,7 @@ pub(crate) struct Action<'a, D: Driver> {
 impl<D: Driver> Drop for Action<'_, D> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.driver.core().release(self.driver);
+            let _ = self.driver.core().release(self.driver, Release::All);
         }
     }
 }
@@ -856,54 +1143,55 @@ impl<D: Driver> Action<'_, D> {
         let _ = EDGE.try_with(|edge| edge.dispatched.store(true, Ordering::Relaxed));
     }
 
-    fn set(&self, input: Held, pressed: bool) -> Result<(), DesktopError> {
-        self.set_at(input, pressed, None)
-    }
-
-    fn set_at(
+    fn release_button(
         &self,
-        input: Held,
-        pressed: bool,
+        button: MouseButton,
         point: Option<(i32, i32)>,
     ) -> Result<(), DesktopError> {
-        let send = || match (&input, point) {
-            (Held::Button(button), Some(point)) => self.driver.button_at(*button, pressed, point),
-            _ => input.send(self.driver, pressed),
-        };
-        let mut held = self.driver.core().held.lock().unwrap();
-        // Cancellation cannot veto an up for an input we still hold. A
-        // concurrent ReleaseAll may already have removed it under this lock.
-        if pressed || !held.contains(&input) {
+        self.driver
+            .core()
+            .release(self.driver, Release::Button(button, point))
+    }
+
+    fn press(&self, input: Held, point: Option<(i32, i32)>) -> Result<(), DesktopError> {
+        let core = self.driver.core();
+        let generation = {
+            let mut ledger = core.held.lock().unwrap();
             self.check()?;
-        }
-        if pressed {
-            if held.contains(&input) {
+            if ledger.records.iter().any(|r| r.input == input) {
                 return Err(DesktopError::InvalidInput(format!("duplicate {input:?}")));
             }
-            held.push(input.clone());
-            drop(held);
-            let result = send();
-            let needs_release = result.is_ok()
-                || match &input {
-                    Held::Key(key) => self.driver.key_needs_release(key),
-                    Held::Button(button) => self.driver.button_needs_release(*button),
-                };
-            if needs_release {
-                self.dispatched();
-            }
-            let mut held = self.driver.core().held.lock().unwrap();
-            if !needs_release {
-                held.retain(|v| v != &input);
-            } else if self.check().is_err() && !held.contains(&input) {
-                // Release raced a down call. Compensate even if the first up succeeded.
-                held.push(input);
-            }
-            result?;
-        } else {
-            send()?;
-            held.retain(|v| v != &input);
+            ledger.register(input.clone(), InputPhase::Pressing)
+        };
+        let result = match (&input, point) {
+            (Held::Button(button), Some(point)) => self.driver.button_at(*button, true, point),
+            _ => input.send(self.driver, true),
+        };
+        let needs_release = result.is_ok()
+            || match &input {
+                Held::Key(key) => self.driver.key_needs_release(key),
+                Held::Button(button) => self.driver.button_needs_release(*button),
+            };
+        let mut ledger = core.held.lock().unwrap();
+        let i = ledger
+            .records
+            .iter()
+            .position(|r| r.generation == generation)
+            .expect("a pending DOWN owns its reservation");
+        if !needs_release {
+            ledger.records.remove(i);
+            return result;
         }
-        Ok(())
+        self.dispatched();
+        if ledger.records[i].phase == InputPhase::CancelledDown || self.check().is_err() {
+            ledger.records.remove(i);
+            let late = ledger.register(input, InputPhase::Held);
+            drop(ledger);
+            let _ = core.release(self.driver, Release::Compensate(late));
+            return result.and(Err(DesktopError::Cancelled));
+        }
+        ledger.records[i].phase = InputPhase::Held;
+        result
     }
 
     fn check_path(
@@ -1068,7 +1356,7 @@ impl<D: Driver> Action<'_, D> {
 
     async fn run(&self, p: &Primitive) -> Result<(), DesktopError> {
         if let Primitive::Release { button } = p {
-            return self.set(Held::Button(*button), false);
+            return self.release_button(*button, None);
         }
         self.check()?;
         let id = self.observation_id;
@@ -1118,7 +1406,7 @@ impl<D: Driver> Action<'_, D> {
                 if let Some(anchor) = self.target().and_then(|pin| pin.anchor) {
                     self.check_pointer(anchor)?;
                 }
-                self.set(Held::Button(*button), true)?;
+                self.press(Held::Button(*button), None)?;
             }
             Primitive::Release { .. } => unreachable!(),
             Primitive::Click {
@@ -1152,12 +1440,12 @@ impl<D: Driver> Action<'_, D> {
                     self.preflight().await?;
                     self.check_pointer(target)?;
                     self.driver.click_count(i);
-                    self.set(Held::Button(*button), true)?;
+                    self.press(Held::Button(*button), None)?;
                     let pressed = Instant::now();
                     next_press = pressed + Duration::from_millis(50);
                     self.wait_until(pressed + Duration::from_millis(hold))
                         .await?;
-                    self.set(Held::Button(*button), false)?;
+                    self.release_button(*button, None)?;
                 }
                 self.driver.click_count(0);
             }
@@ -1180,13 +1468,13 @@ impl<D: Driver> Action<'_, D> {
                 }
                 self.preflight().await?;
                 self.check_pointer(from)?;
-                self.set_at(Held::Button(*button), true, Some(from))?;
+                self.press(Held::Button(*button), Some(from))?;
                 if let Err(error) = self
                     .travel(id, from, to, &monitors, destination.as_ref())
                     .await
                 {
                     // Release at the current cursor, never at a stale destination.
-                    let _ = self.set(Held::Button(*button), false);
+                    let _ = self.release_button(*button, None);
                     return Err(match error {
                         DesktopError::Preflight(_) => {
                             DesktopError::Preflight(crate::control::RefusalCode::StaleTarget)
@@ -1194,7 +1482,7 @@ impl<D: Driver> Action<'_, D> {
                         other => other,
                     });
                 }
-                self.set_at(Held::Button(*button), false, Some(to))?;
+                self.release_button(*button, Some(to))?;
             }
             Primitive::Scroll { target, delta } => {
                 let target = target_pixel(*target)?;
@@ -1227,12 +1515,12 @@ impl<D: Driver> Action<'_, D> {
                         .before_key_down(key, &chord[..index], &self.token, &self.interrupted)
                         .await?;
                     self.preflight().await?;
-                    self.set(Held::Key(key.clone()), true)?;
+                    self.press(Held::Key(key.clone()), None)?;
                     tokio::task::yield_now().await;
                 }
-                for key in chord.iter().rev() {
-                    self.set(Held::Key(key.clone()), false)?;
-                }
+                self.driver
+                    .core()
+                    .release(self.driver, Release::Chord(chord))?;
             }
             Primitive::Text(text) => {
                 self.preflight().await?;
@@ -1264,25 +1552,17 @@ impl VisibilityOutcome {
 
 impl<D: Driver> DesktopBackend for D {
     fn visibility_revision(&self) -> u64 {
-        self.core().visibility_revision.load(Ordering::Acquire)
+        self.core().visibility.lock().unwrap().current.revision
     }
 
-    fn configure_boundaries(&self, settings: &crate::config::BoundariesConfig) {
-        let core = self.core();
-        let mut current = core.privacy.lock().unwrap();
-        let mut next = current.as_ref().clone();
-        for app in &settings.private_apps {
-            if !next.excluded_apps.contains(app) {
-                next.excluded_apps.push(app.clone());
-            }
-        }
-        let allow = !settings.protect_password_managers;
-        if core.allow_password_managers.load(Ordering::Acquire) != allow || next != **current {
-            core.allow_password_managers.store(allow, Ordering::Release);
-            self.replace_visibility(&mut current, next);
-        } else {
-            self.register_visibility(&current);
-        }
+    fn configure_boundaries(&self, settings: &BoundariesConfig) {
+        let mut state = self.core().visibility.lock().unwrap();
+        state
+            .boundaries
+            .private_apps
+            .clone_from(&settings.private_apps);
+        state.boundaries.protect_password_managers = settings.protect_password_managers;
+        self.refresh_visibility(&mut state);
     }
 
     fn source_revision(&self, observation_id: u64) -> u64 {
@@ -1296,7 +1576,9 @@ impl<D: Driver> DesktopBackend for D {
         self.supports_bounded_hold()
             && caps.input_injection
             && caps.physical_input_monitoring
-            && caps.intervention.is_some()
+            && caps
+                .intervention
+                .is_some_and(|proof| proof.relinquishment_bound <= crate::control::STOP_DEADLINE)
     }
 
     fn press_group(
@@ -1309,15 +1591,15 @@ impl<D: Driver> DesktopBackend for D {
             return Box::pin(async { Err(DesktopError::Unavailable("Hold unavailable".into())) });
         }
         let driver = self.clone();
-        let interrupted = self.core().interrupt.lock().unwrap().clone();
+        let interrupted = self.core().held.lock().unwrap().interrupt.clone();
         Box::pin(async move {
             let _serial = self.core().actions.lock().await;
-            let action = Action {
+            let mut action = Action {
                 driver: &driver,
                 observation_id: target.observation.observation_id.get(),
                 token,
                 interrupted,
-                armed: false,
+                armed: true,
                 pacing: ActionPacing::Standard,
             };
             for edge in inputs.edges() {
@@ -1354,8 +1636,10 @@ impl<D: Driver> DesktopBackend for D {
                     action.preflight_for(&target).await?;
                     action.check_pointer((x, y))?;
                 }
-                action.set_at(input, true, target.anchor)?;
+                action.press(input, target.anchor)?;
             }
+            action.check()?;
+            action.armed = false;
             Ok(())
         })
     }
@@ -1379,7 +1663,7 @@ impl<D: Driver> DesktopBackend for D {
     }
 
     fn configure_exclusions(&self, apps: &[String]) -> Result<(), DesktopError> {
-        if apps.is_empty() || self.core().privacy().excluded_apps == apps {
+        if apps.is_empty() || self.core().visibility.lock().unwrap().base.excluded_apps == apps {
             return Ok(());
         }
         self.configure_visibility(&PrivacyConfig {
@@ -1389,40 +1673,45 @@ impl<D: Driver> DesktopBackend for D {
     }
 
     fn configure_visibility(&self, privacy: &PrivacyConfig) -> Result<(), DesktopError> {
-        let core = self.core();
-        let mut current = core.privacy.lock().unwrap();
-        if current.as_ref() == privacy {
-            return Ok(());
+        let mut state = self.core().visibility.lock().unwrap();
+        let base = &state.base;
+        if base != privacy {
+            // Some entry points bind exclusions before Owner supplies the complete policy.
+            if base.has_allowlist()
+                || (!base.excluded_apps.is_empty() && base.excluded_apps != privacy.excluded_apps)
+            {
+                return Err(DesktopError::Unavailable(
+                    "Desktop already bound to another privacy policy".into(),
+                ));
+            }
+            state.base.clone_from(privacy);
         }
-        // Some entry points bind exclusions before Owner supplies the complete policy.
-        if current.has_allowlist()
-            || (!current.excluded_apps.is_empty() && current.excluded_apps != privacy.excluded_apps)
-        {
-            return Err(DesktopError::Unavailable(
-                "Desktop already bound to another privacy policy".into(),
-            ));
-        }
-        self.replace_visibility(&mut current, privacy.clone());
+        self.refresh_visibility(&mut state);
         Ok(())
     }
 
     fn app_coverage(&self, source: Rect, excluded_apps: &[String]) -> AppCoverage {
-        if !self.core().allow_password_managers.load(Ordering::Acquire)
-            && self.password_manager_visible(source)
-        {
+        let current = self.core().privacy();
+        if current.policy.protect_password_managers && self.password_manager_visible(source) {
             return AppCoverage::Excluded;
         }
-        let mut privacy = self.core().privacy();
+        let mut privacy = std::borrow::Cow::Borrowed(&*current);
         if !excluded_apps.is_empty() && excluded_apps != privacy.excluded_apps {
-            Arc::make_mut(&mut privacy)
+            privacy
+                .to_mut()
                 .excluded_apps
                 .extend_from_slice(excluded_apps);
         }
-        if privacy.is_default() {
+        let coverage = if privacy.is_default() {
             AppCoverage::Covered
         } else {
             self.probe_app_exclusion(source, ObservationAllowlist(&privacy))
                 .into()
+        };
+        if current.revision == self.visibility_revision() {
+            coverage
+        } else {
+            AppCoverage::Uncertain
         }
     }
 
@@ -1435,8 +1724,11 @@ impl<D: Driver> DesktopBackend for D {
         anchor: (i32, i32),
         foreground: &WindowIdentity,
     ) -> Option<WindowIdentity> {
-        let hit = self.hit_test(anchor, foreground)?;
         let privacy = self.core().privacy();
+        let hit = self.hit_test(anchor, foreground)?;
+        if privacy.protects(hit.app.as_deref()) || privacy.excluded(hit.app.as_deref()) {
+            return None;
+        }
         (privacy.is_default()
             || self.window_visibility(
                 ObservationAllowlist(&privacy),
@@ -1445,6 +1737,7 @@ impl<D: Driver> DesktopBackend for D {
                 None,
             ) == VisibilityOutcome::Allowed)
             .then_some(hit)
+            .filter(|_| self.visibility_revision() == privacy.revision)
     }
 
     fn window_geometry(&self, observation_id: u64) -> Option<WindowGeometry> {
@@ -1517,6 +1810,9 @@ impl<D: Driver> DesktopBackend for D {
                         explicit => explicit,
                     };
                     let bounds = mapper.bounds(monitor_id.as_deref())?;
+                    if core.privacy().revision != privacy.revision {
+                        return Err(DesktopError::Cancelled);
+                    }
                     Ok((monitor_id, bounds))
                 },
             )
@@ -1533,7 +1829,7 @@ impl<D: Driver> DesktopBackend for D {
     ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         Box::pin(async move {
             let sample = capture(self, request).await?;
-            if !Arc::ptr_eq(&self.core().privacy(), &sample.privacy) {
+            if self.visibility_revision() != sample.privacy.revision {
                 return Err(DesktopError::Cancelled);
             }
             Ok(sample.observation)
@@ -1570,7 +1866,7 @@ impl<D: Driver> DesktopBackend for D {
         token: CancellationToken,
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
         let core = self.core();
-        let interrupted = core.interrupt.lock().unwrap().clone();
+        let interrupted = core.held.lock().unwrap().interrupt.clone();
         Box::pin(async move {
             let _serial = core.actions.lock().await;
             let started_at = Instant::now();
@@ -1604,14 +1900,29 @@ impl<D: Driver> DesktopBackend for D {
     }
 
     fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
-        Box::pin(Driver::text_entry_evidence(self))
+        Box::pin(async move {
+            let sampled_mono_us = self.core().probe_origin().elapsed().as_micros() as u64;
+            let value = Driver::text_entry_evidence(self).await?;
+            if D::NATIVE_SEMANTICS && value == TextEntryEvidence::Protected {
+                // A positive input check also fences direct and passive captures,
+                // even when the next probe times out after local Resume.
+                let entry = value.entry(
+                    ProtectionLedger::trusted_source(Some(self)),
+                    sampled_mono_us,
+                );
+                let _ = self.core().admit_capture(
+                    self.binding().reference,
+                    entry.window.as_ref(),
+                    Some(&entry),
+                );
+                self.retire_native_captures();
+            }
+            Ok(value)
+        })
     }
 
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
-        Box::pin(async move {
-            std::mem::take(&mut *self.core().interrupt.lock().unwrap()).cancel();
-            self.core().release(self)
-        })
+        Box::pin(async move { self.core().release(self, Release::Interrupt) })
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1628,12 +1939,14 @@ impl<D: Driver> DesktopBackend for D {
 
     fn list_windows(&self) -> BoxFuture<'_, Result<Option<Vec<FocusCandidate>>, DesktopError>> {
         Box::pin(async move {
+            let privacy = self.core().privacy();
             let mut windows = Driver::list_windows(self).await?;
             if let Some(list) = &mut windows {
-                let privacy = self.core().privacy();
                 list.retain(|w| {
                     !w.id.trim().is_empty()
-                        && !self.core().protects(w.app.as_deref())
+                        && !privacy.protects(w.app.as_deref())
+                        && !privacy.excluded(w.app.as_deref())
+                        && !privacy.excluded(w.class.as_deref())
                         && (privacy.is_default()
                             || (!w.excluded(&privacy.excluded_apps)
                                 && self.window_visibility(
@@ -1643,6 +1956,9 @@ impl<D: Driver> DesktopBackend for D {
                                     w.class.as_deref(),
                                 ) == VisibilityOutcome::Allowed))
                 });
+            }
+            if self.visibility_revision() != privacy.revision {
+                return Err(DesktopError::Cancelled);
             }
             Ok(windows)
         })
@@ -1874,6 +2190,8 @@ mod tests {
         blocked_probe: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
         moves: Arc<AtomicU64>,
         fail_release: bool,
+        interrupt_down: bool,
+        key_events: Arc<Mutex<Vec<(String, bool)>>>,
         capture_start: Arc<std::sync::OnceLock<Instant>>,
         during_capture: Option<CaptureHook>,
         native_pending: Arc<AtomicBool>,
@@ -1959,6 +2277,13 @@ mod tests {
             Ok(())
         }
         fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
+            if self.interrupt_down {
+                assert_eq!(self.core().held(), [Held::Button(button)]);
+                if pressed {
+                    assert!(self.core().release(self, Release::Interrupt).is_err());
+                    assert!(!self.held_inputs().unwrap().clear());
+                }
+            }
             if !pressed && self.fail_release {
                 return Err(DesktopError::Backend("button up failed".into()));
             }
@@ -1983,8 +2308,17 @@ mod tests {
         fn wheel(&self, _: i32) -> Result<(), DesktopError> {
             unreachable!()
         }
-        fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
-            unreachable!()
+        fn key(&self, key: &str, down: bool) -> Result<(), DesktopError> {
+            assert!(self.core().held().contains(&Held::Key(key.to_owned())));
+            if self.interrupt_down && down {
+                assert!(self.core().release(self, Release::Interrupt).is_err());
+                assert!(!self.held_inputs().unwrap().clear());
+            }
+            self.key_events.lock().unwrap().push((key.to_owned(), down));
+            if !down && key == "b" && self.fail_release {
+                return Err(DesktopError::Backend("key up failed".into()));
+            }
+            Ok(())
         }
         async fn type_text(&self, _: &str, _edge: &Action<'_, Self>) -> Result<(), DesktopError> {
             unreachable!()
@@ -1997,6 +2331,131 @@ mod tests {
         }
         fn caps(&self) -> Capabilities {
             self.desktop.caps()
+        }
+    }
+
+    #[tokio::test]
+    async fn latched_native_focus_blocks_direct_and_passive_pixels_until_newer_clear() {
+        let driver = RecordedDriver::default();
+        let binding = driver.binding().reference;
+        let window = driver.active_window(&[]).unwrap().unwrap().1;
+        let mut entry = EntryEvidence {
+            window: Some(window.clone()),
+            sample: crate::control::EntryEvidenceRef {
+                source: ProtectionLedger::trusted_source(None),
+                state: EntryState::Protected,
+                reason: None,
+                sampled_mono_us: 4,
+            },
+        };
+        let check = |entry: &EntryEvidence| {
+            driver
+                .core()
+                .admit_capture(binding, Some(&window), Some(entry))
+        };
+        assert!(check(&entry).is_err());
+        assert!(driver.observe(Default::default()).await.is_err());
+        assert!(driver.observe_passive(Default::default()).await.is_err());
+        assert!(driver.capture_start.get().is_none());
+        entry.sample.state = EntryState::Clear;
+        entry.sample.sampled_mono_us = 5;
+        check(&entry).unwrap();
+        driver.observe(Default::default()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_during_down_keeps_reservation_and_compensates_before_return() {
+        let driver = RecordedDriver {
+            interrupt_down: true,
+            ..Default::default()
+        };
+        let frame = driver.observe(Default::default()).await.unwrap();
+        let button = MouseButton::Left;
+        let result = driver
+            .apply(
+                frame.observation_id,
+                Primitive::Press { button },
+                Default::default(),
+            )
+            .await;
+        assert!(matches!(result, Err(DesktopError::Cancelled)));
+        assert_eq!(
+            *driver.events.lock().unwrap(),
+            [
+                ("button", button, false, None),
+                ("button", button, true, None),
+                ("button", button, false, None),
+            ]
+        );
+        assert!(driver.held_inputs().unwrap().clear());
+    }
+
+    #[tokio::test]
+    async fn chord_and_rollback_keep_only_failed_edges_in_reverse_order() {
+        let mut driver = RecordedDriver {
+            fail_release: true,
+            ..Default::default()
+        };
+        let frame = driver.observe(Default::default()).await.unwrap();
+        let chord = vec!["a".into(), "b".into(), "c".into()];
+        assert!(
+            driver
+                .apply(
+                    frame.observation_id,
+                    Primitive::Key { chord },
+                    Default::default()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(driver.core().held(), [Held::Key("b".into())]);
+        assert_eq!(
+            *driver.key_events.lock().unwrap(),
+            [
+                ("a".into(), true),
+                ("b".into(), true),
+                ("c".into(), true),
+                ("c".into(), false),
+                ("b".into(), false),
+                ("a".into(), false),
+                ("b".into(), false),
+            ]
+        );
+        driver.fail_release = false;
+        driver.release_all_inputs().await.unwrap();
+        assert!(driver.held_inputs().unwrap().clear());
+    }
+
+    #[test]
+    fn effective_visibility_is_independent_of_binding_order_and_idempotent() {
+        let privacy = PrivacyConfig {
+            excluded_apps: vec!["excluded".into()],
+            allowed_apps: vec!["editor".into()],
+            ..Default::default()
+        };
+        let boundaries = BoundariesConfig {
+            private_apps: vec!["private".into()],
+            protect_password_managers: false,
+            ..Default::default()
+        };
+        for boundaries_first in [true, false] {
+            let desktop = FakeDesktop::new();
+            if boundaries_first {
+                desktop.configure_boundaries(&boundaries);
+            }
+            desktop.configure_visibility(&privacy).unwrap();
+            desktop.configure_boundaries(&boundaries);
+            let snapshot = desktop.core().privacy();
+            assert_eq!(
+                *snapshot.policy,
+                effective_visibility(&privacy, &boundaries)
+            );
+            desktop.configure_visibility(&privacy).unwrap();
+            desktop.configure_boundaries(&boundaries);
+            assert_eq!(snapshot.revision, desktop.visibility_revision());
+            desktop.configure_boundaries(&BoundariesConfig::default());
+            assert_eq!(*desktop.core().privacy(), privacy);
+            assert_eq!(desktop.visibility_revision(), snapshot.revision + 1);
         }
     }
 
@@ -2331,6 +2790,35 @@ mod tests {
             button,
         };
         (source, destination, drag)
+    }
+
+    #[tokio::test]
+    async fn interrupted_hold_compensates_late_key_down_before_the_next_edge() {
+        use crate::control::{HeldGroup, HeldKeys};
+        let driver = RecordedDriver {
+            interrupt_down: true,
+            ..Default::default()
+        };
+        let frame = driver.observe(Default::default()).await.unwrap();
+        let (mut target, _, _) = drag_pins(&driver, &frame);
+        target.anchor = None;
+        target.evidence.hit = None;
+        let result = driver
+            .press_group(
+                HeldGroup::Keys {
+                    keys: HeldKeys::Two(["a".into(), "b".into()]),
+                    modifier: None,
+                },
+                target,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(result, Err(DesktopError::Cancelled)));
+        assert_eq!(
+            *driver.key_events.lock().unwrap(),
+            [("a".into(), false), ("a".into(), true), ("a".into(), false)]
+        );
+        assert!(driver.held_inputs().unwrap().clear());
     }
 
     #[tokio::test]

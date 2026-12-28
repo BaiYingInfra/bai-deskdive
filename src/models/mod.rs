@@ -1,6 +1,12 @@
 //! Shared streaming contracts. Each stream belongs to one generation.
 
-use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    num::{NonZeroU32, NonZeroU64},
+    sync::Arc,
+    time::Duration,
+};
 
 use futures::{future::BoxFuture, stream::BoxStream};
 use serde::{Deserialize, Serialize};
@@ -10,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::control::{CommandOrigin, Envelope, ResultMsg, TaskKind, Update};
 use crate::desktop::{MouseButton, NormPoint, Observation, PointerState, Rect};
+use crate::surface::SurfaceBindingRef;
 
 pub mod aggregate;
 pub mod brain;
@@ -24,7 +31,8 @@ pub mod voice_output;
 pub mod wire;
 
 pub use brain::{
-    ContinuationTrigger, ImagePrerequisite, InteractiveCapabilities, NegotiatedSession, UsageScope,
+    ContinuationTrigger, FinishKind, ImagePrerequisite, InteractiveCapabilities, NegotiatedSession,
+    ToolProfile, UsageScope,
 };
 pub use catalog::{
     BrainPlan, Capabilities as RouteCapabilities, CapabilityRole, Catalog, CredentialRef,
@@ -37,13 +45,53 @@ pub use decider::{
     RerankInput, RerankVerdict, VerifyFramesInput,
 };
 pub use exchange::{
-    ExchangeRef, FrameDelivery, FrameRecipient, FrameView, LifecycleAck, LifecycleCapabilities,
-    LifecycleOperation, PendingVisualContinuation, ResponseBinding,
+    AtomicOutputState, Episode, ExchangeRef, FrameDelivery, FrameRecipient, FrameView,
+    LifecycleAck, LifecycleCapabilities, LifecycleOperation, OutputState,
+    PendingVisualContinuation, ResponseBinding, ShellSummary,
 };
 pub use voice_output::VoiceOutput;
 
 pub type Input<T> = BoxStream<'static, T>;
 pub type Output<T> = BoxStream<'static, Result<T, ModelError>>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UsageOrigin {
+    #[default]
+    NativeBrain,
+    RelayBrain,
+    Auxiliary,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContextCapabilities {
+    pub window_tokens: Option<NonZeroU32>,
+    pub max_output_tokens: Option<NonZeroU32>,
+    pub usage_scope: UsageScope,
+    pub accepts_media_handles: bool,
+    pub supports_context_receipts: bool,
+}
+
+/// Revocable reference to a delivery, scoped to its binding and context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaHandle {
+    pub id: NonZeroU64,
+    pub delivery: FrameDelivery,
+    pub binding: SurfaceBindingRef,
+    pub context_revision: u64,
+    pub expires_at: Instant,
+}
+
+/// Records what one attempt accepted. A receipt grants no execution authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextReceipt {
+    pub exchange: ExchangeRef,
+    pub context_revision: u64,
+    pub attempt_id: u32,
+    pub accepted_media: Vec<NonZeroU64>,
+    pub input_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub usage_scope: UsageScope,
+}
 
 pub trait Speech: Send + Sync {
     /// Only a gate downstream of the local Stop detector may opt in.
@@ -93,6 +141,11 @@ pub trait Motor: Send + Sync {
 }
 
 pub trait Verify: Send + Sync {
+    /// A configured visual check or explicit region still needs the full frame.
+    fn local_receipts(&self) -> bool {
+        false
+    }
+
     fn assess(&self, ctx: Ctx, check: Check) -> BoxFuture<'static, Result<Verdict, ModelError>>;
 }
 

@@ -5,14 +5,28 @@ use super::{
     ShellFailure::{self, *},
     ShellPhase, ShellReply, ShellRun, WireInput, command, line,
 };
-use crate::connect::descriptor::{AttachmentTiming, ShellKind};
+use crate::connect::{
+    McpState, ShellPermission,
+    descriptor::{AttachmentTiming, ShellKind},
+};
 use serde_json::{Value, json};
 use std::path::Path;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub(super) struct PermissionGate {
+    pub run: Uuid,
+    pub origin: crate::control::ProposalOrigin,
+    pub registration: watch::Receiver<McpState>,
+    pub request: mpsc::Sender<ShellPermission>,
+    pub cancel: CancellationToken,
+}
 
 pub(super) struct Acp {
     kind: ShellKind,
     phase: ShellPhase,
-    end_turn: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) permission: Option<Box<PermissionGate>>,
     setup: Value,
     prompt: String,
     session: Option<String>,
@@ -39,7 +53,7 @@ impl Acp {
         Ok(Self {
             kind,
             phase: ShellPhase::Starting,
-            end_turn: run.end_turn.clone(),
+            permission: None,
             setup: json!({"cwd":cwd,"mcpServers":servers}),
             prompt: run.prompt.clone(),
             session: run.resume.as_ref().map(|h| h.0.clone()),
@@ -75,12 +89,9 @@ impl Acp {
             return Err(ShellProtocolUnsupported.into());
         }
         let caps = &result["agentCapabilities"];
-        let resume = caps["sessionCapabilities"]["resume"]
-            .as_object()
-            .is_some_and(|options| options.is_empty());
-        let load = caps["loadSession"] == true
-            && (self.kind != ShellKind::Gemini
-                || gemini_load_allowed(&result["agentInfo"]["version"]));
+        let resume = &caps["sessionCapabilities"]["resume"];
+        let resume = resume == true || (resume.is_object() && resume["enabled"] != false);
+        let load = caps["loadSession"] == true;
         self.resumable = resume || load;
         let mut setup = self.setup.take();
         let (phase, method) = if let Some(id) = &self.session {
@@ -129,10 +140,71 @@ impl Acp {
         }
     }
 
+    // Never infer identity from a title, command line or tool name prefix.
+    // The supervisor asks the Owner about the authenticated callback for each grant.
+    fn allow_once<'a>(&self, params: &'a Value) -> Option<&'a str> {
+        let gate = self.permission.as_ref()?;
+        let McpState::Bound(client) = *gate.registration.borrow() else {
+            return None;
+        };
+        let call = &params["toolCall"];
+        let identity = &call["_meta"]["mcp"];
+        if self.phase != ShellPhase::Prompting
+            || self.cancelling
+            || params["sessionId"].as_str()? != self.session.as_deref()?
+            || call["toolCallId"].as_str()?.is_empty()
+            || identity["serverName"] != "deskdive"
+            || Uuid::parse_str(identity["runId"].as_str()?).ok()? != gate.run
+            || Uuid::parse_str(identity["clientScope"].as_str()?).ok()? != client.0
+            || gate.cancel.is_cancelled()
+            || !matches!(
+                identity["toolName"].as_str()?,
+                "desktop_observe"
+                    | "desktop_act"
+                    | "session_status"
+                    | "session_resume"
+                    | "session_stop"
+                    | "overlay_annotate"
+            )
+        {
+            return None;
+        }
+        let options = params["options"].as_array()?;
+        let id = options.iter().find(|o| o["kind"] == "allow_once")?["optionId"].as_str()?;
+        if id.is_empty() || options.iter().filter(|o| o["optionId"] == id).count() != 1 {
+            return None;
+        }
+        let changes_desktop = matches!(
+            identity["toolName"].as_str()?,
+            "desktop_act" | "overlay_annotate"
+        );
+        let (reply, decision) = oneshot::channel();
+        gate.request
+            .try_send(ShellPermission {
+                changes_desktop,
+                run: gate.run,
+                client,
+                origin: gate.origin.clone(),
+                reply,
+            })
+            .ok()?;
+        // Only the contained supervisor thread waits. Retirement drops the receiver.
+        (decision.blocking_recv() == Ok(true)
+            && !gate.cancel.is_cancelled()
+            && matches!(*gate.registration.borrow(), McpState::Bound(current) if current == client))
+        .then_some(id)
+    }
+
     fn incoming(&mut self, method: &str, frame: &Value, emit: &mut dyn FnMut(ShellEffect)) {
         let params = &frame["params"];
         if let Some(id) = frame.get("id") {
             if method == "session/request_permission" {
+                if let Some(option) = self.allow_once(params) {
+                    emit(line(json!({"jsonrpc":"2.0","id":id,"result":{
+                        "outcome":{"outcome":"selected","optionId":option}
+                    }})));
+                    return;
+                }
                 // Latch before any possibly backpressured protocol write.
                 self.refused = true;
                 emit(ShellEffect::Fail(ShellApprovalRequired));
@@ -217,9 +289,6 @@ impl Acp {
                 }
                 match result["stopReason"].as_str() {
                     Some("end_turn") => {
-                        // The callback can close before the Owner polls progress.
-                        self.end_turn
-                            .store(true, std::sync::atomic::Ordering::Release);
                         self.phase = ShellPhase::Settling;
                         emit(ShellEffect::Status(self.phase));
                         emit(ShellEffect::CloseStdin);
@@ -281,18 +350,6 @@ impl Acp {
         }
         Ok(())
     }
-}
-
-fn gemini_load_allowed(version: &Value) -> bool {
-    let Some(version) = version.as_str() else {
-        return false;
-    };
-    let mut parts = version
-        .trim_start_matches('v')
-        .split('.')
-        .map(str::parse::<u32>);
-    matches!((parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(_)), None) if (major, minor) >= (0, 68))
 }
 
 fn rpc_failure(kind: ShellKind, phase: ShellPhase, error: &Value) -> ShellFailure {

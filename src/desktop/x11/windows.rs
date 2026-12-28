@@ -49,6 +49,15 @@ impl WindowQuery<'_> {
         app: Option<&str>,
         alias: Option<&str>,
     ) -> XResult<VisibilityOutcome> {
+        // Apply the same deny-only WM_CLASS aliases as focused metadata.
+        // Only the native class can grant allowlist coverage.
+        if app
+            .into_iter()
+            .chain(alias)
+            .any(|name| semantic::app_excluded(&policy.0.excluded_apps, || Some(name)))
+        {
+            return Ok(VisibilityOutcome::Excluded);
+        }
         let surface = if policy.0.has_allowlist() {
             self.surface(id)?
         } else {

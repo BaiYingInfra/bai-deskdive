@@ -34,7 +34,7 @@ use crate::{
             history::{self, EpochId, EpochRotationReason, SessionMemory, StagedTurn},
             media, tools,
             transport::{
-                self, Events, RETRY_LIMIT, Socket, Transport, invalid_response, output,
+                self, Events, Recovery, Socket, Transport, invalid_response, output,
                 receive_live as receive, send,
             },
         },
@@ -669,11 +669,13 @@ impl Playback {
         caps: InteractiveCapabilities,
         interrupted: bool,
     ) -> Option<Outbound<'_>> {
-        if *self.key.get_or_insert(key) != key {
+        if self.key.is_some_and(|prior| prior != key) {
             return None;
         }
-        let position = crate::audio::heard_prefix(key, self.received, owner.playback_position());
-        let report = PlaybackReport::from_position(caps, key, Some(position), interrupted)?;
+        let position = owner.playback_position()?;
+        let report =
+            PlaybackReport::from_raw_position(caps, key, position, self.received, interrupted)?;
+        self.key = Some(key);
         if caps.supports_playback_ack {
             let truncate = matches!(report, PlaybackReport::Truncate(_));
             let played_ms = position.samples.checked_sub(self.item_start)? / 24;
@@ -725,12 +727,18 @@ tokio::task_local! {
     static LIVE_TAIL: Option<String>;
 }
 
-fn owner_prompt(owner: &ExchangeContext) -> Result<(EpochSnapshot, Option<String>), ModelError> {
+fn owner_prompt(
+    owner: &ExchangeContext,
+    window: Option<u32>,
+) -> Result<(EpochSnapshot, Option<String>, SessionMemory), ModelError> {
     let handover = owner
         .latest()
-        .filter(|s| s.handover.role == crate::models::CapabilityRole::Brain)
+        .filter(|s| s.admitted() && s.handover.role == crate::models::CapabilityRole::Brain)
         .ok_or(ModelError::Cancelled)?
         .handover;
+    if handover.overflow {
+        return Err(crate::context::replay::overflow());
+    }
     let lines = handover.live.task_lines(None);
     let live = (!lines.is_empty()).then(|| {
         format!(
@@ -738,7 +746,11 @@ fn owner_prompt(owner: &ExchangeContext) -> Result<(EpochSnapshot, Option<String
             lines.join("\n")
         )
     });
-    Ok((handover.snapshot.clone(), live))
+    let folded = SessionMemory::projection("", handover.privacy.clone());
+    let limit = window.map_or(crate::context::replay::MAX_CONTEXT, |w| {
+        (w as usize / 8).min(crate::context::replay::MAX_CONTEXT)
+    });
+    Ok((handover.brain_snapshot(limit), live, folded))
 }
 
 async fn initial_snapshot(ctx: &Ctx) -> Result<EpochSnapshot, ModelError> {
@@ -1021,6 +1033,7 @@ impl Live {
 
     fn session<S>(&self, connection: &Connection<S>, folded: SessionMemory) -> Session {
         Session {
+            staged: StagedTurn::for_memory(&folded),
             folded,
             prefixes: self.prefixes.clone(),
             audio_policy: connection.wire.audio_policy(),
@@ -1058,9 +1071,9 @@ impl Live {
                 || ctx.command_origin.is_some()
                 || ctx.task_kind != TaskKind::Run
                 || ctx.memory.enabled);
-        let (saved, live) = if let Some(owner) = &self.owner {
-            let (snapshot, live) = owner_prompt(owner)?;
-            (Some(Arc::new(snapshot)), live)
+        let (saved, live, folded) = if let Some(owner) = &self.owner {
+            let (snapshot, live, folded) = owner_prompt(owner, self.context_window)?;
+            (Some(Arc::new(snapshot)), live, Some(folded))
         } else {
             let saved = self
                 .prefixes
@@ -1084,7 +1097,7 @@ impl Live {
                     }
                     p.clone()
                 });
-            (saved, None)
+            (saved, None, None)
         };
         let mut prefix = match saved {
             Some(mut p) => {
@@ -1111,7 +1124,9 @@ impl Live {
         let mut connection = self
             .connect_buffered(&ctx, brain, &prefix, live, true, &mut input)
             .await?;
-        let mut session = self.session(&connection, SessionMemory::from_summary(&prefix.summary));
+        let folded = folded
+            .unwrap_or_else(|| SessionMemory::projection(&prefix.summary, Default::default()));
+        let mut session = self.session(&connection, folded);
         if tracked {
             session.start(&destination, EpochId(1)).await?;
         }
@@ -1268,11 +1283,10 @@ impl Live {
                 if session.granted {
                     let (replacement, folded, live) = if let Some(owner) = &session.owner {
                         // A flush request can predate the last settled step.
-                        let (mut next, live) = owner_prompt(owner)?;
+                        let (mut next, live, folded) = owner_prompt(owner, self.context_window)?;
                         if ctx.memory.enabled && next.memory.is_none() {
                             next.memory.clone_from(&prefix.memory);
                         }
-                        let folded = SessionMemory::from_summary(&next.summary);
                         (Arc::new(next), folded, live)
                     } else if let Some(mut next) = session.replacement.clone() {
                         let folded = session
@@ -1281,7 +1295,7 @@ impl Live {
                         (next, folded, None)
                     } else {
                         let mut next = (*prefix).clone();
-                        next.summary = session.folded.summary();
+                        next.summary = session.folded.working_summary();
                         (Arc::new(next), session.folded.clone(), None)
                     };
                     if session.capabilities.single_slot_rotation {
@@ -1383,6 +1397,7 @@ impl Live {
                     let resume_task = session.continue_after_rotation;
                     session = Session {
                         seq: session.seq,
+                        malformed_calls: session.malformed_calls,
                         seen_calls: session.seen_calls,
                         ..self.session(&connection, folded)
                     };
@@ -1615,15 +1630,9 @@ impl Brain for Live {
         let input = if client.owner.is_none() {
             let echo = PlaybackEcho::default();
             client.standalone_echo = Some(echo.clone());
-            let mut detector = keyword::Detector::default();
-            let cancel = ctx.cancellation_token.clone();
             input
                 .filter_map(move |item| {
                     let forward = match &item {
-                        BrainInput::Audio(pcm) if detector.push(pcm) => {
-                            cancel.cancel();
-                            false
-                        }
                         BrainInput::Audio(pcm) => echo.microphone(pcm),
                         _ => true,
                     };
@@ -1634,9 +1643,9 @@ impl Brain for Live {
             input
         };
         client.still = crate::models::brain::still_enabled();
-        output(ctx.clone(), move |events| async move {
+        history::guard_output(output(ctx.clone(), move |events| async move {
             client.run(ctx, input, Destination::Brain(events)).await
-        })
+        }))
     }
 }
 
@@ -1716,7 +1725,8 @@ struct Session {
     turn_withdrawn: bool,
     active_response: Option<String>,
     response: response::Response,
-    retired_responses: VecDeque<String>,
+    // The terminal and its usage can arrive separately on this socket.
+    retired_responses: VecDeque<(String, bool)>,
     pending_interrupted: VecDeque<String>,
     // Owner microphones have already passed the device playback gate.
     standalone_echo: Option<PlaybackEcho>,

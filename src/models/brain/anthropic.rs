@@ -54,15 +54,16 @@ pub(super) fn request(
     mut body: Value,
     declarations: Vec<Value>,
     thinking: Thinking,
+    output: Option<u32>,
     breakpoint: bool,
 ) -> RequestBuilder {
-    body["max_tokens"] = json!(4096);
+    body["max_tokens"] = json!(output.unwrap_or(4096));
     match thinking {
         Thinking::Default => {}
         Thinking::Disabled => body["thinking"] = json!({"type": "disabled"}),
         Thinking::Enabled(budget) => {
             body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
-            body["max_tokens"] = json!(budget + 4096);
+            body["max_tokens"] = json!(output.unwrap_or(budget + 4096));
         }
     }
     body["tools"] = Value::Array(declarations.into_iter().map(|tool| json!({
@@ -223,8 +224,16 @@ pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelErr
                 call.arguments = "{}".into();
             }
         }
-        Some("message_delta") if delta["stop_reason"] == "max_tokens" => {
-            return Err(ModelError::Protocol("Incomplete Messages response".into()));
+        Some("message_delta") if !delta["stop_reason"].is_null() => {
+            use super::FinishKind::*;
+            reply.kind = Some(match delta["stop_reason"].as_str() {
+                Some("max_tokens" | "model_context_window_exceeded") => Length,
+                Some("refusal" | "content_filter") => Filtered,
+                Some("pause_turn") => Incomplete,
+                Some("tool_use") if !reply.calls.is_empty() => ToolCalls,
+                Some("end_turn" | "stop_sequence") => Complete,
+                _ => Invalid,
+            });
         }
         Some("message_stop") => return Ok(true),
         _ => {}

@@ -328,13 +328,12 @@ impl Host for LocalHost {
                     err.to_string(),
                 ))),
                 Ok((msg, _)) => {
-                    let (pending, state) = if matches!(msg, ResultMsg::Nack { .. }) {
-                        let (st, ..) = self.control.client_status().await?;
-                        (st.review_id, st.state)
+                    let state = if matches!(msg, ResultMsg::Nack { .. }) {
+                        self.status().await?.state
                     } else {
-                        (None, SessionState::Ready)
+                        SessionState::Ready
                     };
-                    Ok(SubmissionOutcome::from_result(msg, pending, state))
+                    Ok(SubmissionOutcome::from_result(msg, None, state))
                 }
             }?;
             // Bound optional feedback before encoding, without losing the applied outcome.

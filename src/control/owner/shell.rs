@@ -3,11 +3,13 @@
 use super::*;
 use crate::{
     config::PromptTarget,
+    connect::{McpState, ShellHome, ShellLink, ShellPermission},
     daemon::{IpcResponse, ShellRequest, ShellStatus},
     host::{ClientId, CommandDestination, ExternalReply, HostError},
+    models::{SessionMeter, ShellSummary},
     shell::{
-        self, AttachmentState, McpBinding, ResumeHandle, ShellFailure, ShellPhase, ShellProfileId,
-        ShellReply, ShellRun,
+        self, AttachmentState, Completion, McpBinding, ResumeHandle, ShellCompletion, ShellFailure,
+        ShellPhase, ShellProfileId, ShellReply, ShellRun,
     },
     surface::ConnectionScope,
 };
@@ -19,13 +21,16 @@ type ResultRecord = Result<ShellReply, ShellFailure>;
 struct Invocation {
     request: Uuid,
     run: Uuid,
-    end_turn: Arc<AtomicBool>,
+    completion: Arc<ShellCompletion>,
+    permissions: mpsc::Receiver<ShellPermission>,
+    home: Option<Arc<ShellHome>>,
+    admission: Option<crate::surface::AdmissionStamp>,
     deadline: Instant,
     origin: ProposalOrigin,
     cwd: PathBuf,
     client: Option<ClientId>,
     attachment: AttachmentState,
-    bound: watch::Sender<bool>,
+    bound: watch::Sender<McpState>,
     revoked: watch::Receiver<Option<ShellFailure>>,
     cancel: CancellationToken,
     phase: ShellPhase,
@@ -51,11 +56,13 @@ pub(in crate::control) struct ShellSession {
     hud_request: Option<Uuid>,
     local: Option<(Uuid, oneshot::Receiver<Result<CommandReport, ControlError>>)>,
     resume: Option<(PathBuf, ResumeHandle)>,
+    home: Option<Arc<ShellHome>>,
 }
 
 pub(super) enum Event {
     Phase(ShellPhase),
     Done(ResultRecord),
+    Permission(ShellPermission),
 }
 
 impl ShellSession {
@@ -95,7 +102,11 @@ impl ShellSession {
         self.active.as_ref().is_none_or(|s| {
             s.client == Some(client)
                 && s.attachment == AttachmentState::Bound
-                && !s.end_turn.load(Ordering::Acquire)
+                && matches!(
+                    s.completion.load(),
+                    Completion::Negotiating | Completion::Prompting
+                )
+                && !s.cancel.is_cancelled()
                 && s.revoked.borrow().is_none()
                 && s.result.is_none()
                 && !s.task.is_finished()
@@ -108,6 +119,7 @@ impl ShellSession {
         self.local = None;
         self.terminal = None;
         self.resume = None;
+        self.home = None;
     }
 
     pub(super) async fn next(&mut self) -> Event {
@@ -118,6 +130,7 @@ impl ShellSession {
             biased;
             Ok(()) = s.revoked.changed() => Event::Done(Err(s.revoked.borrow_and_update().unwrap())),
             result = &mut s.task => Event::Done(result.unwrap_or(Err(ShellFailure::ShellExited))),
+            Some(request) = s.permissions.recv() => Event::Permission(request),
             Some(phase) = s.progress.recv() => Event::Phase(phase),
             _ = tokio::time::sleep_until(s.deadline) => Event::Done(Err(ShellFailure::ShellTimeout)),
         }
@@ -132,6 +145,7 @@ impl ShellSession {
     pub(super) fn revoke(&mut self) {
         self.hud_request = None;
         if let Some(active) = &mut self.active {
+            active.admission = None;
             active.cancel.cancel();
             let reason = *active.revoked.borrow();
             if !matches!(active.result, Some(Err(_))) {
@@ -197,7 +211,8 @@ impl ShellSession {
 fn error(code: &str) -> IpcResponse {
     IpcResponse::Error {
         code: code.into(),
-        message: code.replace('_', " "),
+        message: crate::ui_copy::shell_refusal(code)
+            .map_or_else(|| code.replace('_', " "), |error| error.to_string()),
     }
 }
 
@@ -294,10 +309,11 @@ impl Owner {
                     self.config.shell.selected = Some(profile);
                     self.config.prompt_target = PromptTarget::AgentShell;
                 }
-                self.dialogue = None;
+                self.suspend_native();
                 self.shell.hud_request = None;
                 self.shell.generation += 1;
                 self.shell.resume = None;
+                self.shell.home = None;
                 self.clear_voice();
                 self.speech = None;
                 self.listen();
@@ -308,6 +324,15 @@ impl Owner {
             self.report_error(error);
         }
         IpcResponse::Accepted
+    }
+
+    fn suspend_native(&mut self) {
+        // Only an idle text exchange can keep its projection while the shell owns input.
+        if self.models.capabilities.brain_audio_input
+            || self.dialogue.as_ref().is_some_and(|d| !d.dormant)
+        {
+            self.dialogue = None;
+        }
     }
 
     fn can_select_destination(&self) -> bool {
@@ -375,6 +400,7 @@ impl Owner {
             .get(&name)
             .ok_or("shell_unavailable")?
             .clone();
+        let admission = profile.admit().map_err(|e| e.code())?;
         let run_id = Uuid::new_v4();
         let mcp = if profile.desktop_required() {
             let (endpoint, nonce) = self.shell.listener.get().ok_or("shell_attach_failed")?;
@@ -403,8 +429,7 @@ impl Owner {
         }
         let deadline = Instant::now() + Duration::from_secs(self.config.shell.timeout_secs);
         self.partial(String::new());
-        self.dialogue = None;
-        self.verify_budget = work::VerifyBudget::default();
+        self.suspend_native();
         self.begin_turn_until(deadline);
         self.status.state = Running;
         self.command_origin = Some(origin);
@@ -416,16 +441,47 @@ impl Owner {
         self.shell.local = None;
         self.command_acted = false;
         let origin = self.proposal_origin();
-        let end_turn = Arc::new(AtomicBool::new(false));
+        let completion = Arc::new(ShellCompletion::default());
+        // A direct shell can preload history the Owner has never admitted.
+        let clean = admission.is_some()
+            && self.shell.resume.is_none()
+            && !self.protected_input
+            && !self.invocation_tainted()
+            && !self.visibility_changed();
+        let cancel = CancellationToken::new();
+        let relay = admission.map(|admission| {
+            let meter = self
+                .runtime
+                .session_meter
+                .get_or_insert_with(|| SessionMeter::new(self.config.max_session_micro_usd))
+                .clone();
+            let home = self.shell.home.clone().unwrap_or_else(|| {
+                Arc::new(ShellHome(
+                    std::env::temp_dir().join(format!("deskdive-{run_id}")),
+                ))
+            });
+            let mut ctx = self.context(cancel.clone());
+            ctx.deadline = deadline;
+            ctx.memory = Default::default();
+            (
+                crate::models::exchange::relay::Dispatch {
+                    admission,
+                    meter,
+                    ctx,
+                },
+                home,
+            )
+        });
+        let home = relay.as_ref().map(|(_, dir)| dir.clone());
         let run = ShellRun {
-            end_turn: end_turn.clone(),
+            end_turn: Default::default(),
             profile: ShellProfileId(name),
             origin: origin.clone(),
             surface: self.binding.reference,
             run_id,
             cwd: cwd.clone(),
             prompt,
-            resume: self.shell.resume.take().map(|(_, handle)| handle),
+            resume: self.shell.resume.as_ref().map(|(_, handle)| handle.clone()),
             mcp,
         };
         let attachment = if run.mcp.is_some() {
@@ -433,25 +489,33 @@ impl Owner {
         } else {
             AttachmentState::NotRequired
         };
-        let (bound, rx) = watch::channel(false);
+        let (bound, rx) = watch::channel(McpState::Pending);
+        let (ask, permissions) = mpsc::channel(1);
         let (tx, progress) = mpsc::channel(16);
         let (fail, revoked) = watch::channel(None);
-        let cancel = CancellationToken::new();
         let task = tokio::spawn(shell::run(
             run,
             profile,
             deadline,
-            rx,
             cancel.clone(),
-            tx,
-            fail,
+            ShellLink {
+                relay,
+                bound: rx,
+                completion: completion.clone(),
+                permissions: ask,
+                progress: tx,
+                revoked: fail,
+            },
         ));
         self.shell.generation += 1;
         self.shell.terminal = None;
         self.shell.active = Some(Invocation {
             request,
             run: run_id,
-            end_turn,
+            completion,
+            permissions,
+            home,
+            admission: clean.then_some(self.admission),
             origin,
             cwd,
             client: None,
@@ -479,7 +543,11 @@ impl Owner {
         let refused = || HostError::Unavailable("shell_attach_failed".into());
         let active = self.shell.active.as_ref().ok_or_else(refused)?;
         if active.run != run_id
-            || active.end_turn.load(Ordering::Acquire)
+            || !matches!(
+                active.completion.load(),
+                Completion::Negotiating | Completion::Prompting
+            )
+            || active.cancel.is_cancelled()
             || active.attachment != AttachmentState::PendingAttach
             || active.revoked.borrow().is_some()
             || active.task.is_finished()
@@ -509,7 +577,7 @@ impl Owner {
                 .bind_shell(client, active.origin.clone(), Instant::now())?;
         active.client = Some(client);
         active.attachment = AttachmentState::Bound;
-        active.bound.send_replace(true);
+        active.bound.send_replace(McpState::Bound(client));
         Ok(ExternalReply::Registered(caps))
     }
 
@@ -524,26 +592,93 @@ impl Owner {
     }
 
     pub(super) async fn shell_disconnected(&mut self) {
-        if self.shell_work_pending() {
-            self.cancel_shell(ShellFailure::ShellInterrupted).await;
+        let Some(active) = &self.shell.active else {
             return;
-        }
-        if let Some(active) = &self.shell.active
-            && active.client.is_some()
+        };
+        let safe = active.client.is_some()
+            && matches!(
+                active.attachment,
+                AttachmentState::Bound | AttachmentState::Retired
+            )
             && active.revoked.borrow().is_none()
             && !active.cancel.is_cancelled()
             && self.permits(&active.origin)
-            && (active.end_turn.load(Ordering::Acquire)
-                || self.remote.registry.turn().is_some_and(|t| {
-                    Some(t.client) == active.client
-                        && t.state == crate::host::ExternalTurnState::Finished
-                }))
+            && !self.shell_work_pending()
+            && self.desktop.held_inputs().is_none_or(|held| held.clear());
+        let active = self.shell.active.as_mut().unwrap();
+        active.attachment = AttachmentState::Retired;
+        let finished = self.remote.registry.turn().is_some_and(|t| {
+            Some(t.client) == active.client && t.state == crate::host::ExternalTurnState::Finished
+        });
+        active.bound.send_replace(if finished {
+            McpState::Finished
+        } else {
+            McpState::Retired
+        });
+        // The supervisor may drain only the bytes in flight when the callback closed.
+        if !safe
+            || !matches!(
+                active.completion.load(),
+                Completion::Prompting | Completion::TerminalSeen
+            )
         {
-            // The callback is gone. Only the supervised exit can settle the Turn.
-            self.shell.active.as_mut().unwrap().attachment = AttachmentState::Retired;
-            return;
+            self.cancel_shell(ShellFailure::ShellInterrupted).await;
         }
-        self.cancel_shell(ShellFailure::ShellInterrupted).await;
+    }
+
+    fn allow_shell_tool(&mut self, request: &ShellPermission) -> bool {
+        let Some(active) = &self.shell.active else {
+            return false;
+        };
+        active.run == request.run
+            && active.origin == request.origin
+            && active.completion.load() == Completion::Prompting
+            && self.shell.allows(request.client)
+            && self.status.state == Running
+            && self.permits(&request.origin)
+            && !self.protected_input
+            && !self.invocation_tainted()
+            && !self.visibility_changed()
+            && self.remote.registry.turn().is_some_and(|turn| {
+                turn.active() && turn.client == request.client && turn.origin == request.origin
+            })
+            && self.remote.policy_reason.is_none()
+            && !self.shell_work_pending()
+            && self.protected_windows.is_empty()
+            && self
+                .last
+                .as_ref()
+                .is_none_or(|frame| self.frame_refusal(frame).is_none())
+            && (!request.changes_desktop || self.tool_inside_boundaries())
+            && Instant::now() < active.deadline
+            && self.remote.connections.iter().any(|c| {
+                let b = c.binding();
+                b.registration_id == request.client
+                    && b.scope == ConnectionScope::Controller
+                    && b.session_id == request.origin.session_id
+                    && b.surface == self.binding.reference
+                    && c.accepts(b)
+            })
+            && self
+                .remote
+                .registry
+                .authorize_read(request.client, Instant::now())
+                .is_ok()
+    }
+
+    // ACP identity carries no validated action or path. Never pre-approve
+    // an effect whose target would need a finer boundary decision.
+    fn tool_inside_boundaries(&self) -> bool {
+        let rules = &self.config.boundaries;
+        rules.blocked_regions.is_empty()
+            && rules.blocked_actions.is_empty()
+            && rules.open_url_hosts.is_empty()
+            && (!self.policy.has_app_rules()
+                || self
+                    .last
+                    .as_ref()
+                    .and_then(|frame| frame.active_window.as_ref()?.app.as_deref())
+                    .is_some_and(|app| self.policy.permits_app(app)))
     }
 
     pub(super) async fn cancel_shell(&mut self, reason: ShellFailure) {
@@ -565,6 +700,10 @@ impl Owner {
         let outstanding = self.shell_work_pending();
         let active = self.shell.active.as_mut().unwrap();
         match event {
+            Event::Permission(request) => {
+                let allowed = self.allow_shell_tool(&request);
+                let _ = request.reply.send(allowed);
+            }
             Event::Phase(phase) => active.phase = phase,
             Event::Done(result) => {
                 active.phase = ShellPhase::Settling;
@@ -574,6 +713,7 @@ impl Owner {
                     }
                     Ok(_)
                         if outstanding
+                            || active.completion.load() != Completion::TerminalSeen
                             || active.cancel.is_cancelled()
                             || active.revoked.borrow().is_some() =>
                     {
@@ -593,9 +733,17 @@ impl Owner {
     // Called exactly once by the common Turn closer, after any interrupted
     // dispatch has contributed its actual disposition to the command report.
     pub(super) fn finish_shell(&mut self) -> bool {
-        let Some(mut active) = self.shell.active.take() else {
+        let Some(summary) = self.finish_shell_summary() else {
             return false;
         };
+        self.commit_shell_summary(summary, |ctx, s| {
+            ctx.commit_shell(s);
+        });
+        true
+    }
+
+    fn finish_shell_summary(&mut self) -> Option<ShellSummary> {
+        let mut active = self.shell.active.take()?;
         if let Some(client) = active.client {
             self.forget_client(client);
             self.remote.registry.retire_client(client);
@@ -608,10 +756,30 @@ impl Owner {
         if !active.task.is_finished() {
             self.shell.retiring = Some(active.task);
         }
-        let result = active
+        let mut result = active
             .result
             .take()
             .unwrap_or(Err(ShellFailure::ShellInterrupted));
+        // A final transport record can race a cancellation during setup or prompt.
+        loop {
+            use Completion::*;
+            let state = active.completion.load();
+            let terminal = match result {
+                Ok(_) if state == TerminalSeen && !active.cancel.is_cancelled() => Settled,
+                Ok(_) | Err(ShellFailure::ShellInterrupted) => Cancelled,
+                Err(_) => Failed,
+            };
+            if matches!(state, Settled | Failed | Cancelled) {
+                result = Err(ShellFailure::ShellInterrupted);
+                break;
+            }
+            if active.completion.transition(state, terminal) {
+                if terminal == Cancelled {
+                    result = Err(ShellFailure::ShellInterrupted);
+                }
+                break;
+            }
+        }
         if result.is_ok() && self.report.outcome == CommandOutcome::Incomplete {
             self.record_outcome(CommandOutcome::Completed);
         }
@@ -624,7 +792,23 @@ impl Owner {
             (_, Err(ShellFailure::ShellAttachFailed)) => AttachmentState::Failed,
             _ => AttachmentState::Retired,
         };
+        let reply = result.as_ref().ok().and_then(|reply| {
+            let stamp = active.admission?;
+            let text = reply.text.trim();
+            if stamp != self.admission
+                || self.invocation_tainted()
+                || self.protected_input
+                || self.visibility_changed()
+                || text.is_empty()
+                || text.contains(";base64,")
+                || crate::config::looks_secret(text)
+            {
+                return None;
+            }
+            Some((stamp, ShellSummary::bounded_reply(text)))
+        });
         let result = result.map(|reply| {
+            self.shell.home = reply.resume.as_ref().and(active.home);
             self.shell.resume = reply.resume.map(|handle| (active.cwd, handle));
             Some(reply.text)
         });
@@ -634,7 +818,11 @@ impl Owner {
             attachment,
             result,
         });
-        true
+        Some(ShellSummary {
+            turn_id: active.origin.turn_id,
+            outcome: self.report.outcome,
+            reply,
+        })
     }
 }
 
@@ -663,13 +851,16 @@ mod tests {
         owner.shell.active = Some(Invocation {
             request: Uuid::new_v4(),
             run: Uuid::new_v4(),
-            end_turn: Default::default(),
+            completion: Default::default(),
+            permissions: mpsc::channel(1).1,
+            admission: Some(owner.admission),
+            home: None,
             deadline: Instant::now() + Duration::from_secs(5),
             origin: owner.proposal_origin(),
             cwd: PathBuf::new(),
             client: Some(client),
             attachment: AttachmentState::Bound,
-            bound: watch::channel(true).0,
+            bound: watch::channel(McpState::Bound(client)).0,
             revoked: watch::channel(None).1,
             cancel: CancellationToken::new(),
             phase: ShellPhase::Prompting,
@@ -687,7 +878,21 @@ mod tests {
             let active = owner.shell.active.as_ref().unwrap();
             let request = active.request;
             let client = active.client.unwrap();
-            active.end_turn.store(true, Ordering::Release);
+            assert!(
+                active
+                    .completion
+                    .transition(Completion::Starting, Completion::Negotiating)
+            );
+            assert!(
+                active
+                    .completion
+                    .transition(Completion::Negotiating, Completion::Prompting)
+            );
+            assert!(
+                active
+                    .completion
+                    .transition(Completion::Prompting, Completion::TerminalSeen)
+            );
             assert!(!owner.shell.allows(client));
             owner.shell_disconnected().await;
             assert!(owner.shell.awaiting_result());
@@ -730,7 +935,21 @@ mod tests {
             let active = owner.shell.active.as_ref().unwrap();
             let cancel = active.cancel.clone();
             if unresolved {
-                active.end_turn.store(true, Ordering::Release);
+                assert!(
+                    active
+                        .completion
+                        .transition(Completion::Starting, Completion::Negotiating)
+                );
+                assert!(
+                    active
+                        .completion
+                        .transition(Completion::Negotiating, Completion::Prompting)
+                );
+                assert!(
+                    active
+                        .completion
+                        .transition(Completion::Prompting, Completion::TerminalSeen)
+                );
                 owner.held.state = HeldInputState::ReleasePending;
             }
             owner.shell_disconnected().await;
@@ -738,6 +957,67 @@ mod tests {
             assert!(!owner.shell.running());
             assert!(owner.held.clear());
             assert!(owner.shell.terminal.as_ref().unwrap().result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_summary_preserves_outcome_and_never_relabels_revoked_text() {
+        for mode in ["clean", "opaque", "protected_then_clear", "credential"] {
+            let (mut owner, _exit) = bound_owner();
+            let stamp = owner.admission;
+            let active = owner.shell.active.as_mut().unwrap();
+            assert!(
+                active
+                    .completion
+                    .transition(Completion::Starting, Completion::Negotiating)
+            );
+            assert!(
+                active
+                    .completion
+                    .transition(Completion::Negotiating, Completion::Prompting)
+            );
+            assert!(
+                active
+                    .completion
+                    .transition(Completion::Prompting, Completion::TerminalSeen)
+            );
+            let id = active.origin.turn_id;
+            let completion = active.completion.clone();
+            if mode == "opaque" {
+                active.admission = None;
+            }
+            active.result = Some(Ok(ShellReply {
+                text: if mode == "credential" {
+                    "Bearer private".into()
+                } else {
+                    "界".repeat(1000)
+                },
+                resume: None,
+            }));
+            if mode == "protected_then_clear" {
+                owner.admission.protection_revision += 1;
+                owner.protected_input = false;
+            }
+            owner.report.outcome = CommandOutcome::AppliedUnverified;
+            owner.finish_command();
+            if mode == "protected_then_clear" {
+                assert!(owner.context.episodes.is_empty());
+                continue;
+            }
+            let [crate::models::Episode::Shell(summary)] = owner.context.episodes.as_slice() else {
+                panic!("Expected a single shell settlement");
+            };
+            assert_eq!(summary.turn_id, id);
+            assert_eq!(summary.outcome, CommandOutcome::AppliedUnverified);
+            if mode == "clean" {
+                let (source, text) = summary.reply.as_ref().unwrap();
+                assert_eq!(*source, stamp);
+                assert_eq!(text.as_str(), "界".repeat(682));
+            } else {
+                assert!(summary.reply.is_none());
+            }
+            assert_eq!(completion.load(), Completion::Settled);
+            assert!(owner.finish_shell_summary().is_none());
         }
     }
 

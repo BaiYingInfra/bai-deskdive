@@ -16,6 +16,18 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
 };
+pub fn uncertain_ack(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::InvalidData
+    )
+}
+
 fn parse_locale(s: &str) -> Result<Locale, &'static str> {
     Locale::from_tag(s).ok_or("unsupported locale")
 }

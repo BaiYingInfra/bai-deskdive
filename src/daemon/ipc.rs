@@ -28,6 +28,7 @@ pub(crate) use transport::Listener;
 #[cfg(unix)]
 pub(crate) use transport::resolve_endpoint;
 
+/// Deadline for one exchange. A prompt may span many reads.
 pub const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -108,7 +109,7 @@ fn retired_request(bytes: &[u8]) -> bool {
     ) || name.starts_with("agent_permission")
 }
 
-/// Closed request set. Approvals and credential access stay local.
+/// Closed request set. Credential access stays local.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum IpcRequest {
@@ -365,6 +366,11 @@ pub trait DaemonIpc: Send + Sync {
 
     fn request(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>>;
 
+    /// The attached host already negotiated a peer without prompt polling.
+    fn legacy_prompt(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
+        self.request(request)
+    }
+
     fn request_with_jpeg_bin_v1(
         &self,
         request: IpcRequest,
@@ -438,6 +444,41 @@ impl LocalIpcClient {
         match reply {
             CurrentReply::Status(fields) => Ok(*fields),
             CurrentReply::Error { .. } => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    // Direct clients have no IpcHost attachment. Negotiate before sending text.
+    async fn prompt(&self, request: IpcRequest) -> io::Result<IpcResponse> {
+        let (reply, poll) = self.attachment_status().await?;
+        let IpcResponse::Status(status) = reply else {
+            return Ok(reply);
+        };
+        let peer = status
+            .instance
+            .filter(|i| i.protocol_version == crate::host::IPC_PROTOCOL_VERSION);
+        if let IpcRequest::PromptWithReport { nonce, .. } = request
+            && peer.as_ref().map(|i| i.nonce) != Some(nonce)
+        {
+            return Ok(IpcResponse::Error {
+                code: "protocol_mismatch".into(),
+                message: "daemon instance changed".into(),
+            });
+        }
+        if !poll || !status.prompt_report {
+            return self.legacy_prompt(request).await;
+        }
+        let nonce = peer.ok_or(io::ErrorKind::InvalidData)?.nonce;
+        let (text, report) = match request {
+            IpcRequest::PromptWithReport { text, .. } => (text, true),
+            IpcRequest::Prompt { text } => (text, false),
+            _ => unreachable!(),
+        };
+        let reply = crate::host::ipc::poll_prompt(self, nonce, text).await?;
+        match reply {
+            IpcResponse::PromptReport { outcome, .. } if !report => {
+                Ok(IpcResponse::CommandOutcome(outcome))
+            }
+            reply => Ok(reply),
         }
     }
 
@@ -515,6 +556,16 @@ impl DaemonIpc for LocalIpcClient {
         self.request_with_jpeg_bin_v1(request, None)
     }
 
+    fn legacy_prompt(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
+        // Older daemons deliver the terminal result on the submitting connection.
+        Box::pin(async move {
+            let deadline = crate::control::TaskDeadlines::default().task_end + self.timeout;
+            tokio::time::timeout_at(deadline, self.exchange(request, None))
+                .await
+                .map_err(|_| io::ErrorKind::TimedOut)?
+        })
+    }
+
     fn attachment_status(&self) -> BoxFuture<'_, io::Result<(IpcResponse, bool)>> {
         Box::pin(async move {
             tokio::time::timeout(self.timeout, async {
@@ -559,6 +610,12 @@ impl DaemonIpc for LocalIpcClient {
         Box::pin(async move {
             if matches!(request, IpcRequest::StatusCurrent) {
                 return self.attachment_status().await.map(|(reply, _)| reply);
+            }
+            if matches!(
+                request,
+                IpcRequest::Prompt { .. } | IpcRequest::PromptWithReport { .. }
+            ) {
+                return self.prompt(request).await;
             }
             let jpeg_bin_v1 = nonce.filter(|_| request.may_return_image());
             tokio::time::timeout(self.timeout, self.exchange(request, jpeg_bin_v1))
@@ -855,6 +912,122 @@ async fn serve(
 mod tests {
     use super::*;
     use crate::control::{CommandOutcome, FailureDetail};
+
+    fn prompt_peer() -> (
+        tempfile::TempDir,
+        Listener,
+        LocalIpcClient,
+        InstanceMetadata,
+    ) {
+        let instance = InstanceMetadata {
+            pid: std::process::id(),
+            protocol_version: crate::host::IPC_PROTOCOL_VERSION,
+            nonce: Uuid::new_v4(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let endpoint = dir.path().join("prompt.sock");
+        #[cfg(windows)]
+        let endpoint = PathBuf::from(format!(r"\\.\pipe\deskdive-{}", instance.nonce));
+        let listener = Listener::bind(endpoint.clone(), &instance).unwrap();
+        (dir, listener, LocalIpcClient::new(endpoint), instance)
+    }
+
+    async fn prompt_status(listener: &mut Listener, instance: &InstanceMetadata, poll: bool) {
+        let mut stream = listener.accept().await.unwrap();
+        let wire: IpcWireRequest = receive(&mut stream, MAX_REQUEST).await.unwrap();
+        assert_eq!(wire.request, IpcRequest::StatusCurrent);
+        let status = serde_json::json!({"status":{
+            "instance":instance, "prompt_report":true, "prompt_poll":poll,
+            "session":{"state":"ready","session_id":"test","generation_id":1,
+                       "scene_revision":0,"next_seq":1}
+        }});
+        send(&mut stream, &status, MAX_RESPONSE).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prompt_outlives_one_exchange_and_a_lost_ack_never_resends_text() {
+        let (_dir, mut listener, client, instance) = prompt_peer();
+        let report = IpcResponse::PromptReport {
+            outcome: CommandOutcome::Completed,
+            failure: None,
+            text: Some("done".into()),
+        };
+        let peer = async {
+            prompt_status(&mut listener, &instance, true).await;
+            let mut stream = listener.accept().await.unwrap();
+            let wire: IpcWireRequest = receive(&mut stream, MAX_REQUEST).await.unwrap();
+            let IpcRequest::StartPrompt {
+                nonce,
+                request_id,
+                text,
+            } = wire.request
+            else {
+                panic!("expected a single prompt start");
+            };
+            assert_eq!(nonce, instance.nonce);
+            assert_eq!(text, "work");
+            drop(stream);
+            for reply in [&IpcResponse::Accepted, &report] {
+                let mut stream = listener.accept().await.unwrap();
+                let wire: IpcWireRequest = receive(&mut stream, MAX_REQUEST).await.unwrap();
+                assert_eq!(wire.request, IpcRequest::ReadPrompt { nonce, request_id });
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(8)).await;
+                tokio::time::resume();
+                send(&mut stream, reply, MAX_RESPONSE).await.unwrap();
+            }
+        };
+        let start = tokio::time::Instant::now();
+        let prompt = client.request(IpcRequest::PromptWithReport {
+            text: "work".into(),
+            nonce: instance.nonce,
+        });
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(prompt, peer)
+        })
+        .await
+        .unwrap();
+        assert!(start.elapsed() > IPC_CLIENT_TIMEOUT);
+        assert_eq!(result.unwrap(), report);
+    }
+
+    #[tokio::test]
+    async fn legacy_prompt_waits_on_one_connection_and_rejects_a_replacement_peer() {
+        let (_dir, mut listener, client, instance) = prompt_peer();
+        let request = IpcRequest::PromptWithReport {
+            text: "work".into(),
+            nonce: instance.nonce,
+        };
+        let report = IpcResponse::PromptReport {
+            outcome: CommandOutcome::Completed,
+            failure: None,
+            text: None,
+        };
+        let peer = async {
+            prompt_status(&mut listener, &instance, false).await;
+            let mut stream = listener.accept().await.unwrap();
+            let wire: IpcWireRequest = receive(&mut stream, MAX_REQUEST).await.unwrap();
+            assert_eq!(wire.request, request);
+            tokio::time::pause();
+            tokio::time::advance(IPC_CLIENT_TIMEOUT + Duration::from_secs(1)).await;
+            tokio::time::resume();
+            send(&mut stream, &report, MAX_RESPONSE).await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(client.request(request.clone()), peer);
+        assert_eq!(reply.unwrap(), report);
+        let replacement = InstanceMetadata {
+            nonce: Uuid::new_v4(),
+            ..instance
+        };
+        let (reply, ()) = tokio::join!(
+            client.request(request),
+            prompt_status(&mut listener, &replacement, false)
+        );
+        assert!(
+            matches!(reply.unwrap(), IpcResponse::Error { code, .. } if code == "protocol_mismatch")
+        );
+    }
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]

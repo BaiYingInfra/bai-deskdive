@@ -1,5 +1,5 @@
 //! Keep blocking AX calls off both the capture pool and the async executor.
-use super::{DesktopError, protected::ProtectedEntryReason};
+use super::{CheckResult, DesktopError, protected::ProtectedEntryReason};
 use crate::subprocess::{HelperKind, STATELESS_TIMEOUT};
 use std::time::Duration;
 use tokio::{
@@ -33,15 +33,22 @@ pub(crate) async fn native<T: Send + 'static>(
 
 // A stale NSWorkspace sample may be overruled only by a timely positive
 // match. A hung application retains this slot, never the capture pool.
+async fn focus_sample<T: Send + 'static>(
+    query: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    static FOCUS: Mutex<()> = Mutex::const_new(());
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let task = native(&FOCUS, HelperKind::SemanticSnapshot, move || Ok(query()));
+    let sample = timeout_at(deadline, task).await.ok()?.ok()??;
+    (Instant::now() < deadline).then_some(sample)
+}
+
+#[cfg(test)]
 pub(crate) async fn confirm_frontmost<T: Eq + Send + 'static>(
     expected: T,
     query: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> bool {
-    static FOCUS: Mutex<()> = Mutex::const_new(());
-    let deadline = Instant::now() + Duration::from_millis(150);
-    let task = native(&FOCUS, HelperKind::SemanticSnapshot, move || Ok(query()));
-    matches!(timeout_at(deadline, task).await, Ok(Ok(Some(sample)))
-        if sample == expected && Instant::now() < deadline)
+    focus_sample(query).await == Some(expected)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,18 +63,19 @@ pub(super) struct Hit {
 pub(super) async fn confirm_hit(
     expected: Hit,
     ax: impl FnOnce() -> Option<Hit> + Send + 'static,
-    quartz: impl FnOnce() -> Option<Hit> + Send + 'static,
-) -> bool {
-    if expected.pid <= 0 || expected.window == 0 {
-        return false;
+    quartz: impl FnOnce() -> CheckResult + Send + 'static,
+) -> CheckResult {
+    if expected.pid <= 0 || expected.pid as u32 == std::process::id() || expected.window == 0 {
+        return CheckResult::Unavailable;
     }
-    confirm_frontmost(expected, move || {
+    focus_sample(move || {
         if ax()? != expected {
-            return None;
+            return Some(CheckResult::Changed);
         }
-        quartz()
+        Some(quartz())
     })
     .await
+    .unwrap_or(CheckResult::Unavailable)
 }
 
 // Only root acquisition can return a retryable failure. Busy slots, worker
@@ -114,40 +122,64 @@ where
 
 #[tokio::test]
 async fn foreground_confirmation_is_bounded_and_does_not_replace_a_stalled_worker() {
+    use CheckResult::{Changed, Matched, Unavailable};
     let pin = Hit {
-        pid: 42,
+        pid: std::process::id() as i32 + 1,
         window: 8,
         point: (-20, 30),
     };
-    assert!(confirm_hit(pin, move || Some(pin), move || Some(pin)).await);
+    let own = Hit {
+        pid: std::process::id() as i32,
+        ..pin
+    };
+    assert_eq!(
+        confirm_hit(own, || panic!("own hit"), || Matched).await,
+        Unavailable
+    );
+    for result in [Matched, Changed, Unavailable] {
+        assert_eq!(
+            confirm_hit(pin, move || Some(pin), move || result).await,
+            result
+        );
+    }
     for conflict in [
         None,
-        Some(Hit { pid: 43, ..pin }),
+        Some(Hit {
+            pid: pin.pid + 1,
+            ..pin
+        }),
         Some(Hit { window: 9, ..pin }),
         Some(Hit {
             point: (-19, 30),
             ..pin
         }),
     ] {
-        assert!(!confirm_hit(pin, move || conflict, || panic!("AX failed")).await);
-        assert!(!confirm_hit(pin, move || Some(pin), move || conflict).await);
+        assert_eq!(
+            confirm_hit(pin, move || conflict, || panic!("AX failed")).await,
+            if conflict.is_some() {
+                Changed
+            } else {
+                Unavailable
+            }
+        );
     }
     assert!(confirm_frontmost(42, || Some(42)).await);
     assert!(!confirm_frontmost(42, || Some(41)).await);
     assert!(!confirm_frontmost(42, || None).await);
     let (release, blocked) = std::sync::mpsc::channel();
     let (finished, done) = oneshot::channel();
-    assert!(
-        !confirm_hit(
+    assert_eq!(
+        confirm_hit(
             pin,
             move || Some(pin),
             move || {
                 let _ = blocked.recv_timeout(Duration::from_secs(2));
                 let _ = finished.send(());
-                Some(pin)
+                Matched
             }
         )
-        .await
+        .await,
+        Unavailable
     );
     assert!(!confirm_frontmost(42, || Some(42)).await);
     release.send(()).unwrap();

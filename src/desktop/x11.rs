@@ -1680,15 +1680,16 @@ mod tests {
         d.clone().release_all_inputs().await?;
         assert!(!d.key_needs_release("a") && !d.key_needs_release("ctrl"));
         assert_eq!(c.query_keymap()?.reply()?.keys, initial);
-        // A rejected second edge leaves the modifier available for Owner's
-        // unconditional cleanup, including from a different driver clone.
+        // A rejected second edge rolls the modifier back immediately.
         assert!(
             d.press_group(group("no-such-key"), pin, CancellationToken::new())
                 .await
                 .is_err()
         );
-        assert!(d.key_needs_release("ctrl"));
-        d.release_all_inputs().await?;
+        assert!(!d.key_needs_release("ctrl"));
+        assert_eq!(c.query_keymap()?.reply()?.keys, initial);
+        assert!(d.held_inputs().unwrap().clear());
+        d.clone().release_all_inputs().await?;
         assert_eq!(c.query_keymap()?.reply()?.keys, initial);
         assert!(d.held_inputs().unwrap().clear());
         Ok(())

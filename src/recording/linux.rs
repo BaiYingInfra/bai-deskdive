@@ -360,10 +360,14 @@ impl Sound {
             .map_err(failed)
     }
 
-    fn mux(mut self, binary: &Path, video: &Path) -> Result<()> {
+    fn mux(mut self, binary: &Path, video: &Path, elapsed: Duration) -> Result<()> {
         self.encoder.take().unwrap().finish(false)?;
         let mut cmd = command(binary);
-        cmd.arg("-i")
+        // X11 keeps sampling until the encoder processes quit. Bound the
+        // video track to the same monotonic stop time as the mixer.
+        cmd.arg("-t")
+            .arg(format!("{}us", elapsed.as_micros()))
+            .arg("-i")
             .arg(video)
             .arg("-itsoffset")
             .arg(format!(
@@ -488,7 +492,7 @@ impl LinuxRecorder {
                         break Ok(());
                     }
                 };
-                let elapsed_secs = started.elapsed().as_secs();
+                let elapsed = started.elapsed();
                 result.and(video.finish(true)).inspect_err(|error| {
                     status.send_modify(|s| {
                         s.error_code = Some(error.code);
@@ -497,7 +501,7 @@ impl LinuxRecorder {
                 })?;
                 let has_audio = sound.is_some_and(|audio| {
                     audio
-                        .mux(&binary, &path)
+                        .mux(&binary, &path, elapsed)
                         .inspect_err(|error| {
                             tracing::warn!(kind = ?error.code, "audio_mux_failed");
                             status.send_modify(|s| s.has_audio = false);
@@ -506,7 +510,7 @@ impl LinuxRecorder {
                 });
                 Ok(RecordingOutcome {
                     file: path,
-                    elapsed_secs,
+                    elapsed_secs: elapsed.as_secs(),
                     has_audio,
                     encoder: ENCODER.into(),
                 })

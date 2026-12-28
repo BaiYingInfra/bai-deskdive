@@ -8,7 +8,7 @@ use crate::{
     config::{AppConfig, ProviderConfig, PublicHttpHeaders, QwenRegion, RoleRoute},
     models::{
         AudioFormat, BudgetGuard, CapabilityDeclaration, ModelError, StructuredTools,
-        TurnDiscipline, VisionInput, brain::Usage,
+        TurnDiscipline, UsageOrigin, VisionInput, brain::Usage,
     },
 };
 
@@ -217,6 +217,29 @@ impl WireProtocol {
             | Self::SglangOmniRealtime
             | Self::VlaMsgpack => ExchangeKind::Interactive,
             _ => ExchangeKind::Bounded,
+        }
+    }
+
+    /// A bounded exchange alone does not imply a supported shell dialect.
+    pub fn supports_turn_http_relay(self) -> bool {
+        match self {
+            Self::OpenAiChat
+            | Self::OpenAiResponses
+            | Self::AnthropicMessages
+            | Self::GeminiHttp => true,
+            Self::OpenAiRealtime
+            | Self::GeminiLive
+            | Self::DashScopeRealtime
+            | Self::VllmOmniRealtime
+            | Self::SglangOmniRealtime
+            | Self::Aggregate
+            | Self::OllamaChat
+            | Self::OpenAiDecisions
+            | Self::OpenAiTranscribe
+            | Self::GeminiDecisions
+            | Self::SystemOne
+            | Self::LegacyVlx
+            | Self::VlaMsgpack => false,
         }
     }
 }
@@ -1424,6 +1447,7 @@ impl RoutePlan {
 /// Settled per-operation usage event emitted from `SessionMeter::settle`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsageEvent {
+    pub origin: UsageOrigin,
     pub role: CapabilityRole,
     pub provider: String,
     pub model: Option<String>,
@@ -1505,6 +1529,26 @@ impl SessionMeter {
     }
 
     pub fn settle(&self, route: &ResolvedRoute, usage: &Usage) -> Option<u64> {
+        let origin = if route.role == CapabilityRole::Brain {
+            UsageOrigin::NativeBrain
+        } else {
+            UsageOrigin::Auxiliary
+        };
+        self.settle_with_origin(route, Some(usage), origin)
+    }
+
+    /// Relay attempts share the native Brain role and the same spending limit.
+    /// An absent report leaves the total unknown and emits no fabricated counts.
+    pub fn settle_with_origin(
+        &self,
+        route: &ResolvedRoute,
+        usage: Option<&Usage>,
+        origin: UsageOrigin,
+    ) -> Option<u64> {
+        let Some(usage) = usage else {
+            self.mark_unpriced();
+            return None;
+        };
         let (cost, sink) = {
             let mut state = self.state.lock().unwrap();
             let cost = match route.tariff {
@@ -1522,6 +1566,7 @@ impl SessionMeter {
         };
         if let Some(sink) = sink {
             sink(UsageEvent {
+                origin,
                 role: route.role,
                 provider: route.provider_name.clone(),
                 model: route.model.clone(),

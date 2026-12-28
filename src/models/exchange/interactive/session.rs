@@ -35,7 +35,28 @@ impl Session {
     }
 
     pub(super) fn snapshot(&self) -> Option<ExchangeSnapshot> {
-        self.owner.as_ref()?.latest()
+        self.owner
+            .as_ref()?
+            .latest()
+            .filter(|s| s.admitted() && self.folded.privacy.matches(&s.handover.privacy))
+    }
+
+    // The entire socket (including encodes, JPEG aliases and pending clean
+    // replacements) belongs to the admission that installed its prefix.
+    // A privacy failure is terminal. Never restore a mark as on barge-in.
+    pub(super) fn check_privacy(&mut self) -> Result<(), ModelError> {
+        if self.owner.is_none()
+            || self
+                .snapshot()
+                .is_some_and(|s| Some(s.surface) == self.surface)
+        {
+            return Ok(());
+        }
+        *self = Self {
+            owner: self.owner.take(),
+            ..Self::default()
+        };
+        Err(ModelError::Cancelled)
     }
 
     pub(super) fn bind_response(&mut self) {
@@ -244,6 +265,7 @@ impl Session {
         input: &mut futures::stream::Peekable<Input<BrainInput>>,
         frame: EncodedFrame,
     ) -> Result<(), ModelError> {
+        self.check_privacy()?;
         let EncodedFrame {
             exchange,
             offered,
@@ -337,6 +359,7 @@ impl Session {
             {
                 return Ok(());
             }
+            self.check_privacy()?;
             self.measure_write(started.elapsed());
             self.delivery.flushed(offered)?;
             if !clear && (exchange != self.exchange() || !self.eligible()) {
@@ -368,6 +391,7 @@ impl Session {
         // No candidate becomes reusable on encode, enqueue, or a failed
         // receipt. Recheck the binding after backpressure on the event queue.
         self.delivered(destination, delivery, Some(ack)).await?;
+        self.check_privacy()?;
         if !self.eligible() || exchange != self.exchange() {
             return Ok(());
         }
@@ -494,7 +518,13 @@ impl Session {
     }
 
     pub(super) fn queue_frame(&mut self, observation: Observation, revision: u64) {
-        if !self.capabilities.vision || observation.observation_id == 0 || !self.eligible() {
+        if !self.capabilities.vision
+            || observation.observation_id == 0
+            || !self.eligible()
+            || self
+                .snapshot()
+                .is_some_and(|s| !s.handover.privacy.admits_frame(observation.observation_id))
+        {
             return;
         }
         if let Some(wait) = &self.visual {
@@ -525,6 +555,9 @@ impl Session {
     // Edges bypass the static-scene gate. Only the usual successful dispatch
     // path above can acknowledge either the mark or its clean replacement.
     pub(super) fn admit_pointing(&mut self, image_limit: Option<(u32, u32)>) {
+        if self.check_privacy().is_err() {
+            return;
+        }
         while let Some((source, revision, position)) = self.pointing.pop_front() {
             let id = source.observation_id;
             let (exchange, cached) = match position {
@@ -575,7 +608,11 @@ impl Session {
 
     pub(super) fn admit_latest(&mut self, image_limit: Option<(u32, u32)>) {
         let now = Instant::now();
-        if self.latest.is_none() || self.pacer.due_at(now).is_none_or(|due| due > now) {
+        // Check before even computing the RGBA digest.
+        if self.latest.is_none()
+            || self.check_privacy().is_err()
+            || self.pacer.due_at(now).is_none_or(|due| due > now)
+        {
             return;
         }
         // Reserve the encoding slot now. Charge the upload clock only when
@@ -828,12 +865,13 @@ impl Session {
         &mut self,
         ctx: &Ctx,
         events: &Events<BrainEvent>,
-        terminal: BrainEvent,
+        mut terminal: BrainEvent,
     ) -> Result<(), ModelError> {
+        self.check_privacy()?;
         self.task_finished = matches!(terminal, BrainEvent::TaskFinish(_));
         if let BrainEvent::TaskFinish(finish) = &terminal {
             self.answer.clear();
-            StagedTurn::append_delta(&mut self.answer, &finish.summary);
+            StagedTurn::append_delta(&mut self.answer, &finish.summary)?;
             self.audio_pending = false;
         }
         self.speaking = false;
@@ -846,11 +884,12 @@ impl Session {
             && self.eligible()
             && !self.transcript.is_empty()
         {
-            events
-                .emit(BrainEvent::InputTranscript(std::mem::take(
-                    &mut self.transcript,
-                )))
-                .await?;
+            let transcript = BrainEvent::InputTranscript(std::mem::take(&mut self.transcript));
+            if self.active.as_ref().is_some_and(|a| a.origin.turn_id == 0) {
+                terminal = transcript;
+            } else {
+                events.emit(transcript).await?;
+            }
         }
         self.stage_transcripts();
         if std::mem::take(&mut self.turn_withdrawn) || self.owner.is_some() {
@@ -864,10 +903,12 @@ impl Session {
         if self.owner.is_none()
             && let Some(prefix) = self.prefixes.lock().unwrap().get_mut(&ctx.session_id)
         {
-            Arc::make_mut(prefix).summary = self.folded.summary();
+            Arc::make_mut(prefix).summary = self.folded.working_summary();
         }
         self.turns_ended += 1;
-        self.malformed_calls = 0;
+        if self.task_finished {
+            self.malformed_calls = 0;
+        }
         self.batches = ToolBatches::default();
         if self.active.is_some()
             && self.playback.received != 0
@@ -896,6 +937,7 @@ impl Session {
         connection: &mut Connection<S>,
         item: BrainInput,
     ) -> Result<(), ModelError> {
+        self.check_privacy()?;
         match item {
             BrainInput::FlushEpoch {
                 rotation,
@@ -904,8 +946,11 @@ impl Session {
                 if self.epoch == Some(rotation.epoch()) {
                     self.revoke();
                     self.rotation = Some(rotation);
-                    self.flush_watermark = Some(self.folded.watermark());
-                    self.replacement = Some(replacement);
+                    // Owner supplies the latest admitted handover on rotation.
+                    if self.owner.is_none() {
+                        self.flush_watermark = Some(self.folded.watermark());
+                        self.replacement = Some(replacement);
+                    }
                 }
                 return Ok(());
             }
@@ -927,6 +972,9 @@ impl Session {
             } => {
                 if self.epoch == Some(epoch)
                     && cue.observation_id == observation.observation_id
+                    && self
+                        .snapshot()
+                        .is_none_or(|s| s.handover.privacy.admits_frame(observation.observation_id))
                     && (cue.point.is_none()
                         || self
                             .pointing_source()
@@ -1015,6 +1063,7 @@ impl Session {
                 self.resumed = false;
             }
             BrainInput::Text(ref text) => {
+                crate::context::replay::check_objective(text)?;
                 self.bind_response();
                 if !self.eligible() {
                     return Ok(());
@@ -1022,6 +1071,7 @@ impl Session {
                 if self.owner.is_none() {
                     self.staged.stage(&item);
                 }
+                self.malformed_calls = 0;
                 self.task_finished = false;
                 self.continue_after_rotation = false;
                 connection.dispatch(ctx, Outbound::Text(text)).await?;
@@ -1256,6 +1306,7 @@ impl Session {
     fn ignored_response(&self, id: &str) -> bool {
         self.retired_responses
             .iter()
+            .map(|(id, _)| id)
             .chain(self.pending_interrupted.iter())
             .any(|other| other == id)
     }
@@ -1279,10 +1330,13 @@ impl Session {
         }
     }
 
-    fn account<S>(&mut self, connection: &Connection<S>, usage: &Value) {
+    fn account<S>(&mut self, connection: &Connection<S>, usage: &Value, active: bool) {
         if usage.is_object() {
             self.usage.record(usage);
             connection.billing.settle_usage(usage);
+            if !active {
+                return;
+            }
             let limit = self.capabilities.live_high_water_tokens().unwrap_or(96_000);
             if crate::context::BudgetAction::live(
                 self.capabilities.usage,
@@ -1305,23 +1359,32 @@ impl Session {
         usage: &Value,
         cancelled: bool,
     ) -> bool {
-        if id
-            .as_ref()
-            .is_some_and(|id| self.retired_responses.contains(id))
+        let reported = super::super::usage::reported(usage);
+        if let Some(ref id) = id
+            && let Some((_, billed)) = self
+                .retired_responses
+                .iter_mut()
+                .find(|(prior, _)| prior == id)
         {
+            if !*billed && reported {
+                *billed = true;
+                self.account(connection, usage, false);
+            }
             return false;
         }
-        self.account(connection, usage);
+        let active = !cancelled && !self.stale_response(id.as_deref());
+        self.account(connection, usage, active);
         if self.response.superseded() {
             // Only the interrupted request can release the queued response.create.
             if let Some(id) = id {
                 if !self.pending_interrupted.is_empty() && !self.pending_interrupted.contains(&id) {
+                    Self::remember_id(&mut self.retired_responses, (id, reported));
                     return false;
                 }
                 self.pending_interrupted.retain(|pending| pending != &id);
-                Self::remember_id(&mut self.retired_responses, id);
+                Self::remember_id(&mut self.retired_responses, (id, reported));
             } else if let Some(id) = self.pending_interrupted.pop_front() {
-                Self::remember_id(&mut self.retired_responses, id);
+                Self::remember_id(&mut self.retired_responses, (id, reported));
             }
             self.response.retire(false);
             return false;
@@ -1332,16 +1395,16 @@ impl Session {
         if let Some(id) = id {
             let stale = self.stale_response(Some(&id));
             self.pending_interrupted.retain(|pending| pending != &id);
-            Self::remember_id(&mut self.retired_responses, id);
+            Self::remember_id(&mut self.retired_responses, (id, reported));
             if stale {
                 return false;
             }
             self.active_response = None;
         } else if cancelled && let Some(id) = self.pending_interrupted.pop_front() {
-            Self::remember_id(&mut self.retired_responses, id);
+            Self::remember_id(&mut self.retired_responses, (id, reported));
             return false;
         } else if let Some(id) = self.active_response.take() {
-            Self::remember_id(&mut self.retired_responses, id);
+            Self::remember_id(&mut self.retired_responses, (id, reported));
         }
         true
     }
@@ -1373,8 +1436,18 @@ impl Session {
             .wire
             .decode(packet, &|id| self.resumed || self.stale_response(id))?;
         if self.resumed {
-            // Track the replay cursor and terminal errors without restoring
-            // response or tool authority from the previous attachment.
+            // Only a previously unbilled, identified terminal may add usage.
+            for event in events {
+                if let Event::Done {
+                    id: Some(id),
+                    usage,
+                    ..
+                } = event
+                    && self.retired_responses.iter().any(|(old, _)| old == &id)
+                {
+                    self.retire(connection, Some(id), &usage, true);
+                }
+            }
             return Ok(Some(false));
         }
         let awaiting_prompt_send = connection.after_screen.is_some()
@@ -1400,7 +1473,9 @@ impl Session {
             }
             match event {
                 Event::GoAway => self.request_rotation(EpochRotationReason::ServerGoAway),
-                Event::Usage(report) => self.account(connection, &report),
+                Event::Usage(report) => {
+                    self.account(connection, &report, !self.stale_response(None))
+                }
                 Event::EngineTurn(id) => {
                     if self.capabilities.cumulative_ack && self.eligible() {
                         self.playback.engine_turn = Some(id);
@@ -1420,6 +1495,18 @@ impl Session {
                     }
                 }
                 Event::Committed => {
+                    if self.interrupted
+                        && !self.transcript.is_empty()
+                        && let Destination::Brain(events) = destination
+                        && self.owner.is_some()
+                    {
+                        self.active = None;
+                        events
+                            .emit(BrainEvent::InputTranscript(std::mem::take(
+                                &mut self.transcript,
+                            )))
+                            .await?;
+                    }
                     if self.eligible() && self.pending.is_empty() && !self.response.superseded() {
                         self.response.wait();
                     }
@@ -1499,6 +1586,10 @@ impl Session {
                         self.speaking = false;
                         self.awaiting_turn =
                             matches!(event, Event::Interrupted) && !self.task_finished;
+                        // A server interruption acknowledges the old response itself.
+                        if matches!(event, Event::Interrupted) {
+                            self.response.retire(false);
+                        }
                         self.interrupt_output(events, connection).await?;
                         invalidated = true;
                     }
@@ -1509,7 +1600,7 @@ impl Session {
                     match destination {
                         Destination::Brain(_) => {
                             if !self.task_finished {
-                                StagedTurn::append_delta(&mut self.transcript, &text);
+                                StagedTurn::append_delta(&mut self.transcript, &text)?;
                                 self.awaiting_turn = true;
                             }
                         }
@@ -1544,8 +1635,15 @@ impl Session {
                         self.audio_pending = false;
                         self.awaiting_turn = false;
                         self.response.disarm();
+                    } else if !text.is_empty()
+                        && self.interrupted
+                        && self.owner.is_some()
+                        && let Destination::Brain(events) = destination
+                    {
+                        self.active = None;
+                        events.emit(BrainEvent::InputTranscript(text)).await?;
                     } else if !text.is_empty() && self.eligible() {
-                        StagedTurn::append_delta(&mut self.transcript, &text);
+                        StagedTurn::append_delta(&mut self.transcript, &text)?;
                         self.response.wait();
                     }
                 }
@@ -1594,7 +1692,7 @@ impl Session {
                         self.interrupted = false;
                         self.awaiting_turn = true;
                         self.speaking = true;
-                        StagedTurn::append_delta(&mut self.answer, &text);
+                        StagedTurn::append_delta(&mut self.answer, &text)?;
                         events.emit(BrainEvent::TextDelta(text)).await?;
                     }
                 }
@@ -1808,7 +1906,9 @@ impl Session {
         self.deferred_tools.clear();
 
         self.turns_ended += 1;
-        self.malformed_calls = 0;
+        if self.task_finished {
+            self.malformed_calls = 0;
+        }
         events.emit(BrainEvent::Interrupted).await?;
         // The producer runs in the output stream. Yield so Owner can consume
         // the interruption even if the following provider write never flushes.
@@ -1859,6 +1959,7 @@ impl Session {
         // A realtime call may be repeated in the terminal response. Gemini
         // addresses independent batches and may reuse a completed id.
         let mut ids = HashSet::new();
+        let standalone = calls.len() == 1 && self.pending.is_empty();
         let mut batch = Vec::with_capacity(calls.len());
         for ToolCall { id, name, args } in calls {
             if id.trim().is_empty() || name.trim().is_empty() {
@@ -1885,7 +1986,9 @@ impl Session {
                 return Err(ModelError::Protocol("Duplicate Live tool call id".into()));
             }
             let tool = if name == "observe" { "inspect" } else { &name };
-            let update = if !history::tool_allowed(tool, ctx.task_kind, self.blocks, self.still) {
+            let update = if (tool == "hold" && !standalone)
+                || !history::tool_allowed(tool, ctx.task_kind, self.blocks, self.still)
+            {
                 Err(ModelError::Protocol(
                     "The current execution mode or profile does not permit this tool".into(),
                 )
@@ -1902,19 +2005,18 @@ impl Session {
         self.response.disarm();
         // Validate every sibling before reserving ids or advancing the scene.
         if batch.iter().any(|(_, _, update)| update.is_err()) {
-            self.malformed_calls += 1;
-            if self.malformed_calls > RETRY_LIMIT {
-                return Err(ModelError::Protocol(format!(
-                    "{} consecutive malformed desktop tool calls",
-                    self.malformed_calls
-                )));
-            }
+            let fresh = if let Some(owner) = &self.owner {
+                owner.reset_for_correction(ctx).await?;
+                false
+            } else {
+                Recovery::schema(&mut self.malformed_calls)?
+            };
             let items = batch
                 .iter()
                 .map(|(id, name, update)| Answer {
                     id,
                     name,
-                    output: tools::feedback(update),
+                    output: tools::correction(update, fresh),
                     correction: true,
                 })
                 .collect();
@@ -2001,5 +2103,170 @@ impl Session {
             events.emit(SpeechEvent::SpeechEnded).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+    use crate::{
+        context::{SessionContext, test_stamp},
+        desktop::ProtectionState,
+        models::{
+            CapabilityRole,
+            exchange::interactive::tests::{observation, snapshot},
+        },
+    };
+
+    #[tokio::test]
+    async fn privacy_revocation_cancels_idle_socket_without_a_watch_refresh() {
+        use crate::models::{
+            exchange::interactive::tests::{accept_session, ctx, write},
+            wire::realtime::OpenAiRealtime,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile = serde_json::from_value(json!({
+            "adapter": "openai-realtime", "model": "live",
+            "endpoint": format!("ws://{}", listener.local_addr().unwrap())
+        }))
+        .unwrap();
+        let live = OpenAiRealtime::client(&profile, None, MotorMode::Direct, false).unwrap();
+        let mut state = snapshot();
+        let turn = state.response.origin.turn_id;
+        let mut context = SessionContext::default();
+        assert!(context.update_admission(
+            test_stamp(state.surface.surface_id),
+            ProtectionState::Ordinary,
+            turn
+        ));
+        state.handover = Arc::new(context.handover(CapabilityRole::Brain, TaskKind::Run));
+        let (_owner, mut events) = ExchangeContext::open(
+            state,
+            || None,
+            || Brain::open(&live, ctx(), futures::stream::pending().boxed()),
+        );
+        let setup = async {
+            let (mut peer, session) = accept_session(&listener).await;
+            write(
+                &mut peer,
+                json!({"type":"session.updated", "session":session}),
+            )
+            .await;
+            peer
+        };
+        let (epoch, mut peer) = tokio::join!(events.next(), setup);
+        assert!(matches!(epoch, Some(Ok(BrainEvent::EpochStarted { .. }))));
+        let pending = tokio::spawn(async move { events.next().await });
+        tokio::task::yield_now().await;
+        context.revoke_privacy(turn);
+        let result = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Some(Err(ModelError::Cancelled))));
+        assert!(!matches!(peer.next().await, Some(Ok(_))));
+    }
+
+    #[tokio::test]
+    async fn privacy_revocation_drops_encodes_baselines_and_pending_clean_replacements() {
+        for encoded in [false, true] {
+            let mut state = snapshot();
+            let exchange = state.response.exchange;
+            let turn = state.response.origin.turn_id;
+            let mut context = SessionContext::default();
+            let mut stamp = test_stamp(state.surface.surface_id);
+            assert!(context.update_admission(stamp, ProtectionState::Ordinary, turn));
+            let source = ObservationRef {
+                surface_id: stamp.binding.surface_id,
+                observation_id: 10.try_into().unwrap(),
+            };
+            context.observe_screen(source, 7, None, true);
+            state.handover = Arc::new(context.handover(CapabilityRole::Brain, TaskKind::Run));
+            let (tx, owner) =
+                ExchangeContext::open(state.clone(), || None, ExchangeContext::current);
+            let mut session = Session {
+                owner,
+                active: Some(state.response.clone()),
+                surface: Some(state.surface),
+                capabilities: InteractiveCapabilities {
+                    vision: true,
+                    ..Default::default()
+                },
+                folded: context.conversation.clone(),
+                replacement: Some(Arc::new(state.handover.snapshot.clone())),
+                ..Default::default()
+            };
+            // A queued pre-admission frame must not even enter digest reuse.
+            session.queue_frame(observation(9, 1), 7);
+            session.queue_frame(observation(11, 1), 7);
+            assert!(session.latest.is_none());
+            session.queue_frame(observation(10, 2), 7);
+            session.admit_latest(None);
+            session.delivery.encode(false).await;
+            let frame = session.delivery.take_ready(false).unwrap();
+            let View::Screen { screen, jpeg, .. } = frame.view.unwrap() else {
+                panic!()
+            };
+            let weak = Arc::downgrade(&jpeg);
+            session.baseline = Some(Baseline {
+                screen: *screen,
+                delivery: FrameDelivery::inference(
+                    exchange,
+                    frame.offered,
+                    source.surface_id,
+                    10,
+                    FrameView::Clean,
+                )
+                .unwrap(),
+                jpeg: jpeg.clone(),
+                pointable: true,
+            });
+            session.marked_source = Some(Replacement {
+                id: 10,
+                revision: 7,
+                exchange,
+                jpeg,
+            });
+            for id in [11u64, 12] {
+                context.observe_screen(
+                    ObservationRef {
+                        observation_id: id.try_into().unwrap(),
+                        ..source
+                    },
+                    7,
+                    None,
+                    true,
+                );
+            }
+            session.queue_frame(observation(11, 3), 7);
+            session.admit_latest(None);
+            assert!(session.delivery.encoding());
+            if encoded {
+                session.delivery.encode(false).await;
+                assert!(session.delivery.ready(false));
+            }
+            session.queue_frame(observation(12, 4), 7);
+            assert!(session.latest.is_some());
+
+            stamp.protection_revision += 1;
+            context.update_admission(
+                stamp,
+                ProtectionState::Protected {
+                    sampled_mono_us: 10,
+                },
+                turn,
+            );
+            stamp.protection_revision += 1;
+            assert!(context.update_admission(stamp, ProtectionState::Ordinary, turn + 1));
+            tx.send_modify(|owner| {
+                owner.handover = Arc::new(context.handover(CapabilityRole::Brain, TaskKind::Run));
+                owner.response.origin.turn_id += 1;
+            });
+            session.restore_clean();
+            assert!(weak.upgrade().is_none());
+            assert!(session.baseline.is_none() && session.marked_source.is_none());
+            assert!(session.latest.is_none() && session.delivery.idle());
+            assert!(session.replacement.is_none() && !session.eligible());
+        }
     }
 }

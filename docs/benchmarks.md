@@ -100,6 +100,8 @@ Growth attribution (`acc5e6b`): all six targets stay below the `19 MiB` watch li
 
 ## Hold release and relinquishment timing (`t2 - t0 <= 100 ms`)
 
+A passing takeover needs a measured release within 100 ms, known zero held inputs and no unresolved edges. One held input and an unknown count both fail and appear separately in the report. The measurements below predate renewable Holds.
+
 | Platform | Scenario | Measured `t2 - t0` | Status |
 | --- | --- | ---: | --- |
 | **Linux X11** (`native_linux_suite --features wayland`) | Release after XKB layout switch | `48.15 us` | PASS |

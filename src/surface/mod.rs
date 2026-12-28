@@ -30,6 +30,15 @@ pub struct SurfaceBindingRef {
     pub binding_generation: u64,
 }
 
+/// Local provenance for retained observations and anything derived from them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AdmissionStamp {
+    pub binding: SurfaceBindingRef,
+    pub visibility_revision: u64,
+    pub protection_revision: u64,
+    pub focus_generation: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SurfaceBinding {
     pub reference: SurfaceBindingRef,

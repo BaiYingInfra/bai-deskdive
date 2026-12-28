@@ -1,5 +1,7 @@
 use deskdive::control::RefusalCode;
-use deskdive::desktop::{DesktopError, InputSource, MouseButton, Rect, TextEntryEvidence};
+use deskdive::desktop::{
+    CheckResult, DesktopError, InputSource, MouseButton, Rect, TextEntryEvidence,
+};
 use deskdive::subprocess;
 #[path = "../src/desktop/macos/ax_worker.rs"]
 mod ax_worker;
@@ -1336,7 +1338,14 @@ mod entry_policy {
         }
 
         fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
-            Box::pin(std::future::ready(Ok(self.entry.lock().unwrap().clone())))
+            let entry = self.entry.lock().unwrap().clone();
+            let window = WindowIdentity {
+                id: self.io.window.load(Ordering::Relaxed).to_string(),
+                app: Some("Editor".into()),
+                process_id: None,
+                lifetime: None,
+            };
+            Box::pin(std::future::ready(Ok(entry.sampled_in(Some(window)))))
         }
 
         fn observe(
@@ -1543,9 +1552,9 @@ mod entry_policy {
 
     #[tokio::test]
     async fn protected_finding_survives_a_timeout_for_the_same_quartz_target() {
-        let (desktop, control) = start(TextEntryEvidence::Protected, support::config()).await;
-        // The simulated probe supplies no AX window identity. Establish it before entry.
+        let (desktop, control) = start(TextEntryEvidence::Clear, support::config()).await;
         control.observe(Default::default()).await.unwrap();
+        *desktop.entry.lock().unwrap() = TextEntryEvidence::Protected;
         assert!(matches!(
             submit(&control, chord(&["a"])).await,
             ResultMsg::Failed(ref reason) if reason == "protected_entry"
@@ -1553,6 +1562,9 @@ mod entry_policy {
         assert_eq!(desktop.io.captures.load(Ordering::Relaxed), 1);
         *desktop.entry.lock().unwrap() = TextEntryEvidence::Unavailable;
         control.resume_local().await.unwrap();
+        assert!(control.observe(Default::default()).await.is_err());
+        assert_eq!(control.status().await.unwrap().observation_id, None);
+        assert_eq!(desktop.io.captures.load(Ordering::Relaxed), 1);
         for update in text_actions() {
             let result = submit(&control, update).await;
             assert!(
@@ -1728,6 +1740,7 @@ fn quartz_checks_the_ax_sample_on_the_posting_task_before_each_complete_unit() {
         "semantic::ax::text_entry(",
         "window.as_ref() != Some(&expected)",
         "RefusalCode::StaleTarget",
+        "edge.preflight().await?",
         "edge.check()?",
         "edge.dispatched()",
         "post(&down)",

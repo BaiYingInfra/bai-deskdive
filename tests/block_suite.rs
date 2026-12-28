@@ -647,26 +647,21 @@ fn terse_proposals_are_complete_and_mode_checked() {
 }
 
 #[tokio::test]
-async fn three_ineffective_actions_retire_task_to_ready_across_blocks() {
+async fn unchanged_frames_allow_the_remaining_steps_across_blocks() {
     let (io, h) = start(TaskKind::Run).await;
-    submit(&h, vec![move_step(), move_step()]).await;
-    let message = submit(&h, vec![text("c"), text("tail")]).await;
-    assert!(
-        matches!(
-            message,
-            ResultMsg::Block(BlockOutcome::Aborted {
-                completed_steps: 1,
-                planned_steps: 1,
-                state: SessionState::Ready,
-                ..
-            })
-        ),
-        "{message:?}"
-    );
+    for steps in [
+        vec![move_step(), move_step()],
+        vec![text("c"), text("tail")],
+    ] {
+        assert_eq!(
+            submit(&h, steps).await,
+            ResultMsg::Block(BlockOutcome::Completed { completed_steps: 2 })
+        );
+    }
     let status = h.status().await.unwrap();
     assert_eq!(status.state, SessionState::Ready);
     assert_eq!(status.pause_cause, None);
-    assert_eq!(io.applied.lock().unwrap().len(), 3);
+    assert_eq!(io.applied.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -731,7 +726,7 @@ async fn wait_has_one_capture_for_the_receipt_and_delivered_frame() {
 }
 
 #[tokio::test]
-async fn progress_and_reset_session_break_the_streak() {
+async fn move_blocks_continue_across_window_changes_and_session_reset() {
     let (io, h) = start(TaskKind::Run).await;
     for i in 0..4 {
         if i == 1 {
@@ -739,6 +734,9 @@ async fn progress_and_reset_session_break_the_streak() {
         }
         if i == 2 {
             io.window.store(2, Ordering::Relaxed);
+            // A new window needs its own observation before submitting points.
+            let fresh = h.observe(CaptureRequest::default()).await.unwrap();
+            assert_eq!(fresh.active_window.unwrap().id, "2");
         }
         if i == 3 {
             h.reset_session(SessionResetReason::UserRequested)
@@ -821,7 +819,7 @@ async fn standalone_clicks_on_unchanged_frames_leave_the_session_ready() {
 }
 
 #[tokio::test]
-async fn unconfirmed_step_aborts_block_after_counting_landed_click() {
+async fn contradicted_click_aborts_but_ambiguous_pixels_allow_a_fresh_step() {
     use deskdive::models::{Check, Ctx, ModelError, Verdict, Verify};
 
     struct Verification(Verdict);
@@ -836,13 +834,13 @@ async fn unconfirmed_step_aborts_block_after_counting_landed_click() {
             Verdict::Contradicted {
                 reason: "click missed".into(),
             },
-            "click missed",
+            Some("click missed"),
         ),
         (
             Verdict::Uncertain {
                 reason: "unclear".into(),
             },
-            "unclear",
+            None,
         ),
     ] {
         let io = Arc::new(Harness::default());
@@ -867,7 +865,15 @@ async fn unconfirmed_step_aborts_block_after_counting_landed_click() {
             button: MouseButton::Left,
             count: 1,
         };
-        let outcome = submit(&h, vec![click, text("never")]).await;
+        let outcome = submit(&h, vec![click, text("next")]).await;
+        let Some(expected) = expected else {
+            assert_eq!(
+                outcome,
+                ResultMsg::Block(BlockOutcome::Completed { completed_steps: 2 })
+            );
+            assert_eq!(io.applied.lock().unwrap().len(), 2);
+            continue;
+        };
         assert!(matches!(
             outcome,
             ResultMsg::Block(BlockOutcome::Aborted {
@@ -882,25 +888,33 @@ async fn unconfirmed_step_aborts_block_after_counting_landed_click() {
 }
 
 #[tokio::test]
-async fn repeat_denies_only_the_fourth_step_and_leaves_the_session_ready() {
+async fn repeated_mcp_moves_defer_capture_until_the_next_input() {
+    use deskdive::host::{
+        Assessment, Host, LocalHost, PostAction, SubmissionOutcome, SubmitOptions,
+    };
+
     let (io, h) = start(TaskKind::Run).await;
-    for index in 0..4 {
-        let result = h
-            .submit_with_owner(
-                GrantOwner::Mcp,
-                envelope(&h.status().await.unwrap()),
+    let host = LocalHost::new(h.clone());
+    for id in 1..=4 {
+        let reply = host
+            .submit_with_options(
+                Some(GrantOwner::Mcp),
+                envelope(&host.status().await.unwrap()),
                 Update::Ready(move_step().into()),
+                SubmitOptions {
+                    post_action: PostAction::ClientManaged,
+                    return_observation: false,
+                },
             )
             .await
             .unwrap();
-        assert_eq!(
-            matches!(result, ResultMsg::Nack { .. }),
-            index == 3,
-            "{result:?}"
-        );
+        assert!(matches!(reply.outcome, SubmissionOutcome::Applied {
+            receipt, verification: Assessment::NotRequested,
+        } if receipt.observation_id == id));
+        assert_eq!(io.captures.load(Ordering::Relaxed), id);
         assert_eq!(h.status().await.unwrap().state, SessionState::Ready);
     }
-    assert_eq!(io.applied.lock().unwrap().len(), 3);
+    assert_eq!(io.applied.lock().unwrap().len(), 4);
     let result = h
         .submit_with_owner(
             GrantOwner::Mcp,
@@ -912,7 +926,7 @@ async fn repeat_denies_only_the_fourth_step_and_leaves_the_session_ready() {
         .await
         .unwrap();
     assert!(matches!(result, ResultMsg::AppliedUnverified { .. }));
-    assert_eq!(io.applied.lock().unwrap().len(), 4);
+    assert_eq!(io.applied.lock().unwrap().len(), 5);
 }
 
 #[tokio::test]
@@ -969,10 +983,7 @@ mod still {
     };
     use futures::channel::mpsc::UnboundedSender;
     use std::{path::Path, time::Duration};
-    use tokio::{
-        sync::{mpsc, oneshot},
-        time::timeout,
-    };
+    use tokio::{sync::mpsc, time::timeout};
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1040,21 +1051,15 @@ mod still {
     }
 
     #[tokio::test]
-    async fn guide_dry_run_no_dir_hidden_and_headless_only_capture_the_prompt() {
+    async fn guide_plan_and_unconfigured_exports_only_capture_the_prompt() {
         let dir = tempfile::tempdir().unwrap();
-        let visible = Arc::new(FakeOverlay::new());
-        let hidden = Arc::new(FakeOverlay::new());
-        hidden.hide_for_capture().await.unwrap();
-        let standard = provision(TaskKind::Run, dir.path());
-        for (cfg, overlay) in [
-            (config(), visible.clone() as Arc<dyn Overlay>),
-            (provision(TaskKind::Guide, dir.path()), visible.clone()),
-            (provision(TaskKind::Plan, dir.path()), visible),
-            (standard.clone(), hidden),
-            (standard, Arc::new(NoopOverlay::new())),
+        for cfg in [
+            config(),
+            provision(TaskKind::Guide, dir.path()),
+            provision(TaskKind::Plan, dir.path()),
         ] {
             let io = Arc::new(Harness::default());
-            let h = io.start_with_overlay(cfg, overlay).await;
+            let h = io.start_with_config(cfg).await;
             request(&io, &h).await;
             assert_eq!(
                 receipt(&io).await,
@@ -1064,6 +1069,53 @@ mod still {
             assert!(io.applied.lock().unwrap().is_empty());
             assert_eq!(dir.path().read_dir().unwrap().count(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn hidden_and_headless_exports_save_the_clean_frame() {
+        let hidden = Arc::new(FakeOverlay::new());
+        hidden.hide_for_capture().await.unwrap();
+        for overlay in [hidden as Arc<dyn Overlay>, Arc::new(NoopOverlay::new())] {
+            let dir = tempfile::tempdir().unwrap();
+            let io = Arc::new(Harness::default());
+            let h = io
+                .start_with_overlay(provision(TaskKind::Run, dir.path()), overlay)
+                .await;
+            let original = queue_frames(&io).await;
+            request(&io, &h).await;
+            assert_eq!(
+                receipt(&io).await,
+                ResultMsg::StillExported { observation_id: 2 }
+            );
+            assert_eq!(only_png(dir.path()), *original);
+            assert_eq!(io.captures.load(Ordering::Relaxed), 2);
+            assert!(io.applied.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_export_discards_the_staged_file_when_the_foreground_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = Arc::new(Harness::default());
+        let h = io
+            .start_with_overlay(
+                provision(TaskKind::Run, dir.path()),
+                Arc::new(NoopOverlay::new()),
+            )
+            .await;
+        let prompt = Harness::default()
+            .observe(Default::default())
+            .await
+            .unwrap();
+        io.observations.lock().unwrap().push_back(prompt);
+        io.window.store(2, Ordering::Relaxed);
+        request(&io, &h).await;
+        assert_eq!(
+            receipt(&io).await,
+            ResultMsg::Failed("Still export unavailable".into())
+        );
+        assert_eq!(io.captures.load(Ordering::Relaxed), 2);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -1099,11 +1151,10 @@ mod still {
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 
-    // Hold each HUD acknowledgement so the test can inspect the actual
-    // directory both before paint and at the instant success is reported.
     struct NoticeHud {
         surface: Arc<Harness>,
-        notices: mpsc::UnboundedSender<(MsgKey, oneshot::Sender<Result<(), OverlayError>>)>,
+        notices: mpsc::UnboundedSender<MsgKey>,
+        stall: bool,
     }
 
     impl Overlay for NoticeHud {
@@ -1122,10 +1173,14 @@ mod still {
             context: HudContext,
         ) -> BoxFuture<'_, Result<(), OverlayError>> {
             Box::pin(async move {
-                if let Some(key) = context.notice {
-                    let (ack, painted) = oneshot::channel();
-                    self.notices.send((key, ack)).unwrap();
-                    painted.await.unwrap()?;
+                if let Some(key @ (MsgKey::StillExportSaving | MsgKey::StillExportSaved)) =
+                    context.notice
+                {
+                    self.notices.send(key).unwrap();
+                    if self.stall {
+                        return futures::future::pending().await;
+                    }
+                    return Err(OverlayError::Unavailable("HUD unavailable".into()));
                 }
                 self.surface.present_hud(scene, context).await
             })
@@ -1145,42 +1200,28 @@ mod still {
     }
 
     #[tokio::test]
-    async fn saving_notice_must_be_painted_before_writing_and_success_follows_publication() {
-        for painted in [false, true] {
+    async fn failed_or_stalled_notices_cannot_block_export_or_its_receipt() {
+        for stall in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let io = Arc::new(Harness::default());
             let (notices, mut rx) = mpsc::unbounded_channel();
             let hud = Arc::new(NoticeHud {
                 surface: io.clone(),
                 notices,
+                stall,
             });
             let h = io
                 .start_with_overlay(provision(TaskKind::Run, dir.path()), hud)
                 .await;
             let original = queue_frames(&io).await;
             request(&io, &h).await;
-            let (notice, ack) = timeout(TIMEOUT, rx.recv()).await.unwrap().unwrap();
-            assert_eq!(notice, MsgKey::StillExportSaving);
-            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
-            io.pixel.store(240, Ordering::Relaxed);
-            ack.send(if painted {
-                Ok(())
-            } else {
-                Err(OverlayError::Unavailable(dir.path().display().to_string()))
-            })
-            .unwrap();
-            let (notice, ack) = timeout(TIMEOUT, rx.recv()).await.unwrap().unwrap();
-            let expected = if painted {
-                assert_eq!(notice, MsgKey::StillExportSaved);
-                assert_eq!(only_png(dir.path()), *original);
+            assert_eq!(
+                receipt(&io).await,
                 ResultMsg::StillExported { observation_id: 2 }
-            } else {
-                assert_eq!(notice, MsgKey::StillExportFailed);
-                ResultMsg::Failed("Still export unavailable".into())
-            };
-            ack.send(Ok(())).unwrap();
-            assert_eq!(receipt(&io).await, expected);
-            assert_eq!(dir.path().read_dir().unwrap().count(), usize::from(painted));
+            );
+            assert_eq!(rx.try_recv().unwrap(), MsgKey::StillExportSaving);
+            assert_eq!(rx.try_recv().unwrap(), MsgKey::StillExportSaved);
+            assert_eq!(only_png(dir.path()), *original);
         }
     }
 }
@@ -1214,29 +1255,6 @@ async fn waits_keep_step_ordinals_and_each_accepted_block_has_its_own_proposal()
         })
         .collect::<Vec<_>>();
     assert_eq!(steps, [(1, 0), (1, 2), (2, 1), (3, 1)]);
-}
-
-#[test]
-fn completed_wait_is_not_actuating_progress_in_a_refused_batch() {
-    let wait = ActionBlockStep::Wait { ms: 10 };
-    let update = Update::Block(ActionBlock::new(vec![wait.clone(), text("a")]).unwrap());
-    let read = Update::Block(ActionBlock::new(vec![wait]).unwrap());
-    let aborted = ResultMsg::Block(BlockOutcome::Aborted {
-        completed_steps: 1,
-        planned_steps: 1,
-        state: SessionState::Ready,
-        reason: "refused".into(),
-    });
-    let waited = ResultMsg::Block(BlockOutcome::Completed { completed_steps: 1 });
-    let mut streak = 0;
-    for _ in 0..2 {
-        ResultMsg::check_refused_batch(&mut streak, [(&update, &aborted)]).unwrap();
-        ResultMsg::check_refused_batch(&mut streak, [(&read, &waited)]).unwrap();
-    }
-    assert!(matches!(
-        ResultMsg::check_refused_batch(&mut streak, [(&update, &aborted)]),
-        Err(deskdive::models::ModelError::NoProgress(_))
-    ));
 }
 
 #[tokio::test]

@@ -863,7 +863,7 @@ async fn release_all_needs_no_client_registration_and_settles_an_active_hold_ear
         let caps = register(external).await;
         let client = caps.client_scope;
         assert!(caps.surface.gestures.hold && caps.operations.release);
-        assert_eq!(caps.surface.max_hold_ms, 1000);
+        assert_eq!(caps.surface.max_hold_ms, 10_000);
         let ExternalReply::Result(RequestState::Begun(origin)) = external
             .request(ExternalRequest::BeginTurn {
                 client,
@@ -883,7 +883,7 @@ async fn release_all_needs_no_client_registration_and_settles_an_active_hold_ear
                 observation: viewport.source,
                 coordinates: CoordinateSpace::SourceNormalized,
                 action: ExternalAction::Hold(HoldSpec {
-                    duration_ms: 1000.try_into().unwrap(),
+                    duration_ms: 10_000.try_into().unwrap(),
                     inputs: HeldGroup::Keys {
                         keys: HeldKeys::One(["a".into()]),
                         modifier: None,
@@ -917,7 +917,7 @@ async fn release_all_needs_no_client_registration_and_settles_an_active_hold_ear
             tokio::join!(external.request(hold), release)
         })
         .await
-        .expect("ReleaseAll must settle before the 1000 ms Hold deadline");
+        .expect("ReleaseAll must settle before the 10 second Hold deadline");
         let settled = settled.unwrap();
         assert!(
             matches!(&settled, ExternalReply::Result(RequestState::Submitted(reply))
@@ -1007,7 +1007,10 @@ fn acting_launch_modes_cannot_bypass_a_live_claim() {
 #[tokio::test]
 async fn attached_clients_share_the_resident_session_even_headless() {
     use std::process::Stdio;
-    use tokio::{io::AsyncWriteExt, process::Command};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        process::Command,
+    };
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join(".config/deskdive");
     let _claim = DesktopClaim::try_acquire(&root.join("run")).unwrap();
@@ -1043,10 +1046,16 @@ async fn attached_clients_share_the_resident_session_even_headless() {
         cmd
     };
     let mut mcp = client(&["mcp", "--headless"]).spawn().unwrap();
-    mcp.stdin.take().unwrap().write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"session_status\"}}\n").await.unwrap();
+    mcp.stdin.as_mut().unwrap().write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"session_status\"}}\n").await.unwrap();
+    let mut stdout = BufReader::new(mcp.stdout.take().unwrap()).lines();
+    let line = tokio::time::timeout(Duration::from_secs(3), stdout.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let output = mcp.wait_with_output().await.unwrap();
     assert!(output.status.success(), "{output:?}");
-    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let response: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(
         response["result"]["structuredContent"]["session_id"],
         server.control().status().await.unwrap().session_id
@@ -1773,7 +1782,7 @@ async fn check_deferred_scrolls(observe_between: bool) {
 }
 
 #[tokio::test]
-async fn failed_compulsory_capture_does_not_allow_a_fourth_action() {
+async fn failed_post_capture_requires_a_fresh_frame_before_the_next_action() {
     let options = SubmitOptions {
         post_action: PostAction::ClientManaged,
         return_observation: false,
@@ -1788,7 +1797,12 @@ async fn failed_compulsory_capture_does_not_allow_a_fourth_action() {
         }
         let before = f.host.observe(Default::default(), None).await.unwrap();
         f.io.fail_capture.store(true, Ordering::Relaxed);
-        let reply = f.submit_scroll(options).await;
+        let reply = f
+            .submit_scroll(SubmitOptions {
+                return_observation: true,
+                ..options
+            })
+            .await;
         assert!(reply.observation.is_none());
         assert!(
             matches!(&reply.outcome, SubmissionOutcome::Applied {
@@ -2194,14 +2208,23 @@ async fn dry_run_finish_waits_for_grant_free_preview() {
 
 #[tokio::test]
 async fn paused_workflow_retains_the_aborted_receipt_unless_protected() {
+    use deskdive::desktop::semantic::SemanticCoordinator;
     for protected in [false, true] {
-        let io = Arc::new(Harness {
-            entry: protected.then_some(deskdive::desktop::TextEntryEvidence::Protected),
-            ..Default::default()
+        let recorder = Arc::new(support::Recorder::default());
+        let io = &recorder.io;
+        let provider = Arc::new(fixtures::semantic::Provider::default());
+        provider.entry_mode.store(2, Ordering::Relaxed);
+        let desktop = Arc::new(fixtures::semantic::Native {
+            io: io.clone(),
+            semantics: Arc::new(SemanticCoordinator::new(provider.clone())),
+            exclusion: true.into(),
         });
-        let host = LocalHost::new(io.start().await);
+        let host = LocalHost::new(recorder.start_with(desktop, io.clone()).await);
         let client = register(&host).await.client_scope;
         let (_, view) = observe_view(&host, client).await;
+        if protected {
+            provider.entry_mode.store(0, Ordering::Relaxed);
+        }
         let request_id = RequestId(1);
         let request = ExternalRequest::Act {
             client,

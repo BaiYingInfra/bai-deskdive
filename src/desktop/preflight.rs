@@ -49,13 +49,17 @@ pub struct TargetBinding {
     pub anchor: Option<(i32, i32)>,
 }
 
+/// Pre-dispatch evidence only. A match cannot confirm an action's effect.
+/// Pixels, titles, pointer styling and editable state are deliberately absent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckResult {
+pub enum TargetStability {
     Matched,
     Changed,
     Unavailable,
     Elevated,
 }
+
+pub use TargetStability as CheckResult;
 
 #[cfg(any(windows, test))]
 pub(super) fn check_integrity(current: Option<u32>, target: Option<u32>) -> CheckResult {
@@ -67,6 +71,11 @@ pub(super) fn check_integrity(current: Option<u32>, target: Option<u32>) -> Chec
 }
 
 impl WindowGeometry {
+    fn contains(self, x: i32, y: i32) -> bool {
+        self.outer_bounds.contains(x, y)
+            && self.visible_frame_bounds.is_none_or(|r| r.contains(x, y))
+    }
+
     fn valid(self) -> bool {
         let valid = |b: Rect| NormPoint::from_pixel(b, b.x, b.y).is_ok();
         valid(self.outer_bounds) && self.visible_frame_bounds.is_none_or(valid)
@@ -151,11 +160,7 @@ impl TargetBinding {
         let Some((x, y)) = self.anchor else {
             return CheckResult::Matched;
         };
-        if !geometry.outer_bounds.contains(x, y)
-            || geometry
-                .visible_frame_bounds
-                .is_some_and(|frame| !frame.contains(x, y))
-        {
+        if !geometry.contains(x, y) {
             return CheckResult::Changed;
         }
         match &self.evidence.hit {
@@ -174,7 +179,7 @@ impl TargetBinding {
         region: Option<&ViewRegion>,
         live: &SurfaceEvidence,
         sampled: Option<&ResolvedPoint<'_>>,
-    ) -> CheckResult {
+    ) -> TargetStability {
         use CheckResult::{Changed, Matched, Unavailable};
         let original = &self.evidence;
         if self.observation.surface_id != original.binding.surface_id
@@ -215,11 +220,10 @@ impl TargetBinding {
                 return Unavailable;
             }
             // Foreground bounds say nothing about a separately hit window.
-            let visible = now.visible_frame_bounds.unwrap_or(now.outer_bounds);
             if let (Some((x, y)), Some(hit), Some(focus)) =
                 (self.anchor, &live.hit, &live.foreground)
                 && hit.id == focus.id
-                && !visible.contains(x, y)
+                && (hit != focus || !now.contains(x, y))
             {
                 return Changed;
             }
@@ -476,6 +480,23 @@ mod tests {
             ..original
         };
         assert_eq!(target.check(Native, None, &target.evidence, None), Matched);
+    }
+
+    #[test]
+    fn an_inconsistent_hit_or_frame_cannot_validate_itself() {
+        let mut target = pin();
+        let point = sample(&target);
+        target.evidence.hit.as_mut().unwrap().process_id = Some(81);
+        assert_eq!(
+            target.check(Native, None, &target.evidence, Some(&point)),
+            Changed
+        );
+        let mut target = pin();
+        target.evidence.geometry.as_mut().unwrap().outer_bounds.x = 0;
+        assert_eq!(
+            target.check(Native, None, &target.evidence, Some(&point)),
+            Changed
+        );
     }
 
     #[test]

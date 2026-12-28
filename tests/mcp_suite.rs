@@ -24,7 +24,14 @@ use serde_json::{Value, json};
 use support::*;
 
 async fn exchange(control: &ControlHandle, requests: &[Value]) -> Vec<Value> {
-    frames(control, &request_lines(requests)).await
+    frames(&request_lines(requests), reply_count(requests), |rx, tx| {
+        serve_rw(control.clone(), rx, tx)
+    })
+    .await
+}
+
+fn reply_count(requests: &[Value]) -> usize {
+    requests.iter().filter(|r| r.get("id").is_some()).count()
 }
 
 fn request_lines(requests: &[Value]) -> Vec<u8> {
@@ -36,10 +43,36 @@ fn request_lines(requests: &[Value]) -> Vec<u8> {
     bytes
 }
 
-async fn frames(control: &ControlHandle, bytes: &[u8]) -> Vec<Value> {
-    let mut output = Vec::new();
-    serve_rw(control.clone(), bytes, &mut output).await.unwrap();
-    parse_frames(&output)
+// EOF cancels outstanding calls. Keep stdin open until the replies arrive.
+async fn frames<F>(
+    bytes: &[u8],
+    expected: usize,
+    serve: impl FnOnce(tokio::io::BufReader<tokio::io::DuplexStream>, tokio::io::DuplexStream) -> F,
+) -> Vec<Value>
+where
+    F: Future<Output = Result<(), deskdive::mcp::McpError>>,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex};
+    let (mut stdin, input) = duplex(bytes.len().max(1));
+    let (stdout, output) = duplex(8192);
+    stdin.write_all(bytes).await.unwrap();
+    let read = async move {
+        let mut stdout = BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        for _ in 0..expected {
+            assert_ne!(stdout.read_until(b'\n', &mut bytes).await.unwrap(), 0);
+        }
+        drop(stdin);
+        stdout.read_to_end(&mut bytes).await.unwrap();
+        parse_frames(&bytes)
+    };
+    let (result, replies) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(serve(BufReader::new(input), output), read)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    replies
 }
 
 fn ipc_peer(control: &ControlHandle, dir: &std::path::Path) -> (DaemonServer, Arc<LocalIpcClient>) {
@@ -60,11 +93,10 @@ fn ipc_peer(control: &ControlHandle, dir: &std::path::Path) -> (DaemonServer, Ar
 }
 
 async fn ipc_exchange(client: Arc<LocalIpcClient>, requests: &[Value]) -> Vec<Value> {
-    let mut output = Vec::new();
-    serve_rw_over_ipc(client, request_lines(requests).as_slice(), &mut output)
-        .await
-        .unwrap();
-    parse_frames(&output)
+    frames(&request_lines(requests), reply_count(requests), |rx, tx| {
+        serve_rw_over_ipc(client, rx, tx)
+    })
+    .await
 }
 
 async fn exchange_on(control: &ControlHandle, remote: bool, requests: &[Value]) -> Vec<Value> {
@@ -165,14 +197,26 @@ fn check_retired_receipt(replies: &[Value], policy: &str) {
     }
 }
 
-async fn queued_handoff_replies(policy: Option<&str>, attached: bool, pooled: bool) -> Vec<Value> {
-    use deskdive::{desktop::TextEntryEvidence, mcp::serve_rw_standalone};
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex};
-    let io = Arc::new(Harness {
-        entry: Some(TextEntryEvidence::Protected),
-        ..Default::default()
+// Start in a clear window so the initial observation can be delivered before handoff.
+async fn handoff_fixture() -> (Arc<Harness>, ControlHandle, Arc<semantic_fixture::Provider>) {
+    use deskdive::desktop::semantic::SemanticCoordinator;
+    let recorder = Arc::new(Recorder::default());
+    let io = recorder.io.clone();
+    let provider = Arc::new(semantic_fixture::Provider::default());
+    provider.entry_mode.store(2, Ordering::Relaxed);
+    let desktop = Arc::new(semantic_fixture::Native {
+        io: io.clone(),
+        semantics: Arc::new(SemanticCoordinator::new(provider.clone())),
+        exclusion: true.into(),
     });
-    let control = io.start().await;
+    let control = recorder.start_with(desktop, io.clone()).await;
+    (io, control, provider)
+}
+
+async fn queued_handoff_replies(policy: Option<&str>, attached: bool, pooled: bool) -> Vec<Value> {
+    use deskdive::mcp::serve_rw_standalone;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex};
+    let (io, control, provider) = handoff_fixture().await;
     let (mut stdin, input) = duplex(4096);
     let (stdout, output) = duplex(64);
     let mut stdout = BufReader::new(stdout);
@@ -206,8 +250,14 @@ async fn queued_handoff_replies(policy: Option<&str>, attached: bool, pooled: bo
         let handle = &observed(&serde_json::from_str(&first).unwrap())["state_handle"];
         calls = calls.into_iter().map(|call| scoped(handle, call)).collect();
     }
+    io.stall_capture.store(true, Ordering::Relaxed);
     stdin.write_all(&request_lines(&calls)).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
+        while !io.trace.lock().unwrap().contains(&"capturing") {
+            tokio::task::yield_now().await;
+        }
+        provider.entry_mode.store(0, Ordering::Relaxed);
+        finish_capture(&io);
         while control
             .status()
             .await
@@ -221,8 +271,11 @@ async fn queued_handoff_replies(policy: Option<&str>, attached: bool, pooled: bo
         {
             tokio::task::yield_now().await;
         }
-        drop(stdin);
         let mut bytes = Vec::new();
+        for _ in 0..calls.len() {
+            assert_ne!(stdout.read_until(b'\n', &mut bytes).await.unwrap(), 0);
+        }
+        drop(stdin);
         stdout.read_to_end(&mut bytes).await.unwrap();
         task.await.unwrap().unwrap();
         if let Some(listener) = listener {
@@ -322,15 +375,10 @@ async fn attached_handoff_closes_partial_json_before_acknowledging_retirement() 
 async fn stalled_stdout_image(attached: bool) {
     use deskdive::{
         control::{Action, Update},
-        desktop::TextEntryEvidence,
         mcp::serve_rw_standalone,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, duplex};
-    let io = Arc::new(Harness {
-        entry: Some(TextEntryEvidence::Protected),
-        ..Default::default()
-    });
-    let control = io.start().await;
+    let (_, control, provider) = handoff_fixture().await;
     let (mut stdin, input) = duplex(4096);
     let (mut stdout, output) = duplex(64);
     let dir = tempfile::tempdir().unwrap();
@@ -350,6 +398,7 @@ async fn stalled_stdout_image(attached: bool) {
         .await
         .unwrap();
     assert_eq!(stdout.read_u8().await.unwrap(), b'{');
+    provider.entry_mode.store(0, Ordering::Relaxed);
     let header = envelope(&control.status().await.unwrap());
     control
         .submit(header, Update::Ready(Action::Text("private".into())))
@@ -916,6 +965,72 @@ fn key_request() -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn result_wait_returns_a_legacy_v2_review_on_the_first_read() {
+    use deskdive::{
+        daemon::{DaemonIpc, ExternalIpcRequest, IpcRequest, IpcResponse},
+        host::ExternalRequest,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct LegacyPeer {
+        server: DaemonServer,
+        reads: AtomicUsize,
+    }
+
+    impl DaemonIpc for LegacyPeer {
+        fn request(
+            &self,
+            request: IpcRequest,
+        ) -> futures::future::BoxFuture<'_, std::io::Result<IpcResponse>> {
+            Box::pin(async move {
+                if let IpcRequest::External(ExternalIpcRequest {
+                    request: ExternalRequest::GetResult { .. },
+                    ..
+                }) = request
+                {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                    let wire = rmp_serde::to_vec_named(&json!({
+                        "external":{"result":{"submitted":{
+                            "outcome":{"reviewing":7},
+                            "review_progress":{"completed_steps":1,"planned_steps":3}
+                        }}}
+                    }))
+                    .unwrap();
+                    return Ok(rmp_serde::from_slice(&wire).unwrap());
+                }
+                Ok(self.server.request(request).await)
+            })
+        }
+    }
+
+    let control = Arc::new(Harness::default()).start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _) = ipc_peer(&control, dir.path());
+    let peer = Arc::new(LegacyPeer {
+        server,
+        reads: AtomicUsize::new(0),
+    });
+    let host = IpcHost::new(peer.clone());
+    let dispatcher = Dispatcher::new(&host);
+    let reply = dispatcher
+        .dispatch(call(
+            1,
+            "session_status",
+            json!({"get_result":"42","wait_ms":10000}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(peer.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        reply["result"]["structuredContent"],
+        json!({"status":"reviewing","review_id":7,
+            "review_progress":{"completed_steps":1,"planned_steps":3}})
+    );
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn result_wait_keeps_the_first_registration_across_a_daemon_restart() {
     use deskdive::{
         daemon::{DaemonIpc, ExternalIpcRequest, IpcRequest, IpcResponse},
@@ -1298,6 +1413,7 @@ async fn paused_registration_recovers_semantic_reads_and_source_crops_after_resu
     let control = io.start().await;
     let provider = Arc::new(semantic_fixture::Provider::default());
     provider.snapshot_mode.store(2, Ordering::Relaxed);
+    provider.entry_mode.store(2, Ordering::Relaxed);
     let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
     let dispatcher = Dispatcher::new(&host);
     let status = || dispatcher.dispatch(call(1, "session_status", json!({})));
@@ -1639,15 +1755,13 @@ async fn rejected_before_ipc(requests: &[Value]) -> Vec<Value> {
         }
     }
 
-    let mut output = Vec::new();
-    serve_rw_over_ipc(
-        Arc::new(NoRequests),
-        request_lines(requests).as_slice(),
-        &mut output,
-    )
-    .await
-    .unwrap();
-    parse_frames(&output)
+    let host = IpcHost::new(Arc::new(NoRequests));
+    let dispatcher = Dispatcher::new(&host);
+    let mut replies = Vec::new();
+    for request in requests {
+        replies.push(dispatcher.dispatch(request.clone()).await.unwrap());
+    }
+    replies
 }
 
 #[tokio::test]
@@ -1754,6 +1868,7 @@ async fn semantic_correlation_is_private_to_a_compatible_delivered_view() {
     let control = io.start().await;
     let provider = Arc::new(semantic_fixture::Provider::default());
     provider.snapshot_mode.store(2, Ordering::Relaxed);
+    provider.entry_mode.store(2, Ordering::Relaxed);
     let host = LocalHost::new(control.clone()).with_semantic_provider(provider);
     let dispatcher = Dispatcher::new(&host);
     let observe = |args| dispatcher.dispatch(call(1, "desktop_observe", args));
@@ -2280,19 +2395,17 @@ fn semantic(id: i64, intent: &str, target: &str, expected_effect: &str) -> Value
 }
 
 async fn attached(control: &ControlHandle, request: Value) -> Value {
-    let line = format!("{request}\n");
-    let mut output = Vec::new();
-    serve_rw_attached(control.clone(), line.as_bytes(), &mut output)
-        .await
-        .unwrap();
-    serde_json::from_slice(&output).unwrap()
+    frames(&request_lines(&[request]), 1, |rx, tx| {
+        serve_rw_attached(control.clone(), rx, tx)
+    })
+    .await
+    .remove(0)
 }
 
 async fn assert_invalid_before_submit(requests: &[Value]) {
     use deskdive::{
         config::AppConfig,
         daemon::{DaemonIpc, DaemonServer, IpcRequest, IpcResponse},
-        mcp::serve_rw_over_ipc,
         telemetry::JsonlLedger,
     };
 
@@ -2322,7 +2435,7 @@ async fn assert_invalid_before_submit(requests: &[Value]) {
         JsonlLedger::new(dir.path().join("logs")).unwrap(),
     )
     .unwrap();
-    let ipc = Arc::new(StatusOnly(server));
+    let host = IpcHost::new(Arc::new(StatusOnly(server)));
     let before = control.status().await.unwrap();
     let scenes = io.scenes.lock().unwrap().len();
     let replies = exchange(&control, requests).await;
@@ -2330,11 +2443,8 @@ async fn assert_invalid_before_submit(requests: &[Value]) {
     for (request, reply) in requests.iter().zip(replies) {
         assert_eq!(reply["id"], request["id"]);
         assert_eq!(reply["error"]["code"], -32602, "{request} -> {reply}");
-        let mut out = Vec::new();
-        serve_rw_over_ipc(ipc.clone(), format!("{request}\n").as_bytes(), &mut out)
-            .await
-            .unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), reply);
+        let dispatcher = Dispatcher::new(&host);
+        assert_eq!(dispatcher.dispatch(request.clone()).await.unwrap(), reply);
     }
     assert_eq!(control.status().await.unwrap(), before);
     assert!(io.applied.lock().unwrap().is_empty());
@@ -2733,6 +2843,9 @@ async fn observe_returns_a_jpeg_and_an_envelope_that_fences_act_and_annotate() {
     let replies = exchange(&control, &[call(1, "desktop_observe", json!({}))]).await;
     let result = &replies[0]["result"];
     assert!(result.get("structuredContent").is_none());
+    assert_eq!(result["content"].as_array().unwrap().len(), 2);
+    assert_eq!(result["content"][0]["type"], "text");
+    assert_eq!(result["content"][1]["type"], "image");
     assert_eq!(result["content"][1]["mimeType"], "image/jpeg");
     let jpeg = STANDARD
         .decode(result["content"][1]["data"].as_str().unwrap())
@@ -2999,13 +3112,13 @@ async fn stale_action_and_update_schemas_always_obey_the_local_execution_mode() 
 async fn malformed_lines_do_not_corrupt_the_following_frame_or_execute_notifications() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
-    let replies = frames(&control, br#"{
+    let replies = frames(br#"{
 {"jsonrpc":"2.0","id":true,"method":"tools/list"}
 {"jsonrpc":"2.0","id":3,"method":"unknown"}
 {"jsonrpc":"2.0","method":"tools/call","params":{"name":"desktop_act","arguments":{"action":{"text":"silent"}}}}
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"desktop_act","arguments":{"action":{"key":false}}}}
 {"jsonrpc":"2.0","id":5,"method":"ping"}
-"#).await;
+"#, 5, |rx, tx| serve_rw(control.clone(), rx, tx)).await;
     assert_eq!(replies.len(), 5);
     for (frame, code) in replies.iter().zip([-32700, -32600, -32601, -32602]) {
         assert_eq!(frame["error"]["code"], code);
@@ -3215,7 +3328,7 @@ async fn partial_holds_and_uncertain_writes_keep_receipts_even_when_cleanup_fail
         let action = if fail_cleanup {
             json!({"text":"once"})
         } else {
-            json!({"hold":{"duration_ms":1000,"inputs":{"keys":{"keys":["a","b"]}}}})
+            json!({"hold":{"duration_ms":10000,"inputs":{"keys":{"keys":["a","b"]}}}})
         };
         let result = dispatcher
             .dispatch(call(
@@ -3360,7 +3473,7 @@ async fn scoped_release_and_lookup_overtake_queued_requests_during_a_hold() {
         let status = read(&mut reader).await;
         let caps = &status["result"]["structuredContent"]["host_capabilities"];
         assert_eq!(caps["surface"]["gestures"]["hold"], true);
-        assert_eq!(caps["surface"]["max_hold_ms"], 1000);
+        assert_eq!(caps["surface"]["max_hold_ms"], 10_000);
         assert_eq!(caps["operations"]["release"], true);
         if remote {
             assert_eq!(caps["review"], json!(handoff_status()));
@@ -3405,7 +3518,7 @@ async fn scoped_release_and_lookup_overtake_queued_requests_during_a_hold() {
                 "desktop_act",
                 json!({
                     "request_id":"2",
-                    "action":{"hold":{"duration_ms":1000,"inputs":{"keys":{"keys":["a"]}}}}
+                    "action":{"hold":{"duration_ms":10000,"inputs":{"keys":{"keys":["a"]}}}}
                 }),
             )],
         )
@@ -3513,7 +3626,7 @@ async fn scoped_release_and_lookup_overtake_queued_requests_during_a_hold() {
             }
         })
         .await
-        .expect("scoped Release must settle before the 1000 ms Hold deadline");
+        .expect("scoped Release must settle before the 10 second Hold deadline");
 
         send(
             &mut writer,
@@ -3673,7 +3786,6 @@ async fn ipc_observation_preserves_monitor_window_and_pointer_geometry() {
         config::AppConfig,
         daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
         desktop::WindowInfo,
-        mcp::serve_rw_over_ipc,
         telemetry::JsonlLedger,
     };
     let display = |id: &str, x| MonitorInfo {
@@ -3712,26 +3824,14 @@ async fn ipc_observation_preserves_monitor_window_and_pointer_geometry() {
     .unwrap();
     let socket = dir.path().join("run/mcp.sock");
     let task = spawn_ipc_server(&socket, server.clone()).unwrap();
-    let line = format!(
-        "{}\n{}\n{}\n",
+    let requests = [
         call(1, "desktop_observe", json!({})),
         call(2, "desktop_observe", json!({"since_observation_id":1})),
         call(3, "desktop_observe", json!({"since_observation_id":2})),
-    );
-    let mut out = vec![];
-    serve_rw_over_ipc(
-        Arc::new(LocalIpcClient::new(socket)),
-        line.as_bytes(),
-        &mut out,
-    )
-    .await
-    .unwrap();
+    ];
+    let replies = ipc_exchange(Arc::new(LocalIpcClient::new(socket)), &requests).await;
     server.cancellation_token().cancel();
     task.await.unwrap().unwrap();
-    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&out)
-        .into_iter()
-        .collect::<Result<_, _>>()
-        .unwrap();
     assert_eq!(replies.len(), 3);
     for (id, reply) in [(2, &replies[1]), (3, &replies[2])] {
         let result = &reply["result"];
@@ -3764,7 +3864,6 @@ async fn guide_can_draw_and_plan_never_dispatches_on_both_transports() {
     use deskdive::{
         config::AppConfig,
         daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
-        mcp::serve_rw_over_ipc,
         overlay::FakeOverlay,
         telemetry::JsonlLedger,
     };
@@ -3791,12 +3890,7 @@ async fn guide_can_draw_and_plan_never_dispatches_on_both_transports() {
                 if !remote {
                     return exchange(&control, &[rpc]).await.remove(0);
                 }
-                let line = format!("{rpc}\n");
-                let mut out = vec![];
-                serve_rw_over_ipc(client, line.as_bytes(), &mut out)
-                    .await
-                    .unwrap();
-                serde_json::from_slice(&out).unwrap()
+                ipc_exchange(client, &[rpc]).await.remove(0)
             }
         };
         let annotation = call(
@@ -3832,7 +3926,6 @@ async fn headless_actions_run_without_confirmation_on_both_transports() {
     use deskdive::{
         config::AppConfig,
         daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
-        mcp::serve_rw_over_ipc,
         overlay::Overlay,
         telemetry::JsonlLedger,
     };
@@ -3862,12 +3955,7 @@ async fn headless_actions_run_without_confirmation_on_both_transports() {
                 if !remote {
                     return exchange(&control, &[rpc]).await.remove(0);
                 }
-                let line = format!("{rpc}\n");
-                let mut out = vec![];
-                serve_rw_over_ipc(client, line.as_bytes(), &mut out)
-                    .await
-                    .unwrap();
-                serde_json::from_slice(&out).unwrap()
+                ipc_exchange(client, &[rpc]).await.remove(0)
             }
         };
         let applied = request(call(
@@ -4834,7 +4922,7 @@ async fn standalone_stop_and_cancel_pass_32_completed_replies_on_blocked_stdout(
 
 #[tokio::test]
 async fn overloaded_stdout_reserves_control_replies_and_still_reaches_stop() {
-    use tokio::io::{AsyncReadExt, duplex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, duplex};
 
     let control = Arc::new(Harness::default()).start().await;
     let (mut reader, writer) = duplex(1);
@@ -4851,6 +4939,8 @@ async fn overloaded_stdout_reserves_control_replies_and_still_reaches_stop() {
         call(257, "session_stop", json!({})),
     ]);
     let input = request_lines(&requests);
+    let (mut stdin, stream) = duplex(input.len());
+    stdin.write_all(&input).await.unwrap();
     let drain = async {
         while control.status().await.unwrap().state != SessionState::Terminated {
             tokio::task::yield_now().await;
@@ -4860,7 +4950,10 @@ async fn overloaded_stdout_reserves_control_replies_and_still_reaches_stop() {
         parse_frames(&bytes)
     };
     let (result, replies) = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::join!(serve_rw(control.clone(), input.as_slice(), writer), drain)
+        tokio::join!(
+            serve_rw(control.clone(), BufReader::new(stream), writer),
+            drain
+        )
     })
     .await
     .expect("Stop must reach Owner even when busy replies are saturated");
@@ -5079,17 +5172,15 @@ fn workflow_request(steps: Value, checkpoints: Value, terminal: bool) -> Value {
 
 #[tokio::test]
 async fn workflow_protected_entry_after_checkpoint_erases_private_payload_and_keeps_watermark() {
-    let io = Arc::new(Harness {
-        entry: Some(deskdive::desktop::TextEntryEvidence::Protected),
-        ..Default::default()
-    });
-    let control = io.start().await;
+    let (io, control, provider) = handoff_fixture().await;
     let host = LocalHost::new(control.clone());
     let dispatcher = Dispatcher::new(&host);
-    dispatcher
+    let image = dispatcher
         .dispatch(call(1, "desktop_observe", json!({})))
         .await
         .unwrap();
+    assert_eq!(image["result"]["isError"], false, "{image}");
+    provider.entry_mode.store(0, Ordering::Relaxed);
     let first = dispatcher.dispatch(workflow_request(json!([
         {"press_key":{"chord":["Down"]}}, {"type_text":{"text":"never expose me"}}, {"press_key":{"chord":["a"]}}
     ]),json!([1]), true)).await.unwrap();

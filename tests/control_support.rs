@@ -111,6 +111,25 @@ pub fn config() -> ControlConfig {
     }
 }
 
+pub async fn addressed_duplex(io: &Arc<Harness>) -> ControlHandle {
+    start_control(
+        config(),
+        io.clone(),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(deskdive::models::LocalDecider::default()),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap()
+}
+
 impl Harness {
     pub async fn start(self: &Arc<Self>) -> ControlHandle {
         self.start_with_config(config()).await

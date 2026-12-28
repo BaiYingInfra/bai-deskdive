@@ -74,14 +74,26 @@ impl Fixture {
             "cursor" => "cursor-agent",
             _ => kind,
         };
-        fs::copy(
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/shell/adversarial.py"
-            ),
-            name,
-        )
-        .unwrap();
+        // Keep the shared peer unchanged. Exercise this release's record and replay limits.
+        let peer = include_str!("fixtures/shell/adversarial.py")
+            .replace("256 * 1024", "1024 * 1024")
+            .replace("range(32)", "range(65)")
+            .replace(
+                r#"    if mode == "malformed":"#,
+                r#"    if mode in ("media", "huge", "unknown"):
+        count = 32 * 1024 * 1024 + int(mode == "huge")
+        media = dict(type="image" if mode != "unknown" else "unrelated", data="A"*count)
+        send(method="session/update", params={"sessionId":session,"update":{
+             "sessionUpdate":"tool_call_update","content":[media]}})
+        print(update("after media") + terminal, end="")
+    elif mode == "malformed":"#,
+            )
+            .replace("32767", "262143")
+            .replace(
+                r#"["--json", "-"]"#,
+                r#"["--skip-git-repo-check", "--json", "-"]"#,
+            );
+        fs::write(name, peer).unwrap();
         fs::set_permissions(name, fs::Permissions::from_mode(0o700)).unwrap();
         scenario(case);
         Self::launch(kind, desktop, 10).await
@@ -103,10 +115,33 @@ impl Fixture {
             .endpoint
             .clone();
         let config = home.join("config.toml");
-        let script = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/shell/foreground.py"
-        );
+        let script = home.join("peer.py");
+        if kind == "custom" {
+            let peer = include_str!("fixtures/shell/foreground.py").replace(
+                "    if prompt in (\"retained\", \"blocked\"):",
+                r#"    if prompt in ("once", "spoof", "wrong-client", "wrong-run"):
+        tool = {"toolCallId":"call", "title":"deskdive desktop_observe"}
+        if prompt != "spoof":
+            tool["_meta"] = {"mcp":{"serverName":"deskdive","toolName":"desktop_observe",
+                "clientScope":str(uuid.uuid4()) if prompt == "wrong-client" else caps["client_scope"],
+                "runId":str(uuid.uuid4()) if prompt == "wrong-run" else env["DESKDIVE_SHELL_RUN_ID"]}}
+        send(id=41, method="session/request_permission", params={"sessionId":session,
+             "toolCall":tool, "options":[{"kind":"allow_always","optionId":"permanent"},
+             {"kind":"allow_once","optionId":"one"}]})
+        response = json.loads(sys.stdin.readline())
+        assert response["id"] == 41
+        if prompt != "once":
+            assert response["result"]["outcome"] == {"outcome":"cancelled"}
+            return
+        assert response["result"]["outcome"] == {"outcome":"selected","optionId":"one"}
+        send(id=req["id"], result={"stopReason":"end_turn"})
+        callback.stdin.close()
+        callback.wait(timeout=4)
+        return
+    if prompt in ("retained", "blocked"):"#,
+            );
+            fs::write(&script, peer).unwrap();
+        }
         let binary = env!("CARGO_BIN_EXE_deskdive");
         let args = serde_json::json!(["-B", script, home, binary]);
         let custom = if kind == "custom" {
@@ -261,7 +296,14 @@ async fn c6_12_to_14_record_stdout_reply_and_stderr_boundaries() {
             ),
             "stderr" => assert_eq!(
                 result,
-                (CommandOutcome::Completed, Some("x".repeat(32767)), None)
+                (
+                    CommandOutcome::Completed,
+                    Some(format!(
+                        "{}\n[truncated]",
+                        "x".repeat(262144 - "\n[truncated]".len())
+                    )),
+                    None
+                )
             ),
             _ => assert_eq!(
                 result,
@@ -416,16 +458,22 @@ async fn c6_71_continuation_is_negotiated_per_process() {
         (None, Some("shell_resume_unavailable"))
     );
     assert_eq!(fs::read_to_string("prompts").unwrap(), "first\n");
+    scenario(json!({"caps":{"sessionCapabilities":{"resume":{}}}}));
+    assert_eq!(f.read(f.start("retry").await).await.2, None);
+    assert_eq!(
+        fs::read_to_string("methods").unwrap(),
+        "session/new\nsession/resume\n"
+    );
     f.close().await;
 }
 
 #[tokio::test]
-async fn c6_72_load_suppresses_replay_and_excludes_gemini_042() {
-    let Some(_) = isolated("c6_72_load_suppresses_replay_and_excludes_gemini_042") else {
+async fn c6_72_load_suppresses_replay_including_gemini_042() {
+    let Some(_) = isolated("c6_72_load_suppresses_replay_including_gemini_042") else {
         return;
     };
     for (kind, version, second) in [
-        ("gemini", "0.42.0", "session/new"),
+        ("gemini", "0.42.0", "session/load"),
         ("gemini", "0.68.0", "session/load"),
         ("agy", "1.0.0", "session/load"),
     ] {
@@ -792,9 +840,8 @@ async fn c6_78_resume_requires_same_cwd_and_a_fresh_binding_even_for_a_reused_id
     }).await, IpcResponse::Error {code,..} if code == "shell_resume_unavailable"));
     std::env::set_current_dir(&root).unwrap();
     assert_eq!(file("opened"), "session/new\n");
-    // Model a focus change between tasks. Three moves on an unchanging
-    // desktop would correctly trip Owner's no-progress guard.
-    f.io.window.store(1, std::sync::atomic::Ordering::Relaxed);
+    // Keep the same focus identity. A new frame still needs a new binding.
+    f.io.pixel.store(1, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(
         f.read(f.start("second").await).await.1.as_deref(),
         Some("continued")
@@ -1118,4 +1165,156 @@ async fn uncertain_speech_and_continuous_audio_never_open_either_destination() {
             .any(|e| matches!(e.fact, SessionFact::TurnOpened { .. }))
     );
     owner.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_registered_prompt_tool_can_select_allow_once() {
+    for prompt in ["once", "spoof", "wrong-client", "wrong-run"] {
+        let f = Fixture::new("required", 10).await;
+        let (_, _, error) = f.read(f.start(prompt).await).await;
+        assert_eq!(
+            error.as_deref(),
+            (prompt != "once").then_some("shell_approval_required")
+        );
+        assert!(f.io.applied.lock().unwrap().is_empty());
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn media_echo_is_separate_from_control_and_final_reply() {
+    let Some(_) = isolated("media_echo_is_separate_from_control_and_final_reply") else {
+        return;
+    };
+    for mode in ["media", "huge", "unknown"] {
+        let f = Fixture::agent("opencode", "off", json!({"boundary":mode})).await;
+        let (_, text, error) = f.read(f.start(mode).await).await;
+        if mode == "media" {
+            assert_eq!((text.as_deref(), error), (Some("after media"), None));
+        } else {
+            assert_eq!(
+                (text, error.as_deref()),
+                (None, Some("shell_protocol_error"))
+            );
+        }
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn five_relay_refusals_precede_turn_creation_and_process_resolution() {
+    use deskdive::config::EnvFileStore;
+    let root = tempfile::tempdir().unwrap();
+    let store = EnvFileStore::new(root.path().join("absent"));
+    for (kind, brain, protocol, code) in [
+        ("agy", "missing", "openai-chat", "shell_relay_unsupported"),
+        (
+            "codex",
+            "disabled",
+            "openai-chat",
+            "shell_relay_unconfigured",
+        ),
+        (
+            "claude",
+            "http",
+            "gemini-live",
+            "shell_relay_requires_turn_http",
+        ),
+        (
+            "opencode",
+            "http",
+            "openai-responses",
+            "shell_relay_unsupported_dialect",
+        ),
+        (
+            "gemini",
+            "http",
+            "gemini-http",
+            "shell_relay_missing_credential",
+        ),
+    ] {
+        let config = format!(
+            r#"
+            version = 2
+            [routing]
+            brain = "disabled"
+            speech = "disabled"
+            prompt_target = "agent_shell"
+            [shell]
+            selected = "peer"
+            [shells.peer]
+            kind = "{kind}"
+            desktop = "off"
+            route = "relay"
+            relay_brain = "{brain}"
+            [providers.http]
+            kind = "openai-compat"
+            protocol = "{protocol}"
+            model = "local"
+            endpoint = "http://127.0.0.1:1/v1"
+            api_key_env = "DESKDIVE_ABSENT_RELAY_TEST_KEY"
+        "#
+        );
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("deskdive.toml");
+        fs::write(&path, &config).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_deskdive"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("TMPDIR", std::env::temp_dir())
+            .args([
+                "run",
+                "--json",
+                "--headless",
+                "--text-only",
+                "--prompt",
+                "test",
+                "--config",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"],
+            code
+        );
+        let mut app = AppConfig::from_toml_str(&config).unwrap();
+        app.session_events.enabled = true;
+        app.bind_shell_routes(&store);
+        let io = Arc::new(Harness::default());
+        let control = io.start_with_config((&app).into()).await;
+        let request_id = Uuid::new_v4();
+        let response = control
+            .shell(ShellRequest::Start {
+                request_id,
+                prompt: "test".into(),
+            })
+            .await
+            .unwrap();
+        let IpcResponse::Error {
+            code: message_code,
+            message,
+        } = response
+        else {
+            panic!("expected {code}")
+        };
+        assert_eq!(message_code, code);
+        if protocol == "gemini-live" {
+            assert!(message.contains("continuous realtime"));
+        }
+        assert!(
+            control
+                .session_events()
+                .await
+                .unwrap()
+                .read_after(0)
+                .iter()
+                .all(|e| !matches!(e.fact, SessionFact::TurnOpened { .. }))
+        );
+        assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+        assert!(io.brains.lock().unwrap().is_empty());
+        control.stop().await.unwrap();
+    }
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
 }

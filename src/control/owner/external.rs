@@ -53,7 +53,6 @@ pub(super) struct Remote {
     pub tap: FrameTapState,
     pub connections: Vec<LocalConnection>,
     pub registry: ExternalRegistry,
-    pub repeats: std::collections::HashMap<Option<ClientId>, gate::RepeatGuard>,
     pub inflight: Option<Mutation>,
     pub view: Option<(ObservationViewport, FrameDelivery)>,
     pub post_owner: Option<(u64, ClientId, u64)>,
@@ -135,7 +134,6 @@ impl Remote {
             },
             connections: Vec::new(),
             registry,
-            repeats: Default::default(),
             inflight: None,
             view: None,
             post_owner: None,
@@ -191,11 +189,11 @@ impl Remote {
                     hold,
                     text: keyboard,
                 },
-                max_hold_ms: crate::config::HARD_MAX_HOLD_MS,
+                max_hold_ms: MAX_RENEWABLE_HOLD_MS,
                 frame_formats: vec![FrameFormat::Jpeg],
                 regions: vec![],
             });
-        surface.max_hold_ms = surface.max_hold_ms.min(crate::config::HARD_MAX_HOLD_MS);
+        surface.max_hold_ms = surface.max_hold_ms.min(MAX_RENEWABLE_HOLD_MS);
         if !act {
             surface.gestures = GestureSet::default();
         }
@@ -458,7 +456,6 @@ impl Owner {
             .view
             .take_if(|(_, delivery)| delivery.recipient == FrameRecipient::Client(client));
         self.remote.last_signal.remove(&client);
-        self.remote.repeats.remove(&Some(client));
         if self.remote.companion == Some(client) {
             self.close_voice_gate();
             self.remote.companion = None;
@@ -1380,12 +1377,7 @@ impl Owner {
                     state,
                     ..
                 })),
-            ) if completed_steps > 0
-                || m.workflow
-                || m.incomplete
-                || m.reply.is_none()
-                || code == RefusalCode::ConfirmationUnavailable =>
-            {
+            ) if completed_steps > 0 || m.workflow || m.incomplete || m.reply.is_none() => {
                 // A bare refusal would lose already executed steps. Never echo
                 // free-form failure detail or a frame from the aborted block.
                 RequestState::Submitted(Box::new(SubmitReply {
@@ -1420,7 +1412,6 @@ impl Owner {
         };
         if let RequestState::Submitted(reply) = &mut state {
             reply.check_post_image(m.image_generation.is_some() && m.reply.is_some());
-            reply.set_review_metadata(self.remote.registry.client_operations(m.client), None);
         }
         if erase_protected {
             // The current caller still gets its receipt. No canonical payload survives.
@@ -1846,7 +1837,7 @@ async fn clean_controller_disconnect_releases_its_held_key() {
             coordinates: Default::default(),
             options: Default::default(),
             action: ExternalAction::Hold(HoldSpec {
-                duration_ms: 1000.try_into().unwrap(),
+                duration_ms: MAX_RENEWABLE_HOLD_MS.try_into().unwrap(),
                 inputs: HeldGroup::Keys {
                     keys: HeldKeys::One(["a".into()]),
                     modifier: None,

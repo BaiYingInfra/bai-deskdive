@@ -447,8 +447,6 @@ fn policy_only_tightens_safety_admission() {
         Deny(AppNotAllowed).restrict(base),
         Err(RefusalCode::PolicyDenied)
     );
-    let blocked = AdmissionDecision::RepeatBlocked;
-    assert_eq!(Allow.restrict(blocked.clone()), Ok(blocked));
 }
 
 #[tokio::test(start_paused = true)]

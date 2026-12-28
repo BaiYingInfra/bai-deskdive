@@ -612,12 +612,12 @@ fn a_qwen_workspace_or_explicit_endpoint_is_required_for_38() {
 }
 
 #[tokio::test]
-async fn mcp_repeats_count_distinct_actuations_per_client_and_epoch() {
+async fn mcp_deduplicates_request_ids_but_allows_repeated_actions() {
     use deskdive::{
         control::{GrantOwner, ResultMsg},
         host::{
             ActRequest, ExternalAction, ExternalReply, ExternalRequest as R, Host, LocalHost,
-            Rejection, RequestId, RequestState, SubmissionOutcome,
+            RequestId, RequestState, SubmissionOutcome,
         },
     };
     use std::sync::atomic::Ordering;
@@ -641,7 +641,7 @@ async fn mcp_repeats_count_distinct_actuations_per_client_and_epoch() {
         })
     };
     for (client, id) in [(a, 1), (a, 2), (b, 1), (a, 3), (a, 4)] {
-        io.window.fetch_add(1, Ordering::Relaxed);
+        io.pixel.fetch_add(1, Ordering::Relaxed);
         let ExternalReply::Image { viewport, .. } = host
             .request(R::Observe {
                 client,
@@ -679,19 +679,12 @@ async fn mcp_repeats_count_distinct_actuations_per_client_and_epoch() {
         let ExternalReply::Result(RequestState::Submitted(reply)) = result else {
             panic!("{result:?}")
         };
-        if id == 4 {
-            assert!(
-                matches!(reply.outcome, SubmissionOutcome::Rejected(Rejection::Nack {ref reason,..})
-                if reason.contains("Repeated identical"))
-            );
-        } else {
-            assert!(
-                matches!(reply.outcome, SubmissionOutcome::Applied { .. }),
-                "{reply:?}"
-            );
-        }
+        assert!(
+            matches!(reply.outcome, SubmissionOutcome::Applied { .. }),
+            "{reply:?}"
+        );
     }
-    assert_eq!(io.applied.lock().unwrap().len(), 4);
+    assert_eq!(io.applied.lock().unwrap().len(), 5);
     let submit = |update| async {
         owner
             .submit_with_owner(
@@ -702,21 +695,18 @@ async fn mcp_repeats_count_distinct_actuations_per_client_and_epoch() {
             .await
             .unwrap()
     };
-    for _ in 0..3 {
-        io.window.fetch_add(1, Ordering::Relaxed);
+    for _ in 0..4 {
+        io.pixel.fetch_add(1, Ordering::Relaxed);
         owner.observe(Default::default()).await.unwrap();
         assert!(!matches!(submit(action()).await, ResultMsg::Nack { .. }));
         submit(Update::Ready(Action::Wait(std::time::Duration::ZERO))).await;
     }
-    assert!(
-        matches!(submit(action()).await, ResultMsg::Nack { reason,.. } if reason.contains("Repeated identical"))
-    );
-    assert_eq!(io.applied.lock().unwrap().len(), 7);
+    assert_eq!(io.applied.lock().unwrap().len(), 9);
     owner.pause().await.unwrap();
     owner.resume().await.unwrap();
     owner.observe(Default::default()).await.unwrap();
     assert!(!matches!(submit(action()).await, ResultMsg::Nack { .. }));
-    assert_eq!(io.applied.lock().unwrap().len(), 8);
+    assert_eq!(io.applied.lock().unwrap().len(), 10);
 }
 
 #[tokio::test]
@@ -1842,7 +1832,7 @@ async fn duplex_barge_in_requires_delivery_of_the_next_capture_on_the_retained_e
         },
         ..Default::default()
     });
-    let control = io.start().await;
+    let control = support::addressed_duplex(&io).await;
     control.command("inspect".into()).await.unwrap();
     wait_for_inputs(&io, 2).await;
     let (_, brain) = io.brains.lock().unwrap()[0].clone();
@@ -1855,6 +1845,14 @@ async fn duplex_barge_in_requires_delivery_of_the_next_capture_on_the_retained_e
         })
         .unwrap();
     brain.unbounded_send(BrainEvent::Interrupted).unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(
+        control.status().await.unwrap().generation_id,
+        before.generation_id
+    );
+    brain
+        .unbounded_send(BrainEvent::InputTranscript("open settings".into()))
+        .unwrap();
     let resumed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             let status = control.status().await.unwrap();

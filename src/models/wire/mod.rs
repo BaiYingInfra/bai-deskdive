@@ -23,17 +23,21 @@ pub enum PlaybackReport {
 }
 
 impl PlaybackReport {
-    pub fn from_position(
+    /// Device position before sentence rounding. Reject stale keys, unknown
+    /// sentinels and samples beyond this response's submitted audio.
+    pub fn from_raw_position(
         caps: InteractiveCapabilities,
         key: PlaybackKey,
-        position: Option<PlaybackPosition>,
+        position: PlaybackPosition,
+        submitted: usize,
         interrupted: bool,
     ) -> Option<Self> {
-        let position = position?;
-        if !caps.audio_output
-            || position.key != key
-            || position.precision == PlaybackPrecision::Unknown
-        {
+        let samples = if position.key == key && position.precision == PlaybackPrecision::Estimated {
+            position.samples
+        } else {
+            position.confirmed_samples(key)?
+        };
+        if !caps.audio_output || samples > submitted {
             return None;
         }
         if interrupted && caps.truncate {
@@ -43,5 +47,14 @@ impl PlaybackReport {
         } else {
             None
         }
+    }
+
+    pub fn from_position(
+        caps: InteractiveCapabilities,
+        key: PlaybackKey,
+        position: Option<PlaybackPosition>,
+        interrupted: bool,
+    ) -> Option<Self> {
+        Self::from_raw_position(caps, key, position?, usize::MAX, interrupted)
     }
 }

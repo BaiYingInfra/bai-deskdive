@@ -1,13 +1,18 @@
 //! The Live tab only reads the terminal reply of a turn it started.
 use super::*;
 use crate::{
+    cli::uncertain_ack,
     config::{PromptTarget, shell::ProfileId},
-    control::{CommandOrigin, CommandOutcome, ControlHandle, SurfaceKind},
-    daemon::{ShellRequest, ShellStatus},
+    control::{CommandOrigin, CommandOutcome, ControlHandle, SurfaceKind, TaskDeadlines},
+    daemon::{IPC_PROTOCOL_VERSION, ShellRequest, ShellStatus, ipc::IPC_CLIENT_TIMEOUT},
     overlay::{
         AssistantReply,
-        foreground::{shell_notice, target, target_key},
+        foreground::{shell_error_notice, shell_notice, target, target_key},
     },
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use uuid::Uuid;
 
@@ -16,14 +21,81 @@ pub(super) struct LivePrompt {
     picker: Option<usize>,
     pub(super) editor: Option<Editor>,
     pending: Option<Pending>,
-    reply: Option<AssistantReply>,
+    // One flag per submission, so a retired job cannot update a new prompt.
+    pub(super) checking: Option<Arc<AtomicBool>>,
+    pub(super) reply: Option<AssistantReply>,
 }
 
+#[derive(PartialEq)]
 enum Pending {
     Selecting,
+    Local { nonce: Uuid, request_id: Uuid },
     Starting(Uuid),
     Awaiting(Uuid),
     Reading(Uuid),
+}
+
+/// Runs as a console job so Stop and status refreshes can proceed independently.
+pub(super) async fn local_prompt(
+    ipc: &dyn DaemonIpc,
+    nonce: Uuid,
+    request_id: Uuid,
+    text: &str,
+    checking: Option<&AtomicBool>,
+) -> io::Result<IpcResponse> {
+    // Only attachment_status exposes the polling extension. Pin it to the
+    // instance the operator saw before sending any text.
+    let (reply, poll) = ipc.attachment_status().await?;
+    let IpcResponse::Status(status) = reply else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    if !status.prompt_report
+        || !status.instance.is_some_and(|peer| {
+            peer.nonce == nonce && peer.protocol_version == IPC_PROTOCOL_VERSION
+        })
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let text = text.to_owned();
+    if !poll {
+        return ipc
+            .request(IpcRequest::PromptWithReport { nonce, text })
+            .await;
+    }
+    let deadline = TaskDeadlines::default().task_end + IPC_CLIENT_TIMEOUT;
+    match ipc
+        .request(IpcRequest::StartPrompt {
+            nonce,
+            request_id,
+            text,
+        })
+        .await
+    {
+        Ok(IpcResponse::Accepted) => {}
+        Err(e) if uncertain_ack(&e) => {
+            if let Some(flag) = checking {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        other => return other,
+    }
+    // A missing acknowledgement or read reply permits only another read.
+    while tokio::time::Instant::now() < deadline {
+        match ipc
+            .request(IpcRequest::ReadPrompt { nonce, request_id })
+            .await
+        {
+            Ok(IpcResponse::Accepted) => {
+                if let Some(flag) = checking {
+                    flag.store(false, Ordering::Relaxed);
+                }
+            }
+            Err(e) if uncertain_ack(&e) => {}
+            other => return other,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Err(io::ErrorKind::TimedOut.into())
 }
 
 fn shell(status: &DaemonStatus) -> Option<&ShellStatus> {
@@ -40,6 +112,25 @@ fn shell(status: &DaemonStatus) -> Option<&ShellStatus> {
 }
 
 impl LivePrompt {
+    pub(super) fn finish_local(&mut self, nonce: Uuid, request_id: Uuid) -> bool {
+        if self.pending != Some(Pending::Local { nonce, request_id }) {
+            return false;
+        }
+        self.pending = None;
+        self.checking = None;
+        true
+    }
+
+    // A status refresh can fail independently of the running prompt job.
+    pub(super) fn disconnected(&mut self) {
+        self.editor = None;
+        self.picker = None;
+        self.reply = None;
+        if self.pending == Some(Pending::Selecting) {
+            self.pending = None;
+        }
+    }
+
     pub(super) fn modal(&self) -> bool {
         self.picker.is_some() || self.editor.is_some()
     }
@@ -88,7 +179,12 @@ impl LivePrompt {
                     return None;
                 }
                 // A lost acknowledgement permits only Read, never a second Start.
-                if matches!(result, Ok(IpcResponse::Accepted) | Err(_)) {
+                if matches!(result, Ok(IpcResponse::Accepted))
+                    || result.as_ref().is_err_and(uncertain_ack)
+                {
+                    if result.is_err() {
+                        self.checking = Some(Arc::new(AtomicBool::new(true)));
+                    }
                     self.pending = Some(Pending::Awaiting(*request_id));
                     return None;
                 }
@@ -98,6 +194,11 @@ impl LivePrompt {
                 if !matches!(self.pending, Some(Pending::Reading(id)) if id == *request_id) {
                     return None;
                 }
+                if result.as_ref().is_err_and(uncertain_ack) {
+                    self.pending = Some(Pending::Awaiting(*request_id));
+                    return None;
+                }
+                self.checking = None;
                 self.pending = None;
                 match result {
                     Ok(IpcResponse::Shell {
@@ -118,6 +219,11 @@ impl LivePrompt {
                         text: None,
                         error: None,
                     }) => return None,
+                    Ok(IpcResponse::Shell {
+                        error: Some(code), ..
+                    }) => {
+                        return Some(shell_error_notice(code));
+                    }
                     Ok(response @ IpcResponse::Shell { .. }) => {
                         self.reply = AssistantReply::from_response(response);
                         return self.reply.is_none().then_some(K::ActivityFailed);
@@ -140,10 +246,39 @@ impl LivePrompt {
         }
         Some(match result {
             Ok(IpcResponse::Busy { .. }) => K::TuiBusy,
-            Ok(IpcResponse::Error { code, .. }) if code == "shell_busy" => K::TuiBusy,
+            Ok(IpcResponse::Error { code, .. }) => shell_error_notice(code),
             Err(e) if e.kind() == io::ErrorKind::TimedOut => K::TuiTimedOut,
             _ => K::TuiUnavailable,
         })
+    }
+}
+
+#[test]
+fn a_refused_shell_start_has_no_read_capability() {
+    use crate::shell::ShellRouteError::*;
+    for error in [
+        Unsupported,
+        Unconfigured,
+        RequiresTurnHttp,
+        UnsupportedDialect,
+        MissingCredential,
+    ] {
+        let request_id = Uuid::new_v4();
+        let mut live = LivePrompt {
+            pending: Some(Pending::Starting(request_id)),
+            ..Default::default()
+        };
+        let start = ShellRequest::Start {
+            request_id,
+            prompt: "question".into(),
+        };
+        let reply = Ok(IpcResponse::Error {
+            code: error.code().into(),
+            message: String::new(),
+        });
+        assert_eq!(live.receive(&start, &reply), Some(error.message_key()));
+        assert_eq!(live.read(), None);
+        assert!(live.pending.is_none());
     }
 }
 
@@ -162,6 +297,7 @@ fn lost_ack_reads_only_its_own_terminal_reply_without_retrying_start() {
         live.receive(&start, &Err(io::ErrorKind::TimedOut.into())),
         None
     );
+    live.disconnected();
     let read = ShellRequest::Read { request_id };
     assert_eq!(live.read(), Some(IpcRequest::Shell(read.clone())));
     assert_eq!(live.read(), None);
@@ -227,6 +363,7 @@ impl Console {
                 Enter if !editor.value.trim().is_empty() => {
                     let text = live.editor.take().unwrap().value;
                     live.reply = None;
+                    live.checking = None;
                     let request = if target(view) == PromptTarget::AgentShell
                         && ControlHandle::shell_prompt(CommandOrigin::Tui, &text)
                     {
@@ -239,9 +376,14 @@ impl Console {
                     } else if let Some(instance) = &status.instance
                         && status.prompt_report
                     {
-                        IpcRequest::PromptWithReport {
+                        let nonce = instance.nonce;
+                        let request_id = Uuid::new_v4();
+                        live.checking = Some(Arc::default());
+                        live.pending = Some(Pending::Local { nonce, request_id });
+                        IpcRequest::StartPrompt {
+                            nonce,
+                            request_id,
                             text,
-                            nonce: instance.nonce,
                         }
                     } else {
                         IpcRequest::Prompt { text }
@@ -302,8 +444,16 @@ impl Console {
         let name =
             profile.map_or_else(|| dest.to_owned(), |id| format!("{dest} / {}", id.as_str()));
         body.push(format!("[t] {}    {name}", ui.text(K::ShellDestination)));
+        let checking = self.prompt.pending.is_some()
+            && self
+                .prompt
+                .checking
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed));
         if view.selected.is_some() {
-            body.push(ui.text(shell_notice(view)));
+            if self.prompt.pending.is_none() {
+                body.push(ui.text(shell_notice(view)));
+            }
             body.push(ui.text(K::ShellScopeDisclosure));
         }
         if let Some(editor) = &self.prompt.editor {
@@ -317,7 +467,11 @@ impl Console {
             );
             page.hints.extend(EDIT_KEYS);
         } else if self.prompt.pending.is_some() {
-            body.push(ui.text(K::StatusRunning));
+            body.push(ui.text(if checking {
+                K::PromptChecking
+            } else {
+                K::StatusRunning
+            }));
         } else if matches!(
             status.session.state,
             SessionState::Ready | SessionState::Listening

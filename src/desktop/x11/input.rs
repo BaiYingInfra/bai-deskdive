@@ -15,6 +15,7 @@ use x11rb::{
 };
 
 use super::*;
+use crate::control::RELEASE_IO_LIMIT;
 
 type Ack = Result<(), ReplyError>;
 type Pending = mpsc::Receiver<Ack>;
@@ -78,6 +79,9 @@ struct Ledger {
     // A release also invalidates a down still resolving its XKB layout.
     generation: u64,
     strokes: Vec<(Held, u8)>,
+    // The driver asks for one logical key at a time. Other members of the
+    // same chord collect their own result without issuing a second batch.
+    releases: Vec<(Held, Clock, Pending)>,
 }
 
 pub(super) struct Worker {
@@ -85,9 +89,6 @@ pub(super) struct Worker {
     ledger: Mutex<Ledger>,
 }
 
-// The core releases chord members serially. Leave room for the other
-// members and reconciliation within the 100 ms intervention bound.
-const RELEASE_LIMIT: Duration = Duration::from_millis(20);
 const INPUT_LIMIT: Duration = Duration::from_millis(60);
 
 fn wait(pending: Pending, deadline: Clock) -> Ack {
@@ -177,11 +178,13 @@ impl Worker {
     }
 
     fn forget(&self, input: &Held, code: u8) {
-        self.ledger
-            .lock()
-            .unwrap()
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger
             .strokes
             .retain(|(held, c)| held != input || *c != code);
+        if !ledger.strokes.iter().any(|(held, _)| held == input) {
+            ledger.releases.retain(|(key, ..)| key != input);
+        }
     }
 
     #[cfg(test)]
@@ -221,7 +224,7 @@ impl Worker {
             }
             pending
         };
-        let mut result = self.release(&input);
+        let mut result = self.release_strokes(&input, false);
         for down in pending {
             if let Err(error) = wait(down, deadline) {
                 result = Err(backend(error));
@@ -287,7 +290,11 @@ impl Worker {
     }
 
     pub(super) fn release(&self, input: &Held) -> Result<(), DesktopError> {
-        let deadline = Clock::now() + RELEASE_LIMIT;
+        self.release_strokes(input, matches!(input, Held::Key(_)))
+    }
+
+    fn release_strokes(&self, input: &Held, chord: bool) -> Result<(), DesktopError> {
+        let deadline = Clock::now() + RELEASE_IO_LIMIT;
         let kind = match input {
             Held::Key(_) => xproto::KEY_RELEASE_EVENT,
             Held::Button(_) => xproto::BUTTON_RELEASE_EVENT,
@@ -295,19 +302,55 @@ impl Worker {
         let pending = {
             let mut ledger = self.ledger.lock().unwrap();
             ledger.generation = ledger.generation.wrapping_add(1);
-            ledger
-                .strokes
-                .iter()
-                .rev()
-                .filter(|(held, _)| held == input)
-                .map(|(_, code)| (*code, self.enqueue(kind, *code, (0, 0), true)))
-                .collect::<Vec<_>>()
+            if let Some(i) = ledger.releases.iter().position(|(key, ..)| key == input) {
+                let (_, until, reply) = ledger.releases.swap_remove(i);
+                drop(ledger);
+                return wait(reply, until).map_err(backend);
+            }
+            if !ledger.strokes.iter().any(|(held, _)| held == input) {
+                return Ok(());
+            }
+            let Ledger {
+                strokes, releases, ..
+            } = &mut *ledger;
+            let mut pending = Vec::new();
+            for group in strokes.chunk_by(|a, b| a.0 == b.0).rev() {
+                let held = &group[0].0;
+                let receipt = if held == input {
+                    None
+                } else {
+                    if !chord
+                        || !matches!(held, Held::Key(_))
+                        || releases.iter().any(|(key, ..)| key == held)
+                    {
+                        continue;
+                    }
+                    let (done, reply) = mpsc::channel();
+                    releases.push((held.clone(), deadline, reply));
+                    Some(done)
+                };
+                let replies = group
+                    .iter()
+                    .rev()
+                    .map(|(_, code)| (*code, self.enqueue(kind, *code, (0, 0), true)))
+                    .collect::<Vec<_>>();
+                pending.push((held.clone(), replies, receipt));
+            }
+            pending
         };
         let mut result = Ok(());
-        for (code, reply) in pending {
-            match wait(reply, deadline) {
-                Ok(()) => self.forget(input, code),
-                Err(error) => result = Err(backend(error)),
+        for (held, replies, receipt) in pending {
+            let mut ack = Ok(());
+            for (code, reply) in replies {
+                match wait(reply, deadline) {
+                    Ok(()) => self.forget(&held, code),
+                    Err(error) => ack = Err(error),
+                }
+            }
+            if let Some(done) = receipt {
+                let _ = done.send(ack);
+            } else {
+                result = ack.map_err(backend);
             }
         }
         result
@@ -340,6 +383,59 @@ mod tests {
         assert!(matches!(result, Err(DesktopError::Cancelled)));
         assert!(!worker.held(&input));
         assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn stalled_chord_dispatches_all_ups_once_and_retries_only_unconfirmed_codes() {
+        for count in [6, 8] {
+            let (worker, requests) = worker();
+            let chord: Vec<_> = (1..=count)
+                .map(|code| (Held::Key(code.to_string()), code))
+                .collect();
+            worker.ledger.lock().unwrap().strokes.clone_from(&chord);
+            thread::scope(|scope| {
+                let release = || {
+                    let started = Clock::now();
+                    for (input, code) in chord.iter().rev() {
+                        assert_eq!(worker.release(input).is_ok(), *code == 1);
+                    }
+                    started.elapsed()
+                };
+                let up = scope.spawn(release);
+                let mut stalled = Vec::new();
+                for code in (1..=count).rev() {
+                    let request = requests.recv_timeout(INPUT_LIMIT).unwrap();
+                    assert!(request.priority);
+                    assert_eq!(
+                        (request.kind, request.detail),
+                        (xproto::KEY_RELEASE_EVENT, code)
+                    );
+                    if code == 1 {
+                        request.done.send(Ok(())).unwrap();
+                    } else {
+                        stalled.push(request);
+                    }
+                }
+                assert!(up.join().unwrap() < crate::control::STOP_DEADLINE);
+                assert!(requests.try_recv().is_err());
+                for (input, code) in &chord {
+                    assert_eq!(worker.held(input), *code != 1);
+                }
+                let retry = scope.spawn(|| {
+                    for (input, _) in chord.iter().rev() {
+                        worker.release(input).unwrap();
+                    }
+                });
+                for code in (2..=count).rev() {
+                    let request = requests.recv_timeout(INPUT_LIMIT).unwrap();
+                    assert_eq!(request.detail, code);
+                    request.done.send(Ok(())).unwrap();
+                }
+                retry.join().unwrap();
+                assert!(worker.ledger.lock().unwrap().strokes.is_empty());
+                assert!(requests.try_recv().is_err());
+            });
+        }
     }
 
     #[test]

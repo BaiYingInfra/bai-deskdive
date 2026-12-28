@@ -338,7 +338,7 @@ mod tests {
         );
         for invalid in [
             "[control]\nmax_hold_ms=0",
-            "[control]\nmax_hold_ms=1001",
+            "[control]\nmax_hold_ms=10001",
             "[frame_tap]\nmax_fps=0",
             "[frame_tap]\nmax_fps=31",
             "[surface]\nsource='external'",

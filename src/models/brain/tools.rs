@@ -28,7 +28,16 @@ pub(in crate::models) fn finish(
     serde_json::from_value(args).map_err(|_| invalid("Invalid finish status or summary"))
 }
 
-pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+fn declarations(motor: super::MotorMode) -> Vec<Value> {
+    profiled(motor, super::ToolProfile::Full, true)
+}
+
+pub(super) fn profiled(
+    motor: super::MotorMode,
+    profile: super::ToolProfile,
+    hold: bool,
+) -> Vec<Value> {
+    let compact = profile == super::ToolProfile::Compact && motor != super::MotorMode::Unspecified;
     let coordinate = json!({"type":"number", "minimum":0, "maximum":1});
     let point = json!({
         "type":"object",
@@ -47,7 +56,9 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             r#"Choose exactly one. Prefer {"point":{"x":0.75,"y":0.2}} for visible controls. Use {"query":"button label"} only with a grounding model."#
         }
     };
-    let target = if motor == super::MotorMode::Direct {
+    let target = if compact && motor == super::MotorMode::Direct {
+        json!({"type":"array","description":"[x,y] screen fraction from top left in [0,1] (never pixels or [0,1000])","items":coordinate,"minItems":2,"maxItems":2})
+    } else if motor == super::MotorMode::Direct {
         json!({
             "type":"object",
             "description":format!("{guidance} If the requested control is absent, obscured or ambiguous, explain that without acting. Never guess its position."),
@@ -86,7 +97,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             "{description} Use at most one drawing tool call per turn. Use annotate for up to 16 shapes in one update."
         )
     };
-    vec![
+    let mut tools = vec![
         json!({"name":crate::models::FINISH_TOOL_NAME,
             "description":"End the task with a short summary. Call alone after checking the result or when blocked.",
             "parameters":serde_json::from_str::<Value>(crate::models::FINISH_TOOL_SCHEMA).expect("finish schema")}),
@@ -212,7 +223,27 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             }),
             &["intent", "target", "expected_effect"],
         ),
-    ]
+    ];
+    if compact {
+        tools.retain(|tool| {
+            !matches!(
+                tool["name"].as_str(),
+                Some("circle" | "box" | "arrow" | "label")
+            )
+        });
+    }
+    if hold {
+        tools.push(function("hold", "Hold one key group or one anchored button for the given milliseconds.",
+            json!({"inputs":{"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,"properties":{
+                "keys":{"type":"object","required":["keys"],"properties":{
+                    "keys":{"type":"array","items":string,"minItems":1,"maxItems":2},
+                    "modifier":{"type":"string","enum":["shift","control","alt","meta"]}}},
+                "button":{"type":"object","required":["button","anchor"],"properties":{
+                    "button":{"type":"string","enum":["left","middle","right"]},"anchor":point}}
+            }},"duration_ms":{"type":"integer","minimum":1,"maximum":crate::config::HARD_MAX_HOLD_MS}}),
+            &["inputs","duration_ms"]));
+    }
+    tools
 }
 
 // Gemini's Schema protobuf rejects additionalProperties.
@@ -255,6 +286,17 @@ impl From<ModelError> for ToolError {
             code: "INVALID_TOOL_ARGUMENTS",
         }
     }
+}
+
+pub(in crate::models) const SCHEMA_SUMMARY: &str =
+    "Previous tool batch rejected. No actions ran. Retry with the declared argument schema.";
+
+pub(in crate::models) fn correction<T>(result: &Result<T, ToolError>, fresh: bool) -> Value {
+    let mut report = feedback(result);
+    if fresh {
+        report["summary"] = json!(SCHEMA_SUMMARY);
+    }
+    report
 }
 
 pub(in crate::models) fn feedback<T>(result: &Result<T, ToolError>) -> Value {
@@ -442,7 +484,8 @@ pub(super) fn schema(name: &str) -> Option<&'static Value> {
 }
 
 fn check_fields(name: &str, args: &Value) -> Result<(), ModelError> {
-    let schema = schema(name).ok_or_else(|| invalid("Unknown desktop tool"))?;
+    let schema = schema(name)
+        .ok_or_else(|| invalid("Unknown desktop tool. Use a declared function name."))?;
     if args.as_object().is_some_and(|args| {
         args.keys()
             .any(|key| schema["parameters"]["properties"].get(key).is_none())
@@ -481,12 +524,97 @@ pub(in crate::models) fn gateway_update(
         .map_err(Into::into)
 }
 
+pub(in crate::models) fn canonical_name(name: &str) -> &str {
+    match name {
+        "type_text" | "type" => "text",
+        "press_key" | "keypress" => "key",
+        "mouse_move" => "move",
+        _ => name,
+    }
+}
+
+// Normalize only complete function arguments. Keep original names and wire
+// items intact for provider signatures, retries and ordered sibling feedback.
+fn normalize_tool_args(name: &str, args: &mut Value) -> Result<(), ModelError> {
+    let Some(fields) = args.as_object_mut() else {
+        return Ok(());
+    };
+    let conflict = || invalid("Conflicting tool arguments");
+    let mut rename = |from: &str, to: &str| -> Result<(), ModelError> {
+        if let Some(value) = fields.remove(from)
+            && fields.insert(to.to_owned(), value).is_some()
+        {
+            return Err(conflict());
+        }
+        Ok(())
+    };
+    match name {
+        "key" => {
+            rename("keys", "chord")?;
+            if let Some(key) = fields.get("key")
+                && !key.is_string()
+            {
+                return Err(conflict());
+            }
+            if let Some(key) = fields.remove("key")
+                && fields.insert("chord".into(), key).is_some()
+            {
+                return Err(conflict());
+            }
+            if let Some(chord) = fields.get_mut("chord")
+                && let Some(text) = chord.as_str()
+            {
+                *chord = text.split('+').map(|key| Value::from(key.trim())).collect();
+            }
+        }
+        "wait" => {
+            rename("duration_ms", "ms")?;
+            rename("milliseconds", "ms")?;
+        }
+        "move" | "click" | "scroll" | "inspect" => {
+            let mut target = match (fields.remove("x"), fields.remove("y")) {
+                (Some(x), Some(y)) => Some(json!([x, y])),
+                (None, None) => None,
+                _ => return Err(conflict()),
+            };
+            for key in ["point", "query"] {
+                if let Some(value) = fields.remove(key)
+                    && target.replace(json!({(key):value})).is_some()
+                {
+                    return Err(conflict());
+                }
+            }
+            if let Some(value) = target
+                && fields.insert("target".into(), value).is_some()
+            {
+                return Err(conflict());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Check the raw object before the permissive legacy target parser can discard fields.
 pub(in crate::models) fn checked(
     motor: super::MotorMode,
     name: &str,
     args: Value,
 ) -> Result<Update, ToolError> {
+    let name = canonical_name(name);
+    let mut args = args;
+    normalize_tool_args(name, &mut args).map_err(|error| {
+        if motor == super::MotorMode::Grounded
+            && matches!(name, "move" | "click" | "scroll" | "inspect")
+        {
+            ToolError {
+                error: invalid(TARGET_ERROR),
+                code: TARGET_MODE_MISMATCH,
+            }
+        } else {
+            error.into()
+        }
+    })?;
     let validate = || -> Result<_, ToolError> {
         if name == "save_screenshot" {
             if !args.as_object().is_some_and(|obj| obj.is_empty()) {
@@ -495,9 +623,12 @@ pub(in crate::models) fn checked(
             return Ok(Update::StillExport);
         }
         check_mode(motor, name, &args)?;
-        let update = parse(name, &args).and_then(validated)?;
         check_fields(name, &args)?;
-        Ok(update)
+        let update = parse(name, &args)?;
+        if matches!(update, Update::Hold(_)) {
+            return Ok(update);
+        }
+        Ok(validated(update)?)
     };
     validate().inspect_err(|failure| warn_rejected(name, &args, failure.code))
 }
@@ -541,6 +672,9 @@ fn integer<T: TryFrom<i128>>(value: &Value, expected: &str) -> Result<T, ModelEr
 }
 
 fn point(value: &Value, field: &str) -> Result<NormPoint, ModelError> {
+    if value.as_object().is_some_and(|fields| fields.len() > 2) {
+        return Err(invalid("Unexpected point field"));
+    }
     let axis = |key: &str| {
         value[key]
             .as_f64()
@@ -682,7 +816,7 @@ fn normalize_action_targets(
                 || is_flat_point(raw)
                 || raw
                     .as_object()
-                    .is_some_and(|o| o.len() == 1 && o.get("point").is_some_and(Value::is_array))
+                    .is_some_and(|o| o.len() == 1 && o.contains_key("point"))
                 || (allow_strings && raw.is_string()))
         {
             *raw = json!(target(raw, field)?);
@@ -748,6 +882,23 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                 target: string("target")?,
                 expected_effect: string("expected_effect")?,
             });
+        }
+        "hold" => {
+            let hold = super::history::options()
+                .hold
+                .ok_or_else(|| invalid("Hold unavailable"))?;
+            if let Some(anchor) = args.pointer("/inputs/button/anchor") {
+                point(anchor, "anchor")?;
+            }
+            let spec: crate::control::HoldSpec = serde_json::from_value(args.clone())
+                .map_err(|_| invalid("Invalid hold inputs or duration"))?;
+            if !crate::surface::external::valid_hold(&spec.inputs) {
+                return Err(invalid("Invalid hold inputs"));
+            }
+            if spec.duration_ms.get() > crate::config::HARD_MAX_HOLD_MS {
+                return Err(invalid("Hold duration exceeds backend limit"));
+            }
+            return Ok(hold(spec));
         }
         "text" => Action::Text(string("text")?),
         "wait" => Action::Wait(Duration::from_millis(integer(
@@ -868,6 +1019,101 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_targets_are_fixed_arrays_and_annotate_covers_drawing() {
+        use super::super::{MotorMode, ToolProfile};
+        let full = profiled(MotorMode::Direct, ToolProfile::Full, false);
+        let compact = profiled(MotorMode::Direct, ToolProfile::Compact, false);
+        let size = |v: &[Value]| serde_json::to_vec(v).unwrap().len();
+        assert!(size(&full) >= size(&compact) + 4608);
+        let find = |name: &str| compact.iter().find(|tool| tool["name"] == name);
+        assert!(find("annotate").is_some() && find("circle").is_none());
+        assert!(find("hold").is_none());
+        let target = &find("click").unwrap()["parameters"]["properties"]["target"];
+        assert_eq!(target["type"], "array");
+        assert_eq!(target["minItems"], 2);
+        assert_eq!(target["maxItems"], 2);
+        let desc = target["description"].as_str().unwrap();
+        assert!(
+            desc.contains("[0,1]") && desc.contains("never pixels or [0,1000]"),
+            "{desc}"
+        );
+        assert_eq!(
+            find("action_block").unwrap()["parameters"]["properties"]["steps"]["items"]["properties"]
+                ["click"]["properties"]["target"],
+            *target
+        );
+        assert!(
+            profiled(MotorMode::Direct, ToolProfile::Compact, true)
+                .iter()
+                .any(|t| t["name"] == "hold")
+        );
+    }
+
+    #[test]
+    fn normalize_only_unambiguous_arguments_before_validation() {
+        for (name, raw, canonical, args) in [
+            (
+                "press_key",
+                json!({"key":"Ctrl+L"}),
+                "key",
+                json!({"chord":["Ctrl","L"]}),
+            ),
+            (
+                "keypress",
+                json!({"keys":["Tab"]}),
+                "key",
+                json!({"chord":["Tab"]}),
+            ),
+            (
+                "type_text",
+                json!({"text":"abc"}),
+                "text",
+                json!({"text":"abc"}),
+            ),
+            ("type", json!({"text":"xyz"}), "text", json!({"text":"xyz"})),
+            (
+                "mouse_move",
+                json!({"x":0.5,"y":0}),
+                "move",
+                json!({"target":[0.5,0]}),
+            ),
+            (
+                "click",
+                json!({"point":[0.1,0.8]}),
+                "click",
+                json!({"target":[0.1,0.8]}),
+            ),
+            (
+                "inspect",
+                json!({"query":"ok"}),
+                "inspect",
+                json!({"target":{"query":"ok"}}),
+            ),
+            (
+                "wait",
+                json!({"duration_ms":750}),
+                "wait",
+                json!({"ms":750}),
+            ),
+            ("wait", json!({"milliseconds":12}), "wait", json!({"ms":12})),
+        ] {
+            assert_eq!(update(name, raw).unwrap(), update(canonical, args).unwrap());
+        }
+        for (name, raw) in [
+            ("key", json!({"key":"Tab","keys":["Tab"]})),
+            ("wait", json!({"duration_ms":20,"ms":1})),
+            ("click", json!({"x":"0","y":0})),
+            ("inspect", json!({"x":0})),
+            ("click", json!({"point":[0,1],"query":"ok"})),
+            ("click", json!({"point":{"x":0,"y":1,"extra":0}})),
+            ("move", json!({"target":[0,1],"x":0,"y":1})),
+            ("move", json!({"x":900,"y":400})),
+        ] {
+            assert!(update(name, raw).is_err());
+        }
+    }
 
     #[test]
     fn gateway_flat_targets_follow_the_motor_mode() {

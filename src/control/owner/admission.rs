@@ -41,18 +41,13 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
     }
 }
 
-/// Final disposition of one step, including the repeat guard.
+/// Final disposition of one step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdmissionDecision {
     Allow,
     Plan(crate::control::ResolvedAction),
     PlanButton { observation_id: u64 },
     Block(Reason),
-    RepeatBlocked,
-}
-
-pub(super) struct SafetyAdmission {
-    pub repeated: bool,
 }
 
 tokio::task_local! {
@@ -97,9 +92,8 @@ impl super::Owner {
     }
 }
 
-impl SafetyAdmission {
-    pub async fn decide(
-        &self,
+impl AdmissionDecision {
+    pub(super) async fn decide(
         update: &Update,
         work: &mut Work,
     ) -> Result<AdmissionDecision, ControlError> {
@@ -120,7 +114,7 @@ impl SafetyAdmission {
             }
         }
         let nodes = update.node_ids().next().is_some();
-        let base = self.safety(update, work, nodes).await?;
+        let base = Self::safety(update, work, nodes).await?;
         if base != AdmissionDecision::Allow {
             return Ok(base);
         }
@@ -219,7 +213,6 @@ impl SafetyAdmission {
     }
 
     async fn safety(
-        &self,
         update: &Update,
         work: &mut Work,
         nodes: bool,
@@ -264,9 +257,6 @@ impl SafetyAdmission {
                 _ => work.resolve(update, &frame, frame.bounds).await?,
             };
             return Ok(AdmissionDecision::Plan(action));
-        }
-        if self.repeated {
-            return Ok(AdmissionDecision::RepeatBlocked);
         }
         #[cfg(windows)]
         if let Some(text) = gate::text_payload(update)

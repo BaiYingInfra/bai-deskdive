@@ -4,14 +4,14 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    ModelError, MotorMode, ProfileConfig,
+    FinishKind, ModelError, MotorMode, ProfileConfig,
     chat::Call,
     history::HttpEpoch,
     media::Vision,
     tools::strip_additional_properties,
     transport::{AttemptError, Transport, invalid_response},
 };
-use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings};
+use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings, terminal};
 
 pub(crate) const OPERATIONAL: bool = true;
 
@@ -106,6 +106,15 @@ pub(in crate::models) fn endpoint(base: &str, model: &str) -> String {
     format!("{base}{version}/models/{model}:generateContent")
 }
 
+/// Streaming variant for turn HTTP. Live uses its own socket endpoint.
+pub(crate) fn streaming_endpoint(base: &str, model: &str) -> String {
+    let endpoint = endpoint(base, model);
+    format!(
+        "{}:streamGenerateContent?alt=sse",
+        endpoint.trim_end_matches(":generateContent")
+    )
+}
+
 impl GeminiHttp {
     pub(in crate::models) fn new(
         profile: &ProfileConfig,
@@ -137,6 +146,7 @@ impl GeminiHttp {
 
 #[derive(Default)]
 pub(in crate::models) struct Reply {
+    kind: Option<FinishKind>,
     text: String,
     calls: Vec<Call>,
     parts: Vec<Value>,
@@ -144,6 +154,16 @@ pub(in crate::models) struct Reply {
 
 impl Codec for Gemini {
     type Reply = Reply;
+
+    fn thinking(&self) -> u32 {
+        self.generation["thinkingConfig"]["thinkingBudget"]
+            .as_u64()
+            .unwrap_or(0) as u32
+    }
+
+    fn finish_kind(reply: &Reply, completed: bool, _: bool) -> FinishKind {
+        terminal(reply.kind, completed, !reply.calls.is_empty())
+    }
 
     fn user(&self, text: &str) -> Value {
         json!({"role":"user","parts":[{"text":text}]})
@@ -177,6 +197,7 @@ impl Codec for Gemini {
         mut tools: Vec<Value>,
         epoch: &HttpEpoch,
         messages: Vec<Value>,
+        output: Option<u32>,
     ) -> Result<reqwest::RequestBuilder, ModelError> {
         for tool in &mut tools {
             strip_additional_properties(tool);
@@ -184,6 +205,9 @@ impl Codec for Gemini {
         let mut body = json!({});
         if self.generation.as_object().is_some_and(|c| !c.is_empty()) {
             body["generationConfig"] = self.generation.clone();
+        }
+        if let Some(limit) = output {
+            body["generationConfig"]["maxOutputTokens"] = json!(limit);
         }
         if !tools.is_empty() {
             body["tools"] = json!([{"functionDeclarations":tools}]);
@@ -201,13 +225,24 @@ impl Codec for Gemini {
     }
 
     fn absorb(&self, reply: &mut Reply, mut record: Value) -> Result<bool, AttemptError> {
+        if record["promptFeedback"]["blockReason"].is_string() {
+            reply.kind = Some(FinishKind::Filtered);
+            return Ok(true);
+        }
         let candidate = record
             .pointer_mut("/candidates/0")
             .ok_or_else(invalid_response)?;
         if let Some(reason) = candidate["finishReason"].as_str()
             && reason != "STOP"
         {
-            return Err(ModelError::Protocol("Incomplete Gemini response".into()).into());
+            reply.kind = Some(match reason {
+                "MAX_TOKENS" => FinishKind::Length,
+                "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII"
+                | "IMAGE_SAFETY" => FinishKind::Filtered,
+                "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => FinishKind::Invalid,
+                _ => FinishKind::Incomplete,
+            });
+            return Ok(true);
         }
         if candidate["finishReason"] == "STOP" && candidate["content"]["parts"].is_null() {
             return Ok(true);
@@ -253,6 +288,19 @@ impl Codec for Gemini {
             calls: reply.calls,
             items: vec![json!({"role":"model","parts":reply.parts})],
         })
+    }
+}
+
+#[test]
+fn streaming_endpoint_preserves_the_selected_http_api_version() {
+    for base in [
+        "http://127.0.0.1/v1",
+        "http://127.0.0.1/v1/models/test:generateContent",
+    ] {
+        assert_eq!(
+            streaming_endpoint(base, "models/test"),
+            "http://127.0.0.1/v1/models/test:streamGenerateContent?alt=sse"
+        );
     }
 }
 

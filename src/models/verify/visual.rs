@@ -1,4 +1,4 @@
-use super::{Arc, Check, Ctx, ModelError, Rect, Verdict, Verify, cancellable, evaluate};
+use super::{Arc, Check, Ctx, ModelError, Rect, Verdict, Verify, cancellable, local_verdict};
 use crate::models::{Decider, VerifyFramesInput};
 use futures::future::BoxFuture;
 
@@ -12,13 +12,13 @@ impl Verify for Visual {
     fn assess(&self, ctx: Ctx, check: Check) -> BoxFuture<'static, Result<Verdict, ModelError>> {
         let decider = self.decider.clone();
         let roi = self.roi;
-        let local = roi.is_some() || check.target_roi.is_some() || self.os_first;
+        let local = check.predicate.is_some()
+            || roi.is_some()
+            || check.target_roi.is_some()
+            || self.os_first;
         Box::pin(async move {
             cancellable(&ctx, async {
-                if local
-                    && let result @ (Verdict::Confirmed { .. } | Verdict::Contradicted { .. }) =
-                        evaluate(&check, roi)
-                {
+                if local && let Some(result) = local_verdict(&check, roi) {
                     return Ok(result);
                 }
                 // Keep OS metadata and clipboard digests local.

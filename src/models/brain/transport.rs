@@ -33,7 +33,12 @@ use crate::models::{Ctx, ModelError, Output};
 
 mod proxy;
 
-pub(in crate::models) const RETRY_LIMIT: usize = super::MAX_RETRIES;
+pub(in crate::models) const MAX_TRANSPORT_RETRIES: usize = super::MAX_RETRIES;
+pub(in crate::models) const MAX_LENGTH_RECOVERIES: usize = 1;
+pub(in crate::models) const MAX_EMPTY_RECOVERIES: usize = 2;
+pub(crate) const MAX_SCHEMA_CORRECTIONS: usize = 3;
+pub(in crate::models) const MAX_SCHEMA_STREAK: usize = 6;
+pub(in crate::models) const MAX_WIRE_ATTEMPTS: usize = 9;
 
 pub(in crate::models) fn ollama_endpoint(base: &str) -> String {
     let base = base.trim_end_matches('/');
@@ -691,7 +696,7 @@ pub(in crate::models) async fn http_error(response: reqwest::Response) -> Attemp
     };
     AttemptError {
         error: ModelError::Http { status, message },
-        limited,
+        limited: limited || (500..=599).contains(&status),
     }
 }
 
@@ -833,20 +838,87 @@ impl AttemptError {
 }
 
 #[derive(Default)]
-pub(in crate::models) struct Recovery(usize);
+pub(crate) struct Recovery {
+    wires: usize,
+    transport: usize,
+    length: usize,
+    empty: usize,
+}
 
 impl Recovery {
-    pub fn retry(&mut self, error: ModelError) -> Result<(), ModelError> {
-        if self.0 == super::MAX_RETRIES {
-            return Err(error);
+    pub fn start(&mut self) -> Result<usize, ModelError> {
+        if self.wires >= MAX_WIRE_ATTEMPTS {
+            return Err(ModelError::Protocol("wire_attempts_exhausted".into()));
         }
-        self.0 += 1;
+        self.wires += 1;
+        Ok(self.wires)
+    }
+
+    pub(in crate::models) fn transport(&mut self, error: AttemptError) -> Result<u64, ModelError> {
+        if self.transport >= MAX_TRANSPORT_RETRIES || !error.limited {
+            return Err(error.error);
+        }
+        self.transport += 1;
+        Ok(if self.transport == 1 { 100 } else { 250 })
+    }
+
+    pub fn length(&mut self) -> Result<(), ModelError> {
+        if self.length >= MAX_LENGTH_RECOVERIES {
+            return Err(ModelError::Protocol("Incomplete response (length)".into()));
+        }
+        self.length += 1;
         Ok(())
     }
 
-    pub(in crate::models) fn attempts(&self) -> usize {
-        self.0
+    pub fn empty(&mut self) -> Result<(), ModelError> {
+        if self.empty >= MAX_EMPTY_RECOVERIES {
+            return Err(ModelError::Protocol("empty_response".into()));
+        }
+        self.empty += 1;
+        Ok(())
     }
+
+    /// Three corrections exhaust one response. The fourth rejection starts
+    /// a fresh response, but does not erase the Task's failure streak.
+    pub fn schema(streak: &mut usize) -> Result<bool, ModelError> {
+        *streak += 1;
+        if *streak >= MAX_SCHEMA_STREAK {
+            return Err(ModelError::Protocol("schema_recovery_exhausted".into()));
+        }
+        Ok(*streak == MAX_SCHEMA_CORRECTIONS + 1)
+    }
+}
+
+#[test]
+fn one_response_bounds_independent_recovery_paths() {
+    let mut recovery = Recovery::default();
+    let mut streak = 0;
+    let retryable = || AttemptError {
+        error: invalid_response(),
+        limited: true,
+    };
+    assert_eq!(recovery.start().unwrap(), 1);
+    for delay in [100, 250] {
+        assert_eq!(recovery.transport(retryable()).unwrap(), delay);
+        recovery.start().unwrap();
+    }
+    assert!(recovery.transport(retryable()).is_err());
+    recovery.length().unwrap();
+    assert!(recovery.length().is_err());
+    recovery.start().unwrap();
+    for _ in 0..2 {
+        recovery.empty().unwrap();
+        recovery.start().unwrap();
+    }
+    assert!(recovery.empty().is_err());
+    for _ in 0..3 {
+        assert!(!Recovery::schema(&mut streak).unwrap());
+        recovery.start().unwrap();
+    }
+    assert!(recovery.start().is_err());
+    assert!(Recovery::schema(&mut streak).unwrap());
+    assert!(!Recovery::schema(&mut streak).unwrap());
+    assert!(Recovery::schema(&mut streak).is_err());
 }
 
 fn is_single_json_content_type(header: &HeaderValue) -> bool {
@@ -867,7 +939,10 @@ impl Records {
             request_ms = started.elapsed().as_millis(),
             "HTTP request to headers"
         );
-        let response = response.map_err(|e| transport_error("HTTP request failed", &e))?;
+        let response = response.map_err(|e| AttemptError {
+            limited: e.is_connect() || e.is_timeout(),
+            error: transport_error("HTTP request failed", &e),
+        })?;
         trace::http_status(response.status().as_u16());
         if !response.status().is_success() {
             return Err(http_error(response).await);

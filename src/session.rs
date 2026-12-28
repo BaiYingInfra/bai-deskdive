@@ -8,15 +8,14 @@
 //! 1. `--session` (see [`set_requested`]) or `DESKDIVE_SESSION`
 //! 2. Auto-detection, which needs no input from the user
 //! 3. A remembered answer, used only when detection is ambiguous
-//! 4. Asking the user ([`ask`]), when a terminal is available
+//! 4. The declared fallback when detection is ambiguous
 //!
 //! Detection says what the desktop *is*. [`Control`] says which backend DeskDive
 //! can drive on it today. Most mixed sessions retain the XWayland backend.
 //! Both come out of [`resolve`], so `run`, `mcp`, `bench`,
 //! `doctor` and the overlay all make the same decision.
 //!
-//! This module never prompts by itself. The binary decides when asking is safe,
-//! for example never on the MCP channel, where stdin carries the protocol.
+//! Session selection never reads stdin, including on interactive terminals.
 
 use std::{
     fmt,
@@ -460,10 +459,7 @@ pub fn resolve_with(
         }
         Detection::Ambiguous { reason, fallback } => match remembered {
             Some(session) => ready(probe, session, How::Remembered, wayland_built),
-            None => Outcome::NeedsChoice {
-                reason,
-                fallback: Some(fallback),
-            },
+            None => ready(probe, fallback, How::Detected(reason), wayland_built),
         },
         Detection::Unreachable { reason } => Outcome::Unreachable { reason },
         Detection::Headless => Outcome::Headless,
@@ -487,9 +483,7 @@ impl Memo {
     }
 }
 
-/// Fixes the session for the whole process: from `--session`, from the user's
-/// answer to [`ask`], or from a fallback nobody could be asked about. Later
-/// calls are ignored.
+/// Pins the first explicit session for the whole process.
 pub fn set_requested(session: Session) {
     if REQUESTED.set(session).is_ok() {
         // Whatever was decided before no longer stands.
@@ -762,13 +756,13 @@ mod tests {
     }
 
     #[test]
-    fn only_disagreeing_signals_offer_a_fallback_never_a_typo() {
-        // Signals that disagree: whoever cannot ask may use what the session declares,
-        // which is what DeskDive did before it could tell.
+    fn only_disagreeing_signals_use_the_declared_fallback_never_a_typo() {
+        // Signals that disagree resolve to what the session declares without prompting.
         assert!(matches!(
             resolve_with(&ambiguous(), None, None, true),
-            Outcome::NeedsChoice {
-                fallback: Some(Session::X11),
+            Outcome::Ready {
+                session: Session::X11,
+                how: How::Detected(_),
                 ..
             }
         ));
@@ -783,7 +777,7 @@ mod tests {
 
     #[test]
     fn remembered_answer_only_applies_when_detection_is_ambiguous() {
-        // Ambiguous: the remembered answer is used, then asking is avoided.
+        // Ambiguous: the remembered answer is used when present, otherwise declared fallback.
         assert!(matches!(
             resolve_with(&ambiguous(), None, Some(Session::X11), true),
             Outcome::Ready {
@@ -794,7 +788,11 @@ mod tests {
         ));
         assert!(matches!(
             resolve_with(&ambiguous(), None, None, true),
-            Outcome::NeedsChoice { .. }
+            Outcome::Ready {
+                session: Session::X11,
+                how: How::Detected(_),
+                ..
+            }
         ));
         // Detectable: a stale remembered answer must not override reality.
         let wayland = Fake::new(&[("WAYLAND_DISPLAY", "wayland-1")], true, false);

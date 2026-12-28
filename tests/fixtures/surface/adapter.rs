@@ -188,9 +188,10 @@ impl WireAdapter {
             allow_text,
         };
         let target = File::create(dir.path().join("target.lock")).unwrap();
-        let backend = AdapterDesktop::launch(&settings, 250, target)
-            .await
-            .expect("real adapter handshake");
+        let backend =
+            AdapterDesktop::launch(&settings, deskdive::control::MAX_RENEWABLE_HOLD_MS, target)
+                .await
+                .expect("real adapter handshake");
         let desktop = Arc::new(ExternalProbe {
             backend,
             native_attempts: AtomicUsize::new(0),
@@ -682,7 +683,7 @@ impl Worker {
                                 hold: true,
                                 text: true,
                             },
-                            max_hold_ms: 250,
+                            max_hold_ms: 10_000,
                             frame_formats: vec![
                                 FrameFormat::Rgb3,
                                 FrameFormat::I420,

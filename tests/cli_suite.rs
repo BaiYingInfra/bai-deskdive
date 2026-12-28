@@ -1477,20 +1477,39 @@ fn mcp_still_starts_on_a_wayland_only_desktop_in_a_build_without_wayland() {
 /// Starts `command` as an MCP server, sends `requests` and returns what came back.
 #[cfg(target_os = "linux")]
 fn mcp_output(mut command: Command, requests: &str) -> std::process::Output {
-    use std::{io::Write, process::Stdio};
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        process::Stdio,
+    };
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(requests.as_bytes())
-        .unwrap();
-    child.wait_with_output().unwrap()
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(requests.as_bytes()).unwrap();
+    // EOF cancels pending tools. Keep the input open until every request with
+    // an ID has a reply, while wait_with_output drains the diagnostics.
+    let expected = requests
+        .lines()
+        .filter(|line| line.contains(r#""id""#))
+        .count();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let stdout = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        for _ in 0..expected {
+            if reader.read_until(b'\n', &mut bytes).unwrap() == 0 {
+                break;
+            }
+        }
+        drop(input);
+        reader.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let mut output = child.wait_with_output().unwrap();
+    output.stdout = stdout.join().unwrap();
+    output
 }
 
 #[cfg(target_os = "linux")]
@@ -1622,52 +1641,32 @@ fn a_wayland_backend_that_cannot_start_only_stops_mcp_when_it_was_asked_for() {
     assert!(stderr.contains(reason), "{stderr}");
 }
 
-/// A nested compositor beside the real X server used to work, because DeskDive
-/// simply used `DISPLAY`. With nobody to ask it must still do so.
 #[cfg(target_os = "linux")]
 #[test]
-fn an_ambiguous_session_without_anyone_to_ask_still_drives_x11() {
-    use std::{io::Write, process::Stdio};
+fn ambiguous_session_reports_the_selected_x11_backend_and_drives_it() {
     let wayland = fake_wayland();
     let home = tempfile::tempdir().unwrap();
     let Some((display, mut bin)) = isolated_display() else {
         return;
     };
-    let mut child = bin
-        .args(["mcp", "--log", "off"])
+    bin.args(["mcp", "--log", "off"])
         .env("HOME", home.path())
         .env("XDG_RUNTIME_DIR", wayland.dir.path())
         .env("WAYLAND_DISPLAY", "wayland-test")
         .env("XDG_SESSION_TYPE", "x11")
         .env("DISPLAY", format!(":{}", display.number))
-        .env_remove("DESKDIVE_SESSION")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(
-            br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+        .env_remove("DESKDIVE_SESSION");
+    let (status, stderr, frames) = serve_mcp(
+        bin,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"max_size":[80,48]}}}
 "#,
-        )
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(output.status.success(), "{stderr}");
-    // It says what it did and how to be explicit, instead of doing it silently.
-    assert!(stderr.contains("Using X11"), "{stderr}");
+    );
+    assert!(status.success(), "{stderr}");
+    assert!(stderr.contains("Using X11 display backend."), "{stderr}");
     assert!(stderr.contains("--session"), "{stderr}");
-    let frames: Vec<serde_json::Value> = String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    assert_eq!(frames.len(), 2, "{stderr}");
     assert!(frames[1]["result"].get("structuredContent").is_none());
     let obs: serde_json::Value =
         serde_json::from_str(frames[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -1746,61 +1745,15 @@ fn a_mistyped_session_is_an_error_on_a_terminal_too() {
     );
 }
 
-/// Picking Wayland at the prompt in a build that cannot drive it used to save
-/// the answer and then exit 1, even for `run --headless`, which needs no desktop.
-#[cfg(all(target_os = "linux", not(feature = "wayland")))]
-#[test]
-fn picking_wayland_at_the_prompt_in_a_build_without_it_leaves_run_headless_working() {
-    assert!(!BIN.contains('\''));
-    let home = tempfile::tempdir().unwrap();
-    let wayland = fake_wayland();
-    let Some((display, _)) = isolated_display() else {
-        return;
-    };
-    let runtime = wayland.dir.path().to_str().unwrap().to_string();
-    let xserver = format!(":{}", display.number);
-    let env = [
-        ("HOME", home.path().to_str().unwrap()),
-        ("XDG_RUNTIME_DIR", runtime.as_str()),
-        ("WAYLAND_DISPLAY", "wayland-test"),
-        ("XDG_SESSION_TYPE", "x11"),
-        ("DISPLAY", xserver.as_str()),
-        ("XAUTHORITY", display.authority.path().to_str().unwrap()),
-    ];
-    let Some((code, output)) =
-        on_a_terminal_answering("run --headless --text-only", &env, "1\ny\n")
-    else {
-        eprintln!("Skipping the terminal check because `script` is unavailable.");
-        return;
-    };
-    assert!(output.contains("Which one are you using?"), "{output}");
-    assert_eq!(code, Some(0), "{output}");
-    assert!(output.contains("--features wayland"), "{output}");
-    let saved = home.path().join(".config/deskdive/session");
-    assert_eq!(std::fs::read_to_string(saved).unwrap(), "wayland\n");
-    // The hint must be something that runs: a bare `deskdive --forget-session`
-    // is a usage error because a subcommand is required.
-    assert!(output.contains("deskdive run --forget-session"), "{output}");
-    let bare = Command::new(BIN).arg("--forget-session").output().unwrap();
-    assert_eq!(bare.status.code(), Some(2));
-    let hinted = Command::new(BIN)
-        .args(["run", "--forget-session", "--help"])
-        .output()
-        .unwrap();
-    assert_eq!(hinted.status.code(), Some(0));
-}
-
 #[cfg(target_os = "linux")]
 #[test]
-fn mcp_never_prompts_on_a_terminal_when_the_session_is_ambiguous() {
+fn interactive_run_and_mcp_resolve_an_ambiguous_session_without_prompting() {
     assert!(!BIN.contains('\''));
     let home = tempfile::tempdir().unwrap();
     let wayland = fake_wayland();
     let Some((display, _)) = isolated_display() else {
         return;
     };
-    // A compositor and an X server both answer, and XDG_SESSION_TYPE disagrees
-    // with the compositor: detection cannot decide and would normally ask.
     let runtime = wayland.dir.path().to_str().unwrap().to_string();
     let xserver = format!(":{}", display.number);
     let env = [
@@ -1811,16 +1764,20 @@ fn mcp_never_prompts_on_a_terminal_when_the_session_is_ambiguous() {
         ("DISPLAY", xserver.as_str()),
         ("XAUTHORITY", display.authority.path().to_str().unwrap()),
     ];
-    // Control: an interactive command on the same terminal does ask.
-    let Some(run) = on_a_terminal("run --text-only", &env) else {
-        eprintln!("Skipping the terminal check because `script` is unavailable.");
-        return;
-    };
-    assert!(run.contains("Which one are you using?"), "{run}");
-    // MCP stays silent, because stdin carries the protocol, and says how to choose.
-    let mcp = on_a_terminal("mcp --log error", &env).unwrap();
-    assert!(!mcp.contains("Which one are you using?"), "{mcp}");
-    assert!(mcp.contains("--session"), "{mcp}");
+    for command in [
+        "run --text-only",
+        "run --headless --text-only",
+        "mcp --log error",
+    ] {
+        let Some(output) = on_a_terminal(command, &env) else {
+            eprintln!("Skipping the terminal check because `script` is unavailable.");
+            return;
+        };
+        assert!(!output.contains("Which one are you using?"), "{output}");
+        assert!(output.contains("Using X11 display backend."), "{output}");
+        assert!(output.contains("--session"), "{output}");
+        assert!(!home.path().join(".config/deskdive/session").exists());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2099,33 +2056,21 @@ fn headless_mcp_can_observe_without_creating_hud_windows() {
 #[cfg(target_os = "linux")]
 #[test]
 fn mcp_binary_reserves_every_stdout_line_for_json_rpc() {
-    use std::{io::Write, process::Stdio};
     let Some((_display, mut bin)) = isolated_display() else {
         return;
     };
-    let mut child = bin
-        .arg("mcp")
-        .env("RUST_LOG", "trace")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+    bin.arg("mcp").env("RUST_LOG", "trace");
+    let (status, stderr, frames) = serve_mcp(
+        bin,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"max_size":[80,48]}}}
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session_status"}}
-"#).unwrap();
-    let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(output.status.success(), "{stderr}");
+"#,
+    );
+    assert!(status.success(), "{stderr}");
     assert!(stderr.contains("MCP"), "Expected tracing on stderr");
-    let frames: Vec<serde_json::Value> = String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
     assert_eq!(frames.len(), 4);
     for (index, response) in frames.iter().enumerate() {
         assert_eq!(response["jsonrpc"], "2.0");
@@ -2816,28 +2761,20 @@ fn invalid_config_is_rejected_before_initialization_on_every_command() {
 #[cfg(target_os = "linux")]
 #[test]
 fn mcp_without_a_display_allows_discovery_and_refuses_desktop_actions() {
-    use std::{io::Write, process::Stdio};
-    let mut child = Command::new(BIN)
+    let mut command = Command::new(BIN);
+    command
         .arg("mcp")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
-        .env_remove("DESKDIVE_SESSION")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+        .env_remove("DESKDIVE_SESSION");
+    let (status, stderr, frames) = serve_mcp(
+        command,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_observe"}}
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_act","arguments":{"action":"clear"}}}
-"#).unwrap();
-    let result = child.wait_with_output().unwrap();
-    assert!(result.status.success());
-    let frames: Vec<serde_json::Value> = String::from_utf8(result.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+"#,
+    );
+    assert!(status.success(), "{stderr}");
     assert_eq!(frames.len(), 3);
     assert_eq!(frames[0]["result"]["serverInfo"]["name"], "deskdive");
     for frame in &frames[1..] {
@@ -3103,6 +3040,113 @@ async fn attached_terminal_summaries_preserve_failure_and_uncertainty() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn interactive_shell_refusals_never_read_and_lost_ack_never_restarts() {
+    use deskdive::{
+        control::CommandOutcome,
+        daemon::{IpcRequest, IpcResponse, ShellRequest, ShellRouteError::*},
+    };
+    for refusal in [
+        Some(Unsupported),
+        Some(Unconfigured),
+        Some(RequiresTurnHttp),
+        Some(UnsupportedDialect),
+        Some(MissingCredential),
+        None,
+    ] {
+        let nonce = uuid::Uuid::new_v4();
+        let status = IpcResponse::Status(serde_json::from_value(serde_json::json!({
+            "session":{"state":"ready","session_id":"active","generation_id":1,"scene_revision":0,"next_seq":1},
+            "shell_v1":true, "shell":{"selected":"work","phase":"idle","attachment":"none"},
+            "settings":{"locale":"en"}, "instance":{"pid":1,"nonce":nonce,"protocol_version":2}
+        })).unwrap());
+        let mut started = None;
+        let mut reads = 0;
+        let output = ipc_peer(
+            "run",
+            &[
+                "--json",
+                "--locale",
+                "en",
+                "--headless",
+                "--prompt",
+                "describe this workspace",
+            ],
+            b"",
+            0o600,
+            std::process::Stdio::piped(),
+            |request| match request {
+                IpcRequest::StatusCurrent => Some(status.clone()),
+                IpcRequest::Shell(ShellRequest::Start { request_id, .. }) => {
+                    assert!(!request_id.is_nil());
+                    assert_eq!(started.replace(request_id), None, "duplicate start");
+                    refusal.map(|error| IpcResponse::Error {
+                        code: error.code().into(),
+                        message: "untrusted detail".into(),
+                    })
+                }
+                IpcRequest::Shell(ShellRequest::Read { request_id }) => {
+                    assert!(refusal.is_none(), "read after refusal");
+                    assert_eq!(Some(request_id), started);
+                    reads += 1;
+                    Some(IpcResponse::Shell {
+                        outcome: (reads == 2).then_some(CommandOutcome::Completed),
+                        text: (reads == 2).then(|| "done".into()),
+                        error: None,
+                    })
+                }
+                _ => panic!("unexpected request {request:?}"),
+            },
+        )
+        .await;
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(started.is_some(), "{stderr}");
+        assert!(!stderr.contains("untrusted detail"));
+        if let Some(error) = refusal {
+            assert_eq!(reads, 0);
+            assert_eq!(output.status.code(), Some(3), "{stderr}");
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(json["error"], error.code());
+            assert_eq!(json["detail"], error.to_string());
+            assert!(
+                stderr.contains(error.code()) && stderr.contains(&error.to_string()),
+                "{stderr}"
+            );
+        } else {
+            assert_eq!(reads, 2);
+            assert!(output.status.success(), "{stderr}");
+            assert_eq!(output.stdout, b"done\n");
+            assert!(
+                stderr.contains("Start unconfirmed")
+                    && stderr.contains(&started.unwrap().to_string())
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interactive_shell_never_starts_on_a_replacement_peer() {
+    use deskdive::daemon::{IpcRequest, IpcResponse};
+    let replacement = uuid::Uuid::new_v4();
+    let mut calls = 0;
+    let output = ipc_peer("run", &["--headless", "--prompt", "describe this workspace"], b"", 0o600,
+        std::process::Stdio::piped(), |request| {
+            assert_eq!(request, IpcRequest::StatusCurrent);
+            calls += 1;
+            let nonce = if calls == 1 { uuid::Uuid::new_v4() } else { replacement };
+            Some(IpcResponse::Status(serde_json::from_value(serde_json::json!({
+                "session":{"state":"ready","session_id":"active","generation_id":1,"scene_revision":0,"next_seq":1},
+                "shell_v1":true, "shell":{"selected":"work","phase":"idle","attachment":"none"},
+                "instance":{"pid":1,"nonce":nonce,"protocol_version":2}
+            })).unwrap()))
+        }).await;
+    assert!(calls > 1);
+    assert_eq!(output.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daemon instance changed"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn attached_run_survives_a_closed_stderr() {
     use deskdive::daemon::{IpcRequest, IpcResponse};
     let status: deskdive::daemon::DaemonStatus = serde_json::from_value(serde_json::json!({
@@ -3138,6 +3182,26 @@ async fn ipc_session_with_stderr(
     socket_mode: u32,
     stderr: std::process::Stdio,
 ) -> std::process::Output {
+    let mut steps = exchanges.into_iter();
+    let output = ipc_peer(noun, args, stdin, socket_mode, stderr, |request| {
+        let (expected, reply) = steps.next()?;
+        assert_eq!(request, expected);
+        Some(reply)
+    })
+    .await;
+    assert!(steps.next().is_none());
+    output
+}
+
+#[cfg(unix)]
+async fn ipc_peer(
+    noun: &str,
+    args: &[&str],
+    stdin: &[u8],
+    socket_mode: u32,
+    stderr: std::process::Stdio,
+    mut handle: impl FnMut(deskdive::daemon::IpcRequest) -> Option<deskdive::daemon::IpcResponse>,
+) -> std::process::Output {
     use deskdive::daemon::{IPC_PROTOCOL_VERSION, ipc::IpcWireRequest};
     use std::{os::unix::fs::PermissionsExt, process::Stdio};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3165,13 +3229,15 @@ async fn ipc_session_with_stderr(
         .stdout(Stdio::piped())
         .stderr(stderr);
     let serve = async {
-        for (expected, reply) in exchanges {
+        loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut bytes = vec![0; stream.read_u32().await.unwrap() as usize];
             stream.read_exact(&mut bytes).await.unwrap();
             let wire: IpcWireRequest = rmp_serde::from_slice(&bytes).unwrap();
             assert_eq!(wire.protocol_version, IPC_PROTOCOL_VERSION);
-            assert_eq!(wire.request, expected);
+            let Some(reply) = handle(wire.request) else {
+                continue;
+            };
             let bytes = rmp_serde::to_vec_named(&reply).unwrap();
             stream.write_u32(bytes.len() as u32).await.unwrap();
             stream.write_all(&bytes).await.unwrap();
@@ -3182,8 +3248,11 @@ async fn ipc_session_with_stderr(
         child.stdin.take().unwrap().write_all(stdin).await.unwrap();
         child.wait_with_output().await.unwrap()
     };
-    let (output, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(invoke, serve)
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            output = invoke => output,
+            _ = serve => unreachable!(),
+        }
     })
     .await
     .unwrap();
@@ -4271,7 +4340,7 @@ fn invalid_review_policy_exits_with_usage_even_if_stderr_is_broken() {
 }
 
 #[test]
-fn hard_approval_requirements_exit_three_until_explicit_migration() {
+fn legacy_approval_settings_load_with_a_warning_before_explicit_migration() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("settings.toml");
     for field in [
@@ -4290,24 +4359,23 @@ fn hard_approval_requirements_exit_three_until_explicit_migration() {
             cmd.arg("--config").arg(&path);
             cmd
         };
-        for args in [
-            &["run", "--headless", "--text-only"][..],
-            &["daemon", "start"],
-            &["daemon", "run"],
-            &["mcp", "--headless"],
-        ] {
-            let output = request(args).output().unwrap();
-            assert_eq!(output.status.code(), Some(3), "{field} {output:?}");
-            assert_eq!(
-                String::from_utf8_lossy(&output.stderr)
-                    .matches("deskdive config migrate --preview")
-                    .count(),
-                1
-            );
-            if args[0] == "mcp" {
-                assert!(output.stdout.is_empty());
-            }
+        let output = request(&["config", "show", "--effective"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{field} {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.matches("warning: legacy approval").count(),
+            1,
+            "{stderr}"
+        );
+        assert!(!stderr.contains("policy-helper"));
+        let loaded: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        if field.contains("execution_mode") {
+            assert!(stderr.contains("step_confirm maps to Plan"), "{stderr}");
+            assert_eq!(loaded["control"]["task_kind"], "plan");
         }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
         let diff = json_result(request(&["config", "migrate", "--preview"]), 0);
         assert_eq!(diff["changed"], true);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
@@ -4318,6 +4386,7 @@ fn hard_approval_requirements_exit_three_until_explicit_migration() {
         );
         let effective = json_result(request(&["config", "show", "--effective"]), 0);
         assert_eq!(effective["version"], 2);
+        assert_eq!(effective, loaded);
     }
 }
 
@@ -4350,8 +4419,9 @@ fn boundary_edits_preserve_auto_routes_and_unrelated_settings() {
     let config = run(&["show", "--effective"], 0);
     assert_eq!(config["routing"]["brain"], "fast");
     #[cfg(target_os = "linux")]
-    {
-        let out = Command::new(BIN)
+    if let Some((_display, mut command)) = isolated_display() {
+        // The private app rule needs a backend that enforces capture exclusions.
+        let out = command
             .args([
                 "run",
                 "--headless",
@@ -4362,8 +4432,6 @@ fn boundary_edits_preserve_auto_routes_and_unrelated_settings() {
             ])
             .arg(&path)
             .env("HOME", home.path())
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
             .env("DEEPSEEK_API_KEY", "fixture")
             .env_remove("GEMINI_API_KEY")
             .stdin(std::process::Stdio::null())
@@ -4468,7 +4536,7 @@ async fn session_status_projects_legacy_step_confirm_to_plan() {
         text.contains(ui.text(MsgKey::PanelMode)) && text.contains("plan"),
         "{text}"
     );
-    assert!(!text.contains(ui.text(MsgKey::ModeStepConfirm)));
+    assert!(!text.contains("步步确认"));
     for field in review.as_object().unwrap().keys() {
         assert!(!text.contains(field), "{text}");
     }
@@ -4554,10 +4622,13 @@ fn standalone_mcp_loads_legacy_settings_once_and_preserves_json_rpc() {
     let dir = home.path().join(".config/deskdive");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("deskdive.toml");
-    for configured in ["standard", "reduced", "unattended"] {
-        let source = format!(
-            "version=1\n[control]\nreview_policy='{configured}'\nunknown_text_focus='block'\n"
-        );
+    for (setting, kind) in [
+        ("review_policy='standard'", "run"),
+        ("review_policy='reduced'", "run"),
+        ("review_policy='unattended'", "run"),
+        ("execution_mode='step-confirm'", "plan"),
+    ] {
+        let source = format!("version=1\n[control]\n{setting}\nunknown_text_focus='confirm'\n");
         std::fs::write(&path, &source).unwrap();
         let mut cmd = Command::new(BIN);
         cmd.env("HOME", home.path())
@@ -4579,7 +4650,7 @@ fn standalone_mcp_loads_legacy_settings_once_and_preserves_json_rpc() {
             1,
             "{stderr}"
         );
-        assert!(stderr.contains("task_kind=run") && stderr.contains("SIGUSR1"));
+        assert!(stderr.contains(&format!("task_kind={kind}")) && stderr.contains("SIGUSR1"));
         assert!(!stderr.contains("double-Esc") && !stderr.contains("HUD Stop"));
         assert_eq!(
             frames[1]["result"]["structuredContent"]["host_capabilities"]["confirmation"],
@@ -4629,8 +4700,7 @@ async fn stop_and_sigusr1_stop_the_headless_owner_while_stdin_is_open() {
                         );
                     } else {
                         let invalid = home.path().join("invalid.toml");
-                        std::fs::write(&invalid, "[control]\nexecution_mode='step-confirm'")
-                            .unwrap();
+                        std::fs::write(&invalid, "[control]\nexecution_mode=false").unwrap();
                         let stopped = tokio::process::Command::new(BIN)
                             .args(["stop", "--json", "--config"])
                             .arg(invalid)

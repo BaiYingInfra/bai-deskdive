@@ -182,7 +182,7 @@ fn first_exec_token(raw: &str) -> Option<String> {
     (!token.is_empty()).then_some(token)
 }
 
-fn resolve_exec_token(token: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+pub(super) fn resolve_exec_token(token: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
     let token_path = Path::new(token);
     if token.contains('/') || token_path.is_absolute() {
         return std::fs::canonicalize(token_path).ok();

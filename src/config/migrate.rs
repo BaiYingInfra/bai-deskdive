@@ -3,7 +3,7 @@ use super::{
     credentials::{io_error, lock, replace, sibling, write_new},
     invalid, looks_secret,
 };
-use crate::models::ModelError;
+use crate::{control::policy::ActionClass, models::ModelError};
 use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -74,8 +74,6 @@ fn remove_empty_uplinks(doc: &mut DocumentMut) -> Result<(), ModelError> {
     Ok(())
 }
 
-pub const PREVIEW: &str = "deskdive config migrate --preview";
-
 fn section<'a>(doc: &'a mut DocumentMut, name: &str) -> Result<&'a mut dyn TableLike, ModelError> {
     doc.entry(name)
         .or_insert(Item::Table(Table::new()))
@@ -144,16 +142,14 @@ fn migrate_profiles(doc: &mut DocumentMut) -> Result<(), ModelError> {
     Ok(())
 }
 
-fn migrate_control(doc: &mut DocumentMut, explicit: bool) -> Result<(), ModelError> {
+fn migrate_control(doc: &mut DocumentMut) -> Result<(), ModelError> {
     let control = section(doc, "control")?;
     let bad = || invalid("Invalid legacy control setting");
     if let Some(mode) = control.get("execution_mode") {
         let kind = match mode.as_str() {
             Some("standard") => "run",
-            Some("dry_run" | "dry-run") => "plan",
+            Some("dry_run" | "dry-run" | "step_confirm" | "step-confirm") => "plan",
             Some("guide") => "guide",
-            Some("step_confirm" | "step-confirm") if explicit => "plan",
-            Some("step_confirm" | "step-confirm") => return Err(invalid(PREVIEW)),
             _ => return Err(bad()),
         };
         if control.contains_key("task_kind") {
@@ -162,12 +158,10 @@ fn migrate_control(doc: &mut DocumentMut, explicit: bool) -> Result<(), ModelErr
         rename(control, "execution_mode", "task_kind");
         replace_value(control.get_mut("task_kind").unwrap(), kind.into());
     }
-    if let Some(focus) = control.remove("unknown_text_focus") {
-        match focus.as_str() {
-            Some("confirm") if !explicit => return Err(invalid(PREVIEW)),
-            Some("confirm" | "block") => (),
-            _ => return Err(bad()),
-        }
+    if let Some(focus) = control.remove("unknown_text_focus")
+        && !matches!(focus.as_str(), Some("confirm" | "block"))
+    {
+        return Err(bad());
     }
     if let Some(policy) = control.remove("review_policy")
         && !matches!(policy.as_str(), Some("standard" | "reduced" | "unattended"))
@@ -186,7 +180,9 @@ fn migrate_control(doc: &mut DocumentMut, explicit: bool) -> Result<(), ModelErr
         }
     }
     if let Some(limit) = control.remove("max_hold_ms")
-        && !matches!(limit.as_integer(), Some(1..=1000))
+        && !limit
+            .as_integer()
+            .is_some_and(|ms| (1..=i64::from(super::HARD_MAX_HOLD_MS)).contains(&ms))
     {
         return Err(bad());
     }
@@ -197,12 +193,10 @@ fn migrate_control(doc: &mut DocumentMut, explicit: bool) -> Result<(), ModelErr
             Some(v) => v.as_bool().ok_or_else(bad)?,
             None => false,
         };
-        if let Some(confirm) = table.remove("confirm") {
-            match confirm.as_str() {
-                Some("always") if enabled && !explicit => return Err(invalid(PREVIEW)),
-                Some("destructive" | "always") => (),
-                _ => return Err(bad()),
-            }
+        if let Some(confirm) = table.remove("confirm")
+            && !matches!(confirm.as_str(), Some("destructive" | "always"))
+        {
+            return Err(bad());
         }
         if table.iter().any(|(k, _)| k != "allowed_apps") || doc.contains_key("background") {
             return Err(bad());
@@ -219,10 +213,10 @@ fn migrate_control(doc: &mut DocumentMut, explicit: bool) -> Result<(), ModelErr
     Ok(())
 }
 
-fn migrate_policy(doc: &mut DocumentMut, explicit: bool) -> Result<(), ModelError> {
+fn migrate_policy(doc: &mut DocumentMut) -> Result<(), ModelError> {
     let policy = section(doc, "policy")?;
     let bad = || invalid("Invalid legacy policy");
-    if let Some(external) = policy.get("external") {
+    if let Some(external) = policy.remove("external") {
         let table = external.as_table_like().ok_or_else(bad)?;
         if table
             .iter()
@@ -238,17 +232,21 @@ fn migrate_policy(doc: &mut DocumentMut, explicit: bool) -> Result<(), ModelErro
             return Err(bad());
         }
     }
-    let external = policy.remove("external").is_some();
-    let verified = match policy.remove("require_verified_non_protected_entry") {
-        Some(v) => v.as_bool().ok_or_else(bad)?,
-        None => false,
-    };
-    let reviews = match policy.remove("review_actions") {
-        Some(v) => !v.as_array().ok_or_else(bad)?.is_empty(),
-        None => false,
-    };
-    if (external || reviews || verified) && !explicit {
-        return Err(invalid(PREVIEW));
+    if let Some(verified) = policy.remove("require_verified_non_protected_entry")
+        && !verified.is_bool()
+    {
+        return Err(bad());
+    }
+    if let Some(reviews) = policy.remove("review_actions") {
+        for action in reviews.as_array().ok_or_else(bad)? {
+            let name = action.as_str().ok_or_else(bad)?;
+            if !toml::Value::String(name.into())
+                .try_into::<ActionClass>()
+                .is_ok_and(ActionClass::is_public_rule)
+            {
+                return Err(bad());
+            }
+        }
     }
     let fields = [
         ("allowed_apps", "only_apps"),
@@ -275,11 +273,10 @@ fn migrate_policy(doc: &mut DocumentMut, explicit: bool) -> Result<(), ModelErro
     Ok(())
 }
 
-/// Startup and persistence use the same transformation. Only an explicit
-/// preview can remove a legacy approval requirement. Loading never writes.
+/// Loading and preview use the same transformation. Neither writes to disk.
 pub(super) fn parse(
     source: &str,
-    explicit: bool,
+    preview: bool,
 ) -> Result<(DocumentMut, AppConfig, bool), ModelError> {
     let mut doc = source
         .parse::<DocumentMut>()
@@ -296,10 +293,10 @@ pub(super) fn parse(
     if version != 2 {
         remove_empty_uplinks(&mut doc)?;
         if doc.contains_key("control") {
-            migrate_control(&mut doc, explicit)?;
+            migrate_control(&mut doc)?;
         }
         if doc.contains_key("policy") {
-            migrate_policy(&mut doc, explicit)?;
+            migrate_policy(&mut doc)?;
         }
         migrate_profiles(&mut doc)?;
         if let Some(v) = doc.get_mut("version") {
@@ -308,6 +305,10 @@ pub(super) fn parse(
     }
     let normalized = doc.to_string();
     changed |= original.is_some_and(|old| old != normalized);
+    // Check the original text since retired fields disappear before validation.
+    if (preview || changed) && looks_secret(source) {
+        return Err(invalid("Remove literal credentials before migration"));
+    }
     let mut app: AppConfig = toml::from_str(&normalized)
         .map_err(|e| super::parse_error(&normalized, "Invalid configuration fields", e.span()))?;
     app.version = Some(2);
@@ -319,9 +320,6 @@ pub(super) fn parse(
 }
 
 pub fn preview_legacy_toml(source: &str) -> Result<MigrationPreview, ModelError> {
-    if looks_secret(source) {
-        return Err(invalid("Remove literal credentials before migration"));
-    }
     let toml = parse(source, true)?.0.to_string();
     Ok(MigrationPreview {
         diff: unified_diff(source, &toml),

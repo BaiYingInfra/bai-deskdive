@@ -35,7 +35,8 @@ impl PillState {
         I18nCatalog::new(Locale::En).text(match self {
             Self::Ready => StatusReady,
             Self::Listening => StatusListening,
-            Self::Running | Self::Reviewing(_) => StatusRunning,
+            Self::Reviewing(prompt) => match prompt.retired {},
+            Self::Running => StatusRunning,
             Self::Paused => StatusPaused,
             Self::Editing => StatusEditing,
             Self::Terminated => StatusStopped,

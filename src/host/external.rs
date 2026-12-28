@@ -3,7 +3,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use super::{HostError, ObserveResult, ReviewId, SubmitOptions, SubmitReply};
+use super::{HostError, ObserveResult, SubmitOptions, SubmitReply};
 use crate::{
     control::{
         Envelope, HoldSpec, PauseCause, ProposalOrigin, RefusalCode, SessionState, StepRef, Update,
@@ -74,12 +74,11 @@ pub enum CommandDestination {
 pub enum ExternalTurnState {
     Working,
     Executing,
-    Reviewing(ReviewId),
     Finished,
     Cancelled,
 }
 
-/// Coordination only. Grants and approvals stay with Owner.
+/// Coordination only. Grants stay with Owner.
 #[derive(Clone, Debug)]
 pub struct ExternalTurn {
     pub id: u64,
@@ -160,7 +159,7 @@ impl HostCapabilities {
         }
         caps.operations.workflow_v1 &= caps.operations.act && surface.kind == SurfaceKind::Native;
         caps.operations.desktop_post_v1 &= caps.operations.act;
-        caps.operations.review_receipt_v1 &= caps.operations.act;
+        caps.operations.review_receipt_v1 = false;
         if surface.kind != SurfaceKind::Native {
             caps.text_entry &= surface.gestures.text;
             surface.gestures.text = caps.text_entry;
@@ -168,7 +167,9 @@ impl HostCapabilities {
         surface.gestures.hold &=
             caps.operations.act && caps.operations.release && surface.max_hold_ms != 0;
         surface.max_hold_ms = if surface.gestures.hold {
-            surface.max_hold_ms.min(crate::config::HARD_MAX_HOLD_MS)
+            surface
+                .max_hold_ms
+                .min(crate::control::MAX_RENEWABLE_HOLD_MS)
         } else {
             0
         };
@@ -437,13 +438,7 @@ pub enum RequestState {
 
 impl RequestState {
     pub(crate) fn is_pending(&self) -> bool {
-        match self {
-            Self::Pending | Self::InFlight(_) => true,
-            Self::Submitted(reply) => {
-                matches!(reply.outcome, super::SubmissionOutcome::Reviewing(_))
-            }
-            _ => false,
-        }
+        matches!(self, Self::Pending | Self::InFlight(_))
     }
 }
 

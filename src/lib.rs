@@ -23,7 +23,7 @@ pub mod screenshots;
 #[cfg(target_os = "linux")]
 pub mod session;
 pub mod session_events;
-mod shell;
+pub mod shell;
 pub mod subprocess;
 pub mod surface;
 pub mod telemetry;

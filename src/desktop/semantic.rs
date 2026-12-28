@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use tokio::{sync::Mutex, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::{DesktopError, Rect, WindowIdentity};
+use super::{DesktopError, EntryPlatform, Rect, WindowIdentity, effective_visibility, matches_app};
 use crate::{
+    config::{BoundariesConfig, PrivacyConfig},
     decimal,
     subprocess::STATELESS_TIMEOUT,
     surface::{SurfaceBinding, SurfaceBindingRef, SurfaceKind},
@@ -572,11 +573,41 @@ pub fn app_excluded<S: AsRef<str>>(
     let Some(app) = identify() else {
         return true;
     };
-    let id = app.as_ref().trim().to_lowercase();
+    excluded_identity(EntryPlatform::default(), excluded_apps, app.as_ref())
+}
+
+/// A platform-specific capture probe can also run on a different test host.
+pub fn excluded_identity(platform: EntryPlatform, excluded_apps: &[String], id: &str) -> bool {
+    let id = id.trim();
     id.is_empty()
-        || excluded_apps
-            .iter()
-            .any(|entry| entry.trim().to_lowercase() == id)
+        || id.contains(crate::config::policy::prohibited_identity_char)
+        || excluded_apps.iter().any(|rule| {
+            let rule = rule.trim();
+            matches_app(platform, rule, id)
+                // Existing privacy exclusions also cover differently cased
+                // aliases (e.g. AT-SPI names). Never use aliases for a grant.
+                || (platform != EntryPlatform::Windows && rule.eq_ignore_ascii_case(id))
+        })
+}
+
+// A helper may be opened independently of the capture driver. Apply both
+// the desktop's policy and any stricter exclusions supplied by its caller.
+fn snapshot_privacy(excluded: &[String]) -> Result<Arc<PrivacyConfig>, DesktopError> {
+    #[cfg(any(windows, target_os = "macos", feature = "tray", feature = "wayland"))]
+    let privacy = super::driver::semantic_privacy()
+        .ok_or_else(|| DesktopError::Unavailable("Ambiguous observation policy".into()))?;
+    #[cfg(not(any(windows, target_os = "macos", feature = "tray", feature = "wayland")))]
+    let privacy = Arc::new(PrivacyConfig::default());
+    if excluded.is_empty() || excluded == privacy.excluded_apps {
+        return Ok(privacy);
+    }
+    let restrictions = BoundariesConfig {
+        private_apps: excluded.to_vec(),
+        ..Default::default()
+    };
+    Ok(Arc::new(
+        effective_visibility(&privacy, &restrictions).privacy,
+    ))
 }
 
 /// Parent-first traversal. Only non-protected nodes can become parents.
@@ -882,20 +913,29 @@ impl SemanticProvider for SemanticCoordinator {
     ) -> BoxFuture<'a, Result<SemanticSnapshot, DesktopError>> {
         Box::pin(async move {
             let started = Instant::now();
+            let privacy = snapshot_privacy(excluded_apps)?;
             let mut sample = self
                 .traversal
                 .run(limits.timeout, || {
-                    self.provider
-                        .snapshot(binding, topology_revision, excluded_apps, limits)
+                    self.provider.snapshot(
+                        binding,
+                        topology_revision,
+                        &privacy.excluded_apps,
+                        limits,
+                    )
                 })
                 .await?;
-            if sample.binding != binding || sample.topology_revision != topology_revision {
+            if sample.binding != binding
+                || sample.topology_revision != topology_revision
+                || snapshot_privacy(excluded_apps)? != privacy
+            {
                 return Err(DesktopError::Unavailable("Semantic binding changed".into()));
             }
             // Recheck the returned identity and limits at the helper boundary.
             // Keep the native sampling time, never stamp completion as sampling.
             let nodes = std::mem::take(&mut sample.nodes);
-            let mut builder = SnapshotBuilder::begin(sample, excluded_apps, limits, started)?;
+            let mut builder =
+                SnapshotBuilder::begin(sample, &privacy.excluded_apps, limits, started)?;
             for node in nodes {
                 if !builder.can_continue() {
                     break;
@@ -928,7 +968,7 @@ impl SemanticProvider for SemanticCoordinator {
                     self.provider.discover_buttons(application, excluded_apps)
                 })
                 .await?;
-            if reply.application != application {
+            if !matches_app(EntryPlatform::default(), application, &reply.application) {
                 return Err(stale_button());
             }
             let mut discovery = BackgroundDiscovery::new(application);
@@ -963,7 +1003,9 @@ impl SemanticProvider for SemanticCoordinator {
                 })
                 .await?;
             binding.check(excluded_apps)?;
-            if binding.application != application || binding.label != label {
+            if !matches_app(EntryPlatform::default(), application, &binding.application)
+                || binding.label != label
+            {
                 return Err(stale_button());
             }
             Ok(binding)
@@ -1201,6 +1243,57 @@ mod tests {
             ));
         }
         assert!(!app_excluded(&excluded, || Some("com.example.editor.pro")));
+    }
+
+    #[test]
+    fn windows_private_apps_cover_the_same_semantic_and_capture_identities() {
+        use super::super::{AppCoverage, win32_plan::window_coverage};
+        let source = Rect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        for (rule, app, excluded) in [
+            ("Editor", "Editor.exe", true),
+            ("EDITOR.EXE", "editor", true),
+            ("Editor", r#""C:\Apps\EDITOR.ExE""#, true),
+            ("Editor", "OtherEditor.exe", false),
+            ("Editor", "Editor.exe.exe", false),
+            (
+                "Editor",
+                r"{12345678-1234-1234-1234-123456789abc}\Editor.exe",
+                false,
+            ),
+        ] {
+            let policy = effective_visibility(
+                &PrivacyConfig::default(),
+                &BoundariesConfig {
+                    private_apps: vec![rule.into()],
+                    ..Default::default()
+                },
+            );
+            let apps = &policy.privacy.excluded_apps;
+            assert_eq!(
+                excluded_identity(EntryPlatform::Windows, apps, app),
+                excluded
+            );
+            assert_eq!(
+                window_coverage(source, Some(source), apps, || Some(app.into())),
+                if excluded {
+                    AppCoverage::Excluded
+                } else {
+                    AppCoverage::Covered
+                }
+            );
+        }
+        for platform in [EntryPlatform::MacOs, EntryPlatform::Linux] {
+            assert!(!excluded_identity(
+                platform,
+                &["Editor".into()],
+                "Editor.exe"
+            ));
+        }
     }
 
     #[derive(Default)]

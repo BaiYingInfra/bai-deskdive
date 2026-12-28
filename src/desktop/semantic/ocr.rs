@@ -84,7 +84,7 @@ impl Image<'_> {
             && self.viewport.topology_revision == self.access.topology_revision
             && self.viewport.source.observation_id.get() == self.frame.observation_id
             && self.viewport.source_bounds == self.frame.bounds
-            && self.viewport.validate().is_ok()
+            && self.viewport.matches_crop(self.roi)
             && self.viewport.crop == self.crop
             && !self.frame.image.is_empty()
             && self.frame.image.len() <= MAX_JPEG
@@ -121,6 +121,12 @@ impl Image<'_> {
                 .bounds
                 .is_some_and(|rect| intersects(self.roi, rect))
             || !self.clear(entry, target)
+            || snapshot.nodes.iter().any(|node| {
+                node.protected
+                    && node
+                        .bounds
+                        .is_none_or(|bounds| intersects(bounds, self.roi))
+            })
         {
             return false;
         }

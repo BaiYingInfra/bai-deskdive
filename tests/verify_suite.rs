@@ -617,7 +617,7 @@ fn systemone(effect: f64, stop: f64) -> Value {
 }
 
 #[tokio::test]
-async fn unchanged_auto_roi_sends_both_full_frames_but_a_changed_target_resolves_locally() {
+async fn automatic_target_changes_are_unverified_even_with_a_distant_status_change() {
     for adapter in ["os", "systemone", "os_then_vlx", "cloud-verify"] {
         let responses = match adapter {
             "os" => vec![],
@@ -653,7 +653,7 @@ async fn unchanged_auto_roi_sends_both_full_frames_but_a_changed_target_resolves
         assert!(
             matches!(
                 verifier.assess(ctx(), input.clone()).await.unwrap(),
-                Verdict::Confirmed { .. }
+                Verdict::Uncertain { .. }
             ),
             "{adapter}"
         );
@@ -744,10 +744,14 @@ async fn aggregate_verifies_the_effective_roi_locally_and_forwards_it_only_when_
             );
         }
         Arc::make_mut(&mut input.after.frame).put_pixel(25, 10, image::Rgba([255; 4]));
-        assert!(matches!(
-            verifier.assess(ctx(), input.clone()).await.unwrap(),
-            Verdict::Confirmed { .. }
-        ));
+        let changed = verifier.assess(ctx(), input.clone()).await.unwrap();
+        if verify_roi.is_some() {
+            assert!(matches!(changed, Verdict::Confirmed { .. }));
+        } else {
+            assert!(
+                matches!(changed, Verdict::Uncertain { reason } if reason.contains("Target pixels changed"))
+            );
+        }
         input.after.bounds.x += 1;
         assert_eq!(
             verifier.assess(ctx(), input).await.unwrap(),
@@ -827,8 +831,12 @@ async fn cloud_verifier_requires_a_structured_verdict_and_keeps_clipboard_digest
         expected_digest: 123456789123456,
         actual_digest: 123456789123457,
     }));
-    assert_eq!(
+    assert!(matches!(
         verifier.assess(ctx(), input).await.unwrap(),
+        Verdict::Contradicted { .. }
+    ));
+    assert_eq!(
+        verifier.assess(ctx(), check(None)).await.unwrap(),
         Verdict::Confirmed {
             reason: "Folder visible".into()
         }
@@ -2186,7 +2194,16 @@ mod w34_native_settlement {
             assert!(io.applied.lock().unwrap().is_empty());
             assert!(io.goals.lock().unwrap().is_empty());
             let result = submit("click", "Save").await;
+            if matches!(verdict, Some(Verdict::Uncertain { .. })) {
+                assert_eq!(result.wire_payload()["retryable"], false);
+            }
             match (verdict, result) {
+                (
+                    Some(Verdict::Uncertain { reason }),
+                    ResultMsg::AppliedUnverified { reason: actual, .. },
+                ) => {
+                    assert_eq!(actual, reason);
+                }
                 (Some(expected), ResultMsg::Verified(evidence)) => {
                     assert_eq!(evidence.verdict, expected)
                 }

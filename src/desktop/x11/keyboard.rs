@@ -428,6 +428,7 @@ pub(super) async fn type_text(
         .id
         .parse()
         .map_err(|_| DesktopError::Preflight(PreflightUnavailable))?;
+    let pinned = edge.target().is_some();
     let map = Map::read(conn).map_err(backend)?;
     let mut temporary = TemporaryKeys {
         conn,
@@ -492,16 +493,20 @@ pub(super) async fn type_text(
             None
         };
         edge.check()?;
-        let focus = desktop.windows().focus_within(client);
+        let check = if pinned {
+            // A preceding character can change the window or its display.
+            edge.preflight().await
+        } else {
+            match desktop.windows().focus_within(client) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(DesktopError::Preflight(StaleTarget)),
+                Err(_) => Err(DesktopError::Preflight(PreflightUnavailable)),
+            }
+        };
         edge.check()?;
-        if !matches!(focus, Ok(true)) {
-            let code = if focus.is_err() {
-                PreflightUnavailable
-            } else {
-                StaleTarget
-            };
+        if let Err(error) = check {
             let _ = temporary.finish_batch().await;
-            return Err(DesktopError::Preflight(code));
+            return Err(error);
         }
         let worker = desktop.input()?;
         if delta != 0 {

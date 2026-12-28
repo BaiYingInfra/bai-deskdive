@@ -22,7 +22,7 @@ pub fn passthrough(text: impl Into<String>) -> SpeechEvent {
 }
 
 impl SpeechEvent {
-    /// The frozen event contract uses SpeechStarted to interrupt local playback.
+    /// Speech onset is provisional until recognition confirms a command.
     #[allow(non_upper_case_globals)]
     pub const BargeIn: Self = Self::SpeechStarted;
 }
@@ -171,7 +171,7 @@ pub(super) struct CapturePolicy {
     silence: usize,
     minimum: usize,
     check: Option<TurnCheck>,
-    // Only capture() can take restricted PCM and install the local detector.
+    // Only capture() can take restricted PCM and apply the capture gate.
     restricted: Option<Input<Pcm>>,
     local_only: bool,
 }
@@ -266,7 +266,7 @@ pub(super) fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{control::ControlConfig, models::SPEECH_STOP};
+    use crate::control::ControlConfig;
     use futures::channel::mpsc::unbounded;
     use tokio::time::{Duration, Instant, advance, timeout};
 
@@ -294,12 +294,8 @@ mod tests {
         build(&toml::from_str("adapter = 'passthrough'").unwrap(), None).unwrap()
     }
 
-    fn clap() -> Pcm {
-        [vec![12000; 320], vec![0; 1920]].concat()
-    }
-
     #[tokio::test(start_paused = true)]
-    async fn playback_suppresses_leakage_but_keeps_near_speech_and_raw_stop_live() {
+    async fn playback_suppresses_leakage_but_keeps_near_speech() {
         use crate::audio::{AudioBackend, MockAudio};
 
         let (mic, pcm) = unbounded();
@@ -322,12 +318,6 @@ mod tests {
             events.next().await.unwrap().unwrap(),
             SpeechEvent::Audio(vec![7000; 320])
         );
-        // The aggregate power of the three claps is below the echo threshold.
-        mic.unbounded_send(clap().repeat(3)).unwrap();
-        assert_eq!(
-            events.next().await.unwrap().unwrap(),
-            SpeechEvent::EmergencyStop
-        );
         assert!(audio.is_playing());
         echo.interrupted();
         mic.unbounded_send(vec![1000; 320]).unwrap();
@@ -340,7 +330,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn task_seam_duplex_uses_device_topology_and_checks_stop_before_echo() {
+    async fn task_seam_duplex_uses_device_topology_for_echo() {
         use crate::{
             audio::{AudioBackend, MockAudio},
             config::{AudioTopologyConfig, AudioTopologyProfile},
@@ -364,10 +354,10 @@ mod tests {
         audio.play_24k(vec![4000; 24000]).await.unwrap();
         session.set_topology(&config, Some("loop.monitor"), Some("null"));
         audio.push_capture(vec![100; 320]).unwrap();
-        audio.push_capture(clap().repeat(3)).unwrap();
-        assert_eq!(
-            events.next().await.unwrap().unwrap(),
-            SpeechEvent::EmergencyStop
+        assert!(
+            timeout(Duration::from_millis(1), events.next())
+                .await
+                .is_err()
         );
         assert_eq!(session.suppressed_count(), 1);
         session.set_topology(&config, Some("mic"), Some("output"));
@@ -380,21 +370,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn closed_and_stale_gates_keep_raw_stop_live_and_forward_no_samples() {
+    async fn closed_and_stale_gates_forward_no_samples() {
         let speech = passthrough_adapter();
         let (mic, pcm) = unbounded();
-        let (signal, mut stops) = tokio::sync::mpsc::channel(1);
-        let mut events = SPEECH_STOP.sync_scope(signal, || {
-            open_controlled(&*speech, context(), pcm.boxed(), &gated())
-        });
-
-        // No recognizer polling is needed for a local Stop.
-        let mut stop = async || {
-            mic.unbounded_send(clap().repeat(3)).unwrap();
-            let cue = timeout(VoiceGateHint::RENEWAL, stops.recv()).await.unwrap();
-            assert_eq!(cue.unwrap().unwrap(), SpeechEvent::EmergencyStop);
-        };
-        stop().await;
+        let mut events = open_controlled(&*speech, context(), pcm.boxed(), &gated());
+        mic.unbounded_send(vec![41]).unwrap();
+        assert!(
+            timeout(Duration::from_millis(1), events.next())
+                .await
+                .is_err()
+        );
         assert!(speech.voice_gate_hint(VoiceGateHint::received(true, Instant::now())));
         mic.unbounded_send(vec![42; 320]).unwrap();
         assert_eq!(
@@ -403,7 +388,7 @@ mod tests {
         );
 
         advance(VoiceGateHint::MAX_AGE).await;
-        stop().await;
+        mic.unbounded_send(vec![43]).unwrap();
         assert!(
             timeout(Duration::from_millis(1), events.next())
                 .await
@@ -448,7 +433,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn new_capture_starts_closed_and_revokes_the_old_stream_without_resetting_claps() {
+    async fn new_capture_starts_closed_and_revokes_the_old_stream() {
         let speech = with_eot(
             passthrough_adapter(),
             Some(&crate::config::SpeechEotConfig {
@@ -461,7 +446,7 @@ mod tests {
         let (mic, pcm) = unbounded();
         let mut first = open_controlled(&*speech, context(), pcm.boxed(), &gated());
         assert!(speech.voice_gate_hint(VoiceGateHint::received(true, Instant::now())));
-        mic.unbounded_send(clap().repeat(2)).unwrap();
+        mic.unbounded_send(vec![1]).unwrap();
         assert!(matches!(
             first.next().await.unwrap().unwrap(),
             SpeechEvent::Audio(_)
@@ -473,12 +458,8 @@ mod tests {
             &gated(),
         );
         assert!(second.next().await.is_none());
-        mic.unbounded_send(clap()).unwrap();
+        mic.unbounded_send(vec![3]).unwrap();
         drop(mic);
-        assert_eq!(
-            first.next().await.unwrap().unwrap(),
-            SpeechEvent::EmergencyStop
-        );
         assert!(first.next().await.is_none());
     }
 

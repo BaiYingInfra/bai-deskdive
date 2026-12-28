@@ -10,8 +10,11 @@ use super::{
     frame::{FrameAck, FrameFormat, LocalFrame},
 };
 use crate::{
-    config::{ExternalSurfaceSettings, HARD_MAX_HOLD_MS},
-    control::{HeldInputs, InterventionKind, InterventionOrigin, RefusalCode, SupersessionReason},
+    config::ExternalSurfaceSettings,
+    control::{
+        HeldInputs, InterventionKind, InterventionOrigin, MAX_RENEWABLE_HOLD_MS, RefusalCode,
+        SupersessionReason,
+    },
     desktop::ObservationRef,
     host::SurfaceCapabilities,
 };
@@ -165,7 +168,7 @@ impl ExternalSurface {
                 description
                     .max_hold_ms
                     .min(max_hold_ms)
-                    .min(HARD_MAX_HOLD_MS)
+                    .min(MAX_RENEWABLE_HOLD_MS)
             } else {
                 0
             };
@@ -192,6 +195,10 @@ impl ExternalSurface {
 
     pub(crate) fn revoked(&self) -> bool {
         self.revoked.is_cancelled()
+    }
+
+    pub(crate) async fn disconnected(&self) {
+        self.revoked.cancelled().await;
     }
 
     pub fn binding(&self) -> SurfaceBindingRef {

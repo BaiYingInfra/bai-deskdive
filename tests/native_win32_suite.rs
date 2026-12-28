@@ -645,6 +645,44 @@ fn only_visible_native_password_managers_protect_the_intersecting_display() {
     }
 }
 
+#[test]
+fn private_executable_rules_agree_for_observation_semantics_and_input() {
+    use deskdive::config::BoundariesConfig;
+    use desktop::{EntryPlatform::Windows, effective_visibility, matches_app};
+    let bounds = rect(-200, 0, 200, 100);
+    for rule in ["Editor", "Editor.exe"] {
+        let boundaries = BoundariesConfig {
+            private_apps: vec![rule.into()],
+            ..Default::default()
+        };
+        let policy = effective_visibility(&Default::default(), &boundaries);
+        let apps = &policy.privacy.excluded_apps;
+        for (identity, blocked) in [
+            ("EDITOR.EXE", true),
+            ("editor", true),
+            (r"C:\Apps\editor.exe", true),
+            ("OtherEditor.exe", false),
+            ("Editor.exe.exe", false),
+        ] {
+            assert_eq!(matches_app(Windows, rule, identity), blocked);
+            assert_eq!(
+                semantic::excluded_identity(Windows, apps, identity),
+                blocked
+            );
+            assert_eq!(
+                plan_contract::window_coverage(bounds, Some(bounds), apps, || Some(
+                    identity.into()
+                )),
+                if blocked {
+                    AppCoverage::Excluded
+                } else {
+                    AppCoverage::Covered
+                }
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn display_selection_and_manager_policy_keep_separate_source_and_visibility_revisions() {
     use deskdive::{
@@ -703,9 +741,16 @@ async fn display_selection_and_manager_policy_keep_separate_source_and_visibilit
         rect(-200, 0, 400, 100)
     );
     desktop.set_windows(Some(vec![]));
+    // FakeDesktop runs the host's native matching policy. Exercise the
+    // Windows spelling independently even on case-sensitive hosts.
+    let excluded = if cfg!(windows) {
+        "bitwarden.EXE"
+    } else {
+        "Bitwarden.exe"
+    };
     let privacy = PrivacyConfig {
         allowed_apps: vec!["Bitwarden.exe".into()],
-        excluded_apps: vec!["bitwarden.EXE".into()],
+        excluded_apps: vec![excluded.into()],
         ..Default::default()
     };
     desktop.configure_visibility(&privacy).unwrap();

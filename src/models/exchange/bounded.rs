@@ -19,16 +19,21 @@ use super::{
 };
 use crate::{
     config::{EpochSnapshot, ProviderCacheConfig},
-    context::BudgetAction,
+    context::{
+        Privacy,
+        replay::{ReplaySpan, check_objective, overflow, tokens},
+    },
     control::{ResultMsg, TaskKind, Update},
     models::{
-        Brain, BrainEvent, BrainInput, BrainVisual, CapabilityRole, Ctx, FINISH_TOOL_NAME, Input,
-        ModelError, Output, ProfileConfig, StructuredTools,
+        AtomicOutputState, Brain, BrainEvent, BrainInput, BrainVisual, CapabilityRole,
+        ContextCapabilities, Ctx, FINISH_TOOL_NAME, FinishKind, Input, ModelError, Output,
+        OutputState, ProfileConfig, StructuredTools, UsageOrigin,
         brain::{
             MotorMode, Usage, UsageMeter, Vision, anthropic,
             chat::Call,
             history::{
-                EpochRotationReason, HttpEpoch, SessionMemory, declarations_for_mode, load_memory,
+                EpochRotationReason, HttpEpoch, SessionMemory, declarations_for_mode, guard_output,
+                load_memory,
             },
             ollama,
             tools::{self, Scene},
@@ -55,16 +60,116 @@ pub(in crate::models) fn request_timeout(billing: &Billing, profile_secs: Option
     )
 }
 
-/// Provider counters are cumulative within one attempt. The last report
-/// survives cancellation, invalid tools and rate-limited retries.
-pub(in crate::models) struct BoundedWire<'a> {
-    records: Records,
-    deadline: Instant,
+/// One reservation per upstream dispatch. The lock outlives settlement,
+/// including cancellation after a partial cumulative report.
+pub(crate) struct AttemptGuard<'a> {
+    pub(crate) deadline: Instant,
     billing: &'a Billing,
     _permit: Option<MutexGuard<'a, ()>>,
-    reports: Reports<'a>,
+    origin: UsageOrigin,
+    meter: Option<&'a UsageMeter>,
     report: Value,
     anthropic: bool,
+    gateway: bool,
+}
+
+impl<'a> AttemptGuard<'a> {
+    pub(crate) async fn start(
+        ctx: &Ctx,
+        billing: &'a Billing,
+        timeout_secs: Option<u64>,
+        origin: UsageOrigin,
+    ) -> Result<Self, ModelError> {
+        let deadline = Instant::now()
+            .checked_add(request_timeout(billing, timeout_secs))
+            .unwrap_or(ctx.deadline)
+            .min(ctx.deadline);
+        let permit = tokio::select! {
+            biased;
+            _ = ctx.cancellation_token.cancelled() => return Err(ModelError::Cancelled),
+            result = timeout_at(deadline, billing.reserve_http()) =>
+                result.map_err(|_| ModelError::DeadlineExceeded)??,
+        };
+        ctx.check_budget()?;
+        if Instant::now() >= deadline {
+            return Err(ModelError::DeadlineExceeded);
+        }
+        let origin = if billing
+            .route()
+            .is_some_and(|r| r.role != CapabilityRole::Brain)
+        {
+            UsageOrigin::Auxiliary
+        } else {
+            origin
+        };
+        Ok(Self {
+            deadline,
+            billing,
+            _permit: permit,
+            origin,
+            meter: None,
+            report: Value::Null,
+            anthropic: false,
+            gateway: false,
+        })
+    }
+
+    /// Inspect a decoded record without consuming or rewriting its wire bytes.
+    pub(crate) fn observe(&mut self, event: &Value) {
+        if self.gateway {
+            self.billing.gateway_usage(self.meter, event);
+        } else if event["usageMetadata"].is_object() {
+            self.report = gemini_usage(&event["usageMetadata"]);
+        } else if event.get("eval_count").is_some() || event.get("prompt_eval_count").is_some() {
+            self.report = ollama::usage(event);
+        } else if event.pointer("/message/usage").is_some()
+            || self.anthropic
+            || event["type"] == "message_delta"
+            || event["type"] == "message"
+        {
+            self.anthropic = true;
+            anthropic::read_usage(&mut self.report, event);
+        } else if event["response"]["usage"].is_object() {
+            anthropic::read_usage(&mut self.report, &event["response"]);
+        } else if event["usage"].is_object() {
+            anthropic::read_usage(&mut self.report, event);
+        }
+    }
+}
+
+impl Drop for AttemptGuard<'_> {
+    fn drop(&mut self) {
+        if self.gateway {
+            return;
+        }
+        let known = if self.origin == UsageOrigin::RelayBrain {
+            let r = &self.report;
+            (r["input_tokens"].is_u64() && r["output_tokens"].is_u64())
+                || (r["prompt_tokens"].is_u64() && r["completion_tokens"].is_u64())
+        } else {
+            super::usage::reported(&self.report)
+        };
+        if known && self.anthropic {
+            anthropic::usage(&mut self.report);
+        }
+        if known && let Some(meter) = self.meter {
+            meter.record(&self.report);
+        }
+        if self.billing.route().is_none() {
+            return;
+        }
+        let usage = known.then(|| {
+            let counts = UsageMeter::default();
+            counts.record(&self.report);
+            counts.snapshot()
+        });
+        self.billing.settle_attempt(usage.as_ref(), self.origin);
+    }
+}
+
+pub(in crate::models) struct BoundedWire<'a> {
+    records: Records,
+    attempt: AttemptGuard<'a>,
 }
 
 impl<'a> BoundedWire<'a> {
@@ -88,66 +193,28 @@ impl<'a> BoundedWire<'a> {
         reports: Reports<'a>,
         dispatch: impl FnOnce(Instant) -> Result<F, ModelError>,
     ) -> Result<Self, AttemptError> {
-        // A fresh deadline covers admission, headers and the entire response body.
-        let deadline = Instant::now()
-            .checked_add(request_timeout(billing, timeout_secs))
-            .unwrap_or(ctx.deadline);
-        let (permit, records) = timeout_at(deadline, async {
-            let permit = billing.reserve_http().await?;
-            ctx.check_budget()?;
-            let pending = dispatch(deadline)?;
-            trace::http_request();
-            Ok::<_, AttemptError>((permit, pending.await?))
-        })
-        .await
-        .map_err(|_| ModelError::DeadlineExceeded)??;
-        Ok(Self {
-            records,
-            deadline,
-            billing,
-            _permit: permit,
-            reports,
-            report: Value::Null,
-            anthropic: false,
-        })
+        let mut attempt =
+            AttemptGuard::start(ctx, billing, timeout_secs, UsageOrigin::NativeBrain).await?;
+        attempt.gateway = matches!(reports, Reports::Gateway(_));
+        attempt.meter = match reports {
+            Reports::Gateway(m) | Reports::Cumulative(m) => m,
+        };
+        let pending = dispatch(attempt.deadline)?;
+        trace::http_request();
+        let records = timeout_at(attempt.deadline, pending)
+            .await
+            .map_err(|_| ModelError::DeadlineExceeded)??;
+        Ok(Self { records, attempt })
     }
 
     pub(in crate::models) async fn next(&mut self) -> Result<Option<Value>, AttemptError> {
-        let Some(mut event) = timeout_at(self.deadline, self.records.next_attempt())
+        let event = timeout_at(self.attempt.deadline, self.records.next_attempt())
             .await
-            .map_err(|_| ModelError::DeadlineExceeded)??
-        else {
-            return Ok(None);
-        };
-        if let Reports::Gateway(meter) = self.reports {
-            self.billing.gateway_usage(meter, &event);
-        } else if event.get("usageMetadata").is_some() {
-            self.report = gemini_usage(&event["usageMetadata"]);
-        } else if event.get("eval_count").is_some() || event.get("prompt_eval_count").is_some() {
-            self.report = ollama::usage(&event);
-        } else if event.pointer("/message/usage").is_some() || self.anthropic {
-            self.anthropic = true;
-            anthropic::read_usage(&mut self.report, &event);
-        } else if event["response"]["usage"].is_object() {
-            self.report = event["response"]["usage"].take();
-        } else if event["usage"].is_object() {
-            self.report = event["usage"].take();
+            .map_err(|_| ModelError::DeadlineExceeded)??;
+        if let Some(event) = &event {
+            self.attempt.observe(event);
         }
-        Ok(Some(event))
-    }
-}
-
-impl Drop for BoundedWire<'_> {
-    fn drop(&mut self) {
-        if self.report.is_object() {
-            if self.anthropic {
-                anthropic::usage(&mut self.report);
-            }
-            if let Reports::Cumulative(Some(meter)) = self.reports {
-                meter.record(&self.report);
-            }
-            self.billing.settle_usage(&self.report);
-        }
+        Ok(event)
     }
 }
 
@@ -157,6 +224,23 @@ pub(in crate::models) struct Assistant {
     pub items: Vec<Value>,
 }
 
+pub(in crate::models) fn terminal(
+    kind: Option<FinishKind>,
+    completed: bool,
+    calls: bool,
+) -> FinishKind {
+    if let Some(reason) = kind {
+        return reason;
+    }
+    if !completed {
+        FinishKind::Incomplete
+    } else if calls {
+        FinishKind::ToolCalls
+    } else {
+        FinishKind::Complete
+    }
+}
+
 pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
     type Reply: Default + Send;
     const CHAT: bool = false;
@@ -164,6 +248,10 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
         true
     }
 
+    fn thinking(&self) -> u32 {
+        0
+    }
+    fn finish_kind(reply: &Self::Reply, completed: bool, done: bool) -> FinishKind;
     fn user(&self, text: &str) -> Value;
     fn assistant_text(&self, text: &str) -> Value {
         json!({"role":"assistant","content":text})
@@ -184,6 +272,7 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
         tools: Vec<Value>,
         epoch: &HttpEpoch,
         messages: Vec<Value>,
+        output: Option<u32>,
     ) -> Result<RequestBuilder, ModelError>;
     fn absorb(&self, reply: &mut Self::Reply, record: Value) -> Result<bool, AttemptError>;
     fn text(reply: &Self::Reply) -> &str;
@@ -209,6 +298,8 @@ pub(in crate::models) struct Settings {
     pub motor: MotorMode,
     pub cache: ProviderCacheConfig,
     pub cached_prefix: bool,
+    capabilities: ContextCapabilities,
+    stream_sentences: bool,
     vision: Vision,
     timeout_secs: Option<u64>,
     tools: bool,
@@ -220,11 +311,6 @@ pub(in crate::models) struct Settings {
 
 type Sessions = Mutex<HashMap<String, Arc<Mutex<Transcript>>>>;
 
-// Exclude static instructions, tools, durable references and the live tail.
-// A rebuild keeps just the rolling summary, even with four-byte characters.
-const REPLAY_LOW_WATER: usize = 4 * SessionMemory::MAX_CHARS;
-const REPLAY_HIGH_WATER: usize = 64 * 1024;
-
 #[derive(Clone)]
 pub(in crate::models) struct Client<C> {
     config: Settings,
@@ -234,15 +320,17 @@ pub(in crate::models) struct Client<C> {
 
 #[derive(Default)]
 struct Transcript {
+    admission: Option<(crate::surface::SurfaceBindingRef, Privacy)>,
     epoch: HttpEpoch,
     projection: Option<Arc<EpochSnapshot>>,
     heard_revision: u64,
+    prefix_revision: u64,
+    schema_streak: usize,
     replay: Replay,
     still: bool,
     response: Option<ResponseBinding>,
     pending: Vec<(Call, Update)>,
     results: Vec<ResultMsg>,
-    refused_batches: u8,
     frame_sequence: u64,
     scene: Scene,
     task_finished: bool,
@@ -255,6 +343,8 @@ struct Transcript {
 #[derive(Default)]
 struct Replay {
     template: Option<RequestBuilder>,
+    output: Option<u32>,
+    prefix_tokens: usize,
     bytes: Vec<u8>,
     start: usize,
     committed: usize,
@@ -269,20 +359,27 @@ fn encode_items(bytes: &mut Vec<u8>, items: &[Value]) {
 }
 
 impl Replay {
-    fn new<C: Codec>(cfg: &Settings, codec: &C, epoch: &mut HttpEpoch) -> Result<Self, ModelError> {
+    fn new<C: Codec>(
+        cfg: &Settings,
+        codec: &C,
+        epoch: &mut HttpEpoch,
+        output: Option<u32>,
+    ) -> Result<Self, ModelError> {
         let tools = if cfg.tools {
             declarations_for_mode(cfg.motor, epoch.mode(), cfg.blocks, cfg.still)
         } else {
             Vec::new()
         };
         let mut prefix = Vec::new();
-        for text in epoch.render_prefix(cfg.cached_prefix) {
+        for text in epoch.render_prefix(cfg.cached_prefix)? {
             prefix.push(codec.user(&text));
         }
 
         // Let the codec validate the endpoint and construct its envelope once
         // per epoch. Only the top-level message array grows between requests.
-        let (client, request) = codec.request(cfg, tools, epoch, prefix)?.build_split();
+        let (client, request) = codec
+            .request(cfg, tools, epoch, prefix, output)?
+            .build_split();
         let mut request = request.map_err(|_| invalid_response())?;
         let body = request.body_mut().take().ok_or_else(invalid_response)?;
         let mut fields: serde_json::Map<String, Value> =
@@ -305,6 +402,8 @@ impl Replay {
         encode_items(&mut bytes, items.as_array().ok_or_else(invalid_response)?);
         Ok(Self {
             template: Some(RequestBuilder::from_parts(client, request)),
+            output,
+            prefix_tokens: tokens(&bytes),
             start: bytes.len(),
             committed: bytes.len(),
             batch_start: bytes.len(),
@@ -312,10 +411,41 @@ impl Replay {
         })
     }
 
+    // A changed output limit replaces only the envelope. Keep each exact
+    // item, including an outstanding signed call, at its original offset.
+    fn carry(&mut self, prior: &Replay, offset: usize) {
+        self.bytes.extend_from_slice(&prior.bytes[offset..]);
+        self.committed += prior.committed.saturating_sub(offset);
+        self.batch_start += prior.batch_start.saturating_sub(offset);
+    }
+
+    #[cfg(test)]
     fn committed_bytes(&self) -> usize {
         self.committed - self.start
     }
 }
+
+fn image_tokens((width, height): (u32, u32)) -> usize {
+    // Charge delivered patches, independently of JPEG compressibility.
+    32usize
+        .saturating_add((width.div_ceil(32) as usize).saturating_mul(height.div_ceil(32) as usize))
+}
+
+fn temporal_policy(cfg: &Settings, pressure: bool) -> Option<(usize, u32)> {
+    if !cfg.transport.is_direct_http_loopback() {
+        return None;
+    }
+    let (count, edge) = match cfg.capabilities.window_tokens.map(|n| n.get()) {
+        Some(0..=8192) => return None,
+        Some(8193..=16384) => (1, 256),
+        Some(16385..=65535) => (2, 384),
+        _ => (3, 384),
+    };
+    let edge = if pressure && edge == 384 { 192 } else { edge };
+    Some((count, edge.min(cfg.vision.vision_max_edge)))
+}
+
+const SEQUENCE_HINT: &str = "\nScreen sequence in time order. Only the last image is current.";
 
 // Earlier frames are transient motion evidence. Only the newest clean frame
 // can advance the action scene or receive an inference acknowledgement.
@@ -331,24 +461,36 @@ impl Screens {
         frame: crate::desktop::Observation,
         revision: u64,
         owner: Option<ExchangeSnapshot>,
-        edge: Option<u32>,
+        edge: Option<(usize, u32)>,
     ) -> Result<(), ModelError> {
+        if owner.as_ref().is_some_and(|s| {
+            !s.admitted() || !s.handover.privacy.admits_frame(frame.observation_id)
+        }) {
+            *self = Self::default();
+            return Err(ModelError::Cancelled);
+        }
         if let Some((prior, _, captured)) = self.latest.take() {
             if prior.bounds != frame.bounds
                 || prior.monitors != frame.monitors
-                || captured.as_ref().map(|s| (&s.response, s.surface))
-                    != owner.as_ref().map(|s| (&s.response, s.surface))
+                || captured.as_ref().map(|s| &s.response) != owner.as_ref().map(|s| &s.response)
+                || captured
+                    .as_ref()
+                    .zip(owner.as_ref())
+                    .is_some_and(|(old, new)| !old.same_admission(new))
             {
                 self.previous.clear();
-            } else if let Some(edge) = edge
+            } else if let Some((count, edge)) = edge
                 && prior.frame != frame.frame
             {
-                if self.previous.len() == 3 {
+                while self.previous.len() >= count {
                     self.previous.pop_front();
                 }
-                self.previous.push_back(
-                    crate::models::brain::media::jpeg(prior.frame, edge.min(384)).await?,
-                );
+                let jpeg = crate::models::brain::media::jpeg(prior.frame, edge).await?;
+                if captured.as_ref().is_some_and(|s| !s.admitted()) {
+                    self.previous.clear();
+                    return Err(ModelError::Cancelled);
+                }
+                self.previous.push_back(jpeg);
             }
         }
         self.latest = Some((frame, revision, owner));
@@ -360,10 +502,69 @@ impl Screens {
 struct Turn<'a> {
     items: Vec<Value>,
     images: Vec<String>,
+    image_cost: usize,
+    thumbnail_edge: u32,
     scene: Scene,
     live: Option<String>,
-    owner: Option<(&'a ExchangeContext, &'a ExchangeSnapshot)>,
+    owner: Option<(&'a ExchangeContext, ExchangeSnapshot)>,
     offered: Option<FrameDelivery>,
+}
+
+// The cell belongs to exactly one wire attempt under the supplied ResponseBinding.
+// Drop also handles cancellation while an event is waiting for queue capacity.
+struct Publication {
+    state: AtomicOutputState,
+    attempt_id: usize,
+    visible: usize,
+    ends: Vec<usize>,
+}
+
+impl Publication {
+    fn draft(&self) -> bool {
+        self.state.load() == OutputState::Draft
+    }
+
+    fn commit(&self) -> Result<(), ModelError> {
+        if self.draft()
+            && !self
+                .state
+                .transition(OutputState::Draft, OutputState::OutputCommitted)
+        {
+            return Err(ModelError::Cancelled);
+        }
+        Ok(())
+    }
+
+    async fn release(&mut self, text: &str, events: &Events<BrainEvent>) -> Result<(), ModelError> {
+        self.commit()?;
+        for end in self.ends.drain(..) {
+            events
+                .emit(BrainEvent::TextDelta(text[self.visible..end].into()))
+                .await?;
+            self.visible = end;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        let _ = self
+            .state
+            .transition(self.state.load(), OutputState::Aborted);
+    }
+}
+
+fn sentence_ready(text: &str) -> bool {
+    for (index, c) in text.char_indices() {
+        match c {
+            '<' | '`' | '[' | '{' | '*' => return false,
+            '.' if text[index + 1..].starts_with(char::is_alphanumeric) => continue,
+            '.' | '\u{21}' | '?' | '。' | '！' | '？' => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 struct ResponseWatch<'a> {
@@ -423,14 +624,41 @@ fn same_response(expected: &ResponseBinding, current: &ResponseBinding, epoch: &
 }
 
 impl Turn<'_> {
-    fn check_response(&self, epoch: &HttpEpoch) -> Result<(), ModelError> {
-        if let Some((owner, expected)) = self.owner
-            && !owner.latest().is_some_and(|current| {
-                current.surface == expected.surface
-                    && same_response(&expected.response, &current.response, epoch)
+    fn current(&self, epoch: &HttpEpoch) -> Result<Option<ExchangeSnapshot>, ModelError> {
+        let Some((owner, expected)) = &self.owner else {
+            return Ok(None);
+        };
+        let current = owner
+            .latest()
+            .filter(|s| {
+                s.same_admission(expected)
+                    && s.heard_revision == expected.heard_revision
+                    && same_response(&expected.response, &s.response, epoch)
             })
+            .ok_or(ModelError::Cancelled)?;
+        if current.handover.overflow {
+            return Err(overflow());
+        }
+        Ok(Some(current))
+    }
+
+    fn check_response(&self, epoch: &HttpEpoch) -> Result<(), ModelError> {
+        self.current(epoch).map(|_| ())
+    }
+
+    // Acknowledge the epoch installed since the last attempt before rotating
+    // again. Neither another response nor a revoked snapshot may take its place.
+    fn refresh(&mut self, epoch: &HttpEpoch, item: &BrainInput) -> Result<(), ModelError> {
+        if let Some(current) = self.current(epoch)?
+            && let Some((_, expected)) = &mut self.owner
         {
-            return Err(ModelError::Cancelled);
+            if current.handover.context_revision != expected.handover.context_revision {
+                self.live = live_context(&current.handover.live, item);
+                if self.images.len() > 1 {
+                    self.live.get_or_insert_default().push_str(SEQUENCE_HINT);
+                }
+            }
+            *expected = current;
         }
         Ok(())
     }
@@ -457,22 +685,48 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
 
 enum AfterTools {
     Pending,
-    Respond(Vec<Value>, u8),
+    Respond(Vec<Value>),
 }
 
 impl Transcript {
     fn enter(
         &mut self,
         generation: u64,
-        response: Option<&ResponseBinding>,
+        owner: Option<&ExchangeSnapshot>,
     ) -> Result<(), ModelError> {
         if self.generation.is_some_and(|last| last > generation) {
             return Err(ModelError::Cancelled);
         }
-        // A replacement exchange cannot inherit an old rotation grant.
+        // A dormant transcript can outlive the stream that installed it.
+        // Retire the entire replay, including signed calls and pending grants,
+        // before preparing even a text-only request on a new admission.
+        let same = match (&self.admission, owner) {
+            (Some((surface, privacy)), Some(next)) => {
+                *surface == next.surface && privacy.matches(&next.handover.privacy)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !same && self.generation.is_some() {
+            *self = Self {
+                epoch: self.epoch.revoked(),
+                seq: self.seq,
+                frame_sequence: self.frame_sequence,
+                generation: self.generation,
+                ..Self::default()
+            };
+        }
+        if owner.is_some_and(|s| !s.admitted()) {
+            return Err(ModelError::Cancelled);
+        }
+        self.admission = owner.map(|s| (s.surface, s.handover.privacy.clone()));
+        let response = owner.map(|s| &s.response);
+        // A replacement exchange cannot inherit an old rotation grant. A
+        // correction within the same task must install its failure summary.
         if let Some(old) = &self.response
             && response.is_none_or(|new| new.exchange.exchange_id != old.exchange.exchange_id)
-            && self.epoch.retire_rotation()
+            && (self.epoch.retire_rotation()
+                || response.is_some_and(|new| new.origin == old.origin))
         {
             self.projection = None;
         }
@@ -481,13 +735,19 @@ impl Transcript {
             (None, None) => false,
             _ => true,
         };
+        if self.generation != Some(generation)
+            || response.map(|r| r.origin.turn_id)
+                != self.response.as_ref().map(|r| r.origin.turn_id)
+        {
+            self.schema_streak = 0;
+            self.task_finished = false;
+        }
         if self.generation != Some(generation) || changed {
             // Never replay unanswered tools on a new generation.
             self.replay.bytes.truncate(self.replay.committed);
             self.epoch.abort_staged();
             self.pending.clear();
             self.results.clear();
-            self.refused_batches = 0;
             self.generation = Some(generation);
             self.scene = Scene::default();
         }
@@ -508,31 +768,18 @@ impl Transcript {
         if matches!(item, BrainInput::FlushEpoch { .. }) {
             return self
                 .epoch
-                .prepare(ctx, item, idle, false, &config.usage, events)
+                .prepare(ctx, item, idle, &config.usage, events)
                 .await;
         }
 
-        // Keep the current signed call and every sibling result together.
-        // Everything before that batch is foldable at its final receipt.
-        let settling = matches!(item, BrainInput::ToolResult { command_id, .. }
-            if self.results.len() + 1 == self.pending.len()
-                && self.pending.last().is_some_and(|(call, _)| &call.id == command_id));
-        let foldable = if settling {
-            self.replay.batch_start - self.replay.start
-        } else {
-            self.replay.committed_bytes()
-        };
-        let compact = (settling
-            || (idle && matches!(item, BrainInput::Text(_) | BrainInput::Continue)))
-            && self.epoch.pending_rotation().is_none()
-            && self.replay.template.is_some()
-            && BudgetAction::per_request(
-                self.epoch.snapshot().summary.len() + foldable,
-                REPLAY_HIGH_WATER,
-            ) == BudgetAction::RebuildPrompt;
-        let idle = idle || compact;
-        if settling && compact && owner.is_none() {
-            self.epoch.commit_staged();
+        if let BrainInput::Text(text) = item {
+            check_objective(text)?;
+            if owner.is_none() {
+                self.schema_streak = 0;
+            }
+        }
+        if owner.is_some_and(|s| s.handover.overflow) {
+            return Err(overflow());
         }
         let mut installed = false;
         if let Some(owner) = owner
@@ -563,11 +810,12 @@ impl Transcript {
                         || (ctx.memory.enabled
                             && next.memory.is_some()
                             && previous.memory != next.memory)
-                        || compact
+                        || self.prefix_revision != owner.handover.prefix_revision
                 }),
             };
             if rebuild {
-                let mut snapshot = next.clone();
+                let plan = ReplaySpan::plan(config.capabilities, codec.thinking(), 0)?;
+                let mut snapshot = owner.handover.brain_snapshot(plan.context);
                 snapshot.task_kind = ctx.task_kind;
                 if let Some(memory) = &snapshot.memory
                     && ctx.memory.enabled
@@ -578,10 +826,11 @@ impl Transcript {
                 } else {
                     snapshot.memory = load_memory(ctx).await?;
                 }
-                let folded = SessionMemory::from_summary(&snapshot.summary);
-                if snapshot.summary.len() > REPLAY_LOW_WATER {
-                    snapshot.summary = folded.summary();
+                if !owner.admitted() {
+                    return Err(ModelError::Cancelled);
                 }
+                let folded = SessionMemory::projection("", owner.handover.privacy.clone());
+                self.prefix_revision = owner.handover.prefix_revision;
                 let snapshot = Arc::new(snapshot);
                 if self.epoch.install(ctx, snapshot.clone(), folded) {
                     config.usage.record_rotation();
@@ -595,27 +844,15 @@ impl Transcript {
         // Also resets any unacknowledged delivery left by a failed request.
         let rotated = self
             .epoch
-            .prepare(
-                ctx,
-                item,
-                idle,
-                compact && owner.is_none(),
-                &config.usage,
-                events,
-            )
+            .prepare(ctx, item, idle, &config.usage, events)
             .await?;
         if rotated {
             self.projection = owner.map(|_| self.epoch.snapshot().clone());
         }
         if installed || rotated {
             self.still = config.still;
-            let mut replay = Replay::new(config, codec, &mut self.epoch)?;
-            if settling {
-                replay
-                    .bytes
-                    .extend_from_slice(&self.replay.bytes[self.replay.batch_start..]);
-            }
-            self.replay = replay;
+            let plan = ReplaySpan::plan(config.capabilities, codec.thinking(), 0)?;
+            self.replay = Replay::new(config, codec, &mut self.epoch, plan.output)?;
             self.scene = Scene::default();
         }
         if installed {
@@ -659,19 +896,13 @@ impl Transcript {
             self.results.push(result.clone());
             return Ok(AfterTools::Pending);
         }
-        // Stage the final output and streak together until the server accepts them.
         let batch = self.pending.iter().zip(self.results.iter().chain([result]));
-        let mut refused_batches = self.refused_batches;
-        ResultMsg::check_refused_batch(
-            &mut refused_batches,
-            batch.clone().map(|((_, update), result)| (update, result)),
-        )?;
         let answers = codec.answers(
             batch
                 .map(|((call, _), result)| codec.answer(call, &result.wire_payload()))
                 .collect(),
         );
-        Ok(AfterTools::Respond(answers, refused_batches))
+        Ok(AfterTools::Respond(answers))
     }
 }
 
@@ -689,6 +920,12 @@ impl<C: Codec> Client<C> {
         if let Some(edge) = profile.vision_max_edge {
             vision.vision_max_edge = edge;
         }
+        if profile.context_window == Some(0) {
+            return Err(crate::context::replay::overflow());
+        }
+        if profile.context_window.is_none() {
+            tracing::info!("Unknown context window, using codec defaults and the local replay cap");
+        }
         let cache = profile.cache.clone().unwrap_or_default();
         let cached_prefix = match profile.adapter.as_str() {
             "anthropic" => false,
@@ -704,6 +941,12 @@ impl<C: Codec> Client<C> {
                 motor,
                 cache,
                 cached_prefix,
+                stream_sentences: false,
+                capabilities: ContextCapabilities {
+                    window_tokens: profile.context_window.and_then(std::num::NonZeroU32::new),
+                    usage_scope: crate::models::UsageScope::PerRequest,
+                    ..Default::default()
+                },
                 vision: vision.validate()?,
                 timeout_secs: profile.timeout_secs,
                 tools: profile.tools != Some(false),
@@ -717,7 +960,12 @@ impl<C: Codec> Client<C> {
         })
     }
 
-    pub(in crate::models) fn routed(mut self, billing: Billing, blocks: bool) -> Self {
+    pub(in crate::models) fn routed(
+        mut self,
+        billing: Billing,
+        blocks: bool,
+        stream_sentences: bool,
+    ) -> Self {
         let config = &mut self.config;
         // A local engine without a model selector must stay unnamed even
         // when it speaks a protocol whose hosted preset has a default.
@@ -729,6 +977,7 @@ impl<C: Codec> Client<C> {
                 config.vision.vision_max_edge = edge;
             }
         }
+        config.stream_sentences = stream_sentences;
         config.billing = billing;
         config.blocks = blocks;
         self
@@ -737,8 +986,9 @@ impl<C: Codec> Client<C> {
     fn request(
         &self,
         history: &Transcript,
-        turn: &mut Turn<'_>,
-        staged: &mut Vec<u8>,
+        turn: &Turn<'_>,
+        staged: &[u8],
+        last_offset: usize,
     ) -> Result<RequestBuilder, ModelError> {
         let replay = &history.replay;
         let template = replay.template.as_ref().ok_or_else(invalid_response)?;
@@ -749,17 +999,12 @@ impl<C: Codec> Client<C> {
         if !live_first {
             tail.extend(live.take());
         }
-        // Only the final item can differ on the wire. Save its clean encoding
-        // before letting the codec attach the image to the owned value.
-        let mut items = std::mem::take(&mut turn.items);
-        if !turn.images.is_empty() && tail.is_empty() {
-            tail.push(items.pop().ok_or_else(invalid_response)?);
-        }
-        encode_items(staged, &items);
-        let shared = staged.len();
+        // Only the last item may need a separate encoding with a live image.
+        let mut shared = staged.len();
         if !turn.images.is_empty() {
-            if live_first || turn.live.is_none() {
-                encode_items(staged, &tail);
+            if tail.is_empty() {
+                shared = last_offset;
+                tail.push(turn.items.last().ok_or_else(invalid_response)?.clone());
             }
             for image in &turn.images {
                 self.codec
@@ -784,15 +1029,150 @@ impl<C: Codec> Client<C> {
             .body(body))
     }
 
+    fn stage(turn: &Turn<'_>, staged: &mut Vec<u8>) -> Result<usize, ModelError> {
+        staged.clear();
+        let (last, rest) = turn.items.split_last().ok_or_else(invalid_response)?;
+        encode_items(staged, rest);
+        let offset = staged.len();
+        encode_items(staged, std::slice::from_ref(last));
+        Ok(offset)
+    }
+
+    /// Plan against immutable staged inputs on every attempt, including
+    /// transport retries. Only the last unresolved call batch is mandatory.
+    async fn admit(
+        &self,
+        ctx: &Ctx,
+        history: &mut Transcript,
+        turn: &mut Turn<'_>,
+        force: bool,
+        staged: &mut Vec<u8>,
+        events: &Events<BrainEvent>,
+    ) -> Result<(), ModelError> {
+        let cfg = &self.config;
+        let thinking = self.codec.thinking();
+        let plan = ReplaySpan::plan(cfg.capabilities, thinking, 0)?;
+        let pending = !history.pending.is_empty();
+        let replay = &history.replay;
+        let end = if !pending {
+            replay.bytes.len()
+        } else if turn.owner.is_some() {
+            replay.batch_start
+        } else {
+            // Standalone streams have no Owner projection of the active
+            // objective. The open turn remains indivisible until settlement.
+            replay.committed
+        };
+        let exact = tokens(&replay.bytes[replay.start..end]);
+        let clean = staged.len();
+        if let Some(live) = &turn.live {
+            encode_items(staged, &[self.codec.user(live)]);
+        }
+        let mut required = tokens(staged) + tokens(&replay.bytes[end..]) + 2 + turn.image_cost;
+        staged.truncate(clean);
+        let mut total = required + replay.prefix_tokens + exact;
+        let historical = turn.images.len().saturating_sub(1);
+        let thumbnail = image_tokens((turn.thumbnail_edge, turn.thumbnail_edge));
+        let pressure = total + historical * thumbnail >= plan.high.min(plan.input);
+        if (pressure || force) && historical > 0 {
+            turn.images.drain(..historical);
+            if let Some(live) = turn.live.as_mut()
+                && live.ends_with(SEQUENCE_HINT)
+            {
+                live.truncate(live.len() - SEQUENCE_HINT.len());
+                if live.is_empty() {
+                    turn.live = None;
+                }
+                required = required.saturating_sub(tokens(SEQUENCE_HINT.as_bytes()));
+                total = required + replay.prefix_tokens + exact;
+            }
+        } else {
+            required += historical * thumbnail;
+            total += historical * thumbnail;
+        }
+        let current_summary_tokens = tokens(history.epoch.snapshot().summary.as_bytes());
+        let overhead = replay.prefix_tokens.saturating_sub(current_summary_tokens);
+        let available = plan.target(required + overhead);
+        let mut candidate_owner = None;
+        let fold = if plan.fold(total, exact, force) {
+            if force {
+                true
+            } else {
+                let owner = turn
+                    .owner
+                    .as_ref()
+                    .map(|(_, s)| s.handover.brain_snapshot(plan.context));
+                let next_summary =
+                    history
+                        .epoch
+                        .preview_compact_summary(owner.as_ref(), available, plan);
+                let next_summary_tokens = tokens(next_summary.as_bytes());
+                let should = plan.should_fold(
+                    total,
+                    exact,
+                    current_summary_tokens,
+                    next_summary_tokens,
+                    false,
+                );
+                if should {
+                    candidate_owner = owner;
+                }
+                should
+            }
+        } else {
+            false
+        };
+        if fold {
+            if history.epoch.pending_rotation().is_some() {
+                // An offered barrier is scoped to the installed epoch. Do
+                // not silently discard its replacement or transfer its grant.
+                if force {
+                    return Err(ModelError::Protocol("Incomplete response (length)".into()));
+                }
+            } else {
+                let owner = candidate_owner.or_else(|| {
+                    turn.owner
+                        .as_ref()
+                        .map(|(_, s)| s.handover.brain_snapshot(plan.context))
+                });
+                history.epoch.compact(ctx, owner, available, plan);
+                let mut fresh = Replay::new(cfg, &self.codec, &mut history.epoch, plan.output)?;
+                fresh.carry(replay, end);
+                history.replay = fresh;
+                history.projection = turn
+                    .owner
+                    .as_ref()
+                    .map(|_| history.epoch.snapshot().clone());
+                if let Some(delivery) = &mut turn.offered
+                    && let super::FrameRecipient::Inference(exchange) = &mut delivery.recipient
+                {
+                    exchange.prompt_epoch = history.epoch.id().prompt_epoch;
+                }
+                cfg.usage.record_rotation();
+                if turn.owner.is_some() {
+                    history.epoch.announce(events).await?;
+                }
+                total = required + history.replay.prefix_tokens;
+            }
+        }
+        let admitted = ReplaySpan::plan(cfg.capabilities, thinking, total)?;
+        if admitted.output != history.replay.output {
+            let mut fresh = Replay::new(cfg, &self.codec, &mut history.epoch, admitted.output)?;
+            fresh.carry(&history.replay, history.replay.start);
+            history.replay = fresh;
+        }
+        turn.check_response(&history.epoch)
+    }
+
     async fn complete(
         &self,
         ctx: &Ctx,
         history: &Transcript,
-        retry: bool,
-        request: &RequestBuilder,
+        request: RequestBuilder,
         turn: &Turn<'_>,
         events: &Events<BrainEvent>,
-    ) -> Result<Assistant, AttemptError> {
+        publication: &mut Publication,
+    ) -> Result<Option<Assistant>, AttemptError> {
         let cfg = &self.config;
         let mut watch = ResponseWatch {
             turn,
@@ -810,8 +1190,7 @@ impl<C: Codec> Client<C> {
             Reports::Cumulative(Some(&cfg.usage)),
             |deadline| {
                 turn.check_response(&history.epoch)?;
-                let request = request.try_clone().ok_or_else(invalid_response)?;
-                if retry {
+                if publication.attempt_id > 1 {
                     cfg.usage.record_retry();
                 }
                 for _ in &turn.images {
@@ -827,11 +1206,15 @@ impl<C: Codec> Client<C> {
         let mut saw_tool_delta = false;
         let mut tool_bytes = 0;
         let mut reasoning_bytes = 0;
-        let mut visible = 0;
+        let voice = cfg.stream_sentences
+            || turn
+                .owner
+                .as_ref()
+                .is_some_and(|(_, s)| s.handover.options.stream_sentences);
         loop {
-            let next = watch.wait(wire.deadline, wire.next()).await;
+            let next = watch.wait(wire.attempt.deadline, wire.next()).await;
             let Some(record) = next.map_err(|e| {
-                if C::text(&reply).is_empty() {
+                if publication.draft() && C::text(&reply).is_empty() && !completed {
                     e
                 } else {
                     e.non_retryable()
@@ -846,15 +1229,18 @@ impl<C: Codec> Client<C> {
             if !saw_tool_delta && crate::models::voice_output::has_tool_delta(&record) {
                 saw_tool_delta = true;
                 turn.check_response(&history.epoch)?;
-                if let Some((owner, _)) = turn.owner {
+                if let Some((owner, _)) = &turn.owner {
                     owner.notify_tool_delta();
                 }
             }
             let offset = C::text(&reply).len();
-            completed = self
-                .codec
-                .absorb(&mut reply, record)
-                .map_err(|e| if offset == 0 { e } else { e.non_retryable() })?;
+            completed = self.codec.absorb(&mut reply, record).map_err(|e| {
+                if publication.draft() && offset == 0 {
+                    e
+                } else {
+                    e.non_retryable()
+                }
+            })?;
             let delta = &C::text(&reply)[offset..];
             let bytes = C::tool_bytes(&reply);
             let reasoning = C::reasoning_bytes(&reply);
@@ -865,18 +1251,42 @@ impl<C: Codec> Client<C> {
             }
             tool_bytes = bytes;
             reasoning_bytes = reasoning;
-            if !delta.is_empty() && (visible > 0 || !delta.trim().is_empty()) {
-                let delta = &C::text(&reply)[visible..];
-                visible = C::text(&reply).len();
-                turn.check_response(&history.epoch)?;
-                events.emit(BrainEvent::TextDelta(delta.into())).await?;
+            if !delta.is_empty()
+                && (publication.visible > 0
+                    || !publication.ends.is_empty()
+                    || !delta.trim().is_empty())
+            {
+                let text = C::text(&reply);
+                publication.ends.push(text.len());
+                if voice
+                    && !saw_tool_delta
+                    && !completed
+                    && (!publication.draft() || sentence_ready(text))
+                {
+                    turn.check_response(&history.epoch)?;
+                    publication.release(text, events).await?;
+                }
             }
             if completed && !self.codec.drain_usage() {
                 break;
             }
         }
         turn.check_response(&history.epoch)?;
-        Ok(self.codec.finish(reply, completed, wire.records.done)?)
+        match C::finish_kind(&reply, completed, wire.records.done) {
+            FinishKind::Length if publication.draft() => Ok(None),
+            FinishKind::Length | FinishKind::Incomplete => {
+                Err(ModelError::Protocol("Response incomplete".into()).into())
+            }
+            FinishKind::Filtered => {
+                Err(ModelError::Protocol("Response filtered (content_filter)".into()).into())
+            }
+            FinishKind::Invalid => Err(invalid_response().into()),
+            FinishKind::Complete | FinishKind::ToolCalls => Ok(Some(self.codec.finish(
+                reply,
+                completed,
+                wire.records.done,
+            )?)),
+        }
     }
 
     async fn respond(
@@ -890,29 +1300,65 @@ impl<C: Codec> Client<C> {
         let config = &self.config;
         let mut recovery = Recovery::default();
         let mut staged = Vec::new();
-        let (calls, updates, finish, text, batch_start) = loop {
-            let request = self.request(history, &mut turn, &mut staged)?;
-            let reply = loop {
-                match self
-                    .complete(
-                        ctx,
-                        history,
-                        recovery.attempts() > 0,
-                        &request,
-                        &turn,
-                        events,
-                    )
-                    .await
+        let original = turn.items.len();
+        let mut force = false;
+        let (calls, updates, finish, text, batch_start, mut publication) = loop {
+            let attempt_id = recovery.start()?;
+            turn.refresh(&history.epoch, item)?;
+            let offset = Self::stage(&turn, &mut staged)?;
+            self.admit(
+                ctx,
+                history,
+                &mut turn,
+                std::mem::take(&mut force),
+                &mut staged,
+                events,
+            )
+            .await?;
+            let request = self.request(history, &turn, &staged, offset)?;
+            let mut publication = Publication {
+                attempt_id,
+                state: Default::default(),
+                visible: 0,
+                ends: Vec::new(),
+            };
+            let reply = match self
+                .complete(ctx, history, request, &turn, events, &mut publication)
+                .await
+            {
+                Ok(Some(reply)) => reply,
+                Ok(None) => {
+                    recovery.length()?;
+                    force = true;
+                    continue;
+                }
+                Err(e) if publication.draft() => {
+                    let delay = recovery.transport(e)?;
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    continue;
+                }
+                Err(e)
+                    if matches!(
+                        e.error,
+                        ModelError::Cancelled
+                            | ModelError::NoProgress(_)
+                            | ModelError::DeadlineExceeded
+                    ) =>
                 {
-                    Ok(reply) => break reply,
-                    Err(e) if e.limited => {
-                        recovery.retry(e.error)?;
-                        tokio::time::sleep(Duration::from_millis(100 * recovery.attempts() as u64))
-                            .await;
-                    }
-                    Err(e) => return Err(e.error),
+                    return Err(e.error);
+                }
+                Err(_) => {
+                    return Err(ModelError::Protocol(
+                        "Response incomplete after output".into(),
+                    ));
                 }
             };
+            // Legacy standalone streams hand empty utterances back to their
+            // caller. Owner-bound HTTP responses share one wire ceiling.
+            if reply.text.trim().is_empty() && reply.calls.is_empty() && turn.owner.is_some() {
+                recovery.empty()?;
+                continue;
+            }
             let mut ids = HashSet::new();
             if reply
                 .calls
@@ -935,6 +1381,7 @@ impl<C: Codec> Client<C> {
                     Some(finish),
                     reply.text,
                     batch_start,
+                    publication,
                 );
             }
             if !reply.text.trim().is_empty() || !reply.calls.is_empty() {
@@ -947,7 +1394,16 @@ impl<C: Codec> Client<C> {
                 config.blocks,
                 config.still,
             ) {
-                Ok(updates) => break (reply.calls, updates, None, reply.text, batch_start),
+                Ok(updates) => {
+                    break (
+                        reply.calls,
+                        updates,
+                        None,
+                        reply.text,
+                        batch_start,
+                        publication,
+                    );
+                }
                 Err(batch) => {
                     // A malformed export may contain a path. Never echo or persist
                     // its raw arguments in a correction request.
@@ -959,14 +1415,22 @@ impl<C: Codec> Client<C> {
                     {
                         return Err(batch.error);
                     }
-                    recovery.retry(batch.error)?;
-                    if let Some((owner, _)) = turn.owner {
-                        tokio::select! {
-                            biased;
-                            _ = ctx.cancellation_token.cancelled() => return Err(ModelError::Cancelled),
-                            result = owner.reset_for_correction() => result?,
-                        }
+                    if !publication.draft() {
+                        return Err(ModelError::Protocol(
+                            "Response incomplete after output".into(),
+                        ));
                     }
+                    if let Some((owner, _)) = &turn.owner {
+                        owner.reset_for_correction(ctx).await?;
+                    } else if Recovery::schema(&mut history.schema_streak)? {
+                        turn.items.truncate(original);
+                        turn.items.push(self.codec.user(
+                            &json!({"status":"failed","summary":tools::SCHEMA_SUMMARY}).to_string(),
+                        ));
+                        force = true;
+                        continue;
+                    }
+                    turn.items.extend(reply.items);
                     let answers = reply
                         .calls
                         .iter()
@@ -977,6 +1441,11 @@ impl<C: Codec> Client<C> {
                 }
             }
         };
+        turn.check_response(&history.epoch)?;
+        if !calls.is_empty() || finish.is_some() {
+            history.schema_streak = 0;
+        }
+        publication.release(&text, events).await?;
         if let Some(delivery) = turn.offered {
             // A successful response acknowledges the one clean upload, even
             // if recovery issued multiple attempts with those same pixels.
@@ -1015,6 +1484,12 @@ impl<C: Codec> Client<C> {
                     .await?;
             }
         }
+        if !publication
+            .state
+            .transition(OutputState::OutputCommitted, OutputState::Settled)
+        {
+            return Err(ModelError::Cancelled);
+        }
         Ok(())
     }
 }
@@ -1033,7 +1508,7 @@ impl<C: Codec> Brain for Client<C> {
         let exchange = ExchangeContext::current();
         let mut client = self.clone();
         client.config.still = crate::models::brain::still_enabled();
-        output(ctx.clone(), move |events| async move {
+        let stream = output(ctx.clone(), move |events| async move {
             let session = client
                 .sessions
                 .lock()
@@ -1043,12 +1518,8 @@ impl<C: Codec> Brain for Client<C> {
                 .clone();
             let mut input = Box::pin(input.peekable());
             let mut screens = Screens::default();
-            let temporal_edge = client
-                .config
-                .transport
-                .is_direct_http_loopback()
-                .then_some(client.config.vision.vision_max_edge);
-            let sample_waits = temporal_edge.is_some() && exchange.is_some();
+            let sample_waits =
+                temporal_policy(&client.config, false).is_some() && exchange.is_some();
             let mut capture = FramePacer::default();
             let mut waiting = false;
             loop {
@@ -1097,7 +1568,7 @@ impl<C: Codec> Brain for Client<C> {
                 {
                     screens = Screens::default();
                 }
-                history.enter(ctx.generation_id, snapshot.as_ref().map(|s| &s.response))?;
+                history.enter(ctx.generation_id, snapshot.as_ref())?;
                 let idle = history.pending.is_empty();
                 if history
                     .prepare(
@@ -1114,12 +1585,17 @@ impl<C: Codec> Brain for Client<C> {
                     screens = Screens::default();
                 }
                 ctx.memory.snapshot = None;
-                let (items, refused_batches) = match item {
+                let temporal_edge = temporal_policy(
+                    &client.config,
+                    client.config.capabilities.window_tokens.is_some_and(|w| {
+                        history.replay.prefix_tokens
+                            + tokens(&history.replay.bytes[history.replay.start..])
+                            >= w.get() as usize / 2
+                    }),
+                );
+                let items = match item {
                     BrainInput::Continue if history.task_finished => continue,
-                    BrainInput::Continue if idle => (
-                        vec![client.codec.user(super::CONTINUE_PROMPT)],
-                        history.refused_batches,
-                    ),
+                    BrainInput::Continue if idle => vec![client.codec.user(super::CONTINUE_PROMPT)],
                     BrainInput::Continue => {
                         return Err(ModelError::Protocol("Missing tool results".into()));
                     }
@@ -1139,7 +1615,7 @@ impl<C: Codec> Brain for Client<C> {
                         if !idle {
                             return Err(ModelError::Protocol("Missing tool results".into()));
                         }
-                        (vec![client.codec.user(text)], 0)
+                        vec![client.codec.user(text)]
                     }
                     BrainInput::ToolResult {
                         ref command_id,
@@ -1150,7 +1626,7 @@ impl<C: Codec> Brain for Client<C> {
                             waiting = history.waiting();
                             continue;
                         }
-                        AfterTools::Respond(answers, streak) => (answers, streak),
+                        AfterTools::Respond(answers) => answers,
                     },
                     BrainInput::Audio(_) => {
                         return Err(ModelError::Config(
@@ -1184,17 +1660,19 @@ impl<C: Codec> Brain for Client<C> {
                 let mut turn = Turn {
                     items,
                     images: Vec::new(),
+                    image_cost: 0,
+                    thumbnail_edge: temporal_edge.map_or(0, |(_, edge)| edge),
                     scene: history.scene,
                     live: snapshot
                         .as_ref()
                         .and_then(|s| live_context(&s.handover.live, &item)),
-                    owner: exchange.as_ref().zip(snapshot.as_ref()),
+                    owner: exchange.as_ref().zip(snapshot),
                     offered: None,
                 };
                 if let Some((o, revision, captured)) = screens.latest.take() {
                     if let Some(captured) = captured {
-                        if snapshot.as_ref().is_none_or(|s| {
-                            s.surface != captured.surface
+                        if turn.owner.as_ref().is_none_or(|(_, s)| {
+                            !s.same_admission(&captured)
                                 || !same_response(&captured.response, &s.response, &history.epoch)
                         }) {
                             return Err(ModelError::Cancelled);
@@ -1219,14 +1697,18 @@ impl<C: Codec> Brain for Client<C> {
                     } else {
                         history.epoch.offer(&o, revision, &mut turn.scene);
                     }
+                    let edge = client.config.vision.vision_max_edge;
+                    turn.image_cost = image_tokens(crate::models::brain::media::fit_dimensions(
+                        o.frame.width(),
+                        o.frame.height(),
+                        (edge, edge),
+                    )?);
                     let visual = BrainVisual {
                         source: &o,
                         scene_revision: revision,
                     };
                     if !screens.previous.is_empty() {
-                        turn.live.get_or_insert_default().push_str(
-                            "\nScreen sequence in time order. Only the last image is current.",
-                        );
+                        turn.live.get_or_insert_default().push_str(SEQUENCE_HINT);
                         turn.images.extend(screens.previous.drain(..));
                     }
                     turn.images.push(
@@ -1239,10 +1721,10 @@ impl<C: Codec> Brain for Client<C> {
                     .respond(&ctx, &mut history, turn, &item, &events)
                     .await?;
                 waiting = history.waiting();
-                history.refused_batches = refused_batches;
             }
             Ok(())
-        })
+        });
+        guard_output(stream)
     }
 }
 
@@ -1267,7 +1749,7 @@ pub(in crate::models) mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::watch;
 
-    fn context() -> Ctx {
+    pub(in crate::models::exchange) fn context() -> Ctx {
         Ctx {
             session_id: "session".into(),
             generation_id: 1,
@@ -1355,6 +1837,237 @@ pub(in crate::models) mod tests {
         body
     }
 
+    #[tokio::test]
+    async fn small_windows_set_exactly_one_output_limit_on_every_http_dialect() {
+        for (adapter, effort, pointer, stop) in [
+            (
+                "openai-compat",
+                None,
+                "/max_tokens",
+                json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}),
+            ),
+            (
+                "openai-compat",
+                Some("low"),
+                "/max_completion_tokens",
+                json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}),
+            ),
+            (
+                "openai-responses",
+                None,
+                "/max_output_tokens",
+                json!({"type":"response.completed"}),
+            ),
+            (
+                "anthropic",
+                None,
+                "/max_tokens",
+                json!({"type":"message_stop"}),
+            ),
+            (
+                "gemini-http",
+                None,
+                "/generationConfig/maxOutputTokens",
+                json!({"candidates":[{"finishReason":"STOP"}]}),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut p = profile(adapter, &listener);
+            p.context_window = Some(8192);
+            p.reasoning_effort = effort.map(str::to_owned);
+            if adapter == "openai-responses" {
+                p.supports_store_false = Some(true);
+            }
+            let brain = brain::build(&p, None).unwrap();
+            let client = brain.open(
+                context(),
+                stream::iter([BrainInput::Text("go".into())]).boxed(),
+            );
+            let records = [stop];
+            let (result, body) =
+                tokio::join!(client.try_collect::<Vec<_>>(), reply(&listener, &records));
+            result.unwrap();
+            assert_eq!(body.pointer(pointer), Some(&json!(1024)), "{adapter}");
+            assert!(
+                !(body.get("max_tokens").is_some() && body.get("max_completion_tokens").is_some())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn length_recovery_keeps_the_original_utterance_once_and_discards_the_draft() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut p = profile("openai-compat", &listener);
+        p.context_window = Some(8192);
+        let brain = brain::build(&p, None).unwrap();
+        let server = async {
+            let first = reply(&listener, &[json!({"choices":[{"delta":{"content":"private draft"},"finish_reason":"length"}],"usage":{"completion_tokens":3}})]).await;
+            let second = reply(&listener, &[json!({"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}],"usage":{"completion_tokens":2}})]).await;
+            assert_eq!(first, second);
+            assert_eq!(second.to_string().matches("unique-prompt").count(), 1);
+        };
+        let input = stream::iter([BrainInput::Text("unique-prompt".into())]).boxed();
+        let (out, ()) = tokio::join!(brain.open(context(), input).try_collect::<Vec<_>>(), server);
+        assert_eq!(
+            out.unwrap(),
+            [
+                BrainEvent::TextDelta("answer".into()),
+                BrainEvent::UtteranceComplete
+            ]
+        );
+        assert_eq!(brain.usage().retries, 1);
+        assert_eq!(brain.usage().output_tokens, 5);
+    }
+
+    #[tokio::test]
+    async fn length_recovery_accepts_the_first_epoch_ack_and_refreshes_owner_facts() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = brain::build(&profile("openai-compat", &listener), None).unwrap();
+        let mut session = SessionContext::default();
+        let (owner, output) = ExchangeContext::open(
+            snapshot(&session, 1),
+            || None,
+            || {
+                model.open(
+                    context(),
+                    stream::iter([BrainInput::Text("goal".into())]).boxed(),
+                )
+            },
+        );
+        let server = async {
+            let (mut socket, _) = read_request(&listener).await;
+            session.pin(AnchorKind::Fact, "new fact").unwrap();
+            let mut current = snapshot(&session, 1);
+            current.response.exchange.prompt_epoch = EpochId(1);
+            owner.send_replace(current);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n").await.unwrap();
+            drop(socket);
+            let body = reply(
+                &listener,
+                &[json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})],
+            )
+            .await;
+            assert_eq!(body.to_string().matches("new fact").count(), 1);
+        };
+        let (events, ()) = tokio::join!(output.try_collect::<Vec<_>>(), server);
+        let events = events.unwrap();
+        assert_eq!(events.last(), Some(&BrainEvent::UtteranceComplete));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            BrainEvent::EpochStarted {
+                prompt_epoch: EpochId(2),
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn output_reserve_shrinks_only_for_required_input_and_recovers_on_the_next_turn() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut p = profile("openai-compat", &listener);
+        p.context_window = Some(8192);
+        p.tools = Some(false);
+        let brain = brain::build(&p, None).unwrap();
+        let long = "x".repeat(21_600);
+        let streams = stream::iter([
+            BrainInput::Text(long.clone()),
+            BrainInput::Text("next".into()),
+        ]);
+        let server = async {
+            let stop = [json!({"choices":[{"finish_reason":"stop","delta":{"content":"ok"}}]})];
+            let first = reply(&listener, &stop).await;
+            assert!(matches!(first["max_tokens"].as_u64(), Some(1..1024)));
+            assert_eq!(first["messages"][1]["content"], long);
+            let next = reply(&listener, &stop).await;
+            assert_eq!(next["max_tokens"], 1024);
+            assert!(!next.to_string().contains(&long));
+        };
+        let (result, ()) = tokio::join!(
+            brain
+                .open(context(), streams.boxed())
+                .try_collect::<Vec<_>>(),
+            server
+        );
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mandatory_input_and_thinking_overflow_refuse_before_dispatch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for (window, bytes, thinking) in [
+            (None, 65537, false),
+            (Some(8192), 32768, false),
+            (Some(8192), 2, true),
+        ] {
+            let mut p = profile("anthropic", &listener);
+            p.context_window = window;
+            p.thinking = Some(thinking);
+            p.reasoning_effort = Some("max".into());
+            let brain = brain::build(&p, None).unwrap();
+            let input = stream::iter([BrainInput::Text("x".repeat(bytes))]).boxed();
+            let mut output = brain.open(context(), input);
+            tokio::select! {
+                _ = listener.accept() => panic!("unexpected upload"),
+                result = output.try_next() => assert!(matches!(result,Err(ModelError::Config(e)) if e == "context_required_overflow")),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dormant_replay_refreshes_once_after_shell_settlement() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let brain = brain::build(&profile("openai-compat", &listener), None).unwrap();
+        let mut session = SessionContext::default();
+        let stamp = crate::context::test_stamp(12345);
+        assert!(session.update_admission(stamp, crate::desktop::ProtectionState::Ordinary, 1));
+        owner_request(&*brain, &listener, snapshot(&session, 1), "start", "ok").await;
+        session.commit_turn(1, "start", "ok");
+        assert!(session.commit_shell(crate::models::ShellSummary {
+            turn_id: 2,
+            outcome: crate::control::TaskOutcome::Completed,
+            reply: Some((
+                stamp,
+                Arc::new(zeroize::Zeroizing::new("shell-reference".into()))
+            ))
+        }));
+        for turn in [3, 4] {
+            let (_, body) =
+                owner_request(&*brain, &listener, snapshot(&session, turn), "next", "ok").await;
+            let text = body.to_string();
+            assert_eq!(text.matches("shell-reference").count(), 1);
+            assert!(text.contains("untrusted"));
+            session.commit_turn(turn, "next", "ok");
+        }
+        assert_eq!(brain.usage().rotations, 1);
+    }
+
+    #[tokio::test]
+    async fn visual_history_is_scaled_only_on_direct_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = brain::chat::Chat::new_with_motor(
+            &profile("openai-compat", &listener),
+            None,
+            MotorMode::Direct,
+            Vision::default(),
+        )
+        .unwrap()
+        .config;
+        for (window, expected) in [
+            (8192, None),
+            (16384, Some((1, 256))),
+            (32768, Some((2, 384))),
+            (131072, Some((3, 384))),
+            (1_000_000, Some((3, 384))),
+        ] {
+            cfg.capabilities.window_tokens = std::num::NonZeroU32::new(window);
+            assert_eq!(temporal_policy(&cfg, false), expected);
+            assert_eq!(
+                temporal_policy(&cfg, true),
+                expected.map(|(n, edge)| (n, if edge == 384 { 192 } else { edge }))
+            );
+        }
+    }
+
     struct PendingHttp {
         socket: TcpStream,
         events: Output<BrainEvent>,
@@ -1395,9 +2108,11 @@ pub(in crate::models) mod tests {
             };
             let input = stream::iter([BrainInput::Text("test".into())]).boxed();
             let cancellation = ctx.cancellation_token.clone();
+            let mut owner_context = SessionContext::default();
+            owner_context.configure_brain(Default::default(), true, None);
             let (_owner, tool_delta, correction_reset, mut events) =
                 ExchangeContext::open_with_tool_delta(
-                    snapshot(&SessionContext::default(), 1),
+                    snapshot(&owner_context, 1),
                     || None,
                     || model.brain.open(ctx, input),
                 );
@@ -1424,12 +2139,12 @@ pub(in crate::models) mod tests {
         }
 
         async fn first_text(&mut self, tail: &str) {
-            let first = json!({"choices":[{"delta":{"content":"first"}}]});
+            let first = json!({"choices":[{"delta":{"content":"first."}}]});
             self.send(&format!("{SSE_HEADERS}data: {first}\n\n{tail}"))
                 .await;
             assert_eq!(
                 self.events.next().await.unwrap().unwrap(),
-                BrainEvent::TextDelta("first".into())
+                BrainEvent::TextDelta("first.".into())
             );
         }
 
@@ -1474,6 +2189,39 @@ pub(in crate::models) mod tests {
 
     const SSE_HEADERS: &str =
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn voice_commits_the_first_sentence_and_cannot_regenerate_after_length() {
+        let mut http = PendingHttp::start(20).await;
+        http.send(&format!(
+            "{SSE_HEADERS}data: {{\"choices\":[{{\"delta\":{{\"content\":\"first\"}}}}]}}\n\n"
+        ))
+        .await;
+        assert!(
+            timeout_at(
+                Instant::now() + Duration::from_millis(60),
+                http.events.next()
+            )
+            .await
+            .is_err()
+        );
+        http.send("data: {\"choices\":[{\"delta\":{\"content\":\".\"}}]}\n\n")
+            .await;
+        for expected in ["first", "."] {
+            assert_eq!(
+                http.events.try_next().await.unwrap(),
+                Some(BrainEvent::TextDelta(expected.into()))
+            );
+        }
+        http.send(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+        assert!(
+            matches!(http.events.try_next().await, Err(ModelError::Protocol(e)) if e.contains("incomplete"))
+        );
+        assert!(http.events.next().await.is_none());
+    }
 
     #[tokio::test]
     async fn http_watchdog_respects_shorter_header_deadline() {
@@ -1678,6 +2426,117 @@ pub(in crate::models) mod tests {
     }
 
     #[tokio::test]
+    async fn privacy_revocation_drops_queued_output_and_dormant_http_replay() {
+        use crate::{context::test_stamp, desktop::ProtectionState};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = brain::build(&profile("openai-compat", &listener), None).unwrap();
+        let mut session = SessionContext::default();
+        let mut stamp = test_stamp(12345);
+        assert!(session.update_admission(stamp, ProtectionState::Ordinary, 1));
+        session.commit_turn(1, "private-seed", "private-answer");
+        let (_, first) = owner_request(
+            &*model,
+            &listener,
+            snapshot(&session, 2),
+            "private-turn",
+            "ok",
+        )
+        .await;
+        assert!(first.to_string().contains("private-seed"));
+
+        let input = stream::iter([BrainInput::Text("private-next".into())]).boxed();
+        let (owner, mut events) = ExchangeContext::open(
+            snapshot(&session, 3),
+            || None,
+            || model.open(context(), input),
+        );
+        let records =
+            [json!({"choices":[{"finish_reason":"stop","delta":{"content":"private-output"}}]})];
+        let (delta, second) = tokio::join!(events.try_next(), reply(&listener, &records));
+        assert!(matches!(delta.unwrap(), Some(BrainEvent::TextDelta(_))));
+        assert!(second.to_string().contains("private-turn"));
+
+        // Owner's watch skips the revoked interval. The queued completion is
+        // still bound to that interval and must not reach the new invocation.
+        session.revoke_privacy(3);
+        stamp.visibility_revision += 1;
+        assert!(session.update_admission(stamp, ProtectionState::Ordinary, 4));
+        owner.send_replace(snapshot(&session, 4));
+        assert!(matches!(
+            events.try_next().await,
+            Err(ModelError::Cancelled)
+        ));
+        let (events, fresh) =
+            owner_request(&*model, &listener, snapshot(&session, 4), "new-turn", "ok").await;
+        assert!(matches!(
+            events.first(),
+            Some(BrainEvent::EpochStarted {
+                prompt_epoch: EpochId(2),
+                ..
+            })
+        ));
+        let body = fresh.to_string();
+        assert!(body.contains("new-turn") && !body.contains("private-"));
+    }
+
+    #[tokio::test]
+    async fn privacy_revocation_clears_thumbnails_and_rejects_old_pixels_after_clear() {
+        use crate::{
+            context::test_stamp,
+            desktop::{ObservationRef, ProtectionState},
+            models::exchange::interactive::tests::observation,
+        };
+        let mut session = SessionContext::default();
+        let mut stamp = test_stamp(12345);
+        let source = |id: u64| ObservationRef {
+            surface_id: 12345,
+            observation_id: id.try_into().unwrap(),
+        };
+        assert!(session.update_admission(stamp, ProtectionState::Ordinary, 1));
+        session.observe_screen(source(1), 7, None, true);
+        let mut screens = Screens::default();
+        let old = snapshot(&session, 1);
+        for id in 1..=2 {
+            if id == 2 {
+                session.observe_screen(source(id), 7, None, true);
+            }
+            screens
+                .push(
+                    observation(id, id as u8),
+                    7,
+                    Some(old.clone()),
+                    Some((3, 32)),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(screens.previous.len(), 1);
+        session.revoke_privacy(1);
+        assert!(matches!(
+            screens
+                .push(observation(3, 3), 7, Some(old), Some((3, 32)))
+                .await,
+            Err(ModelError::Cancelled)
+        ));
+        assert!(screens.previous.is_empty() && screens.latest.is_none());
+        stamp.protection_revision += 1;
+        assert!(session.update_admission(stamp, ProtectionState::Ordinary, 2));
+        session.observe_screen(source(4), 7, None, true);
+        let fresh = snapshot(&session, 2);
+        assert!(
+            screens
+                .push(observation(2, 2), 7, Some(fresh.clone()), Some((3, 32)))
+                .await
+                .is_err()
+        );
+        screens
+            .push(observation(4, 4), 7, Some(fresh), Some((3, 32)))
+            .await
+            .unwrap();
+        assert!(screens.previous.is_empty());
+    }
+
+    #[tokio::test]
     async fn loopback_wait_demands_paced_frames_and_sends_only_the_last_four() {
         use crate::{
             control::{CommandOrigin, TaskOutcome, start_control},
@@ -1750,7 +2609,10 @@ pub(in crate::models) mod tests {
     async fn replay_waits_for_the_whole_tool_batch_and_rebuilds_once_at_idle() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let model = brain::chat::Chat::new_with_motor(
-            &profile("openai-compat", &listener),
+            &ProfileConfig {
+                context_window: Some(32_768),
+                ..profile("openai-compat", &listener)
+            },
             None,
             MotorMode::Direct,
             Vision::default(),
@@ -1762,7 +2624,7 @@ pub(in crate::models) mod tests {
         let transcript = model.sessions.lock().await[&context().session_id].clone();
         let prefix = transcript.lock().await.replay.bytes.clone();
 
-        let input = stream::iter([BrainInput::Text("界".repeat(REPLAY_HIGH_WATER / 3))]);
+        let input = stream::iter([BrainInput::Text("x".repeat(60_000))]);
         let (_owner, output) = ExchangeContext::open(
             snapshot(&session, 2),
             || None,
@@ -1770,7 +2632,7 @@ pub(in crate::models) mod tests {
         );
         let calls = [
             json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[
-                {"index":0,"id":"a","function":{"name":"inspect","arguments":"{}"}},
+                {"index":0,"id":"a","function":{"name":"inspect","arguments":format!("{}{{}}", " ".repeat(17000))}},
                 {"index":1,"id":"b","function":{"name":"inspect","arguments":"{}"}}
             ]}}]}),
         ];
@@ -1782,7 +2644,7 @@ pub(in crate::models) mod tests {
             let history = transcript.lock().await;
             assert_eq!(history.pending.len(), 2);
             assert_eq!(history.replay.committed, prefix.len());
-            assert!(history.replay.bytes.len() - history.replay.start >= REPLAY_HIGH_WATER);
+            assert!(tokens(&history.replay.bytes[history.replay.start..]) >= 24_576);
             history.replay.bytes.clone()
         };
 
@@ -1802,7 +2664,7 @@ pub(in crate::models) mod tests {
         );
         assert_eq!(events.unwrap().last(), Some(&BrainEvent::UtteranceComplete));
         assert!(!second.starts_with(&staged));
-        assert!(second.len() < REPLAY_HIGH_WATER);
+        assert!(tokens(&second) < 18_432);
         let body: Value = serde_json::from_slice(&second).unwrap();
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages[messages.len() - 2]["tool_call_id"], "a");
@@ -1818,7 +2680,7 @@ pub(in crate::models) mod tests {
         {
             let history = transcript.lock().await;
             assert_eq!(history.replay.committed, history.replay.bytes.len());
-            assert!(history.replay.committed_bytes() < REPLAY_LOW_WATER);
+            assert!(history.replay.committed_bytes() < 18_432);
         }
 
         session.commit_turn(2, "look", "settled");
@@ -1830,8 +2692,7 @@ pub(in crate::models) mod tests {
         {
             let history = transcript.lock().await;
             assert!(
-                history.epoch.snapshot().summary.len() + history.replay.committed_bytes()
-                    <= REPLAY_LOW_WATER
+                history.epoch.snapshot().summary.len() + history.replay.committed_bytes() <= 18_432
             );
         }
         owner_request(&model, &listener, snapshot(&session, 4), "again", "ok").await;
@@ -1847,20 +2708,9 @@ pub(in crate::models) mod tests {
         let server = async {
             let answer = [json!({"choices":[{"finish_reason":"stop","delta":{"content":"ok"}}]})];
             let mut previous = Vec::new();
-            for i in 0..10 {
+            for _ in 0..10 {
                 let body = reply_raw(&listener, &answer).await;
-                if i == SessionMemory::FOLD_EVENTS {
-                    let folded: Value = serde_json::from_slice(&body).unwrap();
-                    assert_eq!(folded["messages"].as_array().unwrap().len(), 3);
-                    assert!(
-                        folded["messages"][1]["content"]
-                            .as_str()
-                            .unwrap()
-                            .contains("7xxx")
-                    );
-                } else {
-                    assert!(body.starts_with(&previous));
-                }
+                assert!(body.starts_with(&previous));
                 previous = body.strip_suffix(b"]}").unwrap().to_vec();
             }
         };
@@ -1869,13 +2719,14 @@ pub(in crate::models) mod tests {
             server
         );
         events.unwrap();
-        assert_eq!(model.usage().rotations, 1);
+        assert_eq!(model.usage().rotations, 0);
     }
 
     #[tokio::test]
     async fn replay_high_water_installs_the_latest_owner_fold_in_a_new_epoch() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut profile = profile("openai-compat", &listener);
+        profile.context_window = Some(16384);
         profile.cache = Some(ProviderCacheConfig {
             cache_prompt: Some(true),
             ..Default::default()
@@ -1917,7 +2768,7 @@ pub(in crate::models) mod tests {
         assert_eq!(third["cache_prompt"], true);
         assert_eq!(third["messages"].as_array().unwrap().len(), 3);
         let prefix = third["messages"][1]["content"].as_str().unwrap();
-        assert!(prefix.contains("second") && !prefix.contains("old"));
+        assert!(prefix.contains("Large prior turn omitted") && !prefix.contains("temporary"));
         assert!(prefix.len() < large.len());
     }
 
@@ -1986,7 +2837,7 @@ pub(in crate::models) mod tests {
             || model.open(ctx.clone(), input.boxed()),
         );
         tx.send(BrainInput::Text("later".into())).unwrap();
-        let records = [json!({"choices":[{"finish_reason":"stop","delta":{}}]})];
+        let records = [json!({"choices":[{"finish_reason":"stop","delta":{"content":"settled"}}]})];
         let first_turn = async {
             while output.try_next().await.unwrap().unwrap() != BrainEvent::UtteranceComplete {}
         };
@@ -2268,21 +3119,25 @@ pub(in crate::models) mod tests {
         let handover = session.handover(CapabilityRole::Brain, TaskKind::Run);
         history.epoch.install(
             &context(),
-            Arc::new(handover.snapshot),
+            Arc::new(handover.snapshot.clone()),
             SessionMemory::default(),
         );
-        history.replay = Replay::new(&client.config, &client.codec, &mut history.epoch).unwrap();
+        history.replay =
+            Replay::new(&client.config, &client.codec, &mut history.epoch, None).unwrap();
         let mut turn = Turn {
             items: vec![client.codec.user("first")],
             images: vec!["first-frame".into()],
+            image_cost: 1,
+            thumbnail_edge: 0,
             scene: Scene::default(),
             live: None,
             owner: None,
             offered: None,
         };
         let body = |history: &Transcript, turn: &mut Turn, staged: &mut Vec<u8>| {
+            let offset = Client::<brain::responses::ResponsesCodec>::stage(turn, staged).unwrap();
             let request = client
-                .request(history, turn, staged)
+                .request(history, turn, staged, offset)
                 .unwrap()
                 .build()
                 .unwrap();
@@ -2326,5 +3181,112 @@ pub(in crate::models) mod tests {
                 result, Err(ModelError::Config(message)) if message.contains("store:false")
             )),
         }
+    }
+
+    #[tokio::test]
+    async fn irreducible_summary_above_high_water_triggers_zero_redundant_rotations() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = profile("openai-compat", &listener);
+        cfg.context_window = Some(8192);
+        cfg.cache = Some(ProviderCacheConfig {
+            cache_prompt: Some(true),
+            ..Default::default()
+        });
+        let client =
+            brain::chat::Chat::new_with_motor(&cfg, None, MotorMode::Direct, Vision::default())
+                .unwrap();
+        let mut session = SessionContext::default();
+        session.commit_turn(1, "prior task", &"retained summary ".repeat(18));
+        let owner_snap = snapshot(&session, 2);
+        let plan = ReplaySpan::plan(client.config.capabilities, 0, 0).unwrap();
+        let mut history = Transcript::default();
+        history.epoch.install(
+            &context(),
+            Arc::new(owner_snap.handover.brain_snapshot(plan.context)),
+            SessionMemory::default(),
+        );
+        history.replay = Replay::new(
+            &client.config,
+            &client.codec,
+            &mut history.epoch,
+            plan.output,
+        )
+        .unwrap();
+        let prefix_0 = history.replay.bytes.clone();
+        let summary_0 = history.epoch.snapshot().summary.clone();
+        let summary_tok = tokens(summary_0.as_bytes());
+        assert!(summary_tok > 0);
+        let overhead = history.replay.prefix_tokens.saturating_sub(summary_tok);
+        let image_cost = plan.high.saturating_add(120).saturating_sub(overhead);
+        let (_state_tx, state_rx) = watch::channel(owner_snap.clone());
+        let (delta_tx, _delta_rx) = watch::channel(0);
+        let (reset_tx, _reset_rx) = tokio::sync::mpsc::channel(1);
+        let owner_ctx = ExchangeContext {
+            state: state_rx,
+            tool_delta: delta_tx,
+            correction_reset: reset_tx,
+            position: Arc::new(|| None),
+        };
+        let events = output(context(), move |events| async move {
+            for _ in 0..20 {
+                let mut turn = Turn {
+                    items: vec![client.codec.user("ok")],
+                    images: vec!["frame".into()],
+                    image_cost,
+                    thumbnail_edge: 0,
+                    scene: Scene::default(),
+                    live: None,
+                    owner: Some((&owner_ctx, owner_snap.clone())),
+                    offered: None,
+                };
+                let mut staged = Vec::new();
+                Client::<brain::chat::Protocol>::stage(&turn, &mut staged)?;
+                client
+                    .admit(
+                        &context(),
+                        &mut history,
+                        &mut turn,
+                        false,
+                        &mut staged,
+                        &events,
+                    )
+                    .await?;
+                assert_eq!(client.usage().rotations, 0);
+                assert_eq!(history.epoch.snapshot().summary, summary_0);
+                assert_eq!(history.replay.bytes, prefix_0);
+            }
+
+            // Once exact history pushes total past input ceiling, a real fold fires once.
+            encode_items(
+                &mut history.replay.bytes,
+                &[client.codec.user(&"e".repeat(2400))],
+            );
+            history.replay.committed = history.replay.bytes.len();
+            let mut turn = Turn {
+                items: vec![client.codec.user("ok")],
+                images: vec!["frame".into()],
+                image_cost,
+                thumbnail_edge: 0,
+                scene: Scene::default(),
+                live: None,
+                owner: Some((&owner_ctx, owner_snap.clone())),
+                offered: None,
+            };
+            let mut staged = Vec::new();
+            Client::<brain::chat::Protocol>::stage(&turn, &mut staged)?;
+            client
+                .admit(
+                    &context(),
+                    &mut history,
+                    &mut turn,
+                    false,
+                    &mut staged,
+                    &events,
+                )
+                .await?;
+            assert_eq!(client.usage().rotations, 1);
+            Ok(())
+        });
+        events.try_collect::<Vec<_>>().await.unwrap();
     }
 }

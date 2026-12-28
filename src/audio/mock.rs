@@ -59,7 +59,11 @@ impl MockAudio {
         std::mem::take(&mut output.pending)
     }
 
-    fn enqueue(&self, key: Option<PlaybackKey>, pcm: Pcm) -> BoxFuture<'_, Result<(), AudioError>> {
+    fn enqueue(
+        &self,
+        key: Option<PlaybackKey>,
+        mut pcm: Pcm,
+    ) -> BoxFuture<'_, Result<(), AudioError>> {
         let generation = self.flush_count();
         Box::pin(async move {
             let mut output = self.output.lock().unwrap();
@@ -69,6 +73,9 @@ impl MockAudio {
                     .position
                     .filter(|p| Some(p.key) == key)
                     .map_or(PlaybackPrecision::Unknown, |p| p.precision);
+                if self.session.ducked() {
+                    pcm.iter_mut().for_each(|s| *s /= 4);
+                }
                 self.session.echo.speaker(&pcm);
                 self.session.playback(key, interval, precision, &pcm);
                 output.key = key;

@@ -65,7 +65,7 @@ pub(super) fn window_coverage(
     let Some(app) = identify().filter(|id| !id.trim().is_empty()) else {
         return AppCoverage::Uncertain;
     };
-    if super::semantic::app_excluded(apps, || Some(app)) {
+    if super::semantic::excluded_identity(crate::desktop::EntryPlatform::Windows, apps, &app) {
         AppCoverage::Excluded
     } else {
         AppCoverage::Covered

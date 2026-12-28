@@ -23,6 +23,7 @@ pub mod migrate;
 pub mod persist;
 pub mod policy;
 pub mod shell;
+pub use crate::shell::ShellRoute;
 pub use shell::{PromptTarget, ShellProfile, ShellSettings};
 
 pub use credentials::{CredentialsStore, EnvFileStore, SecretSource, SecretValue};
@@ -31,6 +32,30 @@ pub use memory::{
     EpochSnapshot, MemoryConfig, MemoryProfileId, MemoryRevision, MemorySnapshot, MemoryStore,
 };
 pub use policy::{BlockedRegion, BoundariesConfig};
+
+/// Observation policy for one visibility revision. The backend owns the revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveVisibility {
+    pub privacy: PrivacyConfig,
+    pub protect_password_managers: bool,
+}
+
+/// Private apps also block observation. Actuation-only rules never grant visibility.
+pub fn effective_visibility(
+    privacy: &PrivacyConfig,
+    boundaries: &BoundariesConfig,
+) -> EffectiveVisibility {
+    let mut privacy = privacy.clone();
+    for app in &boundaries.private_apps {
+        if !privacy.excluded_apps.contains(app) {
+            privacy.excluded_apps.push(app.clone());
+        }
+    }
+    EffectiveVisibility {
+        privacy,
+        protect_password_managers: boundaries.protect_password_managers,
+    }
+}
 
 pub fn default_config_dir() -> Option<PathBuf> {
     std::env::home_dir().as_deref().map(config_dir)
@@ -555,7 +580,7 @@ pub struct ControlSettings {
     pub visible_reply_bytes: Option<usize>,
 }
 
-pub const HARD_MAX_HOLD_MS: u16 = 1_000;
+pub const HARD_MAX_HOLD_MS: u16 = 10_000;
 pub const DEFAULT_VISIBLE_REPLY_BYTES: usize = 32 * 1024;
 pub const MIN_VISIBLE_REPLY_BYTES: usize = 2_000;
 pub const MAX_VISIBLE_REPLY_BYTES: usize = 262_144;

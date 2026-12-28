@@ -172,12 +172,19 @@ async fn realtime_keeps_its_1024_default_and_caps_base64_even_with_an_override()
 #[tokio::test]
 async fn stale_withdrawal_cannot_cancel_the_replacement_turn() {
     let io = duplex();
-    let control = io.start().await;
+    let control = support::addressed_duplex(&io).await;
     control.command("test".into()).await.unwrap();
     until(|| io.brain_inputs.lock().unwrap().len() >= 2).await;
     let (ctx, brain) = io.brains.lock().unwrap()[0].clone();
     let initial = TurnAuthority::first(&ctx);
     brain.unbounded_send(BrainEvent::Interrupted).unwrap();
+    assert_eq!(
+        control.status().await.unwrap().generation_id,
+        initial.generation_id
+    );
+    brain
+        .unbounded_send(BrainEvent::InputTranscript("open settings".into()))
+        .unwrap();
     let status = timeout(Duration::from_secs(2), async {
         loop {
             let status = control.status().await.unwrap();

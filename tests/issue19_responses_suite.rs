@@ -441,7 +441,7 @@ async fn failed_or_incomplete_streams_never_publish_buffered_calls_or_private_de
         ),
         (
             json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}),
-            "Response incomplete",
+            "Incomplete response (length)",
         ),
         (
             json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"private_detail"}}}),
@@ -465,12 +465,15 @@ async fn failed_or_incomplete_streams_never_publish_buffered_calls_or_private_de
         ),
     ] {
         let server = async {
-            let (socket, _) = responses_request(&listener).await;
-            sse(socket, &[
+            let length = last["response"]["incomplete_details"]["reason"] == "max_output_tokens";
+            for _ in 0..=usize::from(length) {
+                let (socket, _) = responses_request(&listener).await;
+                sse(socket, &[
                 call(0, "never", "stop"),
                 json!({"type":"response.function_call_arguments.delta","item_id":"fc_never","delta":"{}"}),
-                last,
+                last.clone(),
             ]).await;
+            }
         };
         let mut events = model.open(context(), prompt("go"));
         let ((), error) = tokio::join!(server, events.try_next());
@@ -671,10 +674,10 @@ async fn cancellation_and_deadline_drop_the_request_without_saving_it() {
         sse(socket, &[json!({"type":"response.completed"})]).await;
     });
     let mut stalled = model.open(ctx, prompt("stall"));
-    assert_eq!(
+    assert!(matches!(
         stalled.try_next().await.unwrap(),
-        Some(BrainEvent::TextDelta("partial".into()))
-    );
+        Some(BrainEvent::WaitingOnModel { .. })
+    ));
     cancel.cancel();
     assert!(matches!(
         stalled.try_next().await,
@@ -848,7 +851,7 @@ async fn refusals_are_emitted_and_replayed_once_with_or_without_deltas() {
 }
 
 #[tokio::test]
-async fn local_responses_streams_visible_text_and_commits_only_text_and_answer() {
+async fn local_responses_buffer_drafts_and_commit_only_text_and_answer() {
     let listener = bind().await;
     let mut config = RoutingConfig::default();
     config.routing.brain = "local".into();
@@ -928,11 +931,16 @@ data: {"type":"response.completed"}
     });
     let input = stream::iter([BrainInput::Text("Where?".into()), frame(4, 1024, 512)]).boxed();
     let mut out = brain.open(context(), input);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), out.try_next())
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
     assert_eq!(
         out.try_next().await.unwrap(),
         Some(BrainEvent::TextDelta("Up".into()))
     );
-    release.send(()).unwrap();
     assert_eq!(
         out.try_collect::<Vec<_>>().await.unwrap(),
         [

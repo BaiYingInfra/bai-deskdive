@@ -442,10 +442,9 @@ async fn live_declares_normalized_points_pixel_bounds_and_integer_constraints() 
 }
 
 #[tokio::test]
-async fn live_only_counts_consecutive_bad_calls_and_stops_before_the_third_correction() {
+async fn live_only_counts_consecutive_bad_calls_and_stops_at_six() {
     let mut live = Live::open().await;
-    live.rejected("key", json!({"chord":"Alt+F4"}), "array")
-        .await;
+    live.rejected("key", json!({"chord":false}), "array").await;
     live.rejected(
         "click",
         json!({"target":{"x":0,"y":1,"query":"Send"}}),
@@ -453,12 +452,12 @@ async fn live_only_counts_consecutive_bad_calls_and_stops_before_the_third_corre
     )
     .await;
     assert_eq!(
-        live.accepted("key", json!({"chord":["Alt","F4"]}), 1).await,
+        live.accepted("key", json!({"chord":"Alt+F4"}), 1).await,
         Update::Ready(Action::Key {
             chord: vec!["Alt".into(), "F4".into()]
         })
     );
-    for _ in 0..2 {
+    for _ in 0..5 {
         live.rejected("click", json!({"target":"button","count":0}), "[1,255]")
             .await;
     }
@@ -466,7 +465,7 @@ async fn live_only_counts_consecutive_bad_calls_and_stops_before_the_third_corre
         .await;
     assert!(
         matches!(live.events.next().await, Some(Err(ModelError::Protocol(reason)))
-        if reason.contains("3 consecutive"))
+        if reason == "schema_recovery_exhausted")
     );
     assert!(!matches!(live.socket.next().await, Some(Ok(frame)) if frame.is_text()));
     assert!(live.events.next().await.is_none());
@@ -714,7 +713,7 @@ async fn rejected_tool_warnings_include_field_diagnostics_without_private_payloa
             "text":"PRIVATE label",
             "PRIVATE key":{"data":"QUJD".repeat(4096)}
         }),
-        "at.x",
+        "Unexpected tool argument",
     )
     .await;
     live.rejected(
@@ -741,6 +740,39 @@ async fn rejected_tool_warnings_include_field_diagnostics_without_private_payloa
             "{output:?}"
         );
     }
+}
+
+async fn commit_utterance(socket: &mut Socket, control: &ControlHandle, text: &str) {
+    assert_eq!(
+        control.status().await.unwrap().state,
+        SessionState::Listening
+    );
+    send(
+        socket,
+        json!({"serverContent":{"inputTranscription":{"text":text},"turnComplete":true}}),
+    )
+    .await;
+    let frame = receive(socket).await;
+    assert!(frame["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object());
+    assert_eq!(receive(socket).await["realtimeInput"]["text"], text);
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+}
+
+async fn redirect(socket: &mut Socket, control: &ControlHandle) {
+    let before = control.status().await.unwrap().generation_id;
+    send(socket, json!({"serverContent":{"interrupted":true}})).await;
+    send(
+        socket,
+        json!({"serverContent":{"inputTranscription":{"text":"open settings","finished":true}}}),
+    )
+    .await;
+    timeout(Duration::from_secs(2), async {
+        while control.status().await.unwrap().generation_id == before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("confirmed redirect");
 }
 
 async fn duplex() -> (Arc<support::Harness>, ControlHandle, Socket) {
@@ -771,7 +803,7 @@ async fn duplex_with_adapter(
         io.clone(),
         Some(io.clone()),
         ModelBundle {
-            decider: Arc::new(NoopDecider),
+            decider: Arc::new(deskdive::models::LocalDecider::default()),
             brain,
             speech: speech::build(&passthrough, None).unwrap(),
             motor: io.clone(),
@@ -789,10 +821,8 @@ async fn duplex_with_adapter(
     mic.unbounded_send(vec![2_048; 4_800]).unwrap();
     let (mut socket, _) = handshake(listener).await;
     assert!(receive(&mut socket).await["realtimeInput"]["audio"].is_object());
-    assert!(
-        receive(&mut socket).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]
-            .is_object()
-    );
+    assert_eq!(io.captures.load(std::sync::atomic::Ordering::Relaxed), 0);
+    commit_utterance(&mut socket, &control, "describe the screen").await;
     (io, control, socket)
 }
 
@@ -911,7 +941,7 @@ async fn live_tool_response_waits_for_the_clean_post_action_image() {
 async fn wait_after_barge_in_gets_feedback_before_inspect_and_action() {
     let (io, control, mut socket) = duplex().await;
     let mut events = control.events().await.unwrap();
-    send(&mut socket, json!({"serverContent":{"interrupted":true}})).await;
+    redirect(&mut socket, &control).await;
     send(
         &mut socket,
         json!({"serverContent":{"outputTranscription":{"text":"next"}}}),
@@ -975,7 +1005,7 @@ async fn live_redirect_preserves_the_original_deadline_on_the_same_mic_and_socke
     let limit = support::config().model_timeout;
     let task_limit = Duration::from_secs(15 * 60);
     let hop = limit - Duration::from_secs(5);
-    let mut elapsed = Duration::ZERO;
+    let started = Instant::now();
     let mut seq = 101;
     let pcm_audio = async |io: &support::Harness, socket: &mut Socket, sample: i16| {
         io.microphones.lock().unwrap()[0]
@@ -994,15 +1024,16 @@ async fn live_redirect_preserves_the_original_deadline_on_the_same_mic_and_socke
             break;
         }
     };
-    while elapsed < task_limit - Duration::from_secs(5) {
-        let step = hop.min((task_limit - Duration::from_secs(5)) - elapsed);
+    // The socket and addressability checks also consume the original task budget.
+    let until = started + task_limit - Duration::from_secs(5);
+    while Instant::now() < until {
+        let step = hop.min(until.saturating_duration_since(Instant::now()));
         tokio::time::pause();
         tokio::time::advance(step).await;
         tokio::time::resume();
-        elapsed += step;
         pcm_audio(&io, &mut socket, seq).await;
         seq += 1;
-        send(&mut socket, json!({"serverContent":{"interrupted":true}})).await;
+        redirect(&mut socket, &control).await;
         send(
             &mut socket,
             json!({"serverContent":{"outputTranscription":{"text":"next"}}}),
@@ -1397,7 +1428,7 @@ async fn live_scroll_requires_whole_nonzero_wheel_ticks_in_range() {
 }
 
 #[tokio::test]
-async fn live_scroll_stops_on_the_third_refusal_despite_argument_corrections() {
+async fn live_scroll_keeps_reporting_refusals_after_argument_corrections() {
     let mut live = Live::open().await;
     for seq in 1..=3 {
         live.rejected("scroll", json!({"target":"Page","delta":0}), "delta")
@@ -1414,15 +1445,15 @@ async fn live_scroll_stops_on_the_third_refusal_despite_argument_corrections() {
                 result: ResultMsg::Failed("fixture".into()),
             })
             .unwrap();
-        if seq < 3 {
+        {
             let reply = receive(&mut live.socket).await;
             let response = &reply["toolResponse"]["functionResponses"][0];
             assert_eq!(response["response"]["result"]["status"], "failed");
         }
     }
     assert!(matches!(
-        timeout(Duration::from_secs(2), live.events.next()).await,
-        Ok(Some(Err(ModelError::NoProgress(_))))
+        live.accepted("inspect", json!({}), 4).await,
+        Update::Ready(Action::Inspect { .. })
     ));
 }
 
@@ -1589,7 +1620,7 @@ async fn live_local_eviction_reuses_the_socket_until_one_granted_go_away() {
         .unwrap();
     let (mut next, setup) = live_setup(&listener).await;
     let prefix = setup["systemInstruction"].to_string();
-    assert!(prefix.contains("second") && !prefix.contains("first"));
+    assert!(prefix.contains("second") && prefix.contains("first"));
     assert!(prefix.contains("draining question") && prefix.contains("drained answer"));
     let Some(Ok(BrainEvent::EpochStarted {
         connection_id: next_id,
@@ -2835,11 +2866,13 @@ async fn ordinary_utterances_share_one_socket_then_rotate_while_listening() {
     mic.unbounded_send(vec![2048; 4800]).unwrap();
     let (mut ws, _) = handshake(&listener).await;
     assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
-    assert!(
-        receive(&mut ws).await["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object()
-    );
+    commit_utterance(&mut ws, &handle, "first question").await;
     let first = handle.status().await.unwrap();
-    send(&mut ws, json!({"serverContent":{"inputTranscription":{"text":"first question"},"outputTranscription":{"text":"first answer"}}})).await;
+    send(
+        &mut ws,
+        json!({"serverContent":{"outputTranscription":{"text":"first answer"}}}),
+    )
+    .await;
     send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end1","name":"finish","args":{"status":"completed","summary":"first answer"}}]}})).await;
     send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
     wait_listening(&handle).await;
@@ -2856,8 +2889,12 @@ async fn ordinary_utterances_share_one_socket_then_rotate_while_listening() {
         .decode(onset["realtimeInput"]["audio"]["data"].as_str().unwrap())
         .unwrap();
     assert!(data.ends_with(&3000_i16.to_le_bytes().repeat(4800)));
-    assert_eq!(handle.status().await.unwrap().state, SessionState::Running);
-    send(&mut ws, json!({"serverContent":{"inputTranscription":{"text":"second question"},"outputTranscription":{"text":"second answer"}}})).await;
+    commit_utterance(&mut ws, &handle, "second question").await;
+    send(
+        &mut ws,
+        json!({"serverContent":{"outputTranscription":{"text":"second answer"}}}),
+    )
+    .await;
     send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end2","name":"finish","args":{"status":"completed","summary":"second answer"}}]}})).await;
     send(
         &mut ws,

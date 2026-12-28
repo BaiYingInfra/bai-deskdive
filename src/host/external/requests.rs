@@ -124,8 +124,7 @@ fn metadata_bytes(canonical: Option<&CanonicalMutation>, state: &RequestState) -
         Some(CanonicalMutation::Annotate(a)) => size_of_val(a.changes.as_slice()),
         _ => 0,
     };
-    // SubmitReply includes the inline ReviewProgress slot. The named encoding
-    // below also charges its fields when a reviewed prefix is pending.
+    // Charge the boxed reply in addition to its named encoding.
     let reply = match state {
         RequestState::Submitted(_) => size_of::<SubmitReply>(),
         _ => 0,
@@ -176,7 +175,7 @@ impl Requests {
 
     pub fn get_result(&self, client: ClientId, id: RequestId) -> Option<RequestState> {
         let entry = &self.0[self.index(client, id.into())?];
-        // A retired controller may read a landed receipt, never a stale review.
+        // A retired controller may read only settled receipts.
         if entry.record.canonical.is_none() && entry.record.state.is_pending() {
             return None;
         }
@@ -281,11 +280,7 @@ impl Requests {
             // A late settlement must never resurrect an evicted key.
             return;
         };
-        let current = &self.0[i].record.state;
-        // Once the caller has seen a review, only its final receipt can replace it.
-        if !current.is_pending()
-            || (matches!(current, RequestState::Submitted(_)) && state.is_pending())
-        {
+        if !self.0[i].record.state.is_pending() {
             return;
         }
         let mut entry = self.0.remove(i).unwrap();

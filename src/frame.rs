@@ -2,9 +2,13 @@
 
 use crate::{
     config::VisualHistoryFormat,
-    desktop::{MonitorInfo, Observation, ObservationRef, Rect, WindowInfo},
+    desktop::{
+        CaptureRequest, DesktopBackend, DesktopError, MonitorInfo, Observation, ObservationRef,
+        Receipt, Rect, WindowInfo,
+    },
+    host::SubmitOptions,
     models::FrameView,
-    surface::SurfaceBindingRef,
+    surface::{AdmissionStamp, SurfaceBindingRef, SurfaceKind},
 };
 use std::{
     collections::VecDeque,
@@ -215,6 +219,8 @@ fn bin_luma([r, g, b]: [u64; 3], count: u64) -> u8 {
 pub struct VisualCandidate {
     pub observation: ObservationRef,
     pub captured_at: Instant,
+    /// Supplied at acquisition. A binding alone cannot prove a privacy revision.
+    pub admission: Option<AdmissionStamp>,
 }
 
 /// Capture before starting asynchronous reference resolution.
@@ -309,10 +315,34 @@ impl EphemeralVisualHistory {
         view: FrameView,
         frame: &Observation,
     ) -> bool {
+        self.record_frame(binding, None, view, frame)
+    }
+
+    pub fn record_admitted(
+        &mut self,
+        admission: AdmissionStamp,
+        view: FrameView,
+        frame: &Observation,
+    ) -> bool {
+        self.record_frame(admission.binding, Some(admission), view, frame)
+    }
+
+    fn record_frame(
+        &mut self,
+        binding: SurfaceBindingRef,
+        admission: Option<AdmissionStamp>,
+        view: FrameView,
+        frame: &Observation,
+    ) -> bool {
         if self.fps == 0 {
             return false;
         }
-        if self.binding.is_some_and(|current| current != binding) {
+        if self.binding.is_some_and(|current| current != binding)
+            || self
+                .frames
+                .back()
+                .is_some_and(|last| last.candidate.admission != admission)
+        {
             self.revoke_and_zeroize();
         }
         self.expire();
@@ -345,6 +375,7 @@ impl EphemeralVisualHistory {
                 observation_id,
             },
             captured_at,
+            admission,
         };
         let mut pixels = vec![0; self.frame_bytes].into_boxed_slice();
         let (y, chroma) = pixels.split_at_mut(Self::Y_SIZE);
@@ -464,15 +495,31 @@ struct Scene {
     colors: Option<Box<TileColors>>,
 }
 
+impl Drop for Scene {
+    fn drop(&mut self) {
+        self.signature.digest.zeroize();
+        self.signature.luma.as_mut_slice().zeroize();
+        if let Some(colors) = self.colors.as_deref_mut() {
+            colors.zeroize();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct FrameGate {
     color_change_detection: bool,
+    admission: Option<AdmissionStamp>,
     last_sent: Option<u64>,
     committed: Option<Scene>,
     pending: Option<Scene>,
 }
 
 impl FrameGate {
+    /// Discard both the upload in flight and its acknowledged baseline.
+    pub fn revoke_and_zeroize(&mut self) {
+        *self = Self::with_color_change_detection(self.color_change_detection);
+    }
+
     pub fn with_color_change_detection(color_change_detection: bool) -> Self {
         Self {
             color_change_detection,
@@ -482,6 +529,24 @@ impl FrameGate {
 
     /// Only the matching upload can promote a candidate to the comparison baseline.
     pub fn mark_sent(&mut self, observation_id: u64) {
+        if self.admission.is_none() {
+            self.commit_upload(observation_id);
+        }
+    }
+
+    /// Observation IDs can repeat across bindings. Keep the upload's original stamp.
+    pub fn mark_sent_admitted(&mut self, observation_id: u64, admission: AdmissionStamp) {
+        if self.admission == Some(admission)
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|s| s.id == observation_id)
+        {
+            self.commit_upload(observation_id);
+        }
+    }
+
+    fn commit_upload(&mut self, observation_id: u64) {
         self.last_sent = Some(observation_id);
         if self
             .pending
@@ -550,6 +615,27 @@ impl FrameGate {
     }
 
     pub fn observe(&mut self, observation: &Observation) -> FrameDecision {
+        self.observe_frame(observation, None)
+    }
+
+    /// Even identical pixels need a fresh upload after admission changes.
+    pub fn observe_admitted(
+        &mut self,
+        observation: &Observation,
+        admission: AdmissionStamp,
+    ) -> FrameDecision {
+        self.observe_frame(observation, Some(admission))
+    }
+
+    fn observe_frame(
+        &mut self,
+        observation: &Observation,
+        admission: Option<AdmissionStamp>,
+    ) -> FrameDecision {
+        if self.admission != admission {
+            self.revoke_and_zeroize();
+            self.admission = admission;
+        }
         let mut colors = self.color_change_detection.then(Box::<TileColors>::default);
         let next = self.pending.insert(Scene {
             id: observation.observation_id,
@@ -604,6 +690,56 @@ impl FrameGate {
     ) -> RoiComparison {
         compare_roi(before, after, roi, CaretContext::Public)
     }
+}
+
+/// A receipt samples only the target rows of a passive capture. No image or
+/// observation ID escapes to the Owner, the visual history or a verifier.
+/// None means the caller still needs its normal post-action observation.
+pub async fn receipt_change(
+    desktop: &dyn DesktopBackend,
+    request: &CaptureRequest,
+    before: &Observation,
+    receipt: Receipt,
+    target_roi: Option<Rect>,
+    options: SubmitOptions,
+    checkpoints: &[u8],
+) -> Result<Option<RoiComparison>, DesktopError> {
+    let receipt_only = !options.return_observation && checkpoints.is_empty();
+    let (true, Some(roi)) = (receipt_only, target_roi) else {
+        return Ok(None);
+    };
+    let binding = desktop.binding();
+    if binding.kind != SurfaceKind::Native
+        || before.observation_id == 0
+        || before.observation_id != receipt.observation_id
+        || frame_roi(before, roi).is_none()
+    {
+        return Ok(None);
+    }
+    let revision = desktop.visibility_revision();
+    let source = desktop.source_revision(before.observation_id);
+    // Keep native protection and coverage checks on the entire source.
+    // compare_roi borrows the crop, including on reduced captures.
+    let after = desktop.observe_passive(request.clone()).await?;
+    if desktop.binding() != binding
+        || desktop.visibility_revision() != revision
+        || desktop.source_revision(before.observation_id) != source
+    {
+        return Err(DesktopError::Cancelled);
+    }
+    let delta = OsDelta::between(
+        before.active_window.as_ref(),
+        after.active_window.as_ref(),
+        false,
+    );
+    if after.captured_at < receipt.completed_at
+        || after.observation_id != 0
+        || delta.focus_changed
+        || delta.geometry_changed
+    {
+        return Ok(Some(RoiComparison::Inconclusive));
+    }
+    Ok(Some(compare_roi(before, &after, roi, CaretContext::Public)))
 }
 
 pub(crate) enum CaretContext {
@@ -856,6 +992,55 @@ mod tests {
         surface_id: 8,
         binding_generation: 1,
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_changes_revoke_history_and_force_a_new_upload() {
+        let mut history = EphemeralVisualHistory::new(VisualHistoryFormat::Luma);
+        let mut gate = FrameGate::default();
+        let mut frame = observation(1, &[]);
+        let mut admission = AdmissionStamp {
+            binding: BINDING,
+            visibility_revision: 1,
+            protection_revision: 2,
+            focus_generation: 3,
+        };
+        for change in 0..=3 {
+            let previous = admission;
+            match change {
+                1 => admission.visibility_revision += 1,
+                2 => admission.protection_revision += 1,
+                3 => admission.focus_generation += 1,
+                _ => {}
+            }
+            let before = history.begin_lookup();
+            assert!(history.record_admitted(admission, FrameView::Clean, &frame));
+            let at = frame.captured_at;
+            if frame.observation_id > 1 {
+                assert!(history.lookup(before, at..=at).is_none());
+            }
+            let candidate = history.lookup(history.begin_lookup(), at..=at).unwrap();
+            assert_eq!(candidate.admission, Some(admission));
+            assert_eq!(
+                gate.observe_admitted(&frame, admission).reason,
+                FrameReason::Initial
+            );
+            gate.mark_sent(frame.observation_id);
+            if previous != admission {
+                gate.mark_sent_admitted(frame.observation_id, previous);
+            }
+            assert_eq!(gate.last_sent_observation_id(), None);
+            gate.mark_sent_admitted(frame.observation_id, admission);
+            assert_eq!(
+                gate.observe_admitted(&frame, admission).reason,
+                FrameReason::Unchanged
+            );
+            frame.observation_id += 1;
+        }
+        gate.revoke_and_zeroize();
+        gate.mark_sent_admitted(frame.observation_id - 1, admission);
+        assert!(gate.pending.is_none() && gate.committed.is_none());
+        assert_eq!(gate.last_sent_observation_id(), None);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn visual_history_format_comparison() {

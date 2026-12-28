@@ -199,8 +199,8 @@ pub enum BlockOutcome {
     },
 }
 
-/// Immutable desktop evidence from the client's delivered source. Later
-/// captures can refresh individual step pins, never the workflow's scope.
+/// Topology, deadlines and exclusions stay fixed across owned window changes.
+#[derive(Clone)]
 pub(super) struct WorkflowScope {
     pub deadline: Instant,
     pub binding: super::SurfaceBindingRef,
@@ -214,6 +214,23 @@ pub(super) struct WorkflowScope {
 }
 
 impl WorkflowScope {
+    pub fn owns_popup(&self, next: &crate::desktop::WindowIdentity) -> bool {
+        if next.id.trim().is_empty() || next.id == self.window.id {
+            return false;
+        }
+        match (self.window.process_id, next.process_id) {
+            (Some(owner), Some(pid)) => owner != 0 && owner == pid,
+            (None, None) => {
+                self.window
+                    .app
+                    .as_deref()
+                    .is_some_and(|app| !app.trim().is_empty())
+                    && self.window.app == next.app
+            }
+            _ => false,
+        }
+    }
+
     pub fn check_target(
         &self,
         target: &crate::desktop::TargetBinding,
@@ -236,8 +253,9 @@ impl WorkflowScope {
 pub(super) struct BlockRun {
     pub proposal_id: u64,
     pub workflow: Option<Arc<WorkflowScope>>,
+    pub rebound: bool,
     dry_run: bool,
-    checkpoints: Vec<u8>,
+    pub checkpoints: Vec<u8>,
     ordinal: u8,
     windows: Vec<StepWindow>,
     armed: bool,
@@ -300,6 +318,7 @@ impl BlockRun {
             Self {
                 proposal_id,
                 workflow: None,
+                rebound: false,
                 dry_run,
                 checkpoints: Vec::new(),
                 ordinal: 0,

@@ -1,11 +1,11 @@
 //! Message, tool and image formats for Chat, Messages and Ollama.
 use super::{
-    ModelError, ProfileConfig, anthropic, deepseek,
+    FinishKind, ModelError, ProfileConfig, anthropic, deepseek,
     history::HttpEpoch,
     media, ollama, openai_compat, trace,
     transport::{AttemptError, Transport, disable_thinking, invalid_response},
 };
-use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings};
+use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings, terminal};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -32,7 +32,7 @@ pub(in crate::models) struct Reply {
     pub reasoning: Option<String>,
     pub calls: BTreeMap<u64, Call>,
     pub blocks: BTreeMap<u64, anthropic::Block>,
-    pub truncated: bool,
+    pub kind: Option<FinishKind>,
     pub protocol_error: Option<String>,
 }
 
@@ -110,6 +110,22 @@ impl Codec for Protocol {
     type Reply = Reply;
     const CHAT: bool = true;
 
+    fn thinking(&self) -> u32 {
+        match self {
+            Self::Anthropic {
+                thinking: anthropic::Thinking::Enabled(n),
+            } => *n,
+            _ => 0,
+        }
+    }
+
+    fn finish_kind(reply: &Reply, completed: bool, done: bool) -> FinishKind {
+        if reply.protocol_error.is_some() {
+            return FinishKind::Invalid;
+        }
+        terminal(reply.kind, completed || done, !reply.calls.is_empty())
+    }
+
     fn drain_usage(&self) -> bool {
         !matches!(self, Self::Anthropic { .. } | Self::Ollama { .. })
     }
@@ -179,6 +195,7 @@ impl Codec for Protocol {
         declarations: Vec<Value>,
         epoch: &HttpEpoch,
         messages: Vec<Value>,
+        output: Option<u32>,
     ) -> Result<reqwest::RequestBuilder, ModelError> {
         let mut payload = json!({"stream":true});
         payload["messages"] = Value::Array(messages);
@@ -207,6 +224,7 @@ impl Codec for Protocol {
                     payload,
                     declarations,
                     *thinking,
+                    output,
                     cfg.cache.anthropic_breakpoint == Some(true),
                 ));
             }
@@ -238,6 +256,15 @@ impl Codec for Protocol {
                 "/chat/completions"
             }
         };
+        if let Some(limit) = output {
+            match self {
+                Self::Ollama { .. } => payload["options"]["num_predict"] = json!(limit),
+                Self::OpenAI {
+                    effort: Some(_), ..
+                } => payload["max_completion_tokens"] = json!(limit),
+                _ => payload["max_tokens"] = json!(limit),
+            }
+        }
         payload["tools"] = declarations
             .into_iter()
             .map(|f| json!({"type":"function","function":f}))
@@ -252,7 +279,15 @@ impl Codec for Protocol {
             Self::Ollama { .. } => ollama::absorb(reply, &record)?,
             _ => openai_compat::absorb(reply, &record)?,
         };
-        if reply.truncated {
+        if matches!(
+            reply.kind,
+            Some(
+                FinishKind::Length
+                    | FinishKind::Filtered
+                    | FinishKind::Invalid
+                    | FinishKind::Incomplete
+            )
+        ) {
             reply.text.truncate(offset);
         }
         Ok(done)
@@ -276,9 +311,6 @@ impl Codec for Protocol {
                 .sum::<usize>()
     }
     fn finish(&self, reply: Reply, completed: bool, done: bool) -> Result<Assistant, ModelError> {
-        if reply.truncated {
-            return Err(ModelError::Protocol("Incomplete chat completion".into()));
-        }
         if let Some(error) = &reply.protocol_error {
             return Err(ModelError::Protocol(error.clone()));
         }

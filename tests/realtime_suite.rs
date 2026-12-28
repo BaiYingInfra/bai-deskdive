@@ -1424,6 +1424,7 @@ async fn local_websocket_presets_cancel_and_truncate_at_the_played_item_offset()
             precision: PlaybackPrecision::Confirmed,
             samples: 485,
         };
+        let flushes = audio.flush_count();
         audio.set_playback_position(Some(position));
         send(&mut ws, json!({"type":"input_audio_buffer.speech_started"})).await;
         assert_eq!(
@@ -1438,9 +1439,13 @@ async fn local_websocket_presets_cancel_and_truncate_at_the_played_item_offset()
             }),
             "{kind}"
         );
+        use deskdive::audio::AudioBackend;
+        assert_eq!(audio.raw_playback_position(), Some(position), "{kind}");
+        assert_eq!(audio.heard_prefix(), None, "{kind}");
+        assert_eq!(audio.flush_count(), flushes, "{kind}");
+        owner.stop().await.unwrap();
         assert_eq!(audio.heard_prefix(), Some(position), "{kind}");
         assert!(audio.playback().is_empty());
-        owner.stop().await.unwrap();
     }
 }
 
@@ -1495,8 +1500,8 @@ async fn stop_after_barge_in(inspect: bool) {
     }
     while read(&mut ws).await["type"] != "response.cancel" {}
     let current = owner.status().await.unwrap();
-    assert!(current.generation_id > opening.generation_id);
-    assert_eq!(current.observation_id, None);
+    assert_eq!(current.generation_id, opening.generation_id);
+    assert_eq!(current.observation_id, opening.observation_id);
     send(
         &mut ws,
         json!({"type":"response.done","response":{"id":"old","status":"cancelled"}}),

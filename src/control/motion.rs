@@ -93,11 +93,14 @@ pub(super) fn needs_continuous_samples(goal: &MotorGoal) -> bool {
 
 /// Keep verification in virtual desktop pixels, even on a reduced capture.
 pub(super) fn target_roi(screen: Rect, start: HudTarget, end: Option<HudTarget>) -> Option<Rect> {
-    let area = |target: HudTarget| {
+    let area = |target: HudTarget| -> Option<Rect> {
         let (x, y) = target.point;
-        if let Some(bounds) = target.bounds.filter(|r| r.contains(x, y)) {
-            bounds
-        } else if end.is_some() {
+        NormPoint::from_pixel(screen, x, y).ok()?;
+        if let Some(bounds) = target.bounds {
+            NormPoint::from_pixel(bounds, x, y).ok()?;
+            return Some(bounds);
+        }
+        Some(if end.is_some() {
             Rect {
                 x,
                 y,
@@ -111,10 +114,10 @@ pub(super) fn target_roi(screen: Rect, start: HudTarget, end: Option<HudTarget>)
                 width: 160,
                 height: 120,
             }
-        }
+        })
     };
-    let a = area(start);
-    let b = end.map_or(a, area);
+    let a = area(start)?;
+    let b = end.map_or(Some(a), area)?;
     let left = a.x.min(b.x).max(screen.x);
     let top = a.y.min(b.y).max(screen.y);
     let right = |r: Rect| i64::from(r.x) + i64::from(r.width);
@@ -1151,6 +1154,18 @@ impl Trajectory {
                     let now = Instant::now();
                     check_expiry(now.saturating_duration_since(due))?;
                     if pressed {
+                        // Multi-click bursts freeze the original point. Recheck
+                        // the emitted pixel against the admitted pickup before
+                        // apply_edge samples the live surface and hit window.
+                        let attempt = work.attempt.as_ref().expect("admitted motion");
+                        let anchor = point.to_pixel(frame.bounds)?;
+                        if !attempt
+                            .bound
+                            .get()
+                            .is_some_and(|bound| bound.request().target.anchor == Some(anchor))
+                        {
+                            return Err(attempt.refuse(RefusalCode::StaleTarget));
+                        }
                         if click
                             && self.completed_clicks > 0
                             && self.last_press_at.is_none_or(|t| {
@@ -1234,6 +1249,113 @@ impl Trajectory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn receipt_only_uses_desktop_pixels_and_never_publishes_the_crop() {
+        use crate::{
+            desktop::FakeDesktop,
+            frame::{RoiComparison, receipt_change},
+        };
+        let desktop = FakeDesktop::new();
+        let request = CaptureRequest {
+            max_size: Some((640, 360)),
+            ..Default::default()
+        };
+        let before = desktop.observe(request.clone()).await.unwrap();
+        let receipt = Receipt {
+            observation_id: before.observation_id,
+            started_at: Instant::now(),
+            completed_at: Instant::now(),
+        };
+        let target = HudTarget {
+            point: (400, 300),
+            bounds: None,
+        };
+        let roi = target_roi(before.bounds, target, None).unwrap();
+        assert_eq!(
+            roi,
+            Rect {
+                x: 320,
+                y: 240,
+                width: 160,
+                height: 120
+            }
+        );
+        let sample = |roi, return_observation, checkpoints| {
+            receipt_change(
+                &desktop,
+                &request,
+                &before,
+                receipt,
+                roi,
+                SubmitOptions {
+                    return_observation,
+                    ..Default::default()
+                },
+                checkpoints,
+            )
+        };
+        assert_eq!(sample(Some(roi), true, &[]).await.unwrap(), None);
+        assert_eq!(sample(Some(roi), false, &[2]).await.unwrap(), None);
+        assert_eq!(sample(None, false, &[]).await.unwrap(), None);
+        for invalid in [Rect { x: -1, ..roi }, Rect { width: 0, ..roi }] {
+            assert_eq!(sample(Some(invalid), false, &[]).await.unwrap(), None);
+        }
+        let mut pixels = image::RgbaImage::new(1280, 720);
+        let paint = image::RgbaImage::from_pixel(20, 20, image::Rgba([255; 4]));
+        image::imageops::replace(&mut pixels, &paint, 1000, 20);
+        desktop.set_frame(pixels.clone()).unwrap();
+        assert_eq!(
+            sample(Some(roi), false, &[]).await.unwrap(),
+            Some(RoiComparison::Unchanged)
+        );
+        image::imageops::replace(&mut pixels, &paint, 400, 300);
+        desktop.set_frame(pixels).unwrap();
+        assert_eq!(
+            sample(Some(roi), false, &[]).await.unwrap(),
+            Some(RoiComparison::MeaningfulChange)
+        );
+        let history = desktop.observations();
+        assert_eq!(history.len(), 1);
+        assert!(Arc::ptr_eq(&history[0].frame, &before.frame));
+        assert_eq!(
+            desktop.observe(request).await.unwrap().observation_id,
+            before.observation_id + 1
+        );
+    }
+
+    #[test]
+    fn receipt_roi_clips_at_signed_edges_but_rejects_offscreen_points_and_wrong_boxes() {
+        let screen = Rect {
+            x: -400,
+            y: -200,
+            width: 400,
+            height: 300,
+        };
+        let start = HudTarget {
+            point: (-400, -200),
+            bounds: None,
+        };
+        assert_eq!(
+            target_roi(screen, start, None),
+            Some(Rect {
+                width: 80,
+                height: 60,
+                ..screen
+            })
+        );
+        let outside = HudTarget {
+            point: (0, 0),
+            bounds: None,
+        };
+        assert_eq!(target_roi(screen, outside, None), None);
+        assert_eq!(target_roi(screen, start, Some(outside)), None);
+        let wrong = HudTarget {
+            bounds: Some(Rect { x: -390, ..screen }),
+            ..start
+        };
+        assert_eq!(target_roi(screen, wrong, None), None);
+    }
 
     #[test]
     fn slow_capture_and_backpressure_skip_old_beats_without_drift() {

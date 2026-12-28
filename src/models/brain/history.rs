@@ -5,16 +5,81 @@ use super::{
 };
 use crate::{
     config::{EpochSnapshot, MemoryProfileId, MemorySnapshot, MemoryStore, ProviderCacheConfig},
+    context::Privacy,
     control::{ResultMsg, Update},
     desktop::Observation,
     frame::FrameDelivery,
-    models::{ConnectionId, Verdict},
+    models::{
+        ConnectionId, Output, Verdict,
+        exchange::{ExchangeContext, ExchangeSnapshot},
+    },
 };
+use futures::StreamExt;
 use serde_json::json;
 use std::sync::{Arc, OnceLock};
 
 use crate::control::TaskKind;
 use serde_json::Value;
+
+impl ExchangeSnapshot {
+    pub(in crate::models) fn admitted(&self) -> bool {
+        let privacy = &self.handover.privacy;
+        privacy.permits(self.response.origin.turn_id)
+            && privacy.stamp.is_none_or(|s| s.binding == self.surface)
+    }
+
+    pub(in crate::models) fn same_admission(&self, other: &Self) -> bool {
+        self.surface == other.surface
+            && self.admitted()
+            && other.admitted()
+            && self.handover.privacy.matches(&other.handover.privacy)
+    }
+}
+
+tokio::task_local! {
+    static OPTIONS: crate::context::session::BrainOptions;
+}
+
+pub(in crate::models) fn options() -> crate::context::session::BrainOptions {
+    OPTIONS.try_with(|options| *options).unwrap_or_default()
+}
+
+/// The producer is polled inline. Guard the outside of its event queue so
+/// revocation also discards already-buffered deltas, retries, encodes and
+/// socket writes. A replacement handover cannot revive the old producer.
+pub(in crate::models) fn guard_output(stream: Output<BrainEvent>) -> Output<BrainEvent> {
+    use std::task::Poll;
+    let Some(owner) = ExchangeContext::current() else {
+        return stream;
+    };
+    let Some(opening) = owner.latest().filter(ExchangeSnapshot::admitted) else {
+        return futures::stream::once(async { Err(ModelError::Cancelled) }).boxed();
+    };
+    let privacy = opening.handover.privacy.clone();
+    let options = opening.handover.options;
+    let surface = opening.surface;
+    let mut revoked = Box::pin(privacy.revoked.clone().cancelled_owned());
+    let mut stream = Some(stream);
+    futures::stream::poll_fn(move |cx| {
+        let Some(output) = &mut stream else {
+            return Poll::Ready(None);
+        };
+        let current = || {
+            owner.latest().is_some_and(|s| {
+                s.surface == surface && s.admitted() && privacy.matches(&s.handover.privacy)
+            })
+        };
+        if revoked.as_mut().poll(cx).is_pending() && current() {
+            let result = OPTIONS.sync_scope(options, || output.poll_next_unpin(cx));
+            if current() {
+                return result;
+            }
+        }
+        stream = None;
+        Poll::Ready(Some(Err(ModelError::Cancelled)))
+    })
+    .boxed()
+}
 
 pub(in crate::models) fn guide_tool(name: &str) -> bool {
     matches!(
@@ -29,6 +94,10 @@ pub(in crate::models) fn tool_allowed(
     blocks: bool,
     still: bool,
 ) -> bool {
+    let name = tools::canonical_name(name);
+    if name == "hold" {
+        return mode == TaskKind::Run && options().hold.is_some();
+    }
     if name == crate::models::FINISH_TOOL_NAME {
         return mode == TaskKind::Run;
     }
@@ -53,7 +122,12 @@ pub(in crate::models) fn declarations_for_mode(
     blocks: bool,
     still: bool,
 ) -> Vec<Value> {
-    let mut declarations = tools::declarations(motor);
+    let options = options();
+    let mut declarations = tools::profiled(
+        motor,
+        options.profile,
+        options.hold.is_some() && mode == TaskKind::Run,
+    );
     declarations.retain(|tool| {
         tool["name"]
             .as_str()
@@ -182,9 +256,10 @@ impl MemoryRecord {
 /// Bounded folded records for local addressability decisions.
 #[derive(Clone, Default)]
 pub struct SessionMemory {
+    pub(crate) privacy: Privacy,
     records: Vec<MemoryRecord>,
     recent: OnceLock<Vec<String>>,
-    events: usize,
+    legacy_start: usize,
     next_sequence: usize,
 }
 
@@ -194,11 +269,82 @@ impl SessionMemory {
 
     /// Append an already folded line. Shrinking the prefix requires a new epoch.
     pub fn append(&mut self, line: String) -> Option<EpochRotationReason> {
+        self.records.drain(..self.legacy_start);
+        self.legacy_start = 0;
         self.push(MemoryRecord::from_line(line))
     }
 
-    pub(crate) fn from_summary(summary: &str) -> Self {
-        let mut memory = Self::default();
+    pub(crate) fn projection(summary: &str, privacy: Privacy) -> Self {
+        let mut memory = Self {
+            privacy,
+            ..Self::default()
+        };
+        for line in summary.lines() {
+            memory.append_working(line.to_owned());
+        }
+        memory
+    }
+
+    pub(crate) fn append_working(&mut self, line: String) -> bool {
+        self.commit_record(MemoryRecord::from_line(line))
+    }
+
+    pub(crate) fn retained(&self) -> usize {
+        self.records.len()
+    }
+
+    // The Decider sees a small slice of the same records. Its local eviction
+    // cannot remove text from the Brain projection or trigger an epoch change.
+    fn commit_record(&mut self, mut record: MemoryRecord) -> bool {
+        use crate::context::replay::{MAX_CONTEXT, tokens};
+        if !self.privacy.current() || record.text.is_empty() {
+            return false;
+        }
+        record.sequence = self.next_sequence;
+        self.next_sequence += 1;
+        self.recent.take();
+        record.text = record.text.replace(['\r', '\n'], " ");
+        let cost = tokens(record.text.as_bytes());
+        if cost > MAX_CONTEXT {
+            // Recent text is optional. Keep the outcome identifiable and
+            // disclose omitted text instead of returning a clipped quotation.
+            record.text = "Large prior turn omitted".into();
+        }
+        self.records.push(record);
+        let mut left = MAX_CONTEXT;
+        let mut keep = 0;
+        for line in self.records.iter().rev().take(128) {
+            let Some(rest) = left.checked_sub(tokens(line.text.as_bytes()) + usize::from(keep > 0))
+            else {
+                break;
+            };
+            left = rest;
+            keep += 1;
+        }
+        let removed = self.records.len() - keep;
+        self.records.drain(..removed);
+        let mut size = 0;
+        let old = self.legacy_start;
+        self.legacy_start = keep;
+        for line in self.records.iter().rev() {
+            size += line.text.chars().count() + usize::from(size > 0);
+            if size > Self::MAX_CHARS {
+                break;
+            }
+            self.legacy_start -= 1;
+        }
+        removed + self.legacy_start > old
+    }
+
+    pub(crate) fn working_summary(&self) -> String {
+        self.lines_since(0).collect::<Vec<_>>().join("\n")
+    }
+
+    pub(crate) fn from_summary_at(summary: &str, privacy: Privacy) -> Self {
+        let mut memory = Self {
+            privacy,
+            ..Self::default()
+        };
         for line in summary.lines() {
             memory.append(line.into());
         }
@@ -213,8 +359,18 @@ impl SessionMemory {
     pub(crate) fn lines_since(&self, watermark: usize) -> impl Iterator<Item = &str> {
         self.records
             .iter()
-            .filter(move |r| r.sequence >= watermark)
+            .filter(move |r| self.privacy.current() && r.sequence >= watermark)
             .map(|r| r.text.as_str())
+    }
+
+    pub(crate) fn legacy_lines_since(&self, watermark: usize) -> impl Iterator<Item = &str> {
+        self.lines_since(
+            watermark.max(
+                self.records
+                    .get(self.legacy_start)
+                    .map_or(self.next_sequence, |r| r.sequence),
+            ),
+        )
     }
 
     /// An external prefix replaces the history known at flush time. Preserve
@@ -224,25 +380,25 @@ impl SessionMemory {
         snapshot: &mut Arc<EpochSnapshot>,
         watermark: Option<usize>,
     ) -> Self {
-        if snapshot.summary.is_empty() {
+        if self.privacy.stamp.is_some() || !self.privacy.current() || snapshot.summary.is_empty() {
             // The live fold already includes every retained post-flush commit.
-            Arc::make_mut(snapshot).summary = self.summary();
-            return Self::from_summary(&snapshot.summary);
+            Arc::make_mut(snapshot).summary = self.working_summary();
+            return Self::projection(&snapshot.summary, self.privacy.clone());
         }
-        let mut folded = Self::from_summary(&snapshot.summary);
+        let mut folded = Self::projection(&snapshot.summary, self.privacy.clone());
         if let Some(watermark) = watermark
             && watermark != self.watermark()
         {
             for record in self.records.iter().filter(|r| r.sequence >= watermark) {
-                folded.push(record.clone());
+                folded.commit_record(record.clone());
             }
-            Arc::make_mut(snapshot).summary = folded.summary();
+            Arc::make_mut(snapshot).summary = folded.working_summary();
         }
         folded
     }
 
     fn push(&mut self, mut record: MemoryRecord) -> Option<EpochRotationReason> {
-        if record.text.is_empty() {
+        if !self.privacy.current() || record.text.is_empty() {
             return None;
         }
         if let Some((end, _)) = record.text.char_indices().nth(Self::MAX_CHARS) {
@@ -293,7 +449,10 @@ impl SessionMemory {
     }
 
     pub fn summary(&self) -> String {
-        self.records
+        if !self.privacy.current() {
+            return String::new();
+        }
+        self.records[self.legacy_start..]
             .iter()
             .map(|r| r.text.as_str())
             .collect::<Vec<_>>()
@@ -302,8 +461,13 @@ impl SessionMemory {
 
     /// Give the Decider at most the most recent batch.
     pub fn recent_lines(&self) -> &[String] {
+        if !self.privacy.current() {
+            return &[];
+        }
         self.recent.get_or_init(|| {
-            self.records[self.records.len().saturating_sub(Self::FOLD_EVENTS)..]
+            self.records[self
+                .legacy_start
+                .max(self.records.len().saturating_sub(Self::FOLD_EVENTS))..]
                 .iter()
                 .map(|r| r.text.clone())
                 .collect()
@@ -313,26 +477,37 @@ impl SessionMemory {
 
 /// A user request and all its tool exchanges become foldable together.
 #[derive(Default)]
-pub(in crate::models) struct StagedTurn(Vec<MemoryRecord>);
+pub(in crate::models) struct StagedTurn {
+    records: Vec<MemoryRecord>,
+    privacy: Privacy,
+}
 
 impl StagedTurn {
-    const TEXT_LIMIT: usize = 500;
+    pub(in crate::models) fn for_memory(memory: &SessionMemory) -> Self {
+        Self {
+            records: Vec::new(),
+            privacy: memory.privacy.clone(),
+        }
+    }
 
-    /// Realtime transcripts arrive as deltas. Bound them just like HTTP answers.
-    pub(in crate::models) fn append_delta(buffer: &mut String, delta: &str) {
-        let remaining = Self::TEXT_LIMIT.saturating_sub(buffer.chars().count());
-        buffer.extend(delta.chars().take(remaining));
+    pub(in crate::models) fn append_delta(
+        buffer: &mut String,
+        delta: &str,
+    ) -> Result<(), ModelError> {
+        if buffer.len().saturating_add(delta.len()) > crate::context::replay::OBJECTIVE_BYTES {
+            return Err(crate::context::replay::overflow());
+        }
+        buffer.push_str(delta);
+        Ok(())
     }
 
     pub(in crate::models) fn stage(&mut self, item: &BrainInput) {
+        if !self.privacy.current() {
+            self.abort();
+            return;
+        }
         let (kind, text) = match item {
-            BrainInput::Text(text) => (
-                RecordKind::Other,
-                format!(
-                    "user: {}",
-                    text.chars().take(Self::TEXT_LIMIT).collect::<String>()
-                ),
-            ),
+            BrainInput::Text(text) => (RecordKind::Other, format!("user: {text}")),
             BrainInput::ToolResult {
                 result: ResultMsg::StillExported { .. },
                 ..
@@ -366,35 +541,36 @@ impl StagedTurn {
             }
             _ => return,
         };
-        self.0.push(MemoryRecord::new(kind, text));
+        self.records.push(MemoryRecord::new(kind, text));
     }
 
     pub(in crate::models) fn answer(&mut self, visible: &str) {
-        if visible.is_empty() {
+        if !self.privacy.current() || visible.is_empty() {
             return;
         }
-        let text = visible.chars().take(Self::TEXT_LIMIT);
-        if let Some(record) = self.0.last_mut() {
+        if let Some(record) = self.records.last_mut() {
             record.text.push_str(" — assistant: ");
-            record.text.extend(text);
+            record.text.push_str(visible);
         } else {
-            self.0.push(MemoryRecord::new(
+            self.records.push(MemoryRecord::new(
                 RecordKind::Other,
-                format!("assistant: {}", text.collect::<String>()),
+                format!("assistant: {visible}"),
             ));
         }
     }
 
     pub(in crate::models) fn commit(&mut self, folded: &mut SessionMemory) {
-        for record in self.0.drain(..) {
-            folded.push(record);
-            // Eviction from the rolling summary cannot force a replay rebuild.
-            folded.events += 1;
+        if !self.privacy.matches(&folded.privacy) {
+            self.abort();
+            return;
+        }
+        for record in self.records.drain(..) {
+            folded.commit_record(record);
         }
     }
 
     pub(in crate::models) fn abort(&mut self) {
-        self.0.clear();
+        self.records.clear();
     }
 }
 
@@ -452,15 +628,7 @@ impl EpochSnapshot {
             lines.push(format!("{kind:?}: {}", json!(text)));
         }
         if !self.summary.is_empty() {
-            lines.push(format!(
-                "Session history: {}",
-                json!(
-                    self.summary
-                        .chars()
-                        .take(SessionMemory::MAX_CHARS)
-                        .collect::<String>()
-                )
-            ));
+            lines.push(format!("Session history: {}", json!(self.summary)));
         }
         lines.join("\n")
     }
@@ -535,14 +703,26 @@ pub(in crate::models) struct HttpEpoch {
 }
 
 impl HttpEpoch {
+    pub(in crate::models) fn revoked(&self) -> Self {
+        // Never let an outstanding rotation target the replacement epoch.
+        Self {
+            number: self.number.max(1),
+            ..Self::default()
+        }
+    }
+
     pub(in crate::models) fn snapshot(&self) -> &Arc<EpochSnapshot> {
         self.snapshot.as_ref().expect("installed HTTP epoch")
     }
 
     /// Cached requests keep the reference in a separate, immutable user item.
-    pub fn render_prefix(&mut self, cached: bool) -> Vec<String> {
-        let snapshot = self.snapshot.as_ref().unwrap();
-        if cached {
+    pub fn render_prefix(&mut self, cached: bool) -> Result<Vec<String>, ModelError> {
+        if !self.folded.privacy.current() {
+            *self = self.revoked();
+            return Err(ModelError::Cancelled);
+        }
+        let snapshot = self.snapshot.as_ref().ok_or(ModelError::Cancelled)?;
+        Ok(if cached {
             self.prefix.clear();
             [snapshot.reference(), Some(snapshot.epoch_context())]
                 .into_iter()
@@ -552,7 +732,42 @@ impl HttpEpoch {
         } else {
             self.prefix = snapshot.reference_prefix();
             Vec::new()
-        }
+        })
+    }
+
+    pub(in crate::models) fn preview_compact_summary(
+        &self,
+        owner: Option<&EpochSnapshot>,
+        available: usize,
+        plan: crate::context::replay::ReplaySpan,
+    ) -> String {
+        let source = match owner {
+            Some(snapshot) => snapshot.summary.as_str(),
+            None => {
+                return plan
+                    .summary(&self.folded.working_summary(), available)
+                    .to_owned();
+            }
+        };
+        plan.summary(source, available).to_owned()
+    }
+
+    pub(in crate::models) fn compact(
+        &mut self,
+        ctx: &Ctx,
+        owner: Option<EpochSnapshot>,
+        available: usize,
+        plan: crate::context::replay::ReplaySpan,
+    ) {
+        let mut next = owner.unwrap_or_else(|| {
+            let mut next = (**self.snapshot()).clone();
+            next.summary = self.folded.working_summary();
+            next
+        });
+        next.memory.clone_from(&self.snapshot().memory);
+        next.summary = plan.summary(&next.summary, available).to_owned();
+        let folded = std::mem::take(&mut self.folded);
+        self.install(ctx, Arc::new(next), folded);
     }
 
     pub(in crate::models) fn pending_rotation(&self) -> Option<EpochRotation> {
@@ -597,7 +812,7 @@ impl HttpEpoch {
         &mut self,
         ctx: &Ctx,
         snapshot: Arc<EpochSnapshot>,
-        mut folded: SessionMemory,
+        folded: SessionMemory,
     ) -> bool {
         self.observed_mode = Some(ctx.task_kind);
         // Flush and rotate may arrive on different streams. Identify the
@@ -606,7 +821,9 @@ impl HttpEpoch {
             Some(memory) => (true, memory.profile.clone()),
             None => (false, ctx.memory.profile.clone()),
         });
-        folded.events = 0;
+        if !self.staged.privacy.matches(&folded.privacy) || self.snapshot.is_none() {
+            self.staged = StagedTurn::for_memory(&folded);
+        }
         self.folded = folded;
         self.replacement = None;
         self.number += 1;
@@ -619,10 +836,13 @@ impl HttpEpoch {
         ctx: &Ctx,
         item: &BrainInput,
         idle: bool,
-        replay_full: bool,
         usage: &UsageMeter,
         events: &Events<BrainEvent>,
     ) -> Result<bool, ModelError> {
+        if !self.folded.privacy.current() {
+            *self = self.revoked();
+            return Err(ModelError::Cancelled);
+        }
         // A failed or cancelled upload must never be credited to a later turn.
         self.delivery = None;
         let mode_changed = self.observed_mode.is_some_and(|m| m != ctx.task_kind);
@@ -640,7 +860,7 @@ impl HttpEpoch {
             replacement,
         } = item
         {
-            if rotation.epoch() != self.id() {
+            if rotation.epoch() != self.id() || (self.number != 0 && self.snapshot.is_none()) {
                 return Ok(false);
             }
             if let Some(memory) = &replacement.memory
@@ -648,7 +868,12 @@ impl HttpEpoch {
             {
                 return Err(ModelError::Config("Memory profile mismatch".into()));
             }
-            self.replacement = Some((*rotation, replacement.clone(), self.folded.watermark()));
+            // Owner-bound replacements cannot import an untagged summary.
+            let mut replacement = replacement.clone();
+            if self.folded.privacy.stamp.is_some() {
+                Arc::make_mut(&mut replacement).summary.clear();
+            }
+            self.replacement = Some((*rotation, replacement, self.folded.watermark()));
             self.announce(events).await?;
             if idle {
                 events.emit(BrainEvent::BarrierReady(*rotation)).await?;
@@ -672,14 +897,7 @@ impl HttpEpoch {
             });
             self.install(ctx, initial, SessionMemory::default());
             return Ok(true);
-        } else if mode_changed
-            || memory_changed
-            || (idle
-                && self.replacement.is_none()
-                && (replay_full
-                    || (self.folded.events >= SessionMemory::FOLD_EVENTS
-                        && matches!(item, BrainInput::Text(_) | BrainInput::Continue))))
-        {
+        } else if mode_changed || memory_changed {
             if !idle {
                 return Err(ModelError::Cancelled);
             }
@@ -690,7 +908,7 @@ impl HttpEpoch {
             if memory_changed {
                 next.memory = load_memory(ctx).await?;
             }
-            next.summary = self.folded.summary();
+            next.summary = self.folded.working_summary();
             let folded = std::mem::take(&mut self.folded);
             self.install(ctx, Arc::new(next), folded);
         } else {
@@ -763,7 +981,11 @@ impl HttpEpoch {
                 responses: Vec::new(),
             });
         }
-        let allowed = |call: &Call| tool_allowed(&call.name, self.mode(), blocks, still);
+        let standalone = calls.clone().nth(1).is_none();
+        let allowed = |call: &Call| {
+            (call.name != "hold" || standalone)
+                && tool_allowed(&call.name, self.mode(), blocks, still)
+        };
         if calls.clone().any(|c| !allowed(c)) {
             let reason = if self.mode() == TaskKind::Guide {
                 "Guide permits inspection and annotations only"
@@ -772,6 +994,8 @@ impl HttpEpoch {
                 .any(|c| c.name == "save_screenshot" && !allowed(c))
             {
                 crate::control::STILL_EXPORT_UNAVAILABLE
+            } else if calls.clone().any(|c| c.name == "hold" && !allowed(c)) {
+                "Hold unavailable"
             } else {
                 "Action blocks are disabled"
             };
@@ -797,6 +1021,60 @@ impl HttpEpoch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privacy_revocation_rejects_cached_lines_staged_turns_and_replacements() {
+        use crate::{
+            context::{SessionContext, test_stamp},
+            desktop::ProtectionState,
+            models::CapabilityRole,
+        };
+        let mut context = SessionContext::default();
+        let mut stamp = test_stamp(1);
+        assert!(context.update_admission(stamp, ProtectionState::Ordinary, 1));
+        context.commit_turn(1, "private", "answer");
+        let old = context.conversation.clone();
+        assert_eq!(old.recent_lines().len(), 1);
+        let mut pending = Arc::new(
+            context
+                .handover(CapabilityRole::Brain, TaskKind::Run)
+                .snapshot
+                .clone(),
+        );
+        let mut epoch = HttpEpoch {
+            snapshot: Some(pending.clone()),
+            folded: old.clone(),
+            staged: StagedTurn::for_memory(&old),
+            ..Default::default()
+        };
+        epoch.render_prefix(false).unwrap();
+        assert!(epoch.prefix.contains("private"));
+        epoch.stage(
+            &BrainInput::Text("private draft".into()),
+            "private response",
+        );
+        let rotation = EpochRotation {
+            connection_id: ConnectionId(1),
+            prompt_epoch: EpochId(1),
+            reason: EpochRotationReason::MemoryReloaded,
+        };
+        epoch.replacement = Some((rotation, pending.clone(), old.watermark()));
+
+        stamp.visibility_revision += 1;
+        assert!(!context.update_admission(stamp, ProtectionState::Ordinary, 2));
+        assert!(context.update_admission(stamp, ProtectionState::Ordinary, 3));
+        epoch.staged.commit(&mut context.conversation);
+        assert!(epoch.staged.records.is_empty() && context.conversation.summary().is_empty());
+        assert!(matches!(
+            epoch.render_prefix(true),
+            Err(ModelError::Cancelled)
+        ));
+        assert!(epoch.prefix.is_empty() && epoch.pending_rotation().is_none());
+        assert!(old.summary().is_empty() && old.recent_lines().is_empty());
+        assert!(old.lines_since(0).next().is_none());
+        assert!(old.replacement(&mut pending, Some(0)).summary().is_empty());
+        assert!(pending.summary.is_empty());
+    }
 
     #[test]
     fn only_run_declares_finish() {

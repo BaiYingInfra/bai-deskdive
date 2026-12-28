@@ -10,11 +10,8 @@ use super::*;
 use crate::frame::TransmittedObservations;
 use crate::models::{
     AddressabilityVerdict, BrainVisual, CapabilityRole, ConnectionId, OutputId, PlaybackKey,
-    ResponseBinding, SPEECH_STOP,
-    brain::{
-        self, PromptEpoch,
-        history::{EpochId, SessionMemory},
-    },
+    ResponseBinding,
+    brain::{self, PromptEpoch, history::EpochId},
     exchange::{ExchangeContext, ExchangeSnapshot},
 };
 
@@ -32,6 +29,7 @@ pub(super) struct ToolCall {
 
 pub(super) struct Destination {
     pub external: bool,
+    pub brain_hold: Option<Box<HoldSpec>>,
     pub exchange: Option<ExchangeRef>,
     pub origin: ProposalOrigin,
     pub caller: Option<Reply<Submission>>,
@@ -52,6 +50,7 @@ impl Destination {
         Self {
             origin,
             external: false,
+            brain_hold: None,
             exchange: None,
             caller: None,
             options: SubmitOptions::default(),
@@ -93,6 +92,7 @@ pub(super) enum VoiceInput {
     Decided {
         origin: ProvisionalOrigin,
         destination_generation: u64,
+        duplex: bool,
         text: String,
         outcome: AddressOutcome,
     },
@@ -123,19 +123,7 @@ pub(super) async fn next_work(
     let has_job = job.is_some();
     let busy = has_job || playback.is_some();
     let has_dialogue = dialogue.is_some();
-    let (speech_ready, audio_sink) = {
-        let active = dialogue.as_ref().filter(|brain| !brain.dormant);
-        // Allow onset during a client capture, but keep PCM queued while
-        // the waking prompt captures its own first frame.
-        let ready = speech.is_some()
-            && (!has_job || active.is_some() || (has_dialogue && status.state == Listening));
-        (
-            ready,
-            active
-                .filter(|_| playback.is_some() && ready)
-                .map(|brain| brain.input.clone()),
-        )
-    };
+    let speech_ready = speech.is_some();
     let poll_dialogue = async {
         dialogue
             .as_mut()
@@ -145,34 +133,25 @@ pub(super) async fn next_work(
     };
     let poll_speech = async {
         let mic = speech.as_mut().unwrap();
-        mic.next_event(audio_sink).await
+        mic.next_event().await
     };
-    if busy {
-        tokio::select! {
-            biased;
-            // Urgent withdrawals and errors must preempt busy work.
-            event = poll_dialogue, if has_dialogue => TurnWork::Dialogue(event),
-            result = async { playback.as_mut().unwrap().await }, if playback.is_some() => {
-                TurnWork::Playback(result)
-            }
-            (mut work, completion) = async { job.as_mut().unwrap().await }, if job.is_some() => {
-                if let Completion::Submitted(reply, _, _) = &completion
-                    && reply.local() && reply.options.return_observation
-                {
-                    // The first action may have started without a client baseline.
-                    work.client_frame = true;
-                }
-                TurnWork::Job(Box::new(work), completion)
-            }
-            event = poll_speech, if speech_ready => TurnWork::Speech(event),
+    tokio::select! {
+        biased;
+        // Drain withdrawals and settled responses before binding another final.
+        event = poll_dialogue, if has_dialogue => TurnWork::Dialogue(event),
+        result = async { playback.as_mut().unwrap().await }, if playback.is_some() => {
+            TurnWork::Playback(result)
         }
-    } else {
-        tokio::select! {
-            biased;
-            // While idle, queued user speech wins over an ordinary Brain completion.
-            event = poll_speech, if speech_ready => TurnWork::Speech(event),
-            event = poll_dialogue, if has_dialogue => TurnWork::Dialogue(event),
+        (mut work, completion) = async { job.as_mut().unwrap().await }, if has_job => {
+            if let Completion::Submitted(reply, _, _) = &completion
+                && reply.local() && reply.options.return_observation
+            {
+                // The first action may have started without a client baseline.
+                work.client_frame = true;
+            }
+            TurnWork::Job(Box::new(work), completion)
         }
+        event = poll_speech, if speech_ready => TurnWork::Speech(event),
     }
 }
 
@@ -231,7 +210,7 @@ pub(super) struct Dialogue {
     finishing: u64,
     eof: bool,
     stream_generation: u64,
-    committed: ProposalOrigin,
+    pub(super) committed: ProposalOrigin,
     pub(super) exchange: ExchangeRef,
     pub deadline: Option<Instant>,
     pub dormant: bool,
@@ -316,20 +295,22 @@ impl Dialogue {
             && envelope.generation_id == self.committed.generation_id;
         // A new stream gets the ordinary stale-input Nack. An old response
         // on a reused stream owns no feedback on the replacement turn.
-        if self.committed.generation_id == self.stream_generation {
+        let original = self.committed.generation_id == self.stream_generation;
+        if original && (!current || self.exchange.stream_turn == 1) {
             return current || !matches!(update, Update::Cancelled(_));
         }
-        // InteractiveWire validates its active ResponseBinding before emitting
-        // a tool. Only bare inspect and wait may recover a missing scene.
-        // After capture only interruption controls can still recover without a frame.
+        // An interrupted response loses its scene even when the Task stays
+        // current. Only the bound stream may recover without targeting pixels.
+        let no_frame = status
+            .observation_id
+            .and_then(|id| self.frames.visible_id(id, status.scene_revision))
+            .is_none();
         let can_rebind = match update {
             Update::Ready(Action::Inspect { target: None } | Action::Wait(_)) => {
-                status.observation_id.is_none()
+                status.observation_id.is_none() || (current && no_frame)
             }
-            Update::Ready(Action::Stop) | Update::Cancelled(_) => status
-                .observation_id
-                .and_then(|id| self.frames.visible_id(id, status.scene_revision))
-                .is_none(),
+            Update::Ready(Action::Stop) => current || no_frame,
+            Update::Cancelled(_) => no_frame,
             _ => false,
         };
         let state = self.projection.borrow();
@@ -495,9 +476,10 @@ impl Dialogue {
                         // Commit the terminal summary before a socket can close
                         // during playback. Pending tool batches were refused above.
                         BrainEvent::TaskFinish(_) => false,
-                        BrainEvent::Update { .. }
-                        | BrainEvent::TextDelta(_)
-                        | BrainEvent::InputTranscript(_) => busy || !self.deferred.is_empty(),
+                        BrainEvent::Update { .. } | BrainEvent::TextDelta(_) => {
+                            busy || !self.deferred.is_empty()
+                        }
+                        BrainEvent::InputTranscript(_) => false,
                         BrainEvent::Audio(_) => has_deferred_audio,
                         BrainEvent::UtteranceComplete
                         | BrainEvent::EpochStarted { .. }
@@ -707,25 +689,6 @@ impl Dialogue {
             && (!self.connected() || self.pending_feedback.is_empty())
             && self.feedback_consumed()
     }
-
-    // Idle speech has priority. If the previous stream is already finished,
-    // apply the onset gate to this PCM instead of sending it to a retiring turn.
-    fn finished_now(&mut self) -> bool {
-        if self.dormant || !self.idle() {
-            return false;
-        }
-        if self.finishing > 0 {
-            return true;
-        }
-        match std::pin::Pin::new(&mut self.events).peek().now_or_never() {
-            Some(None) => return false,
-            Some(Some(Ok(BrainEvent::UtteranceComplete))) => {
-                let _ = self.events.next().now_or_never();
-            }
-            _ => return false,
-        }
-        true
-    }
 }
 
 fn feedback(item: &BrainInput) -> bool {
@@ -863,8 +826,6 @@ pub(super) struct Microphone {
     // One recognizer may outlive a turn. Never rebind a late ASR final to
     // the generation that replaced its onset.
     started_in: Option<u64>,
-    // The interrupt changes the generation and leaves Owner listening for this final.
-    interrupted_running: Option<u64>,
     check: Option<AddressCheck>,
     transcript: Option<TranscriptSink>,
 
@@ -894,15 +855,7 @@ impl Microphone {
         }
     }
 
-    pub(super) async fn next_event(
-        &mut self,
-        audio_sink: Option<mpsc::Sender<BrainInput>>,
-    ) -> VoiceInput {
-        if let Some(input) = audio_sink {
-            // Leave room for the outstanding tool result and its frame.
-            // A closed Brain channel is not microphone EOF.
-            let _ = input.reserve_many(3).await;
-        }
+    pub(super) async fn next_event(&mut self) -> VoiceInput {
         if let Some(check) = &mut self.check {
             // A new utterance can supersede a slow decision.
             return tokio::select! {
@@ -1099,15 +1052,24 @@ impl SpeechOnset {
     }
 
     fn push(&mut self, pcm: Vec<i16>) -> Option<Vec<i16>> {
-        let mut samples = pcm.into_iter();
-        while let Some(sample) = samples.next() {
+        let end = self.detect(&pcm)?;
+        Some(
+            self.recent
+                .drain(..)
+                .chain(pcm.into_iter().skip(end))
+                .collect(),
+        )
+    }
+
+    fn detect(&mut self, pcm: &[i16]) -> Option<usize> {
+        for (index, &sample) in pcm.iter().enumerate() {
             self.recent.push_back(sample);
             self.observe(sample);
             // Replaying a short valley can complete onset before the current
             // sample. Return its tail before trimming any more pre-roll.
             if self.voiced == Self::ONSET {
                 self.reset_candidate();
-                return Some(self.recent.drain(..).chain(samples).collect());
+                return Some(index + 1);
             }
             let keep = Self::PREROLL + self.active_span + self.quiet;
             if self.recent.len() > keep {

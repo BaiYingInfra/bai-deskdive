@@ -6,8 +6,8 @@ use super::{AdmissionDecision, Effect, RefusalCode, ResolvedStep, StepRef};
 use crate::{
     config::PrivacyConfig,
     desktop::{
-        EntryEvidence, Observation, RegionMap, TargetBinding, VisibilityOutcome, WindowIdentity,
-        semantic,
+        EntryEvidence, EntryPlatform as NativePlatform, Observation, RegionMap, TargetBinding,
+        VisibilityOutcome, WindowIdentity, matches_app,
     },
 };
 
@@ -49,9 +49,26 @@ impl WindowSurface {
 pub(crate) struct ObservationAllowlist<'a>(pub &'a PrivacyConfig);
 
 impl ObservationAllowlist<'_> {
+    pub(super) fn excludes(self, platform: NativePlatform, app: &str) -> bool {
+        self.0
+            .excluded_apps
+            .iter()
+            .any(|rule| matches_app(platform, rule, app))
+    }
+
     /// The alias can exclude a window, but cannot stand in for its native application ID.
     pub fn check(
         self,
+        app: Option<&str>,
+        alias: Option<&str>,
+        surface: WindowSurface,
+    ) -> VisibilityOutcome {
+        self.check_on(NativePlatform::default(), app, alias, surface)
+    }
+
+    fn check_on(
+        self,
+        platform: NativePlatform,
         app: Option<&str>,
         alias: Option<&str>,
         surface: WindowSurface,
@@ -61,10 +78,7 @@ impl ObservationAllowlist<'_> {
         let Some(app) = app.and_then(identity) else {
             return UnverifiedIdentity;
         };
-        if semantic::app_excluded(&policy.excluded_apps, || Some(app))
-            || alias
-                .is_some_and(|name| semantic::app_excluded(&policy.excluded_apps, || Some(name)))
-        {
+        if self.excludes(platform, app) || alias.is_some_and(|name| self.excludes(platform, name)) {
             return Excluded;
         }
         let allowed = match surface {
@@ -76,7 +90,7 @@ impl ObservationAllowlist<'_> {
                     || policy
                         .allowed_apps
                         .iter()
-                        .any(|rule| rule.eq_ignore_ascii_case(app))
+                        .any(|rule| matches_app(platform, rule, app))
             }
         };
         if allowed { Allowed } else { NotAllowlisted }
@@ -196,6 +210,14 @@ pub struct PolicyState {
 }
 
 impl PolicyState {
+    fn app_platform(&self) -> NativePlatform {
+        match self.platform {
+            EntryPlatform::MacOs => NativePlatform::MacOs,
+            EntryPlatform::Windows => NativePlatform::Windows,
+            EntryPlatform::Linux => NativePlatform::Linux,
+        }
+    }
+
     pub(crate) fn for_desktop(source: crate::desktop::EntrySource) -> Self {
         Self {
             platform: match source {
@@ -289,7 +311,11 @@ impl PolicyGate {
                 Ok(false)
             )
             && (self.settings.only_apps.is_empty()
-                || self.settings.only_apps.iter().any(|rule| rule == app))
+                || self
+                    .settings
+                    .only_apps
+                    .iter()
+                    .any(|rule| matches_app(state.app_platform(), rule, app)))
     }
 
     pub(super) fn has_app_rules(&self, state: &PolicyState) -> bool {
@@ -305,41 +331,24 @@ impl PolicyGate {
         class: ActionClass,
         app: &str,
     ) -> Result<bool, PolicyReason> {
-        use crate::desktop::win32_plan::{AppTarget, app_target};
-
-        let mut rules = self
-            .settings
-            .blocked_apps
-            .iter()
-            .chain(&self.settings.private_apps)
-            .chain(&state.config.denied_apps);
         if self.settings.protect_password_managers && crate::desktop::is_password_manager(app) {
             return Ok(true);
         }
         if !self.has_app_rules(state) {
             return Ok(false);
         }
-        if state.platform != EntryPlatform::Windows {
-            return Ok(rules.any(|rule| rule == app));
+        let platform = state.app_platform();
+        if platform == NativePlatform::Windows && class == ActionClass::LaunchApp {
+            crate::desktop::win32_plan::app_target(app)
+                .map_err(|_| PolicyReason::IdentityUnavailable)?;
         }
-        // Registered application IDs can contain backslashes. Only an explicit
-        // executable path has a filename distinct from its application ID.
-        let filename = if class == ActionClass::LaunchApp {
-            match app_target(app).map_err(|_| PolicyReason::IdentityUnavailable)? {
-                AppTarget::Name(name) => name,
-                AppTarget::Executable(path) => path.rsplit(['\\', '/']).next().unwrap_or(path),
-            }
-        } else {
-            app
-        };
-        let stem = filename
-            .rsplit_once('.')
-            .filter(|(_, ext)| ext.eq_ignore_ascii_case("exe"));
-        Ok(rules.any(|rule| {
-            app.eq_ignore_ascii_case(rule)
-                || filename.eq_ignore_ascii_case(rule)
-                || stem.is_some_and(|(name, _)| name.eq_ignore_ascii_case(rule))
-        }))
+        Ok(self
+            .settings
+            .blocked_apps
+            .iter()
+            .chain(&self.settings.private_apps)
+            .chain(&state.config.denied_apps)
+            .any(|rule| matches_app(platform, rule, app)))
     }
 
     /// Without source geometry a configured pointer boundary cannot be proven.
@@ -491,10 +500,16 @@ impl PolicyGate {
         }
         let allowed = &self.settings.only_apps;
         if !allowed.is_empty()
-            && apps
-                .into_iter()
-                .flatten()
-                .any(|app| !allowed.iter().any(|rule| rule == app))
+            && apps.into_iter().flatten().any(|app| {
+                !allowed.iter().any(|rule| {
+                    // Keep the explicit launcher command allowlist literal.
+                    if class == ActionClass::LaunchApp {
+                        rule == app
+                    } else {
+                        matches_app(state.app_platform(), rule, app)
+                    }
+                })
+            })
         {
             return Err(PolicyReason::AppNotAllowed);
         }
@@ -518,6 +533,35 @@ mod observation_tests {
     use WindowSurface::*;
 
     #[test]
+    fn private_apps_use_the_same_native_identity_for_capture_and_input() {
+        let gate = PolicyGate {
+            settings: crate::config::BoundariesConfig {
+                private_apps: vec!["Editor".into()],
+                ..Default::default()
+            },
+            revision: 1,
+        };
+        let visibility =
+            crate::config::effective_visibility(&PrivacyConfig::default(), &gate.settings);
+        let rules = ObservationAllowlist(&visibility.privacy);
+        for (source, app, excluded) in [
+            (crate::desktop::EntrySource::Uia, "EDITOR.exe", true),
+            (crate::desktop::EntrySource::Uia, "MyEditor.exe", false),
+            (crate::desktop::EntrySource::Ax, "org.Editor", false),
+            (crate::desktop::EntrySource::Ax, "editor", false),
+            (crate::desktop::EntrySource::AtSpi, "Editor.exe", false),
+            (crate::desktop::EntrySource::AtSpi, "Editor", true),
+        ] {
+            let state = PolicyState::for_desktop(source);
+            assert_eq!(
+                rules.check_on(state.app_platform(), Some(app), None, Application),
+                if excluded { Excluded } else { Allowed }
+            );
+            assert_eq!(gate.permits_app(&state, app), !excluded);
+        }
+    }
+
+    #[test]
     fn shell_permissions_are_independent_and_exclusions_always_win() {
         let app = Some("explorer.exe");
         for (allow_desktop, allow_primary_taskbar) in
@@ -529,19 +573,26 @@ mod observation_tests {
                 allow_primary_taskbar,
                 ..Default::default()
             };
-            let rules = ObservationAllowlist(&policy);
-            assert_eq!(rules.check(app, None, Application), Allowed);
-            assert_eq!(rules.check(app, None, Desktop) == Allowed, allow_desktop);
+            let check = |app, surface| {
+                ObservationAllowlist(&policy).check_on(NativePlatform::Windows, app, None, surface)
+            };
+            assert_eq!(check(app, Application), Allowed);
+            assert_eq!(check(app, Desktop) == Allowed, allow_desktop);
+            assert_eq!(check(app, PrimaryTaskbar) == Allowed, allow_primary_taskbar);
+            assert_eq!(check(app, Unverified), UnverifiedIdentity);
             assert_eq!(
-                rules.check(app, None, PrimaryTaskbar) == Allowed,
-                allow_primary_taskbar
+                ObservationAllowlist(&policy).check_on(NativePlatform::Windows, None, app, Desktop),
+                UnverifiedIdentity
             );
-            assert_eq!(rules.check(app, None, Unverified), UnverifiedIdentity);
-            assert_eq!(rules.check(None, app, Desktop), UnverifiedIdentity);
             policy.excluded_apps.push(" explorer.EXE ".into());
             for kind in [Application, Desktop, PrimaryTaskbar] {
                 assert_eq!(
-                    ObservationAllowlist(&policy).check(app, None, kind),
+                    ObservationAllowlist(&policy).check_on(
+                        NativePlatform::Windows,
+                        app,
+                        None,
+                        kind
+                    ),
                     Excluded
                 );
             }

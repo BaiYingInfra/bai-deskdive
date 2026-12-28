@@ -56,6 +56,17 @@ struct AtSpi {
 }
 
 pub(super) fn provider(clock_origin: Instant) -> Option<Arc<dyn SemanticProvider>> {
+    let x11 = match session::resolve() {
+        session::Outcome::Ready { control, .. } => control.backend == Session::X11,
+        _ => std::env::var_os("DISPLAY").is_some(),
+    };
+    provider_for(clock_origin, x11)
+}
+
+pub(in crate::desktop) fn provider_for(
+    clock_origin: Instant,
+    x11: bool,
+) -> Option<Arc<dyn SemanticProvider>> {
     use zbus::address::{Transport, transport::UnixSocket};
 
     // Don't block Session construction on a handshake or service activation.
@@ -74,10 +85,7 @@ pub(super) fn provider(clock_origin: Instant) -> Option<Arc<dyn SemanticProvider
     Some(Arc::new(AtSpi {
         clock_origin,
         address,
-        x11: match session::resolve() {
-            session::Outcome::Ready { control, .. } => control.backend == Session::X11,
-            _ => std::env::var_os("DISPLAY").is_some(),
-        },
+        x11,
     }))
 }
 

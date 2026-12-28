@@ -25,6 +25,7 @@ type Monitor = mpsc::UnboundedReceiver<Result<InputEvent, DesktopError>>;
 #[derive(Default)]
 struct Desktop {
     io: Arc<Harness>,
+    visibility: std::sync::atomic::AtomicU64,
     monitors: Mutex<Vec<Monitor>>,
     requests: Mutex<Vec<CaptureRequest>>,
     bounds_queue: Mutex<std::collections::VecDeque<Rect>>,
@@ -45,6 +46,10 @@ struct Desktop {
 }
 
 impl DesktopBackend for Desktop {
+    fn visibility_revision(&self) -> u64 {
+        self.visibility.load(Ordering::Acquire)
+    }
+
     fn supports_hold(&self) -> bool {
         true
     }
@@ -99,6 +104,14 @@ impl DesktopBackend for Desktop {
                 });
             if value == TextEntryEvidence::Unavailable && self.unavailable_window.is_some() {
                 return Ok(value.sampled_in(self.unavailable_window.clone()));
+            }
+            if self.entry_source.is_some() {
+                return Ok(value.sampled_in(Some(WindowIdentity {
+                    id: self.io.window.load(Ordering::Relaxed).to_string(),
+                    app: Some(self.focus.map_or("Editor", |(app, ..)| app).into()),
+                    process_id: None,
+                    lifetime: None,
+                })));
             }
             Ok(value)
         })
@@ -374,6 +387,84 @@ async fn guide_and_dry_run_never_actuate_or_offer_unknown_focus_confirmation() {
 }
 
 #[tokio::test]
+async fn visibility_change_discards_a_capture_awaiting_restore_before_publication() {
+    let desktop = Arc::new(Desktop::default());
+    let mut cfg = config();
+    cfg.session_events.enabled = true;
+    let control = desktop.start_with(cfg, Arc::new(NoopDecider)).await;
+    let session = control.status().await.unwrap().session_id;
+    let reader = control.session_events().await.unwrap();
+    let first = control.observe(Default::default()).await.unwrap();
+    let restore = desktop.io.restore_gate.lock().await;
+    desktop.io.trace.lock().unwrap().clear();
+    let client = control.clone();
+    let pending = tokio::spawn(async move { client.observe(Default::default()).await });
+    timeout(Duration::from_secs(2), async {
+        while !desktop.io.trace.lock().unwrap().contains(&"restore") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    desktop.visibility.fetch_add(1, Ordering::Release);
+    drop(restore);
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(ControlError::Desktop(DesktopError::Preflight(
+            RefusalCode::StaleContext
+        )))
+    ));
+    assert_eq!(control.status().await.unwrap().observation_id, None);
+    assert_eq!(*desktop.io.retired.lock().unwrap(), [session]);
+    assert_eq!(
+        reader
+            .read_after(0)
+            .iter()
+            .filter(|event| matches!(event.fact, SessionFact::ObservationPublished { .. }))
+            .count(),
+        1
+    );
+    let fresh = control.observe(Default::default()).await.unwrap();
+    assert_eq!(fresh.observation_id, first.observation_id + 2);
+}
+
+#[tokio::test]
+async fn stop_and_takeover_acknowledge_release_while_capture_restore_is_blocked() {
+    for takeover in [false, true] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        let restore = io.restore_gate.lock().await;
+        let client = control.clone();
+        let observation = tokio::spawn(async move { client.observe(Default::default()).await });
+        timeout(Duration::from_secs(2), async {
+            while !io.trace.lock().unwrap().contains(&"restore") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        timeout(STOP_DEADLINE, async {
+            let expected = if takeover {
+                io.physical(key("Escape"));
+                SessionState::Paused
+            } else {
+                control.stop().await.unwrap();
+                SessionState::Terminated
+            };
+            assert_eq!(control.status().await.unwrap().state, expected);
+            assert!(io.trace.lock().unwrap().contains(&"release"));
+        })
+        .await
+        .unwrap();
+        drop(restore);
+        assert!(matches!(
+            observation.await.unwrap(),
+            Err(ControlError::Blocked(_))
+        ));
+    }
+}
+
+#[tokio::test]
 async fn blocked_native_hit_test_yields_to_takeover() {
     let desktop = Arc::new(Desktop {
         hit_started: Some(Default::default()),
@@ -497,6 +588,12 @@ async fn correlated_block_preserves_only_progress_and_refusal_after_a_landed_ste
         let desktop = Arc::new(Desktop::default());
         let mut cfg = config();
         let reason = if protected {
+            // The initial client observation precedes the protected text step.
+            desktop
+                .entry_samples
+                .lock()
+                .unwrap()
+                .push_back(TextEntryEvidence::Clear);
             *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Protected);
             "protected_entry"
         } else {
@@ -776,7 +873,7 @@ async fn protected_hold_waits_for_modifier_reconciliation_and_remembers_the_wind
     assert!(!desktop.modifier_down.load(Ordering::Relaxed));
     control.resume_local().await.unwrap();
     *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Unavailable);
-    control.observe(Default::default()).await.unwrap();
+    assert_observation_denied(&control, &desktop).await;
     assert!(
         matches!(submit(&control, shift_insert()).await, ResultMsg::Failed(reason) if reason == "protected_entry")
     );
@@ -785,7 +882,6 @@ async fn protected_hold_waits_for_modifier_reconciliation_and_remembers_the_wind
 #[tokio::test]
 async fn unavailable_probe_in_another_window_never_sends_pinned_text_to_decider() {
     let desktop = Arc::new(Desktop {
-        entry: Mutex::new(Some(TextEntryEvidence::Protected)),
         entry_source: Some(InterventionSource::Win32LowLevelHook),
         unavailable_window: Some(WindowIdentity {
             id: "43".into(),
@@ -798,6 +894,7 @@ async fn unavailable_probe_in_another_window_never_sends_pinned_text_to_decider(
     desktop.io.window.store(42, Ordering::Relaxed);
     let control = desktop.start(Arc::new(NoopDecider)).await;
     control.observe(Default::default()).await.unwrap();
+    *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Protected);
     assert!(matches!(
         submit(&control, shift_insert()).await,
         ResultMsg::Failed(_)
@@ -805,10 +902,82 @@ async fn unavailable_probe_in_another_window_never_sends_pinned_text_to_decider(
     wait_for_handoff(&control).await;
     control.resume_local().await.unwrap();
     *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Unavailable);
-    control.observe(Default::default()).await.unwrap();
+    assert!(matches!(
+        control.observe(Default::default()).await,
+        Err(ControlError::Desktop(DesktopError::Preflight(
+            RefusalCode::ProtectedEntry
+        )))
+    ));
     let result = submit(&control, Update::Ready(Action::Text("private".into()))).await;
     assert_eq!(result, ResultMsg::Failed("protected_entry".into()));
     assert!(desktop.io.applied.lock().unwrap().is_empty());
+}
+
+async fn assert_observation_denied(control: &ControlHandle, desktop: &Desktop) {
+    let captures = desktop.io.captures.load(Ordering::Relaxed);
+    assert!(matches!(
+        control.observe(Default::default()).await,
+        Err(ControlError::Desktop(DesktopError::Preflight(
+            RefusalCode::ProtectedEntry
+        )))
+    ));
+    assert_eq!(desktop.io.captures.load(Ordering::Relaxed), captures);
+    assert_eq!(control.status().await.unwrap().observation_id, None);
+}
+
+#[tokio::test]
+async fn a_protected_probe_without_a_prior_capture_is_scoped_to_its_window() {
+    let desktop = Arc::new(Desktop {
+        entry_source: Some(InterventionSource::Win32LowLevelHook),
+        entry: Mutex::new(Some(TextEntryEvidence::Protected)),
+        ..Default::default()
+    });
+    desktop.io.window.store(42, Ordering::Relaxed);
+    let control = desktop.start(Arc::new(NoopDecider)).await;
+    assert_eq!(
+        submit(&control, shift_insert()).await,
+        ResultMsg::Failed("protected_entry".into())
+    );
+    assert_eq!(desktop.io.captures.load(Ordering::Relaxed), 0);
+    wait_for_handoff(&control).await;
+    control.resume_local().await.unwrap();
+    *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Unavailable);
+    desktop.io.window.store(43, Ordering::Relaxed);
+    control.observe(Default::default()).await.unwrap();
+    desktop.io.window.store(42, Ordering::Relaxed);
+    assert_observation_denied(&control, &desktop).await;
+}
+
+#[tokio::test]
+async fn protection_cancels_the_live_exchange_and_retires_replay_before_clear() {
+    let desktop = Arc::new(Desktop {
+        entry_source: Some(InterventionSource::Win32LowLevelHook),
+        ..Default::default()
+    });
+    desktop.io.window.store(42, Ordering::Relaxed);
+    let control = desktop.start(Arc::new(NoopDecider)).await;
+    control
+        .command("Describe the current document".into())
+        .await
+        .unwrap();
+    let (context, events) = desktop.io.brains.lock().unwrap().last().unwrap().clone();
+    *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Protected);
+    assert_observation_denied(&control, &desktop).await;
+    wait_for_handoff(&control).await;
+    assert!(context.cancellation_token.is_cancelled());
+    assert_eq!(*desktop.io.retired.lock().unwrap(), [context.session_id]);
+    *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Clear);
+    control.resume_local().await.unwrap();
+    let frame = control.observe(Default::default()).await.unwrap();
+    assert!(
+        events
+            .unbounded_send(BrainEvent::TextDelta("old reply".into()))
+            .is_err()
+    );
+    assert_eq!(
+        control.status().await.unwrap().observation_id,
+        Some(frame.observation_id)
+    );
 }
 
 #[tokio::test]
@@ -819,14 +988,14 @@ async fn positive_protection_survives_unavailable_entry_evidence_for_the_same_wi
         InterventionSource::XInput2,
     ] {
         let desktop = Arc::new(Desktop {
-            entry: Mutex::new(Some(TextEntryEvidence::Protected)),
             entry_source: Some(source),
             ..Default::default()
         });
         desktop.io.window.store(42, Ordering::Relaxed);
         let control = desktop.start(Arc::new(NoopDecider)).await;
-        // This fake's entry probe carries no native identity. Supply the known foreground.
+        // Establish a clean baseline before protection is detected on the input edge.
         control.observe(Default::default()).await.unwrap();
+        *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Protected);
         assert_eq!(
             submit(&control, shift_insert()).await.wire_payload(),
             serde_json::json!({"status":"failed", "reason":"protected_entry"})
@@ -847,7 +1016,7 @@ async fn positive_protection_survives_unavailable_entry_evidence_for_the_same_wi
         resume().await;
         // Unavailable is the adapter's result when its protection probe times out.
         *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Unavailable);
-        control.observe(Default::default()).await.unwrap();
+        assert_observation_denied(&control, &desktop).await;
         for update in text_inputs() {
             assert!(matches!(submit(&control, update).await,
                 ResultMsg::Failed(reason) if reason == "protected_entry"));
@@ -864,7 +1033,7 @@ async fn positive_protection_survives_unavailable_entry_evidence_for_the_same_wi
             ResultMsg::AppliedUnverified { .. }
         ));
         desktop.io.window.store(42, Ordering::Relaxed);
-        control.observe(Default::default()).await.unwrap();
+        assert_observation_denied(&control, &desktop).await;
         assert!(matches!(submit(&control, shift_insert()).await,
             ResultMsg::Failed(reason) if reason == "protected_entry"));
         *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Clear);
@@ -1174,6 +1343,30 @@ async fn password_manager_preset_is_display_scoped_and_separate_from_privacy() {
 }
 
 #[tokio::test]
+async fn windows_private_app_blocks_capture_and_input_by_executable_identity() {
+    let desktop = Arc::new(Desktop {
+        entry_source: Some(InterventionSource::Win32LowLevelHook),
+        focus: Some(("EDITOR.exe", "Draft", Some(true))),
+        ..Default::default()
+    });
+    let mut cfg = config();
+    cfg.boundaries.private_apps.push("Editor".into());
+    let control = desktop.start_with(cfg, Arc::new(NoopDecider)).await;
+    assert!(matches!(
+        control.observe(Default::default()).await,
+        Err(ControlError::Desktop(DesktopError::Preflight(
+            RefusalCode::PolicyDenied
+        )))
+    ));
+    assert_eq!(control.status().await.unwrap().observation_id, None);
+    assert_eq!(
+        submit(&control, shift_insert()).await,
+        ResultMsg::Failed("policy_denied".into())
+    );
+    assert!(desktop.io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn local_denials_prevent_dispatch() {
     for rule in [
         "private_apps",
@@ -1259,38 +1452,6 @@ async fn elevated_preflight_keeps_the_input_unavailable_code_and_specific_detail
                 }
             ))
     );
-}
-
-#[test]
-fn refused_action_batches_count_once_across_reads_and_waits_until_progress() {
-    let action = press("Tab");
-    let wait = Update::Ready(Action::Wait(Duration::from_millis(5)));
-    let read = Update::Ready(Action::Inspect { target: None });
-    let refused = ResultMsg::Failed("policy_denied".into());
-    let confirmed = ResultMsg::Verified(Evidence {
-        observation_id: 2,
-        verdict: Verdict::Confirmed {
-            reason: "Changed".into(),
-        },
-        elapsed: Duration::ZERO,
-    });
-    let mut streak = 0;
-    let mut settle = |batch: &[(&Update, &ResultMsg)]| {
-        ResultMsg::check_refused_batch(&mut streak, batch.iter().copied())
-    };
-    let rejected = [
-        (&action, &refused),
-        (&action, &refused),
-        (&read, &confirmed),
-    ];
-    settle(&rejected).unwrap();
-    settle(&rejected).unwrap();
-    settle(&[(&action, &refused), (&action, &confirmed)]).unwrap();
-    for _ in 0..2 {
-        settle(&rejected).unwrap();
-        settle(&[(&wait, &confirmed), (&read, &refused)]).unwrap();
-    }
-    assert!(matches!(settle(&rejected), Err(ModelError::NoProgress(_))));
 }
 
 #[tokio::test]
@@ -1617,7 +1778,7 @@ async fn excluded_apps_reject_the_full_source_before_roi_or_differential_publica
     let desktop = Arc::new(FakeDesktop::new());
     let io = Arc::new(Harness::default());
     let mut cfg = config();
-    cfg.privacy.excluded_apps = vec!["Private".into()];
+    cfg.privacy.excluded_apps = vec!["private".into()];
     cfg.session_events.enabled = true;
     let editor = FocusCandidate {
         id: "1".into(),

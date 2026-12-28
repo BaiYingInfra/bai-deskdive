@@ -681,8 +681,9 @@ fn push_node(
 mod native {
     use super::*;
     use crate::desktop::{
-        CheckResult,
+        CheckResult, EntryPlatform,
         focus::executable_basename,
+        matches_app,
         preflight::check_integrity,
         semantic::{
             self,
@@ -786,6 +787,7 @@ mod native {
             hwnd: HWND,
             application: &str,
             excluded: &[String],
+            discovery: Option<&crate::config::PrivacyConfig>,
         ) -> Result<Option<Self>, DesktopError> {
             let Some(id) = pid(hwnd) else { return Ok(None) };
             let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
@@ -802,12 +804,21 @@ mod native {
             let Some(name) = String::from_utf16(&path[..len as usize])
                 .ok()
                 .and_then(|s| executable_basename(&s))
-                .filter(|s| s.eq_ignore_ascii_case(application))
+                .filter(|s| matches_app(EntryPlatform::Windows, application, s))
             else {
                 return Ok(None);
             };
             if semantic::app_excluded(excluded, || Some(&name))
                 || win32::excluded_class(hwnd.0, excluded)
+                // Discovery discloses labels. Classify shell surfaces using the
+                // native executable, even when the caller omitted its suffix.
+                || discovery.is_some_and(|privacy| {
+                    win32::visibility(
+                        &format!("{:p}", hwnd.0),
+                        Some(&name),
+                        crate::control::policy::ObservationAllowlist(privacy),
+                    ) != crate::desktop::VisibilityOutcome::Allowed
+                })
             {
                 return Err(DesktopError::Unavailable("Application excluded".into()));
             }
@@ -822,6 +833,7 @@ mod native {
                 )
             } == 0
                 || pid(hwnd) != Some(id)
+                || !win32::visible(hwnd.0)
             {
                 return Err(semantic::stale_button());
             }
@@ -992,20 +1004,9 @@ mod native {
         let mut remaining = buttons::MAX_NODES;
         let mut process = None;
         for hwnd in windows()? {
-            let Some(window) = WindowPin::read(hwnd, application, excluded)? else {
+            let Some(window) = WindowPin::read(hwnd, application, excluded, discovery)? else {
                 continue;
             };
-            // Discovery discloses labels. A grant for a specific press
-            // alone cannot make the application's controls observable.
-            if let Some(privacy) = discovery
-                && win32::visibility(
-                    &format!("{:p}", hwnd.0),
-                    Some(application),
-                    crate::control::policy::ObservationAllowlist(privacy),
-                ) != crate::desktop::VisibilityOutcome::Allowed
-            {
-                return Err(DesktopError::Unavailable("Application excluded".into()));
-            }
             if process
                 .replace(window.pid)
                 .is_some_and(|id| id != window.pid)
@@ -1125,7 +1126,7 @@ mod native {
                 .map_err(unreadable)?;
         candidate.check_window(uia)?;
         if candidate.identity(uia, &expected.application)? != expected
-            || WindowPin::read(candidate.window.hwnd, &expected.application, excluded)?
+            || WindowPin::read(candidate.window.hwnd, &expected.application, excluded, None)?
                 != Some(candidate.window)
         {
             return Err(semantic::stale_button());

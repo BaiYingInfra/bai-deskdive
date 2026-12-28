@@ -80,7 +80,7 @@ pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelErr
         }
     }
     if record["done_reason"] == "length" {
-        return Err(ModelError::Protocol("Incomplete Ollama response".into()));
+        reply.kind = Some(super::FinishKind::Length);
     }
     record["done"].as_bool().ok_or_else(invalid_response)
 }

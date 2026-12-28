@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -113,11 +113,17 @@ impl PlaybackTiming {
 pub struct AudioSession {
     pub clock: SessionClock,
     echo: PlaybackEcho,
+    duck_until_ns: AtomicU64,
+    interrupted: Mutex<Option<PlaybackPosition>>,
     tap: Option<Arc<AudioTap>>,
     playback: OnceLock<broadcast::Sender<PlaybackTiming>>,
 }
 
 impl AudioSession {
+    fn ducked(&self) -> bool {
+        self.clock.now_ns() < self.duck_until_ns.load(Ordering::Relaxed)
+    }
+
     pub fn set_topology(
         &self,
         config: &AudioTopologyConfig,
@@ -406,6 +412,13 @@ pub struct PlaybackPosition {
     pub precision: PlaybackPrecision,
 }
 
+impl PlaybackPosition {
+    pub fn confirmed_samples(self, key: PlaybackKey) -> Option<usize> {
+        (self.key == key && self.precision == PlaybackPrecision::Confirmed).then_some(self.samples)
+    }
+}
+
+/// The unknown sentinel conveys no sample count, including zero.
 pub fn heard_prefix(
     key: PlaybackKey,
     submitted: usize,
@@ -456,6 +469,34 @@ pub trait AudioBackend: Send + Sync {
     fn playback_position(&self) -> Option<PlaybackPosition> {
         None
     }
+    /// Capture the cursor before rounding, invalidation or device flush.
+    fn snapshot_playback(&self, key: PlaybackKey) -> Option<PlaybackPosition> {
+        let raw = self
+            .playback_position()
+            .filter(|p| p.key == key && p.precision != PlaybackPrecision::Unknown);
+        if let Some(session) = self.session() {
+            *session.interrupted.lock().unwrap() = raw;
+        }
+        raw
+    }
+
+    /// The caller must match the key against its own response before reporting.
+    fn raw_playback_position(&self) -> Option<PlaybackPosition> {
+        self.playback_position()
+            .or_else(|| *self.session()?.interrupted.lock().unwrap())
+            .filter(|p| p.precision != PlaybackPrecision::Unknown)
+    }
+
+    /// A provisional onset can attenuate subsequent samples for a short interval.
+    fn duck_playback(&self) {
+        if let Some(session) = self.session() {
+            session.duck_until_ns.store(
+                session.clock.now_ns().saturating_add(300_000_000),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     /// Capability at route binding, before any output has been queued.
     fn playback_precision(&self) -> PlaybackPrecision {
         PlaybackPrecision::Unknown

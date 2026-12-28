@@ -482,6 +482,174 @@ fn live_supervision_discloses_hud_availability_and_acknowledged_frame_sharing_in
     }
 }
 
+struct PromptPeer {
+    status: DaemonStatus,
+    poll: bool,
+    calls: std::sync::Mutex<std::collections::VecDeque<(IpcRequest, io::Result<IpcResponse>)>>,
+}
+
+impl DaemonIpc for PromptPeer {
+    fn attachment_status(&self) -> futures::future::BoxFuture<'_, io::Result<(IpcResponse, bool)>> {
+        Box::pin(async { Ok((Status(self.status.clone()), self.poll)) })
+    }
+
+    fn request(
+        &self,
+        request: IpcRequest,
+    ) -> futures::future::BoxFuture<'_, io::Result<IpcResponse>> {
+        let (expected, result) = self
+            .calls
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected RPC");
+        assert_eq!(request, expected);
+        Box::pin(async move {
+            if matches!(request, IpcRequest::ReadPrompt { .. }) {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            result
+        })
+    }
+}
+
+fn local_prompt() -> (Console, PromptPeer, IpcRequest) {
+    let mut app = Console::default();
+    let nonce = uuid::Uuid::new_v4();
+    connected(&mut app, nonce, 1, Locale::En);
+    let mut status = app.status.clone().unwrap();
+    status.shell_v1 = true;
+    status.shell = Some(deskdive::daemon::ShellStatus {
+        selected: None,
+        phase: "idle".into(),
+        attachment: "none".into(),
+        error: None,
+    });
+    app.receive(&StatusCurrent, Ok(Status(status.clone())));
+    app.handle(Char('e'));
+    app.paste("private question");
+    let Action::Request(start @ IpcRequest::StartPrompt { .. }) = app.handle(Enter) else {
+        panic!("expected a local prompt");
+    };
+    assert!(!format!("{start:?}").contains("private"));
+    (
+        app,
+        PromptPeer {
+            status,
+            poll: true,
+            calls: Default::default(),
+        },
+        start,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_live_prompt_starts_once_and_recovers_lost_replies_by_id() {
+    for ack in [
+        Ok(IpcResponse::Accepted),
+        Err(io::ErrorKind::UnexpectedEof.into()),
+    ] {
+        let (mut app, mut peer, start) = local_prompt();
+        let IpcRequest::StartPrompt {
+            nonce,
+            request_id,
+            ref text,
+        } = start
+        else {
+            unreachable!()
+        };
+        assert_eq!(text, "private question");
+        assert_eq!(nonce, peer.status.instance.as_ref().unwrap().nonce);
+        assert!(!request_id.is_nil());
+        let read = IpcRequest::ReadPrompt { nonce, request_id };
+        let calls = peer.calls.get_mut().unwrap();
+        calls.push_back((start.clone(), ack));
+        for _ in 0..8 {
+            calls.push_back((read.clone(), Ok(IpcResponse::Accepted)));
+        }
+        calls.push_back((read.clone(), Err(io::ErrorKind::TimedOut.into())));
+        calls.push_back((
+            read,
+            Ok(IpcResponse::PromptReport {
+                outcome: deskdive::control::CommandOutcome::Completed,
+                text: Some("final\u{202e} result".into()),
+                failure: None,
+            }),
+        ));
+        app.receive(&StatusCurrent, Err(io::ErrorKind::TimedOut.into()));
+        app.receive(&StatusCurrent, Ok(Status(peer.status.clone())));
+        assert_eq!(app.handle(Char('e')), Action::None);
+        assert_eq!(app.notice, Some(MsgKey::TuiBusy));
+        assert_eq!(app.handle(Char('x')), Action::Request(IpcRequest::Stop));
+        let began = tokio::time::Instant::now();
+        app.send(&peer, start).await.unwrap();
+        assert!(began.elapsed().as_secs() > 15);
+        assert!(peer.calls.lock().unwrap().is_empty());
+        assert!(draw(&app, 120, 32).contains("final result"));
+    }
+}
+
+#[tokio::test]
+async fn local_prompt_refusal_and_peer_replacement_never_trigger_a_read_or_retry() {
+    let (mut app, mut peer, start) = local_prompt();
+    peer.calls.get_mut().unwrap().push_back((
+        start.clone(),
+        Ok(IpcResponse::Error {
+            code: "session_busy".into(),
+            message: String::new(),
+        }),
+    ));
+    app.send(&peer, start).await.unwrap();
+    assert_eq!(app.notice, Some(MsgKey::TuiBusy));
+    assert!(peer.calls.lock().unwrap().is_empty());
+
+    let (mut app, mut peer, start) = local_prompt();
+    peer.status.instance.as_mut().unwrap().nonce = uuid::Uuid::new_v4();
+    app.send(&peer, start).await.unwrap();
+    assert_eq!(app.notice, Some(MsgKey::TuiUnavailable));
+}
+
+#[tokio::test]
+async fn relay_refusals_end_local_polling_without_reading_or_restarting() {
+    use deskdive::daemon::ShellRouteError::*;
+    for error in [
+        Unsupported,
+        Unconfigured,
+        RequiresTurnHttp,
+        UnsupportedDialect,
+        MissingCredential,
+    ] {
+        let (mut app, mut peer, start) = local_prompt();
+        peer.calls.get_mut().unwrap().push_back((
+            start.clone(),
+            Ok(IpcResponse::Error {
+                code: error.code().into(),
+                message: "untrusted detail".into(),
+            }),
+        ));
+        app.send(&peer, start).await.unwrap();
+        assert_eq!(app.notice, Some(error.message_key()));
+        assert!(peer.calls.lock().unwrap().is_empty());
+        assert!(!draw(&app, 120, 32).contains("untrusted detail"));
+    }
+}
+
+#[tokio::test]
+async fn report_only_peer_gets_one_legacy_request_without_polling_on_timeout() {
+    let (mut app, mut peer, start) = local_prompt();
+    peer.poll = false;
+    peer.calls.get_mut().unwrap().push_back((
+        IpcRequest::PromptWithReport {
+            nonce: peer.status.instance.as_ref().unwrap().nonce,
+            text: "private question".into(),
+        },
+        Err(io::ErrorKind::TimedOut.into()),
+    ));
+    app.send(&peer, start).await.unwrap();
+    assert_eq!(app.notice, Some(MsgKey::TuiTimedOut));
+    assert!(peer.calls.lock().unwrap().is_empty());
+}
+
 #[test]
 fn live_selection_waits_for_authority_and_submits_only_one_correlated_shell_prompt() {
     use deskdive::daemon::{ShellRequest, ShellStatus};
@@ -532,6 +700,7 @@ fn live_selection_waits_for_authority_and_submits_only_one_correlated_shell_prom
     assert!(!request_id.is_nil());
     assert!(!format!("{start:?}").contains("describe"));
     app.receive(&start, Err(io::ErrorKind::TimedOut.into()));
+    assert!(draw(&app, 120, 32).contains(I18nCatalog::default().text(MsgKey::PromptChecking)));
     assert_eq!(app.handle(Char('e')), Action::None);
     assert_eq!(app.notice, Some(MsgKey::TuiBusy));
     app.receive(
@@ -1798,6 +1967,29 @@ fn status_refresh_keeps_the_draft_and_rebases_after_restart() {
         );
     }
 }
+#[test]
+fn connected_mode_picker_sends_changes_and_waits_for_the_owner() {
+    let mut app = Console::default();
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::En);
+    let mut status = app.status.clone().unwrap();
+    status.settings.mode = TaskKind::Guide;
+    app.receive(&StatusCurrent, Ok(Status(status)));
+    keys(&mut app, &[Char('4'), Char('m'), Home]);
+    let Action::Request(request @ IpcRequest::UpdateSettings(_)) = app.handle(Enter) else {
+        panic!("expected a mode change");
+    };
+    assert!(matches!(&request, IpcRequest::UpdateSettings(p) if p.mode == Some(TaskKind::Run)));
+    app.receive(
+        &request,
+        Ok(IpcResponse::Error {
+            code: "busy".into(),
+            message: String::new(),
+        }),
+    );
+    assert_eq!(app.notice, Some(MsgKey::TuiBusy));
+    assert_eq!(app.settings.mode, TaskKind::Guide);
+}
+
 #[tokio::test]
 async fn controls_and_replay() {
     let mut a = Console::default();

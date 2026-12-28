@@ -827,28 +827,21 @@ impl Driver for MacDesktop {
                     let foreground = target.evidence.foreground.clone().unwrap();
                     let target = target.clone();
                     let driver = self.clone();
-                    let confirmed = ax_worker::confirm_hit(
+                    let result = ax_worker::confirm_hit(
                         pin,
                         move || ax_hit(pin.point, &foreground),
-                        move || {
-                            // Re-run the entire native preflight, including coverage,
-                            // geometry, source revision and the first window at the hit.
-                            if screen::preflight(&driver, &target).0 != CheckResult::Matched {
-                                return None;
-                            }
-                            pinned_hit(&target)
-                        },
+                        // Preserve the fresh Quartz refusal if the target moved during AX.
+                        move || screen::preflight(&driver, &target).0,
                     )
                     .await;
-                    if confirmed {
-                        CheckResult::Matched
-                    } else {
+                    if result != CheckResult::Matched {
                         tracing::debug!(
                             reason = "ax_quartz_hit_unverified",
+                            ?result,
                             "Quartz preflight rejected"
                         );
-                        CheckResult::Unavailable
                     }
+                    result
                 }
                 Ok((result, _)) => result,
                 Err(_) => {
@@ -1067,11 +1060,11 @@ impl Driver for MacDesktop {
                 if matches!(
                     evidence,
                     TextEntryEvidence::Clear | TextEntryEvidence::UnknownFocus { .. }
-                ) && window.as_ref() != Some(&expected)
-                {
-                    return Err(DesktopError::Preflight(
-                        crate::control::RefusalCode::StaleTarget,
-                    ));
+                ) {
+                    if window.as_ref() != Some(&expected) {
+                        return Err(DesktopError::Preflight(RefusalCode::StaleTarget));
+                    }
+                    edge.preflight().await?;
                 }
                 Ok(evidence)
             },

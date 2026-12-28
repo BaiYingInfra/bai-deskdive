@@ -134,7 +134,7 @@ mod unix {
     fn shell_input_limits_exclude_only_a_framing_lf_and_never_wait_for_a_full_pipe() {
         let Some(_isolation) = isolate() else { return };
         let pipes = agent("exec sleep 10");
-        let mut record = vec![b'x'; 256 * 1024 + 1];
+        let mut record = vec![b'x'; ShellLimits::RECORD + 1];
         assert_eq!(
             pipes.write(record.clone(), false),
             Err(HelperError::LimitExceeded)

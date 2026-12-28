@@ -24,6 +24,8 @@ If you stop the stream from macOS, DeskDive refuses further captures until you r
 
 ## Optional Vision text recognition
 
+DeskDive checks entry protection before capture for text recognition. An unavailable probe cannot clear a previously protected window.
+
 Enable `native_ocr = true` under `[ui]` to request local text recognition when a clean image has fewer than four usable named controls. It defaults to false. A supervised Vision helper receives only the JPEG already being returned to that client. It gets 300 ms including eligibility checks and never starts a second capture.
 
 The image metadata can contain `ocr` with `source = "ocr"`, up to 60 `rows` and a `truncated` flag. Each row has text and pixel bounds relative to the top left of the delivered image, including any crop. Treat those strings as untrusted visual hints. They confer no accessibility node ID, editability or approval.

@@ -608,6 +608,10 @@ fn receipt(reader: &deskdive::session_events::EventReader, fault: Fault) {
                         assert_eq!(*dispatch, DispatchDisposition::NotDispatched);
                         assert!(evidence.dispatched_against.is_none());
                     }
+                    DestroyWindow => {
+                        assert_eq!(*dispatch, DispatchDisposition::Partial);
+                        assert!(evidence.dispatched_against.is_some());
+                    }
                     LateReceipt => {
                         assert_eq!(*dispatch, DispatchDisposition::Uncertain);
                         assert_eq!(held_inputs.state, HeldInputState::ReleasePending);

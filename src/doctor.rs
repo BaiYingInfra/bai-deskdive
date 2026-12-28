@@ -785,7 +785,8 @@ async fn wayland_display(
         }
     };
     desktop.configure_boundaries(&config.boundaries);
-    desktop.configure_visibility(&config.privacy)?;
+    let visibility = deskdive::config::effective_visibility(&config.privacy, &config.boundaries);
+    desktop.configure_visibility(&visibility.privacy)?;
     let obs = match desktop.observe(request).await {
         Ok(obs) => obs,
         Err(e) => {

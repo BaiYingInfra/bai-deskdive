@@ -1,11 +1,19 @@
 //! One foreground invocation, one protocol state machine. Only an Owner
 //! notification can make an invocation desktop-ready.
 use super::{
-    Driver, ShellDriver, ShellEffect,
+    Completion, Driver, ShellCompletion, ShellDriver, ShellEffect,
     ShellFailure::{self, *},
     ShellPhase, ShellProfile, ShellReply, ShellRun, WireInput, login_required,
 };
 use crate::subprocess::{HelperError, ShellEvent, ShellLimits, ShellPipes, supervise_shell};
+use crate::{
+    connect::{McpState, ShellLink},
+    models::exchange::relay,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{thread, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
@@ -17,19 +25,52 @@ pub(crate) async fn run(
     run: ShellRun,
     profile: ShellProfile,
     deadline: Instant,
-    bound: watch::Receiver<bool>,
     cancel: CancellationToken,
-    progress: mpsc::Sender<ShellPhase>,
-    revoked: watch::Sender<Option<ShellFailure>>,
+    link: ShellLink,
 ) -> Result<ShellReply, ShellFailure> {
     let setup = deadline.min(Instant::now() + ShellLimits::SETUP);
+    let ShellLink {
+        bound,
+        permissions,
+        completion,
+        progress,
+        revoked,
+        relay,
+    } = link;
+    if !completion.transition(Completion::Starting, Completion::Negotiating) {
+        return Err(ShellInterrupted);
+    }
+    let kind = profile.kind;
+    let relay = if let Some((dispatch, home)) = relay {
+        let server = relay::listen(dispatch, kind)
+            .await
+            .map_err(|_| ShellAttachFailed)?;
+        Some((server, home))
+    } else if profile.route == super::ShellRoute::Relay {
+        return Err(ShellProtocolUnsupported);
+    } else {
+        None
+    };
+    let invocation = cancel.clone();
     supervise_shell(cancel, move |cancel| {
         let mut driver = Driver::New(profile);
         if cancel.is_cancelled() {
             return Err(ShellInterrupted);
         }
-        let spec = driver.prepare(&run).map_err(|e| e.0)?;
+        let mut spec = driver.prepare(&run).map_err(|e| e.0)?;
+        if let Some((server, home)) = &relay {
+            super::command::redirect(&mut spec, kind, &home.0, server).map_err(|e| e.0)?;
+        }
         let pending = run.mcp.is_some();
+        if pending && let Driver::Acp(acp) = &mut driver {
+            acp.permission = Some(Box::new(super::acp::PermissionGate {
+                registration: bound.clone(),
+                run: run.run_id,
+                origin: run.origin.clone(),
+                cancel: cancel.clone(),
+                request: permissions,
+            }));
+        }
         let end_turn = run.end_turn.clone();
         drop(run);
         if Instant::now() >= setup {
@@ -41,7 +82,12 @@ pub(crate) async fn run(
                 HelperError::SpawnFailed => ShellNotFound,
                 _ => ShellExited,
             })?;
+        let mut pipes = pipes;
+        pipes.json = !matches!(driver, Driver::Text(_));
         let mut pump = Pump {
+            end_turn,
+            completion,
+            invocation,
             pipes,
             deadline,
             setup,
@@ -57,14 +103,7 @@ pub(crate) async fn run(
             truncated: false,
             reply: None,
         };
-        let outcome = pump.drive(&mut driver).and_then(|reply| {
-            if matches!(driver, Driver::Acp(_))
-                && !end_turn.load(std::sync::atomic::Ordering::Acquire)
-            {
-                return Err(ShellProtocolError);
-            }
-            Ok(reply)
-        });
+        let outcome = pump.drive(&mut driver);
         if let Err(reason) = outcome
             && pump.failure.is_none()
         {
@@ -86,7 +125,10 @@ struct Pump {
     pipes: ShellPipes,
     deadline: Instant,
     setup: Instant,
-    bound: watch::Receiver<bool>,
+    bound: watch::Receiver<McpState>,
+    end_turn: Arc<AtomicBool>,
+    completion: Arc<ShellCompletion>,
+    invocation: CancellationToken,
     cancel: CancellationToken,
     progress: mpsc::Sender<ShellPhase>,
     revoked: watch::Sender<Option<ShellFailure>>,
@@ -104,7 +146,19 @@ impl Pump {
         if self.failure.is_none() {
             self.failure = Some(reason);
             self.revoked.send_replace(Some(reason));
-            self.cancel.cancel();
+            self.invocation.cancel();
+        }
+    }
+
+    fn terminal(&mut self) {
+        if self
+            .completion
+            .transition(Completion::Prompting, Completion::TerminalSeen)
+        {
+            self.end_turn.store(true, Ordering::Release);
+            self.pipes.terminal_seen();
+        } else {
+            self.revoke(ShellInterrupted);
         }
     }
 
@@ -125,6 +179,17 @@ impl Pump {
             }
             ShellEffect::CloseStdin => self.pipes.close_stdin(),
             ShellEffect::Status(phase) if phase != self.phase => {
+                if phase == ShellPhase::Prompting
+                    && !self
+                        .completion
+                        .transition(Completion::Negotiating, Completion::Prompting)
+                {
+                    return self.revoke(ShellInterrupted);
+                }
+                if phase == ShellPhase::Settling {
+                    self.terminal();
+                }
+                self.pipes.loading = phase == ShellPhase::Loading;
                 self.phase = phase;
                 let _ = self.progress.try_send(phase);
             }
@@ -147,6 +212,19 @@ impl Pump {
                 }
             }
             ShellEffect::Complete(mut reply) => {
+                if self.completion.load() == Completion::Prompting && !self.pipes.json {
+                    self.terminal();
+                }
+                if self.completion.load() != Completion::TerminalSeen {
+                    return self.revoke(ShellProtocolError);
+                }
+                if self.truncated {
+                    const MARK: &str = "\n[truncated]";
+                    while self.text.len() + MARK.len() > ShellLimits::REPLY {
+                        self.text.pop();
+                    }
+                    self.text.push_str(MARK);
+                }
                 reply.text = std::mem::take(&mut self.text);
                 self.reply = Some(reply);
             }
@@ -168,9 +246,22 @@ impl Pump {
         if now >= self.deadline {
             return Err(ShellTimeout);
         }
-        if self.pending && *self.bound.borrow() {
+        let registration = *self.bound.borrow();
+        if self.pending
+            && matches!(
+                registration,
+                McpState::Bound(_) | McpState::Retired | McpState::Finished
+            )
+        {
             self.pending = false;
-            self.advance(driver, WireInput::McpBound)?;
+            if matches!(registration, McpState::Bound(_)) {
+                self.advance(driver, WireInput::McpBound)?;
+            }
+        }
+        if matches!(registration, McpState::Retired)
+            && self.completion.load() == Completion::Prompting
+        {
+            self.pipes.retire().map_err(|_| ShellInterrupted)?;
         }
         if self.pending {
             if self.bound.has_changed().is_err() {
@@ -247,11 +338,12 @@ impl Pump {
                     return self.reply.take().ok_or(ShellProtocolError);
                 }
                 Err(HelperError::LimitExceeded)
-                    if self.phase == ShellPhase::Loading && self.pipes.stdout_exceeded() =>
+                    if self.phase == ShellPhase::Loading && self.pipes.history_exceeded() =>
                 {
                     return Err(ShellResumeLimit);
                 }
                 Err(HelperError::LimitExceeded) => return Err(ShellProtocolError),
+                Err(HelperError::Cancelled) => return Err(ShellInterrupted),
                 Err(_) => return Err(ShellExited),
             }
         }

@@ -1049,28 +1049,7 @@ async fn live_deltas_produce_one_latest_preview_and_one_final() {
 }
 
 #[tokio::test]
-async fn raw_pcm_stop_requires_three_claps_regardless_of_chunk_size() {
-    let (stt, _listener) = routed_base(Some("en")).await;
-    let clap = [vec![12000; 320], vec![0; 1920]].concat();
-    for count in [2, 3] {
-        let clip = clap.repeat(count);
-        for size in CHUNK_SIZES.into_iter().chain([clip.len()]) {
-            let frames: Vec<_> = clip.chunks(size).map(<[_]>::to_vec).collect();
-            let pcm = stream::iter(frames).boxed();
-            let mut events =
-                speech::open_controlled(stt.as_ref(), context(), pcm, &Default::default());
-            assert_eq!(
-                events.try_next().await.unwrap(),
-                (count == 3).then_some(SpeechEvent::EmergencyStop),
-                "{count} claps in {size}-sample chunks"
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn local_stop_preempts_a_stalled_committed_upload() {
-    use deskdive::control::SessionState;
+async fn percussive_noise_during_a_stalled_upload_keeps_the_task_running() {
     let (control, io, listener) = listening_during_task(600).await;
     let mic = io.microphones.lock().unwrap()[0].clone();
     mic.unbounded_send([vec![2400; 3200], vec![0; 9600]].concat())
@@ -1079,21 +1058,16 @@ async fn local_stop_preempts_a_stalled_committed_upload() {
         .await
         .unwrap()
         .unwrap();
-    let clap = [vec![12000; 320], vec![0; 1920]].concat();
-    mic.unbounded_send(clap.repeat(2)).unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
-    mic.unbounded_send(clap[..77].to_vec()).unwrap();
-    mic.unbounded_send(clap[77..].to_vec()).unwrap();
-    tokio::time::timeout(Duration::from_millis(500), async {
-        while control.status().await.unwrap().state != SessionState::Terminated {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let before = control.status().await.unwrap();
+    mic.unbounded_send([vec![12000; 320], vec![0; 1920]].concat().repeat(4))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let after = control.status().await.unwrap();
+    assert_eq!(after.state, deskdive::control::SessionState::Running);
+    assert_eq!(after.generation_id, before.generation_id);
     assert!(io.applied.lock().unwrap().is_empty());
     assert_eq!(io.brains.lock().unwrap().len(), 1);
+    control.stop().await.unwrap();
 }
 
 async fn sidecar_request(listener: &TcpListener) -> (tokio::net::TcpStream, Vec<u8>) {

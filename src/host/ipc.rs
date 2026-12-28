@@ -95,6 +95,15 @@ impl IpcHost {
     }
 
     fn send(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
+        if matches!(
+            request,
+            IpcRequest::Prompt { .. } | IpcRequest::PromptWithReport { .. }
+        ) && matches!(
+            self.prompt_protocol.get(),
+            Some((_, PromptProtocol::Legacy | PromptProtocol::Report))
+        ) {
+            return self.ipc.legacy_prompt(request);
+        }
         if request.may_return_image() {
             let peer = self.submit_peer.lock().unwrap();
             if peer.jpeg_bin_v1 {
@@ -106,6 +115,7 @@ impl IpcHost {
 
     async fn ipc_request(&self, request: IpcRequest) -> Result<IpcResponse, HostError> {
         let external = matches!(request, IpcRequest::External(_));
+        let shell = matches!(request, IpcRequest::Shell(_));
         let submitting = matches!(
             request,
             IpcRequest::PromptWithReport { .. }
@@ -128,6 +138,14 @@ impl IpcHost {
                 })
         );
         let reply = self.send(request).await;
+        // A pre-launch refusal is a definitive reply. Keep its wire code and
+        // message intact so a caller never polls for a job that did not start.
+        if shell
+            && let Ok(IpcResponse::Error { code, .. }) = &reply
+            && crate::ui_copy::shell_refusal(code).is_some()
+        {
+            return Ok(reply?);
+        }
         if submitting
             && let Err(error) = &reply
             && matches!(
@@ -315,7 +333,10 @@ impl IpcHost {
                 self.ipc_request(IpcRequest::PromptWithReport { text, nonce })
                     .await?
             }
-            PromptProtocol::Poll => self.poll_prompt(nonce, text).await?,
+            PromptProtocol::Poll => {
+                self.check_reply(poll_prompt(self.ipc.as_ref(), nonce, text).await)
+                    .await?
+            }
         };
         match response {
             IpcResponse::PromptReport {
@@ -326,54 +347,6 @@ impl IpcHost {
             _ => Err(HostError::ProtocolMismatch(
                 "Unexpected IPC prompt response".into(),
             )),
-        }
-    }
-
-    async fn poll_prompt(&self, nonce: uuid::Uuid, text: String) -> Result<IpcResponse, HostError> {
-        let request_id = uuid::Uuid::new_v4();
-        let deadline = crate::control::TaskDeadlines::default().task_end
-            + crate::daemon::ipc::IPC_CLIENT_TIMEOUT;
-        // Do not send the text again, even if the acknowledgement was lost.
-        match self
-            .send(IpcRequest::StartPrompt {
-                nonce,
-                request_id,
-                text,
-            })
-            .await
-        {
-            Ok(IpcResponse::Accepted) => (),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::TimedOut
-                        | io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::InvalidData
-                ) => {}
-            other => {
-                self.check_reply(other).await?;
-                return Err(HostError::ProtocolMismatch(
-                    "Unexpected IPC prompt acknowledgement".into(),
-                ));
-            }
-        }
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(HostError::Unavailable(
-                    "Prompt outcome unknown. Check status before retrying.".into(),
-                ));
-            }
-            match self
-                .ipc_request(IpcRequest::ReadPrompt { nonce, request_id })
-                .await?
-            {
-                IpcResponse::Accepted => {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await
-                }
-                reply => return Ok(reply),
-            }
         }
     }
 
@@ -393,6 +366,58 @@ impl IpcHost {
             )),
         }
     }
+}
+
+/// Send the text once. A lost acknowledgement permits only reads of this ID.
+pub(crate) async fn poll_prompt(
+    ipc: &dyn DaemonIpc,
+    nonce: uuid::Uuid,
+    text: String,
+) -> io::Result<IpcResponse> {
+    let request_id = uuid::Uuid::new_v4();
+    let deadline =
+        crate::control::TaskDeadlines::default().task_end + crate::daemon::ipc::IPC_CLIENT_TIMEOUT;
+    let lost = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::TimedOut
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+        )
+    };
+    match ipc
+        .request(IpcRequest::StartPrompt {
+            nonce,
+            request_id,
+            text,
+        })
+        .await
+    {
+        Ok(IpcResponse::Accepted) => {}
+        Err(e) if lost(&e) || e.kind() == io::ErrorKind::InvalidData => {}
+        Ok(reply @ (IpcResponse::Error { .. } | IpcResponse::Busy { .. })) => return Ok(reply),
+        Err(e) => return Err(e),
+        Ok(_) => {
+            return Ok(IpcResponse::Error {
+                code: "protocol_mismatch".into(),
+                message: "Unexpected IPC prompt acknowledgement".into(),
+            });
+        }
+    }
+    while tokio::time::Instant::now() < deadline {
+        match ipc
+            .request(IpcRequest::ReadPrompt { nonce, request_id })
+            .await
+        {
+            Ok(IpcResponse::Accepted) => {}
+            Err(e) if lost(&e) => {}
+            reply => return reply,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Err(io::ErrorKind::TimedOut.into())
 }
 
 impl ExternalHost for IpcHost {
@@ -730,6 +755,53 @@ mod tests {
     use super::*;
     use crate::mcp::Dispatcher;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn shell_start_preserves_only_known_route_refusals() {
+        use crate::daemon::ShellRequest;
+        use crate::host::ShellRouteError::*;
+        struct Peer(&'static str);
+        impl DaemonIpc for Peer {
+            fn request(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
+                Box::pin(async move {
+                    Ok(match request {
+                        IpcRequest::StatusCurrent => IpcResponse::Status(serde_json::from_value(json!({
+                            "session":{"state":"ready","session_id":"s","generation_id":1,"next_seq":1,"scene_revision":0},
+                            "instance":{"pid":1,"protocol_version":2,"nonce":uuid::Uuid::nil()},
+                            "shell_v1":true
+                        })).unwrap()),
+                        IpcRequest::Shell(ShellRequest::Start { .. }) => IpcResponse::Error {
+                            code: self.0.into(),
+                            message: "refused".into(),
+                        },
+                        other => panic!("unexpected follow-up {other:?}"),
+                    })
+                })
+            }
+        }
+        let start = async |code| {
+            IpcHost::new(Arc::new(Peer(code)))
+                .shell(ShellRequest::Start {
+                    request_id: uuid::Uuid::new_v4(),
+                    prompt: "test".into(),
+                })
+                .await
+        };
+        for refusal in [
+            Unsupported,
+            Unconfigured,
+            RequiresTurnHttp,
+            UnsupportedDialect,
+            MissingCredential,
+        ] {
+            assert!(matches!(start(refusal.code()).await,
+                Ok(IpcResponse::Error { code, message }) if code == refusal.code() && message == "refused"));
+        }
+        assert!(matches!(
+            start("shell_relay_unknown").await,
+            Err(HostError::Unavailable(_))
+        ));
+    }
 
     #[tokio::test]
     async fn shell_start_lost_ack_is_read_once_against_the_original_peer() {

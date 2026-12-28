@@ -14,10 +14,28 @@ pub(crate) mod responses;
 pub(super) mod tools;
 pub(super) mod trace;
 pub(super) mod transport;
+pub(crate) use transport::{MAX_SCHEMA_CORRECTIONS, Recovery};
 
 use std::sync::{Arc, LazyLock};
 
 use super::{Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, ProfileConfig};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FinishKind {
+    Complete,
+    ToolCalls,
+    Length,
+    Filtered,
+    Incomplete,
+    Invalid,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolProfile {
+    #[default]
+    Compact,
+    Full,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImagePrerequisite {
@@ -81,10 +99,10 @@ pub struct InteractiveCapabilities {
 }
 
 impl InteractiveCapabilities {
-    /// Live occupancy threshold: `min(96_000, window * 0.75)`.
+    /// Three quarters of the declared live window, rounded down.
     pub fn live_high_water_tokens(&self) -> Option<u32> {
         self.context_window_tokens
-            .map(|window| 96_000u32.min(((u64::from(window) * 3) / 4) as u32))
+            .map(|window| ((u64::from(window) * 3) / 4) as u32)
     }
 
     pub(in crate::models) fn image_limit(&self, edge: Option<u32>) -> Option<(u32, u32)> {

@@ -1,5 +1,4 @@
-//! Local acoustic stop cue: three short, loud claps separated by quiet.
-//! Verbal commands still use the recognizer. This detector can only signal stop.
+//! Wake word matching and microphone forwarding.
 
 use super::{
     Input, ModelError, Output, Pcm, SpeechEvent, VoiceGateHint, VoiceGateState, openai::MAX_SAMPLES,
@@ -165,57 +164,6 @@ pub(super) fn open_epoch(gate: Option<&watch::Receiver<Gate>>) -> Option<u64> {
     (gate.hint.state(Instant::now()) == VoiceGateState::Open).then_some(gate.epoch)
 }
 
-#[derive(Default)]
-pub(in crate::models) struct Detector {
-    samples: usize,
-    energy: u64,
-    loud: usize,
-    quiet: usize,
-    claps: u8,
-}
-
-impl Detector {
-    pub(in crate::models) fn push(&mut self, pcm: &[i16]) -> bool {
-        let mut stop = false;
-        for &sample in pcm {
-            self.energy += i64::from(sample).pow(2) as u64;
-            self.samples += 1;
-            if self.samples == 160 {
-                // 10 ms windows independent of microphone packet boundaries.
-                let power = self.energy / 160;
-                self.samples = 0;
-                self.energy = 0;
-                if power >= 6000 * 6000 {
-                    if self.loud == 0 && !(8..=45).contains(&self.quiet) {
-                        self.claps = 0;
-                    }
-                    self.quiet = 0;
-                    self.loud += 1;
-                } else if power <= 500 * 500 {
-                    self.quiet += 1;
-                    if self.quiet == 1 {
-                        if (1..=6).contains(&self.loud) {
-                            self.claps += 1;
-                            if self.claps == 3 {
-                                stop = true;
-                                self.claps = 0;
-                            }
-                        } else {
-                            self.claps = 0;
-                        }
-                        self.loud = 0;
-                    }
-                } else {
-                    self.loud = 0;
-                    self.claps = 0;
-                    self.quiet = 0;
-                }
-            }
-        }
-        stop
-    }
-}
-
 /// Keep reading raw capture while the recognizer waits for a response.
 /// A full audio queue must never splice unrelated speech into a command.
 pub(in crate::models) fn monitor(
@@ -224,11 +172,7 @@ pub(in crate::models) fn monitor(
     open: impl FnOnce(Input<Pcm>) -> Output<SpeechEvent>,
 ) -> Output<SpeechEvent> {
     let (audio, mut frames) = mpsc::channel::<(u64, Pcm)>(1);
-    let (urgent, mut cues) = mpsc::channel(1);
     let (overflow, mut failures) = mpsc::channel(1);
-    let stop = crate::models::SPEECH_STOP
-        .try_with(Clone::clone)
-        .unwrap_or(urgent);
     // The recognizer can be stalled through an entire close and reopen.
     let forwarding = gate.clone();
     let mut events = open(
@@ -239,7 +183,6 @@ pub(in crate::models) fn monitor(
             .boxed(),
     );
     tokio::spawn(CAPTURE_ECHO.scope(OnceCell::new(), async move {
-        let mut detector = Detector::default();
         let mut pending = Vec::new();
         let mut lost = false;
         let mut epoch = 0;
@@ -255,11 +198,6 @@ pub(in crate::models) fn monitor(
                         if !pending.is_empty() { let _ = audio.send((epoch, pending)).await; }
                         return;
                     };
-                    if detector.push(&frame) {
-                        let _ = stop.try_send(Ok(SpeechEvent::EmergencyStop));
-                        tokio::task::consume_budget().await;
-                        continue;
-                    }
                     if CAPTURE_ECHO.with(|slot| {
                         slot.get().is_some_and(|echo| !echo.microphone(&frame))
                     }) {
@@ -278,8 +216,7 @@ pub(in crate::models) fn monitor(
                     }
                     // Coalesce bursts by sample count. Packet sizes vary by device.
                     if lost || pending.len() + frame.len() > MAX_SAMPLES {
-                        // Never resume a partial recognition across a gap. Keep
-                        // detecting Stop until the consumer handles the error.
+                        // Never resume a partial recognition across a gap.
                         CAPTURE_ECHO.with(|slot| {
                             if let Some(echo) = slot.get() {
                                 echo.drops.record(AudioDropStage::Forward);
@@ -300,9 +237,6 @@ pub(in crate::models) fn monitor(
         }
     }));
     stream::poll_fn(move |cx| {
-        if let std::task::Poll::Ready(Some(cue)) = cues.poll_recv(cx) {
-            return std::task::Poll::Ready(Some(cue));
-        }
         if let std::task::Poll::Ready(Some(())) = failures.poll_recv(cx) {
             return std::task::Poll::Ready(Some(Err(ModelError::Unavailable(
                 "Microphone queue full".into(),
@@ -316,7 +250,7 @@ pub(in crate::models) fn monitor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AudioDropCounters, SPEECH_STOP};
+    use crate::models::AudioDropCounters;
     use std::time::Duration;
 
     #[test]
@@ -366,10 +300,6 @@ mod tests {
         );
     }
 
-    fn stop_cue() -> Pcm {
-        [vec![12000; 320], vec![0; 1920]].concat().repeat(3)
-    }
-
     fn forward(pcm: Input<Pcm>) -> Output<SpeechEvent> {
         pcm.map(|frame| Ok(SpeechEvent::Audio(frame))).boxed()
     }
@@ -394,10 +324,10 @@ mod tests {
         let (gate, rx) = watch::channel(Gate::default());
         let mut events = monitor(input, Some(rx), forward);
         audio.push_capture(vec![111; 320]).unwrap();
-        audio.push_capture(stop_cue()).unwrap();
-        assert_eq!(
-            events.next().await.unwrap().unwrap(),
-            SpeechEvent::EmergencyStop
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), events.next())
+                .await
+                .is_err()
         );
         gate.send_modify(|g| g.update(VoiceGateHint::received(true, Instant::now())));
         audio.push_capture(vec![222; 320]).unwrap();
@@ -417,23 +347,8 @@ mod tests {
         assert_eq!(session.drops().counters(), AudioDropCounters::default());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn stop_precedes_suppression_and_forwarding() {
-        let echo = PlaybackEcho::default();
-        echo.speaker(&[12000; 24000]);
-        let frames = echo.capture(stream::iter([vec![100; 320], stop_cue()]).boxed());
-        let mut events = monitor(frames, None, forward);
-        assert_eq!(
-            events.next().await.unwrap().unwrap(),
-            SpeechEvent::EmergencyStop
-        );
-        assert!(events.next().await.is_none());
-        assert_eq!(echo.suppressed_count(), 1);
-        assert_eq!(echo.drops.counters(), AudioDropCounters::default());
-    }
-
     #[tokio::test]
-    async fn a_stalled_consumer_cannot_mask_stop_or_mix_up_drop_stages() {
+    async fn a_stalled_consumer_counts_forward_drops_and_fails_closed() {
         let echo = PlaybackEcho::default();
         let frames = echo.capture(
             stream::iter([
@@ -442,16 +357,11 @@ mod tests {
                 vec![1; 320],
                 vec![2; 320],
                 vec![3; 320],
-                stop_cue(),
             ])
             .boxed(),
         );
-        let (signal, mut stops) = mpsc::channel(1);
-        let mut events = SPEECH_STOP.sync_scope(signal, || monitor(frames, None, forward));
-        let stop = tokio::time::timeout(Duration::from_secs(1), stops.recv())
-            .await
-            .unwrap();
-        assert_eq!(stop.unwrap().unwrap(), SpeechEvent::EmergencyStop);
+        let mut events = monitor(frames, None, forward);
+        tokio::task::yield_now().await;
         assert_eq!(
             echo.drops.counters(),
             AudioDropCounters {

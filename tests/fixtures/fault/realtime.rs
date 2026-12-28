@@ -180,7 +180,7 @@ async fn cancel(ws: &mut Socket, owner: &control::ControlHandle, io: &Harness) {
         read(ws).await,
         json!({"type":"response.cancel","response_id":"old"})
     );
-    assert!(owner.status().await.unwrap().generation_id > old);
+    assert_eq!(owner.status().await.unwrap().generation_id, old);
     // A late successful completion must not release the buffered action.
     send(
         ws,

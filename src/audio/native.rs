@@ -530,6 +530,7 @@ fn renderer<T: SizedSample + FromSample<f32>>(
     let mut offset = 0;
     let mut cursor = PlaybackCursor::default();
     move |data, info| {
+        let ducked = session.ducked();
         let mut played = 0;
         let mut completed = 0;
         let time = info.timestamp();
@@ -556,6 +557,9 @@ fn renderer<T: SizedSample + FromSample<f32>>(
                 let Some(packet) = current.as_mut() else {
                     break 'frames;
                 };
+                if ducked {
+                    packet.source[offset] /= 4;
+                }
                 let sample = packet.source[offset];
                 offset += 1;
                 resample.push(f32::from_sample(sample), |s| samples.push_back(s));

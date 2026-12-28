@@ -15,6 +15,16 @@ use std::{
 #[test]
 fn os_tags_and_catalog_cover_all_locales() {
     use MsgKey::*;
+    fn placeholders(text: &str) -> Vec<&str> {
+        let mut names: Vec<_> = text
+            .split('{')
+            .skip(1)
+            .map(|slot| slot.split_once('}').expect("unterminated placeholder").0)
+            .collect();
+        assert_eq!(names.len(), text.matches('}').count());
+        names.sort_unstable();
+        names
+    }
     for (tag, locale, ready) in [
         ("unknown", Locale::En, "Ready"),
         ("zh_CN.UTF-8", Locale::ZhCn, "就绪"),
@@ -40,8 +50,6 @@ fn os_tags_and_catalog_cover_all_locales() {
             locale
         );
         assert_eq!(catalog.text(Ready), ready);
-        assert_eq!(catalog.text(Confirm), catalog.text(BtnConfirm));
-        assert_eq!(catalog.text(Cancel), catalog.text(BtnCancel));
         for &key in MsgKey::ALL {
             let text = catalog.text(key);
             let en = I18nCatalog::new(Locale::En).text(key);
@@ -49,18 +57,58 @@ fn os_tags_and_catalog_cover_all_locales() {
                 !text.trim().is_empty() && !text.contains(['`', '—', '!', '！']),
                 "{locale:?} {key:?}"
             );
-            assert_eq!(
-                text.matches('{').count(),
-                en.matches('{').count(),
-                "{locale:?} {key:?}"
-            );
-            assert_eq!(
-                text.matches('}').count(),
-                en.matches('}').count(),
-                "{locale:?} {key:?}"
-            );
+            for rendered in [text, catalog.ascii_text(key)] {
+                assert_eq!(
+                    placeholders(rendered),
+                    placeholders(en),
+                    "{locale:?} {key:?}"
+                );
+            }
         }
-        assert!(catalog.format_auto_cancel(17).contains("17"));
+    }
+}
+
+#[test]
+fn shell_guidance_is_localized_for_every_refusal_and_ack_state() {
+    use deskdive::{daemon::ShellRouteError::*, ui_copy::shell_refusal};
+    let english = I18nCatalog::default();
+    assert_eq!(
+        english.text(MsgKey::ShellContinuousBackend),
+        RequiresTurnHttp.to_string()
+    );
+    for error in [
+        Unsupported,
+        Unconfigured,
+        RequiresTurnHttp,
+        UnsupportedDialect,
+        MissingCredential,
+    ] {
+        assert_eq!(shell_refusal(error.code()), Some(error));
+        assert_eq!(
+            deskdive::cli::ipc_error_exit(error.code()),
+            deskdive::cli::ExitStatusCode::Config
+        );
+    }
+    assert_eq!(shell_refusal("shell_relay_unknown"), None);
+    for locale in Locale::ALL {
+        let ui = I18nCatalog::new(locale);
+        let mut messages = std::collections::HashSet::new();
+        for key in [
+            Unsupported.message_key(),
+            Unconfigured.message_key(),
+            RequiresTurnHttp.message_key(),
+            UnsupportedDialect.message_key(),
+            MissingCredential.message_key(),
+            MsgKey::ShellContinuousBackend,
+            MsgKey::PromptChecking,
+            MsgKey::ActivityFailed,
+        ] {
+            let message = ui.text(key);
+            assert!(messages.insert(message), "{locale:?} {key:?}");
+            if locale != Locale::En {
+                assert_ne!(message, english.text(key), "{locale:?} {key:?}");
+            }
+        }
     }
 }
 
@@ -229,7 +277,7 @@ fn shaped_prompts_resize_and_wrap_without_losing_text() {
             );
         }
         for locale in Locale::ALL {
-            let prompt = I18nCatalog::new(locale).text(MsgKey::ErrDrift);
+            let prompt = I18nCatalog::new(locale).text(MsgKey::ShellRelayUnsupportedDialect);
             let width = measure_width(&mut fonts, prompt, 16.);
             assert!(width > ascii * 2.);
             assert_eq!(

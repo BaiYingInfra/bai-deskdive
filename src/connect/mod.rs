@@ -384,3 +384,41 @@ fn edit_toml(raw: &str, binary: Option<&str>) -> io::Result<Option<(ConnectOutco
     };
     Ok(Some((outcome, doc.to_string())))
 }
+
+/// Invocation-local MCP registration. Only the Owner publishes a bound client.
+#[derive(Clone, Copy)]
+pub(crate) enum McpState {
+    Pending,
+    Bound(crate::host::ClientId),
+    Finished,
+    Retired,
+}
+
+pub(crate) struct ShellPermission {
+    pub changes_desktop: bool,
+    pub run: uuid::Uuid,
+    pub origin: crate::control::ProposalOrigin,
+    pub client: crate::host::ClientId,
+    pub reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+/// Kept with the committed handle, including across a failed continuation.
+pub(crate) struct ShellHome(pub std::path::PathBuf);
+
+impl Drop for ShellHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) struct ShellLink {
+    pub relay: Option<(
+        crate::models::exchange::relay::Dispatch,
+        std::sync::Arc<ShellHome>,
+    )>,
+    pub bound: tokio::sync::watch::Receiver<McpState>,
+    pub permissions: tokio::sync::mpsc::Sender<ShellPermission>,
+    pub completion: std::sync::Arc<crate::shell::ShellCompletion>,
+    pub progress: tokio::sync::mpsc::Sender<crate::shell::ShellPhase>,
+    pub revoked: tokio::sync::watch::Sender<Option<crate::shell::ShellFailure>>,
+}

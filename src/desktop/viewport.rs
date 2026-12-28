@@ -201,6 +201,13 @@ impl ObservationViewport {
         Ok(())
     }
 
+    /// A desktop ROI must cover exactly the source pixels used for delivery.
+    pub fn matches_crop(&self, roi: Rect) -> bool {
+        self.validate().is_ok()
+            && coverage(roi, self.source_bounds, raster(self.source_raster))
+                .is_ok_and(|crop| crop == self.crop)
+    }
+
     /// Project a delivered ROI back to the retained source. Render the new
     /// crop from that raster so the viewport never needs a chain of images.
     pub fn nested_crop(

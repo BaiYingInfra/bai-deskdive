@@ -502,53 +502,25 @@ async fn q3_tier1_paired_30x7_sparse_streaming_and_frame_gate() {
     );
     assert!(cache_hits >= 150, "expected grounding cache reuse");
 
-    // 5. Verify 3x consecutive ineffective executed action halt via ProgressGuard + ActionBlock.
+    // Unchanged pixels do not cancel legitimate repeated input.
     let io = Arc::new(Harness::default());
-    let control = io
-        .start_with_config(ControlConfig {
-            task_kind: TaskKind::Run,
-            ..config()
-        })
-        .await;
-    let _ = control
-        .submit(
-            envelope(&control.status().await.unwrap()),
-            Update::Block(
-                ActionBlock::new(vec![
-                    ActionBlockStep::TypeText { text: "a".into() },
-                    ActionBlockStep::TypeText { text: "b".into() },
-                ])
-                .unwrap(),
-            ),
-        )
-        .await
-        .unwrap();
-    let block = ActionBlock::new(vec![
-        ActionBlockStep::TypeText { text: "c".into() },
-        ActionBlockStep::TypeText { text: "d".into() },
-    ])
-    .unwrap();
-    let outcome = control
-        .submit(
-            envelope(&control.status().await.unwrap()),
-            Update::Block(block),
-        )
-        .await
-        .unwrap();
-    assert!(
-        matches!(
+    let control = io.start().await;
+    for pair in [["a", "b"], ["c", "d"]] {
+        let steps = pair.map(|text| ActionBlockStep::TypeText { text: text.into() });
+        let outcome = control
+            .submit(
+                envelope(&control.status().await.unwrap()),
+                Update::Block(ActionBlock::new(steps.into()).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
             outcome,
-            ResultMsg::Block(BlockOutcome::Aborted {
-                completed_steps: 1,
-                planned_steps: 1,
-                state: SessionState::Ready,
-                ..
-            })
-        ),
-        "{outcome:?}"
-    );
+            ResultMsg::Block(BlockOutcome::Completed { completed_steps: 2 })
+        );
+    }
     assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
-    assert_eq!(io.applied.lock().unwrap().len(), 3);
+    assert_eq!(io.applied.lock().unwrap().len(), 4);
     control.stop().await.unwrap();
 
     record_q3_section(
@@ -566,7 +538,7 @@ async fn q3_tier1_paired_30x7_sparse_streaming_and_frame_gate() {
             "token_reduction_pct": tok_reduction_pct,
             "grounding_cache_hits": cache_hits,
             "grounding_cache_probes": cache_probes,
-            "anti_loop_3x_halted": true,
+            "repeated_inputs_applied": io.applied.lock().unwrap().len(),
         }),
     );
 }
@@ -703,7 +675,7 @@ async fn q3_tier1_100_interruption_races_and_playback_cut() {
         duplex_rec.io.clone(),
         Some(audio.clone()),
         ModelBundle {
-            decider: Arc::new(NoopDecider),
+            decider: Arc::new(LocalDecider::default()),
             speech: duplex_rec.clone(),
             brain: duplex_rec.io.clone(),
             motor: duplex_rec.io.clone(),
@@ -747,8 +719,13 @@ async fn q3_tier1_100_interruption_races_and_playback_cut() {
             samples: expected_samples,
             precision,
         }));
-        let t0 = WallInstant::now();
         brain_tx.unbounded_send(BrainEvent::Interrupted).unwrap();
+        tokio::task::yield_now().await;
+        assert!(audio.is_playing());
+        let t0 = WallInstant::now();
+        brain_tx
+            .unbounded_send(BrainEvent::InputTranscript("open settings".into()))
+            .unwrap();
         timeout(Duration::from_secs(2), async {
             while audio.is_playing() {
                 tokio::task::yield_now().await;

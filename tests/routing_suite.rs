@@ -1017,7 +1017,7 @@ fn refused(id: u64) -> BrainInput {
 }
 
 #[tokio::test]
-async fn aggregate_http_halts_on_the_third_refused_batch_since_progress() {
+async fn aggregate_http_keeps_settling_refused_batches_after_progress() {
     use deskdive::control::{Action, ResultMsg, Timings, Update};
     use serde_json::json;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1046,6 +1046,7 @@ async fn aggregate_http_halts_on_the_third_refused_batch_since_progress() {
             vec![8],
             vec![9, 10],
             vec![],
+            vec![11],
         ]
         .into_iter()
         .enumerate()
@@ -1092,7 +1093,7 @@ async fn aggregate_http_halts_on_the_third_refused_batch_since_progress() {
     assert_eq!(events.len(), 11, "{events:?}");
     assert!(matches!(
         events.last(),
-        Some(Err(ModelError::NoProgress(_)))
+        Some(Ok(BrainEvent::Update { envelope, .. })) if envelope.command_id == "tool-11"
     ));
     assert_eq!(brain.usage().retries, 0);
 }
@@ -1120,12 +1121,12 @@ async fn aggregate_socket_settles_in_proposal_order_and_ignores_withdrawn_result
         ] {
             ws.send(Message::text(batch.to_string())).await.unwrap();
         }
-        for id in [2, 3, 6, 5] {
+        for id in [2, 3, 6, 5, 1] {
             let msg = ws.next().await.unwrap().unwrap();
             let sent: Value = serde_json::from_slice(&msg.into_data()).unwrap();
             assert_eq!(sent["input"]["command_id"], format!("tool-{id}"));
         }
-        assert!(!matches!(ws.next().await, Some(Ok(frame)) if frame.is_text()));
+        ws.send(Message::text(call(7).to_string())).await.unwrap();
     };
     let client = async {
         for _ in 0..7 {
@@ -1139,7 +1140,7 @@ async fn aggregate_socket_settles_in_proposal_order_and_ignores_withdrawn_result
         }
         assert!(matches!(
             events.try_next().await,
-            Err(ModelError::NoProgress(_))
+            Ok(Some(BrainEvent::Update { envelope, .. })) if envelope.command_id == "tool-7"
         ));
     };
     tokio::time::timeout(Duration::from_secs(6), async {
@@ -1446,7 +1447,7 @@ async fn aggregate_websocket_suppresses_only_the_rejected_turns_trailing_finish(
 }
 
 #[tokio::test]
-async fn aggregate_live_target_mismatch_stops_after_two_corrections() {
+async fn aggregate_live_target_mismatch_preserves_controls_at_schema_exhaustion() {
     use deskdive::control::{Action, Update};
     use serde_json::json;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1467,7 +1468,7 @@ async fn aggregate_live_target_mismatch_stops_after_two_corrections() {
                 json!({"ready":{"move":{"target":{"query":"OK","point":{"x":0.5,"y":0.5}}}}}),
             )
         };
-        for id in 1..=2 {
+        for id in 1..=5 {
             ws.send(Message::text(bad(id).to_string())).await.unwrap();
             let frame = ws.next().await.unwrap().unwrap();
             let sent: Value = serde_json::from_slice(&frame.into_data()).unwrap();
@@ -1475,11 +1476,11 @@ async fn aggregate_live_target_mismatch_stops_after_two_corrections() {
             assert_eq!(sent["input"]["result"]["code"], "TARGET_MODE_MISMATCH");
         }
         let exhausted = json!([
-            gateway_update(3, json!({"ready":"stop"})),
-            bad(4),
-            gateway_update(5, json!({"ready":"clear"})),
+            gateway_update(6, json!({"ready":"stop"})),
+            bad(7),
+            gateway_update(8, json!({"ready":"clear"})),
             {"type":"interrupted"},
-            gateway_update(6, json!({"cancelled":"abort"})),
+            gateway_update(9, json!({"cancelled":"abort"})),
             {"type":"tool_withdrawn","command_id":"prior","turn_id":1},
             {"type":"finished"}
         ]);
@@ -1494,10 +1495,10 @@ async fn aggregate_live_target_mismatch_stops_after_two_corrections() {
             Ok(BrainEvent::Update { update: Update::Cancelled(reason), .. }),
             Ok(BrainEvent::ToolWithdrawn { command_id, turn_id: 1 }),
             Err(ModelError::Protocol(error))
-        ] if reason == "abort" && command_id == "prior" && error.contains("TARGET_MODE_MISMATCH")),
+        ] if reason == "abort" && command_id == "prior" && error == "schema_recovery_exhausted"),
         "{events:?}"
     );
-    assert_eq!(brain.usage().retries, 2);
+    assert_eq!(brain.usage().retries, 5);
 }
 
 #[tokio::test]
@@ -2409,13 +2410,16 @@ async fn target_guidance_follows_the_selected_motor() {
             .find(|t| t["function"]["name"] == "click")
             .unwrap();
         let target = &click["function"]["parameters"]["properties"]["target"];
-        let guidance = target["description"].as_str().unwrap();
-        assert!(guidance.contains(expected), "{motor}: {guidance}");
-        assert!(guidance.ends_with("Never guess its position."));
         if motor == "direct" {
-            assert!(target["properties"].get("query").is_none(), "{target}");
-            assert_eq!(target["required"], serde_json::json!(["point"]));
+            assert_eq!(target["type"], "array");
+            assert_eq!(target["minItems"], 2);
+            assert_eq!(target["maxItems"], 2);
+            assert_eq!(target["items"]["minimum"], 0);
+            assert_eq!(target["items"]["maximum"], 1);
         } else {
+            let guidance = target["description"].as_str().unwrap();
+            assert!(guidance.contains(expected), "{motor}: {guidance}");
+            assert!(guidance.ends_with("Never guess its position."));
             assert!(target["properties"].get("query").is_some(), "{target}");
         }
     }

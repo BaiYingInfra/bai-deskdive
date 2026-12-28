@@ -401,7 +401,8 @@ pub(super) fn prepare(
     let home = env::home_dir().ok_or(ShellAttachFailed)?;
     let program = if d.kind != ShellKind::Custom {
         if d.kind == ShellKind::Codex {
-            let managed = codex_ambient(&home, &cwd, true)?;
+            let managed =
+                profile.route == super::ShellRoute::Native && codex_ambient(&home, &cwd, true)?;
             args.push("exec".into());
             if let Some(binding) = &run.mcp {
                 args.extend(["-c".into(), binding.codex_override()?]);
@@ -414,13 +415,16 @@ pub(super) fn prepare(
             } else if managed {
                 args.extend(["-c".into(), "mcp_servers.deskdive.enabled=false".into()]);
             }
-            args.push("--json".into());
+            args.extend(["--skip-git-repo-check".into(), "--json".into()]);
             if let Some(handle) = &run.resume {
                 args.extend(["resume".into(), handle.0.clone().into()]);
             }
             args.push("-".into());
         } else {
-            if run.mcp.is_none() {
+            if run.mcp.is_none()
+                && profile.route == super::ShellRoute::Native
+                && d.kind != ShellKind::Claude
+            {
                 isolate(d.kind, &home, &cwd, true)?;
             }
             args.extend(d.args.iter().map(OsString::from));
@@ -468,6 +472,115 @@ pub(super) fn prepare(
         cwd,
         transport: d.transport,
     })
+}
+
+pub(super) fn redirect(
+    spec: &mut SpawnSpec,
+    kind: ShellKind,
+    home: &Path,
+    relay: &crate::models::exchange::relay::Relay,
+) -> Result<(), ShellError> {
+    private_fs::create_private_dir(home).map_err(|_| ShellAttachFailed)?;
+    let base = &relay.base;
+    let key = relay.key.as_str();
+    spec.env.retain(|(name, _)| {
+        !matches!(
+            name.to_str(),
+            Some(
+                "HTTP_PROXY"
+                    | "HTTPS_PROXY"
+                    | "ALL_PROXY"
+                    | "NO_PROXY"
+                    | "http_proxy"
+                    | "https_proxy"
+                    | "all_proxy"
+                    | "no_proxy"
+                    | "CODEX_HOME"
+                    | "CLAUDE_CONFIG_DIR"
+                    | "GEMINI_CLI_HOME"
+                    | "HOME"
+                    | "USERPROFILE"
+                    | "APPDATA"
+                    | "LOCALAPPDATA"
+                    | "XDG_CONFIG_HOME"
+                    | "XDG_CACHE_HOME"
+                    | "XDG_STATE_HOME"
+                    | "XDG_DATA_HOME"
+            )
+        )
+    });
+    let mut set = |name: &str, value: OsString| spec.env.push((name.into(), value));
+    set("NO_PROXY", "127.0.0.1,localhost".into());
+    set("no_proxy", "127.0.0.1,localhost".into());
+    set("HOME", home.into());
+    #[cfg(windows)]
+    for name in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+        set(name, home.into());
+    }
+    for (name, dir) in [
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_STATE_HOME", "state"),
+        ("XDG_DATA_HOME", "data"),
+    ] {
+        set(name, home.join(dir).into());
+    }
+    match kind {
+        ShellKind::Codex => {
+            set("CODEX_HOME", home.into());
+            set("OPENAI_API_KEY", key.into());
+            let index = spec
+                .args
+                .iter()
+                .position(|s| s == "--json")
+                .ok_or(ShellProtocolError)?;
+            spec.args.splice(index..index, [
+                "-c".into(), r#"model_provider="deskdive""#.into(),
+                "-c".into(), format!(r#"model_providers.deskdive={{name="DeskDive",base_url="{base}/v1",wire_api="responses",env_key="OPENAI_API_KEY",supports_websockets=false}}"#).into(),
+                "-c".into(), "features.responses_websockets=false".into(),
+            ]);
+        }
+        ShellKind::Claude => {
+            set("CLAUDE_CONFIG_DIR", home.into());
+            set("ANTHROPIC_BASE_URL", base.into());
+            set("ANTHROPIC_API_KEY", key.into());
+            set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into());
+            spec.args
+                .extend(["--setting-sources".into(), "user".into()]);
+        }
+        ShellKind::OpenCode => {
+            set("OPENCODE_DISABLE_PROJECT_CONFIG", "1".into());
+            set("OPENCODE_DISABLE_AUTOUPDATE", "1".into());
+            set(
+                "OPENCODE_CONFIG_CONTENT",
+                json!({
+                    "model":"deskdive/relay","small_model":"deskdive/relay",
+                    "enabled_providers":["deskdive"],
+                    "provider":{"deskdive":{"npm":"@ai-sdk/openai-compatible","name":"DeskDive",
+                        "options":{"baseURL":format!("{base}/v1"),"apiKey":key},
+                        "models":{"relay":{"name":"Relay"}}}}
+                })
+                .to_string()
+                .into(),
+            );
+        }
+        ShellKind::Gemini => {
+            set("GEMINI_CLI_HOME", home.into());
+            set("GEMINI_CLI_TRUST_WORKSPACE", "true".into());
+            set("GOOGLE_GEMINI_BASE_URL", base.into());
+            set("GEMINI_API_KEY", key.into());
+            set("GOOGLE_GENAI_USE_VERTEXAI", "false".into());
+            let settings = home.join(".gemini/settings.json");
+            if !settings.exists() {
+                private_fs::create_private_dir(&home.join(".gemini"))
+                    .and_then(|_| private_fs::create_private(&settings))
+                    .and_then(|mut f| f.write_all(br#"{"security":{"auth":{"selectedType":"gemini-api-key"}},"privacy":{"usageStatisticsEnabled":false}}"#))
+                    .map_err(|_| ShellAttachFailed)?;
+            }
+        }
+        _ => return Err(ShellProtocolUnsupported.into()),
+    }
+    Ok(())
 }
 
 pub(super) fn check_handle(id: &str) -> Result<(), ShellError> {

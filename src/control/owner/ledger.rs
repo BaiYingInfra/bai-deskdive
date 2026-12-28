@@ -2,9 +2,157 @@
 use super::*;
 use crate::context::TaskRecord;
 use crate::desktop::{
-    ObservationRef, ObservationStamp,
+    EntryEvidence, EntryPlatform, EntrySource, EntryState, InterventionSource, ObservationRef,
+    ObservationStamp, WindowIdentity,
     index::{ObservationScope, Publication},
 };
+
+use crate::host::{ObservationAccess, observation::ProtectionLedger};
+
+impl ProtectionLedger {
+    pub(crate) fn trusted_source(desktop: Option<&dyn DesktopBackend>) -> EntrySource {
+        match desktop
+            .and_then(|d| d.capabilities().intervention)
+            .map(|c| c.source)
+        {
+            Some(InterventionSource::Win32LowLevelHook) => EntrySource::Uia,
+            Some(InterventionSource::QuartzEventTap) => EntrySource::Ax,
+            _ => match EntryPlatform::default() {
+                EntryPlatform::Windows => EntrySource::Uia,
+                EntryPlatform::MacOs => EntrySource::Ax,
+                EntryPlatform::Linux => EntrySource::AtSpi,
+            },
+        }
+    }
+
+    fn focus(&mut self, binding: SurfaceBindingRef, window: &WindowIdentity) {
+        if self
+            .foreground
+            .as_ref()
+            .is_some_and(|(b, w)| *b != binding || w != window)
+        {
+            self.focus_generation += 1;
+            // Only a verified focus change ends anonymous isolation. Resume
+            // and execution-generation changes do not establish new focus.
+            self.targets
+                .retain(|(b, window, _)| *b != binding || window.is_some());
+        }
+        self.foreground = Some((binding, window.clone()));
+    }
+
+    fn protected(&self, binding: SurfaceBindingRef, window: Option<&WindowIdentity>) -> bool {
+        self.targets.iter().any(|(b, w, _)| {
+            *b == binding && (window.is_none() || w.is_none() || w.as_ref() == window)
+        })
+    }
+
+    pub(crate) fn admit(
+        &mut self,
+        binding: SurfaceBindingRef,
+        visibility_revision: u64,
+        foreground: Option<&WindowIdentity>,
+        evidence: Option<&EntryEvidence>,
+        trusted: EntrySource,
+    ) -> Option<AdmissionStamp> {
+        let foreground = foreground.filter(|w| !w.id.trim().is_empty());
+        if let Some(window) = foreground {
+            self.focus(binding, window);
+        }
+        if let Some(entry) = evidence {
+            let window = entry.window.as_ref().filter(|w| !w.id.trim().is_empty());
+            let index = self
+                .targets
+                .iter()
+                .position(|(b, w, _)| *b == binding && w.as_ref() == window);
+            let sample = entry.sample;
+            if sample.state == EntryState::Protected {
+                let mut sampled_mono_us = sample.sampled_mono_us;
+                if let Some(i) = index {
+                    if let ProtectionState::Protected {
+                        sampled_mono_us: old,
+                    } = self.targets[i].2
+                    {
+                        sampled_mono_us = sampled_mono_us.max(old);
+                    }
+                    self.targets[i].2 = ProtectionState::Protected { sampled_mono_us };
+                } else {
+                    self.targets.push((
+                        binding,
+                        window.cloned(),
+                        ProtectionState::Protected { sampled_mono_us },
+                    ));
+                }
+                self.revision += 1;
+                return None;
+            }
+            if sample.state == EntryState::Clear
+                && sample.reason.is_none()
+                && sample.source == trusted
+                && window.is_some()
+                && window == foreground
+                && let Some(i) = index
+                && let ProtectionState::Protected { sampled_mono_us } = self.targets[i].2
+                && sample.sampled_mono_us > sampled_mono_us
+            {
+                self.targets.swap_remove(i);
+                self.revision += 1;
+            }
+        }
+        (!self.protected(binding, foreground)).then_some(AdmissionStamp {
+            binding,
+            visibility_revision,
+            protection_revision: self.revision,
+            focus_generation: self.focus_generation,
+        })
+    }
+}
+
+// Owner and its LocalHost clones share exactly one image delivery gate.
+// Use its weak identity so native bindings with identical IDs in separate
+// Owners never share evidence, and a host reconnect cannot reset a latch.
+type DeliveryGate = tokio::sync::RwLock<()>;
+static PROTECTION: Mutex<Vec<(std::sync::Weak<DeliveryGate>, ProtectionLedger)>> =
+    Mutex::new(Vec::new());
+
+fn with_protection<T>(gate: &Arc<DeliveryGate>, f: impl FnOnce(&mut ProtectionLedger) -> T) -> T {
+    let mut live = PROTECTION.lock().unwrap();
+    live.retain(|(key, _)| key.strong_count() != 0);
+    let key = Arc::downgrade(gate);
+    if let Some((_, ledger)) = live.iter_mut().find(|(k, _)| k.ptr_eq(&key)) {
+        return f(ledger);
+    }
+    let mut ledger = ProtectionLedger::default();
+    let result = f(&mut ledger);
+    live.push((key, ledger));
+    result
+}
+
+impl ControlHandle {
+    pub(crate) fn image_admission_current(&self, stamp: AdmissionStamp) -> bool {
+        with_protection(&self.image_responses, |ledger| {
+            ledger.revision == stamp.protection_revision
+                && ledger.focus_generation == stamp.focus_generation
+        })
+    }
+
+    pub(crate) fn image_admission(
+        &self,
+        access: &ObservationAccess,
+        foreground: Option<&WindowIdentity>,
+        evidence: Option<&EntryEvidence>,
+        trusted: EntrySource,
+    ) -> Option<AdmissionStamp> {
+        with_protection(&self.image_responses, |ledger| {
+            ledger.admit(
+                access.binding.reference,
+                access.visibility_revision,
+                foreground,
+                evidence,
+                trusted,
+            )
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PendingReceipt {
@@ -50,6 +198,29 @@ impl Owner {
         if self.index.lookup(self.scope(), observation).is_ok() {
             return;
         }
+        let identity = self.desktop.window_identity(frame);
+        let protected = with_protection(&self.image_responses, |ledger| {
+            if let Some(window) = identity.as_ref().filter(|w| !w.id.trim().is_empty()) {
+                ledger.focus(self.binding.reference, window);
+            }
+            ledger.protected(self.binding.reference, identity.as_ref())
+                || (self.protected_input && ledger.revision == 0)
+        });
+        if protected || self.protected_input && self.resume_gate != ResumeGate::Ordinary {
+            self.protected_input = true;
+            self.stream.set_protected_input(true);
+            self.context.clear_screen();
+            self.revoke_visual_history();
+            return;
+        }
+        if self.protected_input {
+            if identity.is_none() {
+                return;
+            }
+            self.protected_input = false;
+            self.stream.set_protected_input(false);
+            self.remote.policy_reason = None;
+        }
         if !self.monitors.is_empty() && self.monitors != frame.monitors {
             self.topology += 1;
             self.context.clear_screen();
@@ -88,7 +259,7 @@ impl Owner {
             .publish(scope, Publication::Capture(stamp))
             .is_ok()
         {
-            if self.protected_input || self.desktop.binding() != self.binding {
+            if self.desktop.binding() != self.binding {
                 self.context.clear_screen();
                 self.revoke_visual_history();
             } else if !client_frame {
@@ -99,8 +270,7 @@ impl Owner {
                 );
                 // A client-only capture cannot supply a different monitor's
                 // foreground metadata to a running Brain exchange.
-                let window = self.desktop.window_identity(frame);
-                let app = window
+                let app = identity
                     .as_ref()
                     .and_then(|w| w.app.as_deref())
                     .filter(|app| {
@@ -146,6 +316,37 @@ impl Owner {
                 });
             }
         }
+    }
+
+    // A native refusal can complete before a policy request is bound. Record
+    // its probe identity while it is still available, before retiring the frame.
+    pub(super) fn latch_handoff(&self, sampled: Option<&WindowIdentity>) {
+        let binding = self.binding.reference;
+        let trusted = ProtectionLedger::trusted_source(Some(self.desktop.as_ref()));
+        with_protection(&self.image_responses, |ledger| {
+            if sampled.is_none() {
+                // A late or repeated refusal must not add an anonymous latch
+                // on top of the protection already recorded for this focus.
+                let foreground = ledger
+                    .foreground
+                    .as_ref()
+                    .filter(|(b, _)| *b == binding)
+                    .map(|(_, w)| w);
+                if ledger.protected(binding, foreground) {
+                    return;
+                }
+            }
+            let entry = EntryEvidence {
+                window: sampled.cloned(),
+                sample: EntryEvidenceRef {
+                    source: trusted,
+                    state: EntryState::Protected,
+                    reason: None,
+                    sampled_mono_us: self.started.elapsed().as_micros() as u64,
+                },
+            };
+            ledger.admit(binding, 0, sampled, Some(&entry), trusted);
+        });
     }
 
     pub(super) fn interrupted(&mut self, kind: InterventionKind) {
@@ -232,11 +433,21 @@ impl Owner {
                 crate::host::RequestState::InFlight(step.clone()),
             );
         }
+        if let Some(spec) = reply.brain_hold.as_deref() {
+            attempt.hold = Some(spec.clone());
+        }
+        if attempt.hold.is_some() {
+            // Bind the DOWN token to this generation before the admission job
+            // yields. Scoped Release may cancel the child without retiring the task.
+            attempt.release = self.token.child_token();
+        }
         let sensitive = gate::protected_entry(update)
             || matches!(update, Update::SemanticAction { .. })
             || update.node_ids().next().is_some();
         attempt.progress.get_mut().unwrap().defer_proposal = sensitive;
-        self.remote.policy_reason = None;
+        if !self.protected_input {
+            self.remote.policy_reason = None;
+        }
         self.attempt = Some(Arc::new(attempt));
         self.context.record_task(TaskRecord {
             evidence,
@@ -251,28 +462,126 @@ impl Owner {
         }
     }
 
+    // A grant may be returned without a generation change. Fence its press
+    // immediately, including while a renewal probe is suspended.
+    pub(super) fn check_hold_authority(&self) {
+        let Some(a) = self
+            .attempt
+            .as_ref()
+            .filter(|a| a.hold.is_some() && !a.release.is_cancelled())
+        else {
+            return;
+        };
+        let protected = self.protected_input
+            || a.bound.get().is_some_and(|bound| {
+                let evidence = &bound.request().target.evidence;
+                with_protection(&self.image_responses, |ledger| {
+                    ledger.protected(evidence.binding, evidence.foreground.as_ref())
+                })
+            });
+        if protected {
+            a.refuse(RefusalCode::ProtectedEntry);
+        } else if !self.permits(&a.step.origin)
+            || self.invocation_tainted()
+            || self.remote.inflight.is_some()
+                && (!self.remote.active()
+                    || self.authority.current_owner() != Some(GrantOwner::Mcp))
+        {
+            a.refuse(RefusalCode::StaleContext);
+        } else {
+            return;
+        }
+        a.release.cancel();
+    }
+
     pub(super) fn record_policy(&mut self) {
         let Some(a) = self.attempt.clone() else {
             return;
         };
-        let (decision, proposed, evidence) = {
+        let (decision, proposed, evidence, refused) = {
             let mut p = a.progress.lock().unwrap();
             let decision = p.decision.take();
-            if p.refusal == Some(RefusalCode::ProtectedEntry)
+            let refused = p.refusal == Some(RefusalCode::ProtectedEntry)
                 || decision == Some(BoundaryDecision::Deny(PolicyReason::ProtectedEntry))
-            {
-                p.defer_proposal = false;
-                drop(p);
-                self.begin_handoff();
+                || p.evidence
+                    .entry
+                    .is_some_and(|entry| entry.state == EntryState::Protected);
+            if !refused && decision.is_none() {
                 return;
             }
-            let Some(decision) = decision else {
-                return;
-            };
-            (decision, std::mem::take(&mut p.defer_proposal), p.evidence)
+            (
+                decision,
+                std::mem::take(&mut p.defer_proposal),
+                p.evidence,
+                refused,
+            )
         };
-        self.protected_input = false;
-        self.stream.set_protected_input(false);
+        let request = a.bound.get().map(|bound| bound.request());
+        let binding = self.binding.reference;
+        let foreground = request
+            .and_then(|r| r.target.evidence.foreground.clone())
+            .or_else(|| {
+                self.client_observation
+                    .as_ref()
+                    .or(self.last.as_ref())
+                    .and_then(|frame| {
+                        self.desktop.window_identity(frame).or_else(|| {
+                            // The native positive may already have retired the raster.
+                            let window = frame.active_window.as_ref()?;
+                            with_protection(&self.image_responses, |ledger| {
+                                ledger
+                                    .foreground
+                                    .as_ref()
+                                    .filter(|(b, w)| {
+                                        *b == binding && w.id == window.id && w.app == window.app
+                                    })
+                                    .map(|(_, w)| w.clone())
+                            })
+                        })
+                    })
+            });
+        let trusted = ProtectionLedger::trusted_source(Some(self.desktop.as_ref()));
+        let mut entry = request.and_then(|r| r.entry.clone());
+        if refused
+            && !entry
+                .as_ref()
+                .is_some_and(|e| e.sample.state == EntryState::Protected)
+        {
+            // Admission and late native refusals may precede a bound request.
+            // Never treat an earlier clear on that request as the final probe.
+            entry = Some(EntryEvidence {
+                window: foreground.clone(),
+                sample: evidence
+                    .entry
+                    .filter(|e| e.state == EntryState::Protected)
+                    .unwrap_or(EntryEvidenceRef {
+                        source: trusted,
+                        state: EntryState::Protected,
+                        reason: None,
+                        sampled_mono_us: self.started.elapsed().as_micros() as u64,
+                    }),
+            });
+        }
+        if let Some(entry) = entry.as_ref()
+            && request.is_none_or(|r| r.target.evidence.binding == binding)
+        {
+            let cleared = with_protection(&self.image_responses, |ledger| {
+                let prior = ledger.revision;
+                let admitted = ledger.admit(binding, 0, foreground.as_ref(), Some(entry), trusted);
+                prior != ledger.revision && admitted.is_some()
+            });
+            if cleared {
+                self.protected_input = false;
+                self.stream.set_protected_input(false);
+            }
+        }
+        if refused || entry.is_some_and(|e| e.sample.state == EntryState::Protected) {
+            self.begin_handoff();
+            return;
+        }
+        let Some(decision) = decision else {
+            return;
+        };
         if proposed {
             self.emit(SessionFact::ActionProposed {
                 step: a.step.clone(),
@@ -281,6 +590,9 @@ impl Owner {
             });
         }
         self.remote.policy_reason = match decision {
+            _ if self.protected_input => {
+                Some(PolicyRestriction::Deny(PolicyReason::ProtectedEntry))
+            }
             BoundaryDecision::Allow => None,
             BoundaryDecision::Deny(reason) => Some(PolicyRestriction::Deny(reason)),
         };
@@ -292,22 +604,19 @@ impl Owner {
     }
 
     pub(super) fn released(&mut self, ok: bool) {
-        let held = if ok {
+        let held = if let Some(pending) = self.desktop.held_inputs().filter(|h| !h.clear()) {
+            pending
+        } else if ok {
             self.input_window.lock().unwrap().release();
             HeldInputs::default()
         } else {
-            self.desktop
-                .held_inputs()
-                .filter(|h| !h.clear())
-                .unwrap_or_else(|| {
-                    let mut held = self.held.clone();
-                    held.state = if held.clear() {
-                        HeldInputState::Unknown
-                    } else {
-                        HeldInputState::ReleasePending
-                    };
-                    held
-                })
+            let mut held = self.held.clone();
+            held.state = if held.clear() {
+                HeldInputState::Unknown
+            } else {
+                HeldInputState::ReleasePending
+            };
+            held
         };
         self.input_state(held);
     }
@@ -349,6 +658,9 @@ impl Owner {
                     Verdict::Contradicted { .. } => V::Contradicted,
                     Verdict::Uncertain { .. } => V::Uncertain,
                 }
+            }
+            Ok(ResultMsg::AppliedUnverified { .. }) if evidence.observed_after.is_some() => {
+                V::Uncertain
             }
             Ok(ResultMsg::AppliedUnverified { .. }) => V::Unavailable,
             _ => V::NotRequested,
@@ -527,6 +839,153 @@ mod tests {
         )
     }
 
+    fn identity(id: &str) -> WindowIdentity {
+        WindowIdentity {
+            id: id.into(),
+            app: Some("editor".into()),
+            process_id: Some(1),
+            lifetime: None,
+        }
+    }
+
+    #[test]
+    fn latch_requires_newer_trusted_clear_on_the_same_binding_and_window() {
+        let binding = SurfaceBindingRef {
+            surface_id: 1,
+            binding_generation: 2,
+        };
+        let other = SurfaceBindingRef {
+            binding_generation: 3,
+            ..binding
+        };
+        let a = identity("a");
+        let b = identity("b");
+        let mut ledger = ProtectionLedger::default();
+        let mut entry = EntryEvidence {
+            window: Some(a.clone()),
+            sample: EntryEvidenceRef {
+                source: EntrySource::AtSpi,
+                state: EntryState::Protected,
+                reason: None,
+                sampled_mono_us: 10,
+            },
+        };
+        let mut admit = |binding, window: &WindowIdentity, entry: Option<&EntryEvidence>| {
+            ledger.admit(binding, 7, Some(window), entry, EntrySource::AtSpi)
+        };
+        assert!(admit(binding, &a, Some(&entry)).is_none());
+        assert!(admit(binding, &a, None).is_none());
+        for state in [
+            EntryState::Unavailable,
+            EntryState::UnknownFocus,
+            EntryState::Clear,
+        ] {
+            entry.sample.state = state;
+            entry.sample.sampled_mono_us = 10;
+            assert!(admit(binding, &a, Some(&entry)).is_none());
+        }
+        entry.sample.sampled_mono_us = 9;
+        assert!(admit(binding, &a, Some(&entry)).is_none());
+        entry.sample.sampled_mono_us = 11;
+        entry.sample.reason = Some(crate::desktop::EntryReason::Timeout);
+        assert!(admit(binding, &a, Some(&entry)).is_none());
+        entry.sample.reason = None;
+        entry.sample.source = EntrySource::Uia;
+        assert!(admit(binding, &a, Some(&entry)).is_none());
+        entry.sample.source = EntrySource::AtSpi;
+        assert!(admit(other, &a, Some(&entry)).is_some());
+        entry.window = Some(b.clone());
+        assert!(admit(binding, &a, Some(&entry)).is_none());
+        assert!(admit(binding, &b, Some(&entry)).is_some());
+        assert!(admit(binding, &a, None).is_none());
+        entry.window = Some(a.clone());
+        let stamp = admit(binding, &a, Some(&entry)).unwrap();
+        assert_eq!(stamp.visibility_revision, 7);
+        assert_eq!(stamp.protection_revision, 2);
+    }
+
+    #[test]
+    fn anonymous_protection_is_scoped_to_the_uninterrupted_focus() {
+        let binding = SurfaceBindingRef {
+            surface_id: 1,
+            binding_generation: 1,
+        };
+        let mut ledger = ProtectionLedger::default();
+        let trusted = EntrySource::Ax;
+        let a = identity("a");
+        let entry = EntryEvidence {
+            window: None,
+            sample: EntryEvidenceRef {
+                source: EntrySource::SecureInput,
+                state: EntryState::Protected,
+                reason: None,
+                sampled_mono_us: 5,
+            },
+        };
+        assert!(
+            ledger
+                .admit(binding, 1, Some(&a), Some(&entry), trusted)
+                .is_none()
+        );
+        assert!(ledger.admit(binding, 2, Some(&a), None, trusted).is_none());
+        assert!(ledger.admit(binding, 2, None, None, trusted).is_none());
+        let stamp = ledger
+            .admit(binding, 2, Some(&identity("b")), None, trusted)
+            .unwrap();
+        assert_eq!(stamp.focus_generation, 1);
+    }
+
+    #[tokio::test]
+    async fn handoff_latches_the_sampled_window_before_interruption() {
+        let mut owner = test_owner();
+        let binding = owner.binding.reference;
+        let previous = identity("previous");
+        let sampled = identity("sampled");
+        with_protection(&owner.image_responses, |ledger| {
+            ledger.focus(binding, &previous)
+        });
+        owner.handoff_for(Some(sampled.clone()));
+        owner.begin_handoff();
+        with_protection(&owner.image_responses, |ledger| {
+            assert!(ledger.protected(binding, Some(&sampled)));
+            assert!(!ledger.protected(binding, Some(&previous)));
+        });
+    }
+
+    #[tokio::test]
+    async fn ordinary_allow_does_not_end_protected_handoff() {
+        let mut owner = test_owner();
+        owner.begin_turn();
+        owner.open_attempt(
+            &Destination::new(owner.proposal_origin()),
+            &Update::Ready(Action::Text("private".into())),
+        );
+        owner
+            .attempt
+            .as_ref()
+            .unwrap()
+            .refuse(RefusalCode::ProtectedEntry);
+        owner.record_policy();
+        assert!(owner.protected_input);
+        owner.attempt = None;
+        owner.open_attempt(
+            &Destination::new(owner.proposal_origin()),
+            &Update::Ready(Action::Key {
+                chord: vec!["F2".into()],
+            }),
+        );
+        owner
+            .attempt
+            .as_ref()
+            .unwrap()
+            .progress
+            .lock()
+            .unwrap()
+            .decision = Some(BoundaryDecision::Allow);
+        owner.record_policy();
+        assert!(owner.protected_input);
+    }
+
     #[tokio::test]
     async fn screen_truth_clears_on_capture_failure_redirection_and_protection() {
         let mut owner = test_owner();
@@ -567,10 +1026,15 @@ mod tests {
         let frame = work.capture(Default::default()).await.unwrap();
         owner.publish_observation(&frame, false);
         assert!(screen(&owner).unwrap().fresh);
-        owner.isolate_handoff();
+        // A capture completed before isolation can still arrive afterwards.
+        let pending = work.capture(Default::default()).await.unwrap();
+        owner.begin_handoff();
         assert!(screen(&owner).is_none());
-        let frame = work.capture(Default::default()).await.unwrap();
-        owner.publish_observation(&frame, false);
+        assert!(matches!(
+            work.capture(Default::default()).await,
+            Err(ControlError::Model(ModelError::Cancelled))
+        ));
+        owner.publish_observation(&pending, false);
         assert!(screen(&owner).is_none());
     }
 
@@ -734,7 +1198,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m1_receipt_survives_eviction_and_replacement_while_late_commit_folds_once() {
+    async fn stamped_history_rejects_untrusted_replacement_and_keeps_one_late_commit() {
         for enabled in [true, false] {
             let mut cfg = ControlConfig::default();
             cfg.session_events.enabled = enabled;
@@ -749,6 +1213,7 @@ mod tests {
             let reader = owner.stream.reader();
             let provisional = owner.provisional_origin();
             assert_eq!(owner.turn_id, 0);
+            owner.context.commit_turn(0, "prior", "");
             owner.begin_turn();
             let origin = owner.proposal_origin();
             assert_eq!(origin.generation_id, provisional.generation_id);
@@ -795,15 +1260,20 @@ mod tests {
                     text: "durable".into(),
                 })
                 .unwrap();
-            owner.context.set_objective(owner.turn_id, "late request");
+            owner
+                .context
+                .try_set_objective(owner.turn_id, "late request".into())
+                .unwrap();
             owner.turn.as_mut().unwrap().utterance.answer = "late reply".into();
             owner.finish_command();
+            let settled = owner.context.conversation.summary();
+            assert_eq!(settled.lines().count(), 2);
+            assert!(settled.starts_with("user: prior\nuser: late request "));
+            assert!(settled.ends_with("assistant: late reply"));
+            // An untagged replacement cannot overwrite admission-bound records.
             owner.context.finish_flush("replacement");
             owner.context.finish_flush("duplicate");
-            assert_eq!(
-                owner.context.conversation.summary(),
-                "replacement\nuser: late request — assistant: late reply"
-            );
+            assert_eq!(owner.context.conversation.summary(), settled);
             assert!(owner.context.objective.is_none());
             assert_eq!(owner.context.memory.as_ref().unwrap().text, "durable");
             owner.context.reset();

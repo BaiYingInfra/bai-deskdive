@@ -229,7 +229,7 @@ fn current_integrity() -> Option<u32> {
 fn hit_windows((x, y): (i32, i32)) -> Option<(HWND, HWND, u32)> {
     let child = unsafe { WindowFromPoint(POINT { x, y }) };
     let root = unsafe { GetAncestor(child, GA_ROOT) };
-    (!root.is_null()).then_some((child, root, process_id(child)?))
+    (!root.is_null() && visible(root)).then_some((child, root, process_id(child)?))
 }
 
 pub(super) fn hit(point: (i32, i32)) -> Option<WindowIdentity> {
@@ -337,11 +337,8 @@ pub(in crate::desktop) fn visibility(
     let Some(class) = window_class(hwnd) else {
         return VisibilityOutcome::UnverifiedIdentity;
     };
-    policy.check(
-        app,
-        Some(&class),
-        WindowSurface::from_window_class(app, Some(&class)),
-    )
+    let surface = WindowSurface::from_window_class(app, Some(&class));
+    policy.check(app, Some(&class), surface)
 }
 
 fn window_coverage(
@@ -433,7 +430,7 @@ fn check_window(hwnd: HWND, pin: &WindowIdentity) -> CheckResult {
     let Some(expected) = parse_hwnd_id(&pin.id) else {
         return Unavailable;
     };
-    if expected != hwnd as usize {
+    if expected != hwnd as usize || is_window_cloaked(hwnd) {
         return Changed;
     }
     let (Some(window), Some(pid), Some(start)) = (
@@ -538,18 +535,6 @@ pub(super) fn check_editor(
         .map_err(DesktopError::Preflight)
 }
 
-pub(super) fn preflight_text_unit(target: &TargetBinding) -> CheckResult {
-    let Some(pin) = &target.evidence.foreground else {
-        return CheckResult::Unavailable;
-    };
-    let hwnd = unsafe { GetForegroundWindow() };
-    let result = check_window(hwnd, pin);
-    if unsafe { GetForegroundWindow() } != hwnd {
-        return CheckResult::Changed;
-    }
-    result
-}
-
 /// Only sample the pinned foreground, its geometry and the intended hit.
 /// No title, editable-control, UIA or current-cursor queries at the edge.
 pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
@@ -567,6 +552,9 @@ pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
         return Unavailable;
     };
     let hwnd = unsafe { GetForegroundWindow() };
+    if !visible(hwnd) {
+        return Unavailable;
+    }
     let Some(foreground) = WindowProcess::query(hwnd) else {
         return Unavailable;
     };
@@ -627,7 +615,10 @@ pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
             return result;
         }
     }
-    if target.anchor.and_then(hit_windows) != windows || unsafe { GetForegroundWindow() } != hwnd {
+    if target.anchor.and_then(hit_windows) != windows
+        || unsafe { GetForegroundWindow() } != hwnd
+        || !visible(hwnd)
+    {
         return Changed;
     }
     Matched

@@ -25,7 +25,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::{
@@ -42,8 +42,33 @@ enum Request {
         Box<dyn FnOnce() -> bool + Send>,
         oneshot::Sender<Result<AdapterSettlement, RefusalCode>>,
     ),
+}
+
+enum Priority {
     Release(oneshot::Sender<HeldInputs>),
     Cancel(Option<StepRef>),
+}
+
+struct Requests {
+    normal: mpsc::Receiver<Request>,
+    priority: mpsc::Receiver<(Instant, Priority)>,
+}
+
+#[derive(Default)]
+struct ReleaseState {
+    pending: bool,
+    waiters: Vec<oneshot::Sender<HeldInputs>>,
+}
+
+impl ReleaseState {
+    fn settle(&mut self, held: &HeldInputs) {
+        self.pending = !held.clear();
+        if !self.pending {
+            for tx in self.waiters.drain(..) {
+                let _ = tx.send(held.clone());
+            }
+        }
+    }
 }
 
 struct Sample {
@@ -108,10 +133,22 @@ struct PendingCapture {
     samples: Option<Arc<Mutex<VecDeque<Sample>>>>,
     caps: SurfaceCapabilities,
     requests: mpsc::Sender<Request>,
+    priority: mpsc::Sender<(Instant, Priority)>,
     revoked: CancellationToken,
 }
 
 impl PendingCapture {
+    fn cancel(&self) -> Result<Instant, RefusalCode> {
+        let now = Instant::now();
+        self.priority
+            .try_send((
+                now + crate::control::RELEASE_IO_LIMIT,
+                Priority::Cancel(None),
+            ))
+            .map_err(|_| SurfaceRevoked)?;
+        Ok(now + crate::subprocess::ADAPTER_STARTUP_TIMEOUT)
+    }
+
     fn complete(mut self, record: Vec<u8>, received: Received, binding: SurfaceBindingRef) {
         let guard = self.revoked.drop_guard();
         let samples = self.samples.as_deref().filter(|_| !self.reply.is_closed());
@@ -262,6 +299,8 @@ impl Capture {
 pub struct AdapterDesktop {
     surface: ExternalSurface,
     requests: mpsc::Sender<Request>,
+    priority: mpsc::Sender<(Instant, Priority)>,
+    generation: Arc<AtomicU64>,
     events: Mutex<Option<mpsc::Receiver<AdapterMessage>>>,
     samples: Arc<Mutex<VecDeque<Sample>>>,
     capture: Arc<tokio::sync::Mutex<Capture>>,
@@ -360,7 +399,12 @@ impl AdapterDesktop {
     ) -> Arc<Self> {
         let binding = surface.binding();
         let control = surface.capabilities().kind == SurfaceKind::ExternalControl;
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, normal) = mpsc::channel(8);
+        let (priority, urgent) = mpsc::channel(8);
+        let rx = Requests {
+            normal,
+            priority: urgent,
+        };
         let (events, notices) = mpsc::channel(16);
         let cancel = surface.revoked.clone();
         tokio::spawn(async move {
@@ -374,6 +418,8 @@ impl AdapterDesktop {
         Arc::new(Self {
             surface,
             requests: tx,
+            priority,
+            generation: Default::default(),
             events: Mutex::new(Some(notices)),
             samples: Default::default(),
             capture: Default::default(),
@@ -399,6 +445,16 @@ impl AdapterDesktop {
             _ = self.surface.revoked.cancelled() => Err(SurfaceRevoked),
             reply = rx => reply.map_err(|_|SurfaceRevoked),
         }
+    }
+
+    fn interrupt(&self, message: Priority) -> Result<(), RefusalCode> {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let deadline = Instant::now() + crate::control::RELEASE_IO_LIMIT;
+        self.priority.try_send((deadline, message)).map_err(|_| {
+            // A lost interrupt invalidates the adapter's authority.
+            self.surface.revoke();
+            SurfaceRevoked
+        })
     }
 
     pub fn frame_timing(&self, id: u64) -> Option<FrameTiming> {
@@ -427,6 +483,7 @@ impl AdapterDesktop {
                 samples: (!passive).then(|| self.samples.clone()),
                 caps: self.surface.capabilities().clone(),
                 requests: self.requests.clone(),
+                priority: self.priority.clone(),
                 revoked: self.surface.revoked.clone(),
             })
         })
@@ -536,9 +593,40 @@ async fn run(
     binding: SurfaceBindingRef,
     control: bool,
     mut watchdog: ControlWatchdog,
-    requests: mpsc::Receiver<Request>,
+    requests: Requests,
     events: mpsc::Sender<AdapterMessage>,
 ) -> Result<(), RefusalCode> {
+    let Requests {
+        normal,
+        mut priority,
+    } = requests;
+    let release = Mutex::new(ReleaseState::default());
+    // This future stays runnable during a capture write, a metadata read,
+    // and the entire binary body. A partial record can only be retired.
+    let urgent = async {
+        while let Some((deadline, request)) = priority.recv().await {
+            let (message, reply) = match request {
+                Priority::Cancel(step) => (RuntimeMessage::Cancel { binding, step }, None),
+                Priority::Release(tx) => (RuntimeMessage::ReleaseAll(binding), Some(tx)),
+            };
+            if Instant::now() >= deadline {
+                return Err(SurfaceRevoked);
+            }
+            tokio::time::timeout_at(deadline, send(helper, message))
+                .await
+                .map_err(|_| SurfaceRevoked)??;
+            if let Some(tx) = reply {
+                let mut state = release.lock().unwrap();
+                if state.pending {
+                    state.waiters.retain(|r| !r.is_closed());
+                    state.waiters.push(tx);
+                } else {
+                    let _ = tx.send(HeldInputs::default());
+                }
+            }
+        }
+        Ok(())
+    };
     let (health, mut replies) = mpsc::channel(4);
     let monitor = async {
         let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
@@ -557,8 +645,9 @@ async fn run(
         }
     };
     tokio::select! { biased;
+        result = urgent => result,
         result = monitor, if control => result,
-        result = transport(helper,binding,control,health,requests,events) => result,
+        result = transport(helper,binding,control,health,normal,events,&release) => result,
     }
 }
 
@@ -569,14 +658,22 @@ async fn transport(
     health: mpsc::Sender<Health>,
     mut requests: mpsc::Receiver<Request>,
     events: mpsc::Sender<AdapterMessage>,
+    release: &Mutex<ReleaseState>,
 ) -> Result<(), RefusalCode> {
-    let mut incoming = std::pin::pin!(stream::repeat_with(|| receive(helper)).then(|read| read));
+    let read = || async {
+        let message = receive(helper).await?;
+        let body = if matches!(message, AdapterMessage::Frame) {
+            Some(helper.receive().await.map_err(|_| SurfaceRevoked)?)
+        } else {
+            None
+        };
+        Ok::<_, RefusalCode>((message, body))
+    };
+    let mut incoming = std::pin::pin!(stream::repeat_with(read).then(|read| read));
     let mut capture: Option<PendingCapture> = None;
     let mut cancel_deadline = None;
     let mut active = None;
     let mut dispatch = None;
-    let mut releases = Vec::<oneshot::Sender<HeldInputs>>::new();
-    let mut cleared = true;
     loop {
         tokio::select! {biased;
             // Frames have no request ID. Keep the slot until its frame is
@@ -585,65 +682,67 @@ async fn transport(
                 return Err(SurfaceRevoked);
             }
             _ = async { capture.as_mut().unwrap().reply.closed().await }, if control && capture.is_some() && cancel_deadline.is_none() => {
-                send(helper, RuntimeMessage::Cancel { binding, step: None }).await?;
-                cancel_deadline = Some(Instant::now() + crate::subprocess::ADAPTER_STARTUP_TIMEOUT);
+                cancel_deadline = Some(capture.as_ref().unwrap().cancel()?);
             }
-            request=requests.recv()=>match request {
-                None=>return Ok(()),
-                Some(Request::Capture(slot))=>{
+            request = requests.recv() => match request {
+                None => return Ok(()),
+                Some(Request::Capture(mut slot)) => {
                     if !slot.reply.is_closed() {
-                        send(helper,RuntimeMessage::Capture(binding)).await?;
-                        capture=Some(slot);
+                        let mut write = std::pin::pin!(send(helper, RuntimeMessage::Capture(binding)));
+                        tokio::select! { biased;
+                            result = &mut write => result?,
+                            _ = slot.reply.closed(), if control => {
+                                cancel_deadline = Some(slot.cancel()?);
+                                // A partial record cannot be abandoned and reused.
+                                write.await?;
+                            }
+                        }
+                        capture = Some(slot);
                     }
                 }
                 Some(Request::Ack(ack)) => send(helper,RuntimeMessage::FrameAck(ack)).await?,
-                Some(Request::Act(action,eligible,tx))=>{
-                    if control && cleared && !tx.is_closed() {
+                Some(Request::Act(action, eligible, tx)) => {
+                    if control && !tx.is_closed() && !release.lock().unwrap().pending {
                         let step = action.step.clone();
                         let data = rmp_serde::to_vec_named(&RuntimeMessage::Dispatch(action)).map_err(|_| AdapterUnavailable)?;
+                        // Reserve before the writer can accept DOWN. Only a withdrawn
+                        // write or a correlated settlement can establish clear state.
+                        release.lock().unwrap().pending = true;
                         if !helper.send_if(data, eligible).await.map_err(|_| AdapterUnavailable)? {
+                            release.lock().unwrap().settle(&HeldInputs::default());
                             let _ = tx.send(Err(RefusalCode::StaleContext));
                             continue;
                         }
-                        active=Some(step);
-                        dispatch=Some(tx);
-                        cleared=false;
+                        active = Some(step);
+                        dispatch = Some(tx);
                     }
-                }
-                Some(Request::Cancel(step))=>send(helper,RuntimeMessage::Cancel{binding,step}).await?,
-                Some(Request::Release(tx))=>{
-                    send(helper,RuntimeMessage::ReleaseAll(binding)).await?;
-                    if cleared {let _=tx.send(HeldInputs::default());}
-                    else {releases.retain(|r|!r.is_closed());releases.push(tx);}
                 }
             },
-            Some(message)=incoming.next(),if control || capture.is_some()=> match message? {
-                AdapterMessage::HealthResponse(reply)=>{
-                    health.try_send(reply).map_err(|_|SurfaceRevoked)?;
-                }
-                AdapterMessage::Frame=>{
-                    let slot = capture.take().ok_or(SurfaceRevoked)?;
-                    // The frame header alone does not complete the cancelled capture.
-                    let body = helper.receive();
-                    let record = match cancel_deadline.take() {
-                        Some(deadline) => tokio::time::timeout_at(deadline, body).await.map_err(|_| SurfaceRevoked)?,
-                        None => body.await,
-                    }.map_err(|_| SurfaceRevoked)?;
-                    let received = Received::now();
-                    tokio::task::spawn_blocking(move || slot.complete(record, received, binding));
-                }
-                AdapterMessage::Settled(settled) if active.as_ref()==Some(&settled.step)=>{
-                    cleared=settled.held_inputs.clear();
-                    if cleared {
-                        for tx in releases.drain(..) {let _=tx.send(settled.held_inputs.clone());}
+            Some(message) = incoming.next(), if control || capture.is_some() => {
+                let (message, body) = message?;
+                match message {
+                    AdapterMessage::HealthResponse(reply) => {
+                        health.try_send(reply).map_err(|_| SurfaceRevoked)?;
                     }
-                    if let Some(tx)=dispatch.take(){let _=tx.send(Ok(settled));}
+                    AdapterMessage::Frame => {
+                        let slot = capture.take().ok_or(SurfaceRevoked)?;
+                        cancel_deadline = None;
+                        let record = body.ok_or(SurfaceRevoked)?;
+                        let received = Received::now();
+                        tokio::task::spawn_blocking(move || slot.complete(record, received, binding));
+                    }
+                    AdapterMessage::Settled(settled) if active.as_ref() == Some(&settled.step) => {
+                        release.lock().unwrap().settle(&settled.held_inputs);
+                        if let Some(tx) = dispatch.take() {
+                            let _ = tx.send(Ok(settled));
+                        }
+                    }
+                    msg @ (AdapterMessage::Invalidated { .. } | AdapterMessage::ExternalOperator { .. } | AdapterMessage::Received(_)) => {
+                        events.try_send(msg).map_err(|_| SurfaceRevoked)?;
+                    }
+                    AdapterMessage::Close => return Err(SurfaceRevoked),
+                    _ => {}
                 }
-                msg @ (AdapterMessage::Invalidated{..}| AdapterMessage::ExternalOperator{..}|AdapterMessage::Received(_)) => {
-                    events.try_send(msg).map_err(|_|SurfaceRevoked)?;
-                }
-                AdapterMessage::Close=>return Err(SurfaceRevoked),
-                _=>{}
             }
         }
     }
@@ -679,13 +778,17 @@ impl ExternalActuator for AdapterDesktop {
             // Do not wait behind a passive capture before submitting a press.
             // Fence both prior pixels and any sample taken during dispatch.
             self.require_full.store(true, Ordering::Release);
+            let epoch = self.generation.clone();
+            let generation = epoch.load(Ordering::Acquire);
+            let eligible =
+                Box::new(move || epoch.load(Ordering::Acquire) == generation && eligible());
             let result = self.request(|tx| Request::Act(request, eligible, tx)).await;
             self.require_full.store(true, Ordering::Release);
             result?
         })
     }
     fn cancel(&self, step: &StepRef) {
-        let _ = self.requests.try_send(Request::Cancel(Some(step.clone())));
+        let _ = self.interrupt(Priority::Cancel(Some(step.clone())));
     }
     fn release_all(
         &self,
@@ -698,9 +801,14 @@ impl ExternalActuator for AdapterDesktop {
             if self.binding().kind == SurfaceKind::ExternalCapture {
                 return Ok(Default::default());
             }
-            timeout(CONTROL_LOSS_TIMEOUT, self.request(Request::Release))
-                .await
-                .map_err(|_| AdapterUnavailable)?
+            let (tx, rx) = oneshot::channel();
+            self.interrupt(Priority::Release(tx))?;
+            tokio::select! { biased;
+                _ = self.surface.revoked.cancelled() => Err(SurfaceRevoked),
+                reply = timeout(CONTROL_LOSS_TIMEOUT, rx) => {
+                    reply.map_err(|_| AdapterUnavailable)?.map_err(|_| SurfaceRevoked)
+                }
+            }
         })
     }
 }
@@ -786,10 +894,14 @@ impl DesktopBackend for AdapterDesktop {
     }
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
         Box::pin(async {
-            self.release_all(self.surface.binding())
+            let held = self
+                .release_all(self.surface.binding())
                 .await
-                .map(|_| ())
-                .map_err(DesktopError::Preflight)
+                .map_err(DesktopError::Preflight)?;
+            if !held.clear() {
+                return Err(DesktopError::Unavailable("release_pending".into()));
+            }
+            Ok(())
         })
     }
 }
@@ -814,11 +926,16 @@ mod tests {
     struct Stall {
         header: Mutex<Option<Vec<u8>>>,
         writing: bool,
+        sent: Mutex<Vec<RuntimeMessage>>,
     }
 
     impl Helper for Stall {
-        fn send(&self, _: Vec<u8>) -> BoxFuture<'_, Result<(), HelperError>> {
+        fn send(&self, data: Vec<u8>) -> BoxFuture<'_, Result<(), HelperError>> {
             Box::pin(async move {
+                self.sent
+                    .lock()
+                    .unwrap()
+                    .push(rmp_serde::from_slice(&data).unwrap());
                 if self.writing {
                     std::future::pending().await
                 } else {
@@ -846,6 +963,7 @@ mod tests {
                     rmp_serde::to_vec_named(&AdapterMessage::Frame).unwrap(),
                 )),
                 writing,
+                sent: Mutex::default(),
             };
             let (desktop, rx) = adapter();
             let mut reply = desktop.observe(Default::default());
@@ -867,21 +985,77 @@ mod tests {
         }
     }
 
-    fn adapter() -> (AdapterDesktop, mpsc::Receiver<Request>) {
-        let (requests, rx) = mpsc::channel(4);
+    #[tokio::test(start_paused = true)]
+    async fn priority_commands_bypass_a_partial_frame_and_bound_a_stalled_writer() {
+        for writing in [true, false] {
+            let helper = Stall {
+                header: Mutex::new(Some(
+                    rmp_serde::to_vec_named(&AdapterMessage::Frame).unwrap(),
+                )),
+                writing,
+                sent: Mutex::default(),
+            };
+            let (desktop, rx) = adapter();
+            let mut capture = desktop.observe(Default::default());
+            assert!(futures::poll!(&mut capture).is_pending());
+            let binding = desktop.surface.binding();
+            let start = Instant::now();
+            let mut transport = std::pin::pin!(run(
+                &helper,
+                binding,
+                true,
+                ControlWatchdog::new(binding, start),
+                rx,
+                mpsc::channel(1).0
+            ));
+            assert!(futures::poll!(&mut transport).is_pending());
+            if !writing {
+                assert!(helper.header.lock().unwrap().is_none());
+                let step = dispatch(SurfaceGesture::Text("example".into())).step;
+                desktop.cancel(&step);
+            }
+            let mut release = desktop.release_all(binding);
+            assert!(futures::poll!(&mut release).is_pending());
+            if writing {
+                assert_eq!(transport.await, Err(SurfaceRevoked));
+                assert_eq!(start.elapsed(), crate::control::RELEASE_IO_LIMIT);
+            } else {
+                assert!(futures::poll!(&mut transport).is_pending());
+                assert!(release.await.unwrap().clear());
+                assert!(matches!(
+                    helper.sent.lock().unwrap().as_slice(),
+                    [
+                        RuntimeMessage::Capture(_),
+                        RuntimeMessage::Cancel { step: Some(_), .. },
+                        RuntimeMessage::ReleaseAll(_)
+                    ]
+                ));
+                assert!(futures::poll!(&mut capture).is_pending());
+            }
+        }
+    }
+
+    fn adapter() -> (AdapterDesktop, Requests) {
+        let (requests, normal) = mpsc::channel(4);
+        let (priority, urgent) = mpsc::channel(4);
         let mut surface = surface(true);
         surface.capabilities.frame_formats.push(FrameFormat::Rept);
         (
             AdapterDesktop {
                 surface,
                 requests,
+                priority,
+                generation: Default::default(),
                 events: Default::default(),
                 samples: Default::default(),
                 capture: Default::default(),
                 require_full: Default::default(),
                 private_apps: Default::default(),
             },
-            rx,
+            Requests {
+                normal,
+                priority: urgent,
+            },
         )
     }
 
@@ -901,13 +1075,13 @@ mod tests {
                 Err(DesktopError::Preflight(RefusalCode::PolicyDenied))
             ));
         }
-        assert!(requests.try_recv().is_err());
+        assert!(requests.normal.try_recv().is_err());
     }
 
     // Stop at the same eligibility callback the helper runs after taking its writer lock.
     async fn queued_hold() -> (
         ControlHandle,
-        mpsc::Receiver<Request>,
+        Requests,
         tokio::task::JoinHandle<ExternalReply>,
     ) {
         let (desktop, mut requests) = adapter();
@@ -957,7 +1131,7 @@ mod tests {
                 full_desktop: false,
             }),
             async {
-                let Some(Request::Capture(slot)) = requests.recv().await else {
+                let Some(Request::Capture(slot)) = requests.normal.recv().await else {
                     panic!()
                 };
                 slot.complete(
@@ -969,7 +1143,7 @@ mod tests {
                     binding,
                 );
                 assert!(matches!(
-                    requests.recv().await,
+                    requests.normal.recv().await,
                     Some(Request::Ack(FrameAck::Delivered(_)))
                 ));
             }
@@ -1003,8 +1177,8 @@ mod tests {
         (owner, requests, task)
     }
 
-    async fn confirm_release(requests: &mut mpsc::Receiver<Request>) {
-        let Some(Request::Release(tx)) = requests.recv().await else {
+    async fn confirm_release(requests: &mut Requests) {
+        let Some((_, Priority::Release(tx))) = requests.priority.recv().await else {
             panic!("expected release")
         };
         tx.send(HeldInputs::default()).unwrap();
@@ -1013,7 +1187,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn queued_hold_evidence_expires_at_the_writer() {
         let (owner, mut requests, task) = queued_hold().await;
-        let Some(Request::Act(_, eligible, tx)) = requests.recv().await else {
+        let Some(Request::Act(_, eligible, tx)) = requests.normal.recv().await else {
             panic!()
         };
         tokio::time::advance(Duration::from_millis(15)).await;
@@ -1033,7 +1207,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn queued_hold_cancel_before_write_keeps_zero_dispatch_receipt() {
         let (owner, mut requests, task) = queued_hold().await;
-        let Some(Request::Act(_, eligible, tx)) = requests.recv().await else {
+        let Some(Request::Act(_, eligible, tx)) = requests.normal.recv().await else {
             panic!()
         };
         owner.release_all().await.unwrap();
@@ -1063,14 +1237,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn queued_hold_cancel_after_write_reconciles_the_late_reply() {
         let (owner, mut requests, task) = queued_hold().await;
-        let Some(Request::Act(action, eligible, tx)) = requests.recv().await else {
+        let Some(Request::Act(action, eligible, tx)) = requests.normal.recv().await else {
             panic!()
         };
         tokio::time::advance(Duration::from_millis(10)).await;
         assert!(eligible());
         owner.release_all().await.unwrap();
         assert!(
-            matches!(requests.recv().await, Some(Request::Cancel(Some(step))) if step == action.step)
+            matches!(requests.priority.recv().await, Some((_, Priority::Cancel(Some(step)))) if step == action.step)
         );
         confirm_release(&mut requests).await;
         assert!(matches!(
@@ -1144,7 +1318,7 @@ mod tests {
         let (adapter, mut requests) = adapter();
         let mut future = adapter.observe(Default::default());
         assert!(futures::poll!(&mut future).is_pending());
-        let Request::Capture(slot) = requests.recv().await.unwrap() else {
+        let Request::Capture(slot) = requests.normal.recv().await.unwrap() else {
             panic!()
         };
         assert!(matches!(
@@ -1154,7 +1328,7 @@ mod tests {
         assert!(slot.reply.is_closed());
         assert!(!adapter.capabilities().capture);
         assert!(adapter.observe(Default::default()).await.is_err());
-        assert!(requests.try_recv().is_err());
+        assert!(requests.normal.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1223,7 +1397,7 @@ mod tests {
             adapter.dispatch(action).await,
             Err(RefusalCode::ObservationExpired)
         );
-        assert!(requests.try_recv().is_err());
+        assert!(requests.normal.try_recv().is_err());
         caps.frame_formats = vec![FrameFormat::Rept];
         let (ack, result) = send(&mut cache, 2, None, &caps);
         assert!(result.is_err());
@@ -1252,7 +1426,7 @@ mod tests {
         request.observation.observation_id = result.unwrap().observation_id.try_into().unwrap();
         let mut action = adapter.dispatch(request);
         assert!(futures::poll!(&mut action).is_pending());
-        assert!(matches!(requests.try_recv(), Ok(Request::Act(..))));
+        assert!(matches!(requests.normal.try_recv(), Ok(Request::Act(..))));
         drop(action);
         drop(cache);
         let mut cache = adapter.start_capture().await;

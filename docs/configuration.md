@@ -17,11 +17,13 @@ Dotted keys name the TOML table and field. For example, `control.task_kind` mean
 | `control.default_capture_source` | `"foreground_display"` | `foreground_display`, `full_desktop` | TOML | Restart | Chooses the display with largest foreground overlap when `monitor_id` and `roi` are omitted. |
 | `control.visual_history` | `"luma"` | `luma`, `i420`, `off` | TOML | Restart | Single memory-only low-detail ring (`<= 4 MiB`, `<= 5 s` TTL, zeroized on revoke). |
 | `control.color_change_detection` | `false` | `true`, `false` | TOML | Restart | Advisory equal-luma tile color change detector. |
-| `control.visible_reply_bytes` | `32768` | Integer `2000` to `262144` | TOML | Restart | UTF-8 cap for visible replies, independent of the `2000`-character rolling summary. |
+| `control.visible_reply_bytes` | `32768` | Integer `2000` to `262144` | TOML | Restart | UTF-8 cap for visible replies, separate from the context budget. |
 | `control.audio_topology` | `profile = "unknown"` | `unknown`, `shared_acoustic`, `isolated` | TOML | Restart | Explicit echo-gate topology profile; `isolated` requires matching active input and output IDs. |
 | `routing.prompt_target` | `"local_brain"` | `local_brain`, `agent_shell` | Live picker | Session or restart | Choose a prompt destination independently of the five roles. |
 | `shell.selected` | Unset | Configured profile ID | Live picker | Session or restart | Select an installed agent. Required for `agent_shell`. |
-| `shell.timeout_secs` | `120` | Integer `1` to `120` | TOML | Restart | Bound the whole agent turn. |
+| `shell.timeout_secs` | `900` | Integer `1` to `86400` | TOML | Restart | Bound the whole agent turn. |
+| `shells.<id>.route` | `"native"` | `native`, `relay` | TOML | Restart | Use the agent's own model settings or a DeskDive HTTP route. |
+| `shells.<id>.relay_brain` | `routing.brain` | Provider ID or role route | TOML | Restart | Override the model for `relay` only. |
 | `ui.voice_transcript` | `false` | Boolean | TOML | Restart | Show one private speech line on the HUD. |
 | `ui.native_ocr` | `false` | Boolean | TOML | Restart | Allow macOS Vision to supplement eligible image replies. |
 | `screenshots.macos_stream_idle_secs` | `0` | Nonnegative integer | TOML | Restart | Leave at `0` for one-shot capture. A positive value sets the idle timeout in seconds for a reusable [macOS capture stream](./macos.md#display-capture-screencapturekit-and-quartz-fallback). |
@@ -43,7 +45,7 @@ Dotted keys name the TOML table and field. For example, `control.task_kind` mean
 | `frame_tap.enabled` | `false` | `true`, `false` | TOML | Restart | Share clean frames with a local authenticated subscriber while active. |
 | `session_events.enabled` | `false` | `true`, `false` | TOML | Restart | Keep the local [Schema 1 event stream](./session-events.md) for `deskdive events`. |
 
-`Bounded Hold` uses an immutable internal ceiling of `1` to `1000 ms` (default `250 ms`); interruptions release held input early and `Release` / `Stop` always remain exempt from boundaries.
+A standalone `hold` in Run accepts 1 to 10,000 ms, subject to the backend limit. Only the Owner renews the lease. Stop and Release remain available across boundaries.
 
 The TUI shows a read-only summary of effective task kind, boundaries, observation policy, config path, and a restart hint. Edit boundary lists in the Owner's file with your own editor or via `deskdive config block-app|unblock-app|private-app|block-region|unblock-region`. There is no embedded TOML editor.
 
@@ -242,7 +244,7 @@ max_session_micro_usd = 0
 deskdive run --config ./deskdive.toml --text-only
 ```
 
-Any spend limit blocks unpriced cloud calls and stops new billable requests once known spend reaches the limit. At zero, only `FreeLocal` routes remain eligible. DeskDive cannot cap an MCP client's own model calls.
+Any spend limit blocks unpriced calls and stops new billable requests once known spend reaches the limit. At zero, only `FreeLocal` routes remain eligible. A local `seppia` provider qualifies for `FreeLocal`. A generic `openai-compat` endpoint on localhost has no such guarantee. Relay calls share the session limit. DeskDive cannot cap an external client’s own model calls.
 
 `Local` is a hostname and address heuristic that includes private LAN addresses and `.local` names. It provides no firewall attestation. LAN servers receive screen data. Verify network isolation, proxy settings and the server's own outbound access independently.
 
@@ -256,11 +258,12 @@ prompt_target = "agent_shell"
 
 [shell]
 selected = "work"
-timeout_secs = 120
+timeout_secs = 900
 
 [shells.work]
 kind = "codex"
 desktop = "required"
+route = "native"
 
 [aliases.apps.editor]
 linux = "code"
@@ -273,6 +276,8 @@ macos = "com.microsoft.VSCode"
 "show docs" = { open_url = "https://example.org/docs" }
 "clear my annotations" = { action = "clear" }
 ```
+
+Set `route = "relay"` to use the selected Brain for one agent invocation. Optionally set `relay_brain` to another configured provider. Relay supports `codex`, `claude`, `opencode` and `gemini` with matching turn-based HTTP formats or a compatible Chat endpoint. Unsupported combinations [fail before launch](host-protocol.md#foreground-agent-requests). Continuous realtime profiles run through the native Brain.
 
 Profile and app IDs use 1 to 48 ASCII letters, digits, underscores or hyphens. Built-in agents use fixed launch settings. A custom profile uses `kind = "custom"`, an absolute `executable` and an `argv` array. For Agent Client Protocol use `transport = "acp"`. For one-shot text use `transport = "text"` and `desktop = "off"`. Prefer stdin. `input = "argument"` requires one whole `"{prompt}"` element and can expose the prompt in process listings. Keep credentials, environment overrides and shell commands out of profiles.
 
@@ -462,7 +467,7 @@ enabled = false
 - `[control] default_capture_source` defaults to `"foreground_display"` (selecting the display with the largest physical-pixel overlap with the foreground window when `monitor_id` and `roi` are omitted). Set `"full_desktop"` or pass explicit `full_desktop = true` / `monitor_id` to override. Display switches invalidate prior targets even at identical dimensions.
 - `[control] audio_topology` defaults to `profile = "unknown"` (conservative echo suppression). Only explicit `profile = "isolated"` matched to verified active `verified_input_id` and `verified_output_id` bypasses energy-based echo suppression; emergency stop always runs before echo filtering.
 - `[control] visual_history` selects one memory-only low-detail ring (`"luma"` at `256x160` 15 FPS default, `"i420"` at `256x160` 12 FPS, or `"off"`, `<= 4 MiB` total, `<= 5 s` TTL, immediately revoked and scrubbed on privacy change, pause, reset, or rebinding). `[control] color_change_detection` (default `false`) enables advisory equal-luma tile color change detection.
-- `[control] visible_reply_bytes` defaults to `32768` (`2000` to `262144` UTF-8 bytes) independently of the `2000`-character Session Memory rolling summary.
+- `[control] visible_reply_bytes` defaults to `32768` (`2000` to `262144` UTF-8 bytes) independently of the token budget for recent turns. The Decider sees at most 2,000 characters of complete history entries.
 - `[frame_tap] max_fps` accepts 1 to 30 and defaults to 15. Sharing stops on unverified exclusion, protected entry, pause or stop.
 - When events are enabled, run `deskdive events --jsonl --after <sequence>` to read the [Schema 1 event stream](./session-events.md).
 - `[logging]` accepts per-domain levels such as `"warn,control=debug"`, `format` as `"text"` or `"jsonl"` and an optional `file`. Use `--log`, `--log-format` or `--log-file` for one invocation. A valid `RUST_LOG` overrides the level filter. Read rotated logs with `deskdive daemon logs`.
@@ -500,7 +505,7 @@ Model HTTP requests and WebSocket upgrades honor `HTTP_PROXY`, `HTTPS_PROXY`, `A
 
 ## Upgrading from v1 and v0.3
 
-DeskDive `v0.6.0` inspects legacy `version = 1` and `v0.3` documents directly with `toml_edit` before validating the candidate `v2` configuration. Common retired flags (such as `review_policy = "standard"|"reduced"|"unattended"`, `unknown_text_focus = "block"`, `action_block_enabled`, `interrupt_on_external_input`, `mcp_ignore_pure_pointer_motion`, and `max_hold_ms`) migrate smoothly with a single-line notice. Explicit hard legacy approval walls (`execution_mode = "step_confirm"`, `[policy.external]`, nonempty `policy.review_actions`, `require_verified_non_protected_entry = true`, `unknown_text_focus = "confirm"`, or enabled `background` confirm-always rules) fail closed at startup with exit code `3` and guide you to preview and apply migration explicitly:
+DeskDive reads v1 and v0.3 settings and warns when it converts retired fields. Legacy `execution_mode = "step_confirm"` becomes `task_kind = "plan"`, which previews actions without sending input. Invalid types, conflicting fields and embedded credentials still block migration. Preview the changes before writing the file.
 
 ```sh
 # Preview the exact unified diff without modifying anything

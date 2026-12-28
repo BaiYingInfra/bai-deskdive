@@ -14,7 +14,7 @@ If you build with `--no-default-features` (without `tray` or `wayland`), zero `z
 
 ## Session selection
 
-In ambiguous cases (such as nested compositors), an interactive terminal asks once and remembers your choice. In non-interactive contexts (pipes or `deskdive mcp`), DeskDive follows the declared session automatically.
+When detection is ambiguous, DeskDive uses a saved selection or the declared session without prompting. Use `--session x11` or `--session wayland` to select a backend explicitly.
 
 ```sh
 deskdive run --session wayland                  # choose explicitly (also: --session x11)
@@ -43,7 +43,7 @@ Use the same display for the daemon and clients. Settings, credentials and memor
 
 In `doctor --json`, raw input injection and supervised action readiness are separate checks. Supervised actions also need a live physical monitor, bounded takeover and successful capture. Native Wayland reports guarded workflows unavailable. A readable input device alone cannot establish foreground window ownership.
 
-## Capture and local confirmation
+## Capture and input availability
 
 GNOME and COSMIC use the ScreenCast portal. Select a screen when prompted. A nested Sway or Hyprland session uses `grim` even if it inherits the parent desktop name. Automated tests cover COSMIC detection. Capture with a live COSMIC portal still needs verification.
 
@@ -83,10 +83,10 @@ On Linux without `ffmpeg` on `PATH`, `deskdive record start --json` returns `err
 
 Run `deskdive register` once (or `deskdive register --overwrite` to update an existing entry while keeping unrelated keys) so KWin authorizes `ScreenShot2` in `~/.local/share/applications/deskdive.desktop`. `deskdive doctor` checks whether the entry is present without modifying it.
 
-## Native Wayland input and confirmation
+## Native Wayland input
 
-Native Wayland currently supports capture only. A visible pill, ScreenCast consent, evdev monitoring or [Unattended review](./cli-and-tui.md#choosing-review-at-owner-startup) cannot enable native input or trusted Confirm. Physical takeover timing (`t2 - t0 <= 100 ms`) still needs per-compositor hardware verification. The container tests had no `/dev/input/event*` devices.
+Check the active backend’s input and release capabilities. Screen sharing consent and evdev monitoring alone grant no input rights. Physical takeover timing still needs per-compositor hardware verification.
 
-Use `--session wayland` to test native behavior when both backends are reachable. With XWayland, `--session x11` selects the X11 backend. Interactive confirmation and AT-SPI2 reads depend on live X11 capabilities and window identity. This grants no authority over native Wayland windows.
+Use `--session wayland` to test native behavior when both backends are reachable. With XWayland, `--session x11` selects the X11 backend. Input and AT-SPI2 reads depend on live X11 capabilities and window identity. This grants no authority over native Wayland windows.
 
 Note: on Hide-only X11 environments without a compositor, `frame_tap` availability may differ between capability status and the native non-Hide exclusion check performed by the live sharing path.

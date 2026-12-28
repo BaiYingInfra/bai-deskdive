@@ -8,6 +8,12 @@ fail-fast = false
 filter = 'kind(bin) | test(logging::) | test(runtime_scope::) | test(control::claim::) | binary(=cli_suite) | binary(=cli_print_config_session) | binary(=daemon_suite) | binary(=mcp_suite) | binary(=shell_suite) | binary(=host_suite) | binary(=display_scope_suite) | binary(=hud_overlay_suite) | binary(=attached_failure_suite) | binary(=compound_stress_suite) | binary(=fault_matrix_suite) | binary(=logging_suite) | binary(=config_v04_suite) | binary(=contracts_suite) | binary(=routing_suite) | binary(=ocr_suite) | binary(=native_linux_suite) | binary(=native_macos_suite) | binary(=native_win32_suite) | binary(=surface_loopback_suite) | binary(=recording_suite) | binary(=wayland_remote_suite) | binary(=platform_suite) | binary(=installer_bad_checksum) | binary(=installer_dir_file) | binary(=installer_good_checksum) | binary(=installer_nobuild_404) | binary(=installer_sums_entries)'
 test-group = "account-runtime"
 
+# Headless exports now sync real files. Keep their journal writes and X11
+# encoding out of concurrent recording and storage stress runs.
+[[profile.default.overrides]]
+filter = '(binary(=block_suite) & test(/^still::/)) | test(=recording::linux::tests::xvfb_short_clips_keep_their_duration)'
+test-group = "account-runtime"
+
 [profile.ci]
 fail-fast = false
 retries = { backoff = "fixed", count = 1, delay = "1s" }

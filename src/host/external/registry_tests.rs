@@ -327,18 +327,12 @@ fn finish_requires_idle_turn_and_reconciled_inputs() {
     let busy = Refused(RefusalCode::InputUnavailable);
     reg.transition(client, 8, Working, Executing, now).unwrap();
     assert_eq!(finish(&mut reg, 2, Free, Known), busy);
-    let review = Reviewing(ReviewId(4));
-    reg.transition(client, 8, Executing, review, now).unwrap();
-    assert_eq!(finish(&mut reg, 3, Free, Known), busy);
-    assert!(
-        reg.transition(client, 8, Reviewing(ReviewId(3)), Working, now)
-            .is_err()
-    );
-    reg.transition(client, 8, review, Working, now).unwrap();
-    assert_eq!(finish(&mut reg, 4, Releasing, Known), busy);
-    assert_eq!(finish(&mut reg, 5, Free, ReleasePending), busy);
-    assert_eq!(finish(&mut reg, 6, Free, Unknown), busy);
-    assert_eq!(finish(&mut reg, 7, Released, Known), Completed);
+    assert!(reg.transition(client, 8, Working, Executing, now).is_err());
+    reg.transition(client, 8, Executing, Working, now).unwrap();
+    assert_eq!(finish(&mut reg, 3, Releasing, Known), busy);
+    assert_eq!(finish(&mut reg, 4, Free, ReleasePending), busy);
+    assert_eq!(finish(&mut reg, 5, Free, Unknown), busy);
+    assert_eq!(finish(&mut reg, 6, Released, Known), Completed);
     assert_eq!(reg.turn().unwrap().state, Finished);
     assert!(reg.transition(client, 8, Finished, Executing, now).is_err());
 }
@@ -637,7 +631,7 @@ fn legacy_submit_keeps_the_action_and_annotation_contracts() {
 }
 
 #[test]
-fn a_review_can_only_transition_to_one_terminal_result() {
+fn legacy_v2_receipts_are_read_only_and_do_not_reopen_a_request() {
     let (mut reg, client, now) = setup();
     let id = RequestId(2);
     reserve(
@@ -651,21 +645,17 @@ fn a_review_can_only_transition_to_one_terminal_result() {
         ),
         now,
     );
-    let review = Submitted(Box::new(SubmitReply {
-        outcome: SubmissionOutcome::Reviewing(ReviewId(7)),
-        review_progress: None,
-        observation: None,
-        observation_error: None,
-        review_metadata: None,
-    }));
-    reg.settle(client, id, review.clone());
+    let wire = rmp_serde::to_vec_named(&json!({
+        "submitted":{"outcome":{"reviewing":7}}
+    }))
+    .unwrap();
+    let receipt: RequestState = rmp_serde::from_slice(&wire).unwrap();
+    assert!(!receipt.is_pending());
+    reg.settle(client, id, receipt.clone());
     reg.settle(client, id, Pending);
-    assert_eq!(reg.get_result(client, id), review);
-    let settled = Refused(RefusalCode::StaleTarget);
-    reg.settle(client, id, settled.clone());
-    reg.settle(client, id, review);
+    reg.settle(client, id, Refused(RefusalCode::StaleTarget));
     reg.settle(client, id, Completed);
-    assert_eq!(reg.get_result(client, id), settled);
+    assert_eq!(reg.get_result(client, id), receipt);
 }
 
 #[test]

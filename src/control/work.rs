@@ -6,7 +6,6 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     desktop::{FocusMatch, Primitive, TextEntryEvidence, focus::pick_focus_window},
     models::{Check, Ctx, Decider, Motor, MotorGoal, OsPredicate, Verify, motor::telemetry},
-    overlay::{HudContext, Scene},
 };
 
 use super::owner::session::Location;
@@ -49,7 +48,7 @@ pub(super) struct Work {
     pub policy: Arc<execution::Policy>,
     #[allow(dead_code)]
     pub pacing: ActionPacing,
-    pub post_action: PostAction,
+    pub options: SubmitOptions,
     pub entry: Option<TextEntryEvidence>,
     pub desktop: Arc<dyn DesktopBackend>,
     pub verify: Arc<dyn Verify>,
@@ -73,27 +72,6 @@ impl Workflow {
     pub fn deadline(accepted_at: Instant, turn: Instant, grant: Option<Instant>) -> Instant {
         let limit = accepted_at + Duration::from_secs(block::WORKFLOW_DEADLINE_SECS);
         limit.min(turn).min(grant.unwrap_or(turn))
-    }
-}
-
-// Only the task's response budget limits retries. Individual receipts never
-// trigger a session interruption.
-#[derive(Default)]
-pub(super) struct VerifyBudget {
-    misses: u8,
-}
-
-impl VerifyBudget {
-    pub fn exhausted(&mut self, result: &Result<ResultMsg, ControlError>) -> bool {
-        match result {
-            Ok(ResultMsg::Verified(Evidence {
-                verdict: Verdict::Confirmed { .. },
-                ..
-            })) => self.misses = 0,
-            Ok(ResultMsg::Verified(_) | ResultMsg::AppliedUnverified { .. }) => self.misses += 1,
-            _ => return false,
-        }
-        self.misses >= 3
     }
 }
 
@@ -802,30 +780,17 @@ impl Work {
     pub(super) async fn export_still(
         &self,
         settings: crate::config::ScreenshotSettings,
-        original: Option<Box<Observation>>,
-        mut scene: Scene,
-        mut context: HudContext,
     ) -> ResultMsg {
-        use crate::i18n::MsgKey::{StillExportFailed, StillExportSaved, StillExportSaving};
         let save = async {
-            let source = match original {
-                Some(frame) => *frame,
-                None => self
-                    .capture_raw(self.capture_request.clone(), None)
-                    .await
-                    .ok()?,
-            };
+            let source = self
+                .capture_raw(self.capture_request.clone(), None)
+                .await
+                .ok()?;
             if source.observation_id == 0
                 || source.frame.len() > crate::desktop::FRAME_HISTORY_BYTES
-                || !self.overlay.is_visible_surface()
             {
                 return None;
             }
-            scene.shapes.clear();
-            context.notice = Some(StillExportSaving);
-            self.wait(self.overlay.present_hud(scene.clone(), context.clone()))
-                .await
-                .ok()?;
             let cancel = self.ctx.cancellation_token.clone();
             let pixels = source.frame.clone();
             let staged = tokio::task::spawn_blocking(move || {
@@ -837,10 +802,7 @@ impl Work {
             .ok()??;
             // Poll any queued cancellation before allowing publication.
             tokio::task::yield_now().await;
-            if self.ctx.cancellation_token.is_cancelled()
-                || Instant::now() >= self.deadline()
-                || !self.overlay.is_visible_surface()
-            {
+            if self.ctx.cancellation_token.is_cancelled() || Instant::now() >= self.deadline() {
                 return None;
             }
             self.preflight(&source, None).await.ok()?;
@@ -854,14 +816,6 @@ impl Work {
             Some(source.observation_id)
         }
         .await;
-        if !self.ctx.cancellation_token.is_cancelled() {
-            context.notice = Some(if save.is_some() {
-                StillExportSaved
-            } else {
-                StillExportFailed
-            });
-            let _ = self.wait(self.overlay.present_hud(scene, context)).await;
-        }
         save.map_or_else(
             || ResultMsg::Failed(STILL_EXPORT_UNAVAILABLE.into()),
             |observation_id| ResultMsg::StillExported { observation_id },
@@ -874,10 +828,19 @@ impl Work {
         instant: bool,
         pin: Option<&ResolvedAction>,
         before_out: Option<&mut Observation>,
+        raw_desktop: &dyn DesktopBackend,
+        workflow_checkpoints: Option<&[u8]>,
     ) -> Result<ResultMsg, ControlError> {
         self.ctx.deadline = self.deadline();
-        let result =
-            telemetry::scope_motion(self.execute_inner(update, instant, pin, before_out)).await;
+        let result = telemetry::scope_motion(self.execute_inner(
+            update,
+            instant,
+            pin,
+            before_out,
+            raw_desktop,
+            workflow_checkpoints,
+        ))
+        .await;
         if result.is_err()
             && let Some(a) = &self.attempt
             && a.elevated.load(std::sync::atomic::Ordering::Relaxed)
@@ -927,6 +890,8 @@ impl Work {
         instant: bool,
         pin: Option<&ResolvedAction>,
         before_out: Option<&mut Observation>,
+        raw_desktop: &dyn DesktopBackend,
+        workflow_checkpoints: Option<&[u8]>,
     ) -> Result<ResultMsg, ControlError> {
         if self.ctx.cancellation_token.is_cancelled() {
             return Err(ModelError::Cancelled.into());
@@ -1241,11 +1206,36 @@ impl Work {
             }
             _ => return Ok(ResultMsg::Failed("Unsupported action".into())),
         };
-        if instant || effect.is_empty() || self.post_action == PostAction::ClientManaged {
+        if instant || effect.is_empty() || self.options.post_action == PostAction::ClientManaged {
             // Owner checks the latest motor sample against the caller's freshness requirements.
             let grounding =
                 grounded.then(|| receipt.started_at.saturating_duration_since(started_at));
             return Ok(executed(receipt, grounding));
+        }
+        if predicate.is_none() && self.verify.local_receipts() {
+            let change = self
+                .wait(crate::frame::receipt_change(
+                    raw_desktop,
+                    &self.capture_request,
+                    &before,
+                    receipt,
+                    target_roi,
+                    self.options,
+                    workflow_checkpoints.unwrap_or_default(),
+                ))
+                .await;
+            let reason = match change {
+                Ok(None) => None,
+                Ok(Some(change)) => Some(crate::models::verify::receipt_reason(change)),
+                Err(error) => {
+                    self.capture_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    Some(format!("Action executed. Capture failed: {error}"))
+                }
+            };
+            if let Some(reason) = reason {
+                return Ok(ResultMsg::AppliedUnverified { receipt, reason });
+            }
         }
         let after = match self.after(receipt).await {
             Ok(frame) => frame,
@@ -1283,6 +1273,22 @@ impl Work {
                 }
             }
         };
+        // A guarded workflow must stop at an uncertain step and return its own frame.
+        if workflow_checkpoints.is_none()
+            && let Verdict::Uncertain { reason } = verdict
+        {
+            // Preserve full-frame evidence even when the effect is ambiguous.
+            if let Some(attempt) = &self.attempt
+                && let Ok(observation_id) = observation_id.try_into()
+            {
+                attempt.progress.lock().unwrap().evidence.observed_after =
+                    Some(crate::desktop::ObservationRef {
+                        surface_id: self.binding.reference.surface_id,
+                        observation_id,
+                    });
+            }
+            return Ok(ResultMsg::AppliedUnverified { receipt, reason });
+        }
         Ok(ResultMsg::Verified(Evidence {
             observation_id,
             verdict,

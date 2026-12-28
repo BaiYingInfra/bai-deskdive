@@ -234,8 +234,28 @@ pub async fn before_key_down(
     .await
 }
 
-/// Recording only blacks out on positive evidence. In particular the desktop
-/// and applications without a focused AX element are normal recording targets.
+/// Check before requesting any pixels and again before handing the clean
+/// image to the caller. A focus change may have happened during acquisition.
+pub(super) fn guard_capture(
+    mut protected: impl FnMut() -> bool,
+    acquire: impl FnOnce() -> Result<image::RgbaImage, DesktopError>,
+) -> Result<image::RgbaImage, DesktopError> {
+    use zeroize::Zeroize;
+
+    let denied = DesktopError::Preflight(RefusalCode::ProtectedEntry);
+    if protected() {
+        return Err(denied);
+    }
+    let image = acquire()?;
+    if protected() {
+        image.into_raw().zeroize();
+        return Err(denied);
+    }
+    Ok(image)
+}
+
+/// Recording and screenshots share the bounded secure-field probe. The desktop
+/// and applications without a focused AX element are normal capture targets.
 #[cfg(target_os = "macos")]
 #[cfg_attr(test, allow(dead_code))]
 pub fn is_protected_input_active() -> bool {
@@ -258,7 +278,7 @@ pub fn is_protected_input_active() -> bool {
     if let Ok(guard) = SLOT.try_lock() {
         let (done, wait) = mpsc::channel();
         let _ = std::thread::Builder::new()
-            .name("AX recording".into())
+            .name("AX secure field".into())
             .spawn(move || {
                 SECURE.store(secure_field(), Ordering::Release);
                 drop(guard);
@@ -351,6 +371,24 @@ fn secure_field() -> bool {
 mod tests {
     use super::*;
     use ProtectedEntryReason::QueryFailed;
+
+    #[test]
+    fn protected_capture_never_acquires_and_late_protection_never_publishes() {
+        let denied = guard_capture(|| true, || panic!("acquired protected pixels"));
+        assert!(matches!(
+            denied,
+            Err(DesktopError::Preflight(RefusalCode::ProtectedEntry))
+        ));
+        for late in [false, true] {
+            let mut probes = [false, late].into_iter();
+            let result = guard_capture(
+                || probes.next().unwrap(),
+                || Ok(image::RgbaImage::new(1, 1)),
+            );
+            assert_eq!(probes.len(), 0);
+            assert_eq!(result.is_ok(), !late);
+        }
+    }
 
     #[tokio::test]
     async fn hold_press_rechecks_the_target_and_honors_positive_protection() {
