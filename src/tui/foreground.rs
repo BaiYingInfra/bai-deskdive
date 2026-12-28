@@ -3,8 +3,8 @@ use super::*;
 use crate::{
     cli::uncertain_ack,
     config::{PromptTarget, shell::ProfileId},
-    control::{CommandOrigin, CommandOutcome, ControlHandle, SurfaceKind, TaskDeadlines},
-    daemon::{IPC_PROTOCOL_VERSION, ShellRequest, ShellStatus, ipc::IPC_CLIENT_TIMEOUT},
+    control::{CommandOrigin, CommandOutcome, ControlHandle, SurfaceKind},
+    daemon::{IPC_PROTOCOL_VERSION, ShellRequest, ShellStatus},
     overlay::{
         AssistantReply,
         foreground::{shell_error_notice, shell_notice, target, target_key},
@@ -62,7 +62,7 @@ pub(super) async fn local_prompt(
             .request(IpcRequest::PromptWithReport { nonce, text })
             .await;
     }
-    let deadline = TaskDeadlines::default().task_end + IPC_CLIENT_TIMEOUT;
+    const MAX_CONSECUTIVE_LOST_READS: u8 = 3;
     match ipc
         .request(IpcRequest::StartPrompt {
             nonce,
@@ -80,22 +80,28 @@ pub(super) async fn local_prompt(
         other => return other,
     }
     // A missing acknowledgement or read reply permits only another read.
-    while tokio::time::Instant::now() < deadline {
+    let mut consecutive_lost = 0u8;
+    loop {
         match ipc
             .request(IpcRequest::ReadPrompt { nonce, request_id })
             .await
         {
             Ok(IpcResponse::Accepted) => {
+                consecutive_lost = 0;
                 if let Some(flag) = checking {
                     flag.store(false, Ordering::Relaxed);
                 }
             }
-            Err(e) if uncertain_ack(&e) => {}
+            Err(e) if uncertain_ack(&e) => {
+                consecutive_lost = consecutive_lost.saturating_add(1);
+                if consecutive_lost >= MAX_CONSECUTIVE_LOST_READS {
+                    return Err(e);
+                }
+            }
             other => return other,
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    Err(io::ErrorKind::TimedOut.into())
 }
 
 fn shell(status: &DaemonStatus) -> Option<&ShellStatus> {

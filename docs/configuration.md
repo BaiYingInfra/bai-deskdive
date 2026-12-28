@@ -28,6 +28,8 @@ Dotted keys name the TOML table and field. For example, `control.task_kind` mean
 | `ui.native_ocr` | `false` | Boolean | TOML | Restart | Allow macOS Vision to supplement eligible image replies. |
 | `screenshots.macos_stream_idle_secs` | `0` | Nonnegative integer | TOML | Restart | Leave at `0` for one-shot capture. A positive value sets the idle timeout in seconds for a reusable [macOS capture stream](./macos.md#display-capture-screencapturekit-and-quartz-fallback). |
 | `control.max_session_micro_usd` | Unset | Nonnegative integer in millionths of a US dollar | TOML | Restart | Limit metered calls. `0` permits only free local routes. |
+| `control.max_task_responses` | Unset | Positive integer (`>= 1`) | TOML | Restart | Optional per-task model response limit. Omit for unlimited autonomous tasks. |
+| `control.max_task_secs` | Unset | Positive integer in seconds (`>= 1`) | TOML | Restart | Optional per-task wall-clock duration limit. Omit for unlimited autonomous tasks. |
 | `control.monitor_id` | Default desktop area | Display ID string | TOML | Restart | Sets the default display for capture. Clients can override the display per observation request. If the selected display disappears, capture fails until it returns or you change the setting. |
 | `control.conversational_pointing` | `false` | `true`, `false` | Hold physical F8 when enabled | Restart | Point out a location during conversation without issuing a click. |
 | `boundaries.private_apps` | `[]` | Array of exact app IDs | TOML / `deskdive config private-app` | Restart | Hide matching apps from capture and block actuation. |

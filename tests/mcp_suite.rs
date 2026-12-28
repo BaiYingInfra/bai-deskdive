@@ -11,7 +11,9 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
     config::AppConfig,
-    control::{AppScope, ControlHandle, GrantOwner, HandoffStatus, SessionState, TaskKind},
+    control::{
+        AppScope, ControlConfig, ControlHandle, GrantOwner, HandoffStatus, SessionState, TaskKind,
+    },
     daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
     desktop::{FakeDesktop, InputKind, MonitorInfo, ObservationViewport, Primitive, Rect},
     host::{Host, HostCapabilities, IpcHost, LocalHost},
@@ -1360,7 +1362,12 @@ async fn polling_recovers_a_lost_action_reply_after_capability_refresh_without_r
 #[tokio::test(start_paused = true)]
 async fn failed_reads_keep_the_registered_client_and_its_turn_results() {
     let io = Arc::new(Harness::default());
-    let control = io.start().await;
+    let control = io
+        .start_with_config(ControlConfig {
+            max_task_secs: Some(15 * 60),
+            ..config()
+        })
+        .await;
     let provider = Arc::new(semantic_fixture::Provider::default());
     provider.snapshot_mode.store(1, Ordering::Relaxed);
     let host = LocalHost::new(control.clone()).with_semantic_provider(provider);

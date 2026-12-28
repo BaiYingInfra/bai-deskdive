@@ -114,20 +114,25 @@ pub struct TaskFinish {
 }
 
 /// Absolute deadlines. Starting a response, action or wait never extends the task.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct TaskDeadlines {
-    pub task_end: Instant,
-    pub responses_left: u32,
+    pub task_end: Option<Instant>,
+    pub responses_left: Option<u32>,
     pub response_end: Option<Instant>,
     pub action_end: Option<Instant>,
     pub wait_end: Option<Instant>,
 }
 
-impl Default for TaskDeadlines {
-    fn default() -> Self {
+impl TaskDeadlines {
+    pub fn from_control(control: &ControlConfig) -> Self {
+        let now = Instant::now();
+        let task_end = control.max_task_secs.map(|secs| {
+            now.checked_add(Duration::from_secs(secs))
+                .unwrap_or_else(|| now + Duration::from_secs(u32::MAX.into()))
+        });
         Self {
-            task_end: Instant::now() + Duration::from_secs(15 * 60),
-            responses_left: 128,
+            task_end,
+            responses_left: control.max_task_responses,
             response_end: None,
             action_end: None,
             wait_end: None,
@@ -971,6 +976,8 @@ pub struct ControlConfig {
     /// Retained for source compatibility. Physical stop always uses 350 ms.
     pub double_escape_window: Duration,
     pub model_timeout: Duration,
+    pub max_task_responses: Option<u32>,
+    pub max_task_secs: Option<u64>,
     pub capture: CaptureRequest,
     pub background: crate::config::BackgroundConfig,
     pub audio_topology: crate::config::AudioTopologyConfig,
@@ -1042,6 +1049,8 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             deadband_px: 6.,
             double_escape_window: DOUBLE_ESCAPE_WINDOW,
             model_timeout: Duration::from_secs(settings.model_timeout_secs.unwrap_or(60)),
+            max_task_responses: settings.max_task_responses,
+            max_task_secs: settings.max_task_secs,
             capture: CaptureRequest {
                 monitor_id: settings.monitor_id.clone(),
                 ..Default::default()
@@ -1326,6 +1335,8 @@ impl ControlHandle {
         runtime: ControlRuntime,
     ) -> Result<Self, ControlError> {
         ControlValidation::model_timeout(config.model_timeout)?;
+        ControlValidation::max_task_responses(config.max_task_responses)?;
+        ControlValidation::max_task_secs(config.max_task_secs)?;
         crate::config::shell::validate(&config.shell, &config.shells, config.prompt_target)
             .map_err(ControlError::InvalidRequest)?;
         if config.memory.snapshot.as_ref().is_some_and(|snapshot| {

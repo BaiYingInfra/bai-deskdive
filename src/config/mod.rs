@@ -551,6 +551,10 @@ pub struct ControlSettings {
     pub min_speech_ms: u64,
     pub max_session_micro_usd: Option<u64>,
     pub model_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_task_responses: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_task_secs: Option<u64>,
     pub monitor_id: Option<String>,
     pub verify_roi: Option<Rect>,
     pub x11_repeat_key_gap_ms: Option<u64>,
@@ -601,6 +605,8 @@ impl Default for ControlSettings {
             min_speech_ms: 100,
             max_session_micro_usd: None,
             model_timeout_secs: None,
+            max_task_responses: None,
+            max_task_secs: None,
             monitor_id: None,
             verify_roi: None,
             x11_repeat_key_gap_ms: None,
@@ -1257,6 +1263,10 @@ impl AppConfig {
         }
         ControlValidation::model_timeout_secs(self.control.model_timeout_secs)
             .map_err(|_| invalid("model_timeout_secs must be positive"))?;
+        ControlValidation::max_task_responses(self.control.max_task_responses)
+            .map_err(|_| invalid("max_task_responses must be at least 1 (omit for unlimited)"))?;
+        ControlValidation::max_task_secs(self.control.max_task_secs)
+            .map_err(|_| invalid("max_task_secs must be at least 1 (omit for unlimited)"))?;
         if self
             .control
             .verify_roi

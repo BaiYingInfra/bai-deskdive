@@ -14,7 +14,7 @@ use crate::{
     surface::ConnectionScope,
 };
 use std::{path::PathBuf, sync::OnceLock};
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{sync::watch, task::JoinHandle, time::timeout};
 
 type ResultRecord = Result<ShellReply, ShellFailure>;
 
@@ -63,6 +63,7 @@ pub(super) enum Event {
     Phase(ShellPhase),
     Done(ResultRecord),
     Permission(ShellPermission),
+    Retired,
 }
 
 impl ShellSession {
@@ -72,6 +73,12 @@ impl ShellSession {
 
     pub(super) fn awaiting_result(&self) -> bool {
         self.active.as_ref().is_some_and(|s| s.result.is_none())
+    }
+
+    fn is_retiring(&self) -> bool {
+        self.retiring
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
     }
 
     pub(super) fn cap(&self, deadline: Instant) -> Instant {
@@ -124,6 +131,10 @@ impl ShellSession {
 
     pub(super) async fn next(&mut self) -> Event {
         let Some(s) = self.active.as_mut().filter(|s| s.result.is_none()) else {
+            if self.retiring.is_some() {
+                self.reap().await;
+                return Event::Retired;
+            }
             return std::future::pending().await;
         };
         tokio::select! {
@@ -137,8 +148,10 @@ impl ShellSession {
     }
 
     pub(super) async fn reap(&mut self) {
-        if let Some(task) = self.retiring.take() {
+        // Keep the handle if a timeout or another event interrupts the wait.
+        if let Some(task) = &mut self.retiring {
             let _ = task.await;
+            self.retiring = None;
         }
     }
 
@@ -190,13 +203,16 @@ impl ShellSession {
     }
 
     fn response(&self, request: Uuid) -> IpcResponse {
-        if self.active.as_ref().is_some_and(|s| s.request == request) {
+        let terminal = self.terminal.as_ref().filter(|t| t.request == request);
+        if self.active.as_ref().is_some_and(|s| s.request == request)
+            || (terminal.is_some() && self.is_retiring())
+        {
             IpcResponse::Shell {
                 outcome: None,
                 text: None,
                 error: None,
             }
-        } else if let Some(t) = self.terminal.as_ref().filter(|t| t.request == request) {
+        } else if let Some(t) = terminal {
             IpcResponse::Shell {
                 outcome: Some(t.outcome),
                 text: t.result.as_ref().ok().and_then(Clone::clone),
@@ -292,6 +308,9 @@ impl Owner {
                     .await;
             }
             Start { request_id, prompt } => {
+                if self.shell.is_retiring() {
+                    let _ = timeout(Duration::from_millis(50), self.shell.reap()).await;
+                }
                 if let Err(code) = self.start_shell(request_id, prompt, CommandOrigin::Cli) {
                     return error(code);
                 }
@@ -369,11 +388,7 @@ impl Owner {
         }
         if self.shell.running()
             || self.shell.has_request(request)
-            || self
-                .shell
-                .retiring
-                .as_ref()
-                .is_some_and(|task| !task.is_finished())
+            || self.shell.is_retiring()
             || self.turn.is_some()
             || self.remote.active()
             || self.remote.inflight.is_some()
@@ -697,15 +712,16 @@ impl Owner {
     }
 
     pub(super) async fn shell_event(&mut self, event: Event) {
-        let outstanding = self.shell_work_pending();
-        let active = self.shell.active.as_mut().unwrap();
         match event {
+            Event::Retired => {}
             Event::Permission(request) => {
                 let allowed = self.allow_shell_tool(&request);
                 let _ = request.reply.send(allowed);
             }
-            Event::Phase(phase) => active.phase = phase,
+            Event::Phase(phase) => self.shell.active.as_mut().unwrap().phase = phase,
             Event::Done(result) => {
+                let outstanding = self.shell_work_pending();
+                let active = self.shell.active.as_mut().unwrap();
                 active.phase = ShellPhase::Settling;
                 let result = match result {
                     Ok(_) if active.attachment == AttachmentState::PendingAttach => {
@@ -753,9 +769,6 @@ impl Owner {
                 }
             }
         }
-        if !active.task.is_finished() {
-            self.shell.retiring = Some(active.task);
-        }
         let mut result = active
             .result
             .take()
@@ -779,6 +792,10 @@ impl Owner {
                 }
                 break;
             }
+        }
+        if !active.task.is_finished() {
+            active.cancel.cancel();
+            self.shell.retiring = Some(active.task);
         }
         if result.is_ok() && self.report.outcome == CommandOutcome::Incomplete {
             self.record_outcome(CommandOutcome::Completed);
@@ -869,6 +886,67 @@ mod tests {
             result: None,
         });
         (owner, tx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_read_waits_until_the_shell_can_restart() {
+        let (mut owner, exit) = bound_owner();
+        owner.config.prompt_target = PromptTarget::AgentShell;
+        owner.config.shell.selected = Some("test".into());
+        owner.config.shells.insert(
+            "test".into(),
+            serde_json::from_value(serde_json::json!({
+                "kind": "custom", "desktop": "off", "transport": "text",
+                "executable": std::env::current_exe().unwrap().with_file_name("test-shell")
+            }))
+            .unwrap(),
+        );
+        let active = owner.shell.active.as_mut().unwrap();
+        let request = active.request;
+        let cancel = active.cancel.clone();
+        active.result = Some(Err(ShellFailure::ShellResumeUnavailable));
+        owner.report.outcome = CommandOutcome::Failed;
+        owner.settle_turn().await;
+
+        assert!(owner.shell.terminal.is_some());
+        assert_eq!(
+            owner.shell.read(request),
+            IpcResponse::Shell {
+                outcome: None,
+                text: None,
+                error: None,
+            }
+        );
+        assert!(cancel.is_cancelled());
+        let retry = Uuid::new_v4();
+        let start = ShellRequest::Start {
+            request_id: retry,
+            prompt: "retry".into(),
+        };
+        let started = Instant::now();
+        assert_eq!(owner.shell_request(start).await, error("shell_busy"));
+        assert!(started.elapsed() > Duration::ZERO && started.elapsed() < STOP_DEADLINE);
+        assert!(owner.shell.retiring.is_some());
+
+        assert!(exit.send(Err(ShellFailure::ShellExited)).is_ok());
+        let event = timeout(Duration::from_secs(1), owner.shell.next())
+            .await
+            .unwrap();
+        assert!(matches!(event, Event::Retired));
+        owner.shell_event(event).await;
+        assert!(owner.shell.retiring.is_none());
+        assert_eq!(
+            owner.shell.read(request),
+            IpcResponse::Shell {
+                outcome: Some(CommandOutcome::Failed),
+                text: None,
+                error: Some("shell_resume_unavailable".into()),
+            }
+        );
+        owner
+            .start_shell(retry, "retry".into(), CommandOrigin::Cli)
+            .unwrap();
+        owner.shell.active.take().unwrap().task.abort();
     }
 
     #[tokio::test]

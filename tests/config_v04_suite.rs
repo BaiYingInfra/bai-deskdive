@@ -2064,3 +2064,26 @@ fn invalid_legacy_settings_refuse_load_preview_and_write() {
         assert_eq!(fs::read_to_string(&path).unwrap(), input);
     }
 }
+
+#[test]
+fn control_task_limits_default_unbounded_and_reject_zero() {
+    let defaults = AppConfig::default();
+    assert_eq!(defaults.control.max_task_responses, None);
+    assert_eq!(defaults.control.max_task_secs, None);
+    let control_defaults = ControlConfig::from(&defaults);
+    assert_eq!(control_defaults.max_task_responses, None);
+    assert_eq!(control_defaults.max_task_secs, None);
+
+    let configured = AppConfig::from_toml_str(
+        "version = 2\n[control]\nmax_task_responses = 256\nmax_task_secs = 1800\n",
+    )
+    .unwrap();
+    assert_eq!(configured.control.max_task_responses, Some(256));
+    assert_eq!(configured.control.max_task_secs, Some(1800));
+    let control_configured = ControlConfig::from(&configured);
+    assert_eq!(control_configured.max_task_responses, Some(256));
+    assert_eq!(control_configured.max_task_secs, Some(1800));
+
+    assert!(AppConfig::from_toml_str("version = 2\n[control]\nmax_task_responses = 0\n").is_err());
+    assert!(AppConfig::from_toml_str("version = 2\n[control]\nmax_task_secs = 0\n").is_err());
+}

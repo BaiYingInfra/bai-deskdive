@@ -66,8 +66,8 @@ impl super::Owner {
         if run.index() == 0 {
             run.grant = self.authority.current_owner();
         }
-        if let Some(turn) = &self.turn {
-            window.expiry = window.expiry.min(turn.deadline);
+        if let Some(end) = self.turn.as_ref().and_then(|turn| turn.deadline) {
+            window.expiry = window.expiry.min(end);
         }
         if let Some(expiry) = self.authority.expires_at() {
             window.expiry = window.expiry.min(expiry.into());

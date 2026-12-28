@@ -558,12 +558,7 @@ impl DaemonIpc for LocalIpcClient {
 
     fn legacy_prompt(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
         // Older daemons deliver the terminal result on the submitting connection.
-        Box::pin(async move {
-            let deadline = crate::control::TaskDeadlines::default().task_end + self.timeout;
-            tokio::time::timeout_at(deadline, self.exchange(request, None))
-                .await
-                .map_err(|_| io::ErrorKind::TimedOut)?
-        })
+        Box::pin(async move { self.exchange(request, None).await })
     }
 
     fn attachment_status(&self) -> BoxFuture<'_, io::Result<(IpcResponse, bool)>> {

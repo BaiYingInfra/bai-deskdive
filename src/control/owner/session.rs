@@ -46,7 +46,7 @@ pub(super) struct Task {
     pub(super) response: Response,
     pub(super) deadlines: TaskDeadlines,
     // The immutable bound also used by workflow and block admission.
-    pub(super) deadline: Instant,
+    pub(super) deadline: Option<Instant>,
     pub(super) empty_retries: u8,
     pub(super) text_only_streak: u8,
     pub(super) schema_streak: usize,
@@ -144,13 +144,26 @@ impl ReplyStream {
 const TRUNCATED: &str = "\n[reply truncated]";
 
 impl Task {
+    pub(super) fn active_stream_deadline(&self) -> Instant {
+        self.deadlines
+            .task_end
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(u32::MAX.into()))
+    }
+
     pub(super) fn start_response(&mut self, timeout: Duration) -> Option<Instant> {
         let now = Instant::now();
-        if now >= self.deadlines.task_end || self.deadlines.responses_left == 0 {
+        if self.deadlines.task_end.is_some_and(|end| now >= end)
+            || self.deadlines.responses_left == Some(0)
+        {
             return None;
         }
-        self.deadlines.responses_left -= 1;
-        let end = self.deadlines.task_end.min(now + timeout);
+        if let Some(left) = &mut self.deadlines.responses_left {
+            *left -= 1;
+        }
+        let end = self
+            .deadlines
+            .task_end
+            .map_or(now + timeout, |task_end| task_end.min(now + timeout));
         self.deadlines.response_end = Some(end);
         Some(end)
     }
@@ -1243,15 +1256,18 @@ impl Owner {
 
     pub(super) fn begin_turn(&mut self) {
         if self.turn.is_none() {
-            let deadlines = self.redirect_deadlines.take().unwrap_or_default();
+            let deadlines = self
+                .redirect_deadlines
+                .take()
+                .unwrap_or_else(|| TaskDeadlines::from_control(&self.config));
             self.begin_task(deadlines);
         }
     }
 
     pub(super) fn begin_turn_until(&mut self, deadline: Instant) {
         self.begin_task(TaskDeadlines {
-            task_end: deadline,
-            ..Default::default()
+            task_end: Some(deadline),
+            ..TaskDeadlines::from_control(&self.config)
         });
     }
 

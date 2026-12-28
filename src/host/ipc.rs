@@ -375,8 +375,7 @@ pub(crate) async fn poll_prompt(
     text: String,
 ) -> io::Result<IpcResponse> {
     let request_id = uuid::Uuid::new_v4();
-    let deadline =
-        crate::control::TaskDeadlines::default().task_end + crate::daemon::ipc::IPC_CLIENT_TIMEOUT;
+    const MAX_CONSECUTIVE_LOST_READS: u8 = 3;
     let lost = |e: &io::Error| {
         matches!(
             e.kind(),
@@ -406,18 +405,25 @@ pub(crate) async fn poll_prompt(
             });
         }
     }
-    while tokio::time::Instant::now() < deadline {
+    let mut consecutive_lost = 0u8;
+    loop {
         match ipc
             .request(IpcRequest::ReadPrompt { nonce, request_id })
             .await
         {
-            Ok(IpcResponse::Accepted) => {}
-            Err(e) if lost(&e) => {}
+            Ok(IpcResponse::Accepted) => {
+                consecutive_lost = 0;
+            }
+            Err(e) if lost(&e) => {
+                consecutive_lost = consecutive_lost.saturating_add(1);
+                if consecutive_lost >= MAX_CONSECUTIVE_LOST_READS {
+                    return Err(e);
+                }
+            }
             reply => return reply,
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    Err(io::ErrorKind::TimedOut.into())
 }
 
 impl ExternalHost for IpcHost {

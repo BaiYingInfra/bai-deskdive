@@ -738,7 +738,7 @@ mod tests {
     use super::*;
     use crate::{
         desktop::{
-            DesktopError, EntryEvidence, SemanticSnapshot, WindowIdentity,
+            DesktopError, EntryEvidence, EntryState, SemanticSnapshot, WindowIdentity,
             semantic::SemanticProvider,
         },
         host::{ExternalHost, ExternalRequest, local::test_host},
@@ -747,36 +747,27 @@ mod tests {
     use futures::future::BoxFuture;
     use tokio::sync::Notify;
 
-    #[tokio::test]
-    async fn protection_denies_before_capture_and_before_delivery_even_after_timeout() {
-        use crate::desktop::EntryState;
-        struct Probe(Mutex<std::collections::VecDeque<EntryEvidence>>);
-        impl SemanticProvider for Probe {
-            fn snapshot<'a>(
-                &'a self,
-                _: SurfaceBindingRef,
-                _: u64,
-                _: &'a [String],
-                _: SnapshotLimits,
-            ) -> BoxFuture<'a, Result<SemanticSnapshot, DesktopError>> {
-                panic!("image protection must not request a tree")
-            }
-            fn focused_entry(&self) -> BoxFuture<'_, Result<EntryEvidence, DesktopError>> {
-                let entry = self.0.lock().unwrap().pop_front().unwrap();
-                Box::pin(async move { Ok(entry) })
-            }
+    struct EntryProbe(Mutex<std::collections::VecDeque<EntryEvidence>>);
+
+    impl SemanticProvider for EntryProbe {
+        fn snapshot<'a>(
+            &'a self,
+            _: SurfaceBindingRef,
+            _: u64,
+            _: &'a [String],
+            _: SnapshotLimits,
+        ) -> BoxFuture<'a, Result<SemanticSnapshot, DesktopError>> {
+            panic!("image protection must not request a tree")
         }
 
-        let (host, desktop) = test_host().await;
-        let control = host.control();
-        let ExternalReply::Registered(caps) = control
-            .request(ExternalRequest::RegisterClient)
-            .await
-            .unwrap()
-        else {
-            panic!("registration")
-        };
-        let entry = |state, sampled_mono_us| EntryEvidence {
+        fn focused_entry(&self) -> BoxFuture<'_, Result<EntryEvidence, DesktopError>> {
+            let entry = self.0.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { Ok(entry) })
+        }
+    }
+
+    fn entry(state: EntryState, sampled_mono_us: u64) -> EntryEvidence {
+        EntryEvidence {
             window: Some(WindowIdentity {
                 id: "fake".into(),
                 app: Some("Fake".into()),
@@ -789,8 +780,52 @@ mod tests {
                 reason: None,
                 sampled_mono_us,
             },
+        }
+    }
+
+    #[tokio::test]
+    async fn image_accepts_a_trusted_process_id_missing_from_the_captured_window() {
+        let (host, desktop) = test_host().await;
+        let mut clear = entry(EntryState::Clear, 10);
+        clear.window.as_mut().unwrap().process_id = Some(42);
+        let probe = Arc::new(EntryProbe(Mutex::new(vec![clear; 3].into())));
+        let host = host.with_semantic_provider(probe.clone());
+        let ExternalReply::Registered(caps) =
+            host.request(ExternalRequest::RegisterClient).await.unwrap()
+        else {
+            panic!("registration")
         };
-        let probe = Arc::new(Probe(Mutex::new(
+        let reply = host
+            .request(ExternalRequest::Observe {
+                client: caps.client_scope,
+                include_image: true,
+                monitor_id: None,
+                roi: None,
+                max_size: None,
+                since_observation_id: None,
+                full_desktop: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(reply, ExternalReply::Image { .. }));
+        assert!(probe.0.lock().unwrap().is_empty());
+        assert_eq!(desktop.observation_metadata().len(), 1);
+        assert_eq!(host.jpeg_encodes(), 1);
+        host.control().stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn protection_denies_before_capture_and_before_delivery_even_after_timeout() {
+        let (host, desktop) = test_host().await;
+        let control = host.control();
+        let ExternalReply::Registered(caps) = control
+            .request(ExternalRequest::RegisterClient)
+            .await
+            .unwrap()
+        else {
+            panic!("registration")
+        };
+        let probe = Arc::new(EntryProbe(Mutex::new(
             [
                 entry(EntryState::Protected, 10),
                 entry(EntryState::Unavailable, 11),
@@ -831,7 +866,9 @@ mod tests {
         {
             // Losing native focus cannot let an OCR clear lift the prior latch.
             desktop.set_active_window(None);
-            let clear = Arc::new(Probe(Mutex::new([entry(EntryState::Clear, 18)].into())));
+            let clear = Arc::new(EntryProbe(Mutex::new(
+                [entry(EntryState::Clear, 18)].into(),
+            )));
             let mut ocr = Observations::new(Some(clear.clone()), true);
             ocr.desktop = Some(desktop.clone());
             assert!(

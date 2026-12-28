@@ -935,11 +935,12 @@ impl Owner {
                 let _ = self.events.send(SessionEvent::State(state));
                 self.refresh_local_panel();
             }
-            let deadline = self.turn.as_ref().map(|task| {
+            let deadline = self.turn.as_ref().and_then(|task| {
                 task.deadlines
                     .response_end
-                    .unwrap_or(task.deadline)
-                    .min(task.deadline)
+                    .into_iter()
+                    .chain(task.deadline)
+                    .min()
             });
             // A workflow's absolute bound also covers preparation and encoding.
             let workflow_deadline = self
@@ -997,7 +998,13 @@ impl Owner {
                     if recognition_deadline.is_some_and(|end| Instant::now() >= end) {
                         self.dialogue = None;
                         self.report_error(ModelError::DeadlineExceeded);
-                    } else if self.shell.running() && self.turn.as_ref().is_some_and(|t| Instant::now() >= t.deadline) {
+                    } else if self.shell.running()
+                        && self
+                            .turn
+                            .as_ref()
+                            .and_then(|t| t.deadline)
+                            .is_some_and(|end| Instant::now() >= end)
+                    {
                         self.cancel_shell(crate::shell::ShellFailure::ShellTimeout).await;
                     } else if workflow_deadline.is_some_and(|until| Instant::now() >= until) {
                         self.fail_control(ModelError::DeadlineExceeded).await;
@@ -2096,7 +2103,9 @@ impl Owner {
     fn context(&self, cancellation_token: CancellationToken) -> Ctx {
         let mut deadline = self.shell.cap(Instant::now() + self.config.model_timeout);
         if let Some(task) = &self.turn {
-            deadline = deadline.min(task.deadline);
+            if let Some(end) = task.deadline {
+                deadline = deadline.min(end);
+            }
             if let Some(end) = task.deadlines.action_end {
                 deadline = deadline.min(end);
             }
@@ -2904,24 +2913,39 @@ impl Owner {
         if let Update::Ready(Action::Wait(delay)) = &update
             && let Some(task) = &mut self.turn
         {
-            let limit = self
-                .block
-                .as_ref()
-                .and_then(block::BlockRun::window)
-                .map_or(task.deadline, |window| task.deadline.min(window.expiry));
-            let limit = self
-                .block
-                .as_ref()
-                .and_then(|run| run.workflow.as_ref())
-                .map_or(limit, |scope| scope.deadline.min(limit));
-            let wait_end = Instant::now()
-                .checked_add(*delay)
-                .unwrap_or(limit)
-                .min(limit);
+            let now = Instant::now();
+            let bound = task
+                .deadline
+                .into_iter()
+                .chain(
+                    self.block
+                        .as_ref()
+                        .and_then(block::BlockRun::window)
+                        .map(|window| window.expiry),
+                )
+                .chain(
+                    self.block
+                        .as_ref()
+                        .and_then(|run| run.workflow.as_ref())
+                        .map(|scope| scope.deadline),
+                )
+                .min();
+            let wait_end = match (now.checked_add(*delay), bound) {
+                (Some(end), Some(limit)) => end.min(limit),
+                (Some(end), None) => end,
+                (None, Some(limit)) => limit,
+                (None, None) => now + Duration::from_secs(u32::MAX.into()),
+            };
             task.deadlines.wait_end = Some(wait_end);
             wait_until = task.deadlines.wait_end;
             task.response.observing = true;
-            work.ctx.deadline = limit;
+            let capture_budget = wait_end
+                .checked_add(self.config.model_timeout)
+                .unwrap_or(wait_end);
+            work.ctx.deadline = match bound {
+                Some(limit) => limit,
+                None => work.ctx.deadline.max(capture_budget),
+            };
         }
         if matches!(update, Update::Ready(Action::Inspect { .. }))
             && let Some(task) = &mut self.turn

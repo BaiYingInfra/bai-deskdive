@@ -9,6 +9,13 @@ use crate::desktop::{
 
 use crate::host::{ObservationAccess, observation::ProtectionLedger};
 
+fn same_window_compatible(a: &WindowIdentity, b: &WindowIdentity) -> bool {
+    a.id == b.id
+        && a.app == b.app
+        && (a.process_id.is_none() || b.process_id.is_none() || a.process_id == b.process_id)
+        && (a.lifetime.is_none() || b.lifetime.is_none() || a.lifetime == b.lifetime)
+}
+
 impl ProtectionLedger {
     pub(crate) fn trusted_source(desktop: Option<&dyn DesktopBackend>) -> EntrySource {
         match desktop
@@ -26,11 +33,14 @@ impl ProtectionLedger {
     }
 
     fn focus(&mut self, binding: SurfaceBindingRef, window: &WindowIdentity) {
-        if self
-            .foreground
-            .as_ref()
-            .is_some_and(|(b, w)| *b != binding || w != window)
-        {
+        if let Some((b, prev)) = &mut self.foreground {
+            if *b == binding && same_window_compatible(prev, window) {
+                prev.process_id = prev.process_id.or(window.process_id);
+                if prev.lifetime.is_none() {
+                    prev.lifetime.clone_from(&window.lifetime);
+                }
+                return;
+            }
             self.focus_generation += 1;
             // Only a verified focus change ends anonymous isolation. Resume
             // and execution-generation changes do not establish new focus.
@@ -41,8 +51,12 @@ impl ProtectionLedger {
     }
 
     fn protected(&self, binding: SurfaceBindingRef, window: Option<&WindowIdentity>) -> bool {
-        self.targets.iter().any(|(b, w, _)| {
-            *b == binding && (window.is_none() || w.is_none() || w.as_ref() == window)
+        self.targets.iter().any(|(b, target, _)| {
+            *b == binding
+                && target
+                    .as_ref()
+                    .zip(window)
+                    .is_none_or(|(t, w)| same_window_compatible(t, w))
         })
     }
 
@@ -393,12 +407,10 @@ impl Owner {
             .and_then(|id| self.reference(id)),
             ..Default::default()
         };
-        let mut deadline = self
-            .turn
-            .as_ref()
-            .unwrap()
-            .deadline
-            .min(Instant::now() + self.config.model_timeout);
+        let mut deadline = Instant::now() + self.config.model_timeout;
+        if let Some(end) = self.turn.as_ref().unwrap().deadline {
+            deadline = deadline.min(end);
+        }
         if let Some(scope) = self.workflow() {
             deadline = deadline.min(scope.deadline);
         }
@@ -848,6 +860,106 @@ mod tests {
         }
     }
 
+    const BINDING: SurfaceBindingRef = SurfaceBindingRef {
+        surface_id: 1,
+        binding_generation: 1,
+    };
+
+    fn desk_window(process_id: Option<u32>) -> WindowIdentity {
+        WindowIdentity {
+            id: "91".into(),
+            app: Some("org.example.Desk".into()),
+            process_id,
+            lifetime: None,
+        }
+    }
+
+    #[test]
+    fn partial_capture_preserves_process_across_admissions() {
+        let mut ledger = ProtectionLedger::default();
+        let full = desk_window(Some(42));
+        let partial = desk_window(None);
+        let stamp = ledger
+            .admit(BINDING, 1, Some(&full), None, EntrySource::Ax)
+            .unwrap();
+        ledger.focus(BINDING, &partial);
+        assert_eq!(ledger.foreground.as_ref().unwrap().1, full);
+        assert_eq!(
+            ledger.admit(BINDING, 1, Some(&full), None, EntrySource::Ax),
+            Some(stamp)
+        );
+        assert_eq!(ledger.focus_generation, 0);
+
+        ledger.focus(BINDING, &partial);
+        let other = desk_window(Some(99));
+        ledger.focus(BINDING, &other);
+        assert_eq!(ledger.focus_generation, 1);
+        assert_eq!(ledger.foreground, Some((BINDING, other)));
+    }
+
+    #[test]
+    fn focus_keeps_new_lifetime_and_detects_identity_conflicts() {
+        let full = WindowIdentity {
+            lifetime: Some("first".into()),
+            ..desk_window(Some(42))
+        };
+        for other in [
+            WindowIdentity {
+                id: "92".into(),
+                ..full.clone()
+            },
+            WindowIdentity {
+                app: None,
+                ..full.clone()
+            },
+            WindowIdentity {
+                lifetime: Some("second".into()),
+                ..full.clone()
+            },
+        ] {
+            let mut ledger = ProtectionLedger::default();
+            ledger.focus(BINDING, &desk_window(None));
+            ledger.focus(BINDING, &full);
+            ledger.focus(BINDING, &desk_window(None));
+            assert_eq!(ledger.foreground.as_ref().unwrap().1, full);
+            assert_eq!(ledger.focus_generation, 0);
+            ledger.focus(BINDING, &other);
+            assert_eq!(ledger.focus_generation, 1);
+            assert_eq!(ledger.foreground, Some((BINDING, other)));
+        }
+    }
+
+    #[test]
+    fn partial_identity_blocks_capture_but_cannot_clear_a_process_latch() {
+        let mut ledger = ProtectionLedger::default();
+        let full = desk_window(Some(42));
+        let partial = desk_window(None);
+        let trusted = EntrySource::Ax;
+        let mut entry = EntryEvidence {
+            window: Some(full.clone()),
+            sample: EntryEvidenceRef {
+                source: trusted,
+                state: EntryState::Protected,
+                reason: None,
+                sampled_mono_us: 10,
+            },
+        };
+        let admit = |ledger: &mut ProtectionLedger, entry: &EntryEvidence| {
+            ledger.admit(BINDING, 1, entry.window.as_ref(), Some(entry), trusted)
+        };
+        assert!(admit(&mut ledger, &entry).is_none());
+        assert!(ledger.protected(BINDING, Some(&partial)));
+        assert!(!ledger.protected(BINDING, Some(&desk_window(Some(99)))));
+        entry.sample.state = EntryState::Clear;
+        entry.sample.sampled_mono_us = 11;
+        entry.window = Some(partial.clone());
+        assert!(admit(&mut ledger, &entry).is_none());
+        assert!(ledger.protected(BINDING, Some(&full)));
+        entry.window = Some(full);
+        assert!(admit(&mut ledger, &entry).is_some());
+        assert!(!ledger.protected(BINDING, Some(&partial)));
+    }
+
     #[test]
     fn latch_requires_newer_trusted_clear_on_the_same_binding_and_window() {
         let binding = SurfaceBindingRef {
@@ -906,13 +1018,10 @@ mod tests {
 
     #[test]
     fn anonymous_protection_is_scoped_to_the_uninterrupted_focus() {
-        let binding = SurfaceBindingRef {
-            surface_id: 1,
-            binding_generation: 1,
-        };
+        let binding = BINDING;
         let mut ledger = ProtectionLedger::default();
         let trusted = EntrySource::Ax;
-        let a = identity("a");
+        let a = desk_window(Some(42));
         let entry = EntryEvidence {
             window: None,
             sample: EntryEvidenceRef {
@@ -928,6 +1037,7 @@ mod tests {
                 .is_none()
         );
         assert!(ledger.admit(binding, 2, Some(&a), None, trusted).is_none());
+        ledger.focus(binding, &desk_window(None));
         assert!(ledger.admit(binding, 2, None, None, trusted).is_none());
         let stamp = ledger
             .admit(binding, 2, Some(&identity("b")), None, trusted)

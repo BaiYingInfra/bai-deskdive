@@ -51,6 +51,8 @@ verify = { provider = "shared", model = "deepseek-reasoner" }
 [control]
 task_kind = "run"  # run, plan, or guide
 model_timeout_secs = 60
+# max_task_responses = 1024       # Optional per-task model response cap (>= 1; omit for unlimited).
+# max_task_secs = 900             # Optional per-task wall-clock cap in seconds (>= 1; omit for unlimited).
 # default_capture_source = "foreground_display"  # Or "full_desktop".
 # visual_history = "luma"  # Single memory-only ring: "luma", "i420", or "off" (<= 4 MiB, <= 5 s).
 # color_change_detection = false  # Advisory equal-luma tile color change detector.

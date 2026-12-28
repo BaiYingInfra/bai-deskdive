@@ -7,8 +7,8 @@ use std::{sync::Arc, time::Duration};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
     control::{
-        Action, ControlHandle, PauseCause, ResultMsg, SessionEvent, SessionState, TaskKind, Update,
-        start_control,
+        Action, ControlConfig, ControlHandle, PauseCause, ResultMsg, SessionEvent, SessionState,
+        TaskKind, Update, start_control,
     },
     desktop::{
         DesktopBackend, InputEvent, InputKind, InputSource, MouseButton, NormPoint, Observation,
@@ -776,14 +776,13 @@ async fn redirect(socket: &mut Socket, control: &ControlHandle) {
 }
 
 async fn duplex() -> (Arc<support::Harness>, ControlHandle, Socket) {
-    let (listener, brain) = adapter().await;
-    duplex_with_adapter(&listener, brain).await
+    duplex_with_config(support::config()).await
 }
 
-async fn duplex_with_adapter(
-    listener: &TcpListener,
-    brain: Arc<dyn Brain>,
+async fn duplex_with_config(
+    config: ControlConfig,
 ) -> (Arc<support::Harness>, ControlHandle, Socket) {
+    let (listener, brain) = adapter().await;
     let io = Arc::new(support::Harness::default());
     let passthrough = ProfileConfig {
         adapter: "passthrough".into(),
@@ -798,7 +797,7 @@ async fn duplex_with_adapter(
         ..Default::default()
     };
     let control = start_control(
-        support::config(),
+        config,
         io.clone(),
         io.clone(),
         Some(io.clone()),
@@ -819,7 +818,7 @@ async fn duplex_with_adapter(
     .unwrap();
     let mic = io.microphones.lock().unwrap()[0].clone();
     mic.unbounded_send(vec![2_048; 4_800]).unwrap();
-    let (mut socket, _) = handshake(listener).await;
+    let (mut socket, _) = handshake(&listener).await;
     assert!(receive(&mut socket).await["realtimeInput"]["audio"].is_object());
     assert_eq!(io.captures.load(std::sync::atomic::Ordering::Relaxed), 0);
     commit_utterance(&mut socket, &control, "describe the screen").await;
@@ -1000,7 +999,11 @@ async fn wait_after_barge_in_gets_feedback_before_inspect_and_action() {
 
 #[tokio::test]
 async fn live_redirect_preserves_the_original_deadline_on_the_same_mic_and_socket() {
-    let (io, control, mut socket) = duplex().await;
+    let (io, control, mut socket) = duplex_with_config(ControlConfig {
+        max_task_secs: Some(15 * 60),
+        ..support::config()
+    })
+    .await;
     let mut events = control.events().await.unwrap();
     let limit = support::config().model_timeout;
     let task_limit = Duration::from_secs(15 * 60);

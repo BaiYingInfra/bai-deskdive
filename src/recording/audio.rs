@@ -162,7 +162,9 @@ mod tests {
 
     #[test]
     fn session_instants_keep_their_capture_order_without_a_recorder() {
-        let clock = SessionClock::default();
+        let clock = SessionClock {
+            origin_ns: timestamp_ns() + 10_000_000,
+        };
         let start = *ORIGIN + Duration::from_nanos(clock.origin_ns);
         let event = |ms| tokio::time::Instant::from_std(start + Duration::from_millis(ms));
         let completed = clock.at_ns(event(45)).unwrap();
@@ -173,7 +175,9 @@ mod tests {
             [first, second, dispatched, completed],
             [12_000_000, 25_000_000, 40_000_000, 45_000_000]
         );
-        assert_eq!(clock.at_ns(start - Duration::from_nanos(1)), None);
+        assert_eq!(clock.at_ns(start - Duration::from_millis(1)), None);
+        assert_eq!(clock.at_ns(*ORIGIN), None);
+        assert_eq!(clock.at_ns(start), Some(0));
         assert_eq!(clock.recording_ns(first), clock.origin_ns + first);
     }
 }

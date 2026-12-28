@@ -46,6 +46,20 @@ impl ControlValidation {
         require(!timeout.is_zero(), "model_timeout_secs must be positive")
     }
 
+    pub fn max_task_responses(value: Option<u32>) -> Result<(), ControlError> {
+        require(
+            value != Some(0),
+            "max_task_responses must be at least 1 (omit for unlimited)",
+        )
+    }
+
+    pub fn max_task_secs(value: Option<u64>) -> Result<(), ControlError> {
+        require(
+            value != Some(0),
+            "max_task_secs must be at least 1 (omit for unlimited)",
+        )
+    }
+
     pub(super) fn normalize(update: &mut Update) {
         match update {
             Update::Ready(Action::Key { chord }) => {

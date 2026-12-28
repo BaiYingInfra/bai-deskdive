@@ -732,8 +732,8 @@ impl Owner {
             .ok_or(RefusalCode::PreflightUnavailable)?
             .outer_bounds;
         let mut deadline = accepted + Duration::from_secs(block::WORKFLOW_DEADLINE_SECS);
-        if let Some(turn) = &self.turn {
-            deadline = deadline.min(turn.deadline);
+        if let Some(end) = self.turn.as_ref().and_then(|turn| turn.deadline) {
+            deadline = deadline.min(end);
         }
         if let Some(expiry) = self.authority.expires_at() {
             deadline = deadline.min(expiry.into());
@@ -1201,7 +1201,9 @@ impl Owner {
         mut reply: Destination,
     ) {
         self.begin_turn();
-        scope.deadline = scope.deadline.min(self.turn.as_ref().unwrap().deadline);
+        if let Some(end) = self.turn.as_ref().and_then(|turn| turn.deadline) {
+            scope.deadline = scope.deadline.min(end);
+        }
         reply.origin = self.proposal_origin();
         self.next_proposal += 1;
         let (run, first) = block::BlockRun::workflow(
