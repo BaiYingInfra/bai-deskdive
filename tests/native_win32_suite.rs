@@ -1167,6 +1167,38 @@ fn uia_protection_uses_the_unsupported_sentinel_before_boolean_conversion() {
 }
 
 #[test]
+fn uia_button_traversal_wires_unsupported_safe_classifiers() {
+    let source = include_str!("../src/desktop/semantic/uia.rs");
+    let check_password = source
+        .split_once("fn check_password(")
+        .unwrap()
+        .1
+        .split_once("fn web_view(")
+        .unwrap()
+        .0;
+    assert!(check_password.contains(
+        "classify_button_password(boolean(uia, element, UIA_IsPasswordPropertyId, || true))"
+    ));
+    let buttons = source
+        .split_once("fn buttons(")
+        .unwrap()
+        .1
+        .split_once("fn button_request(")
+        .unwrap()
+        .0;
+    assert!(buttons.contains("classify_button_invokable(boolean("));
+    assert!(buttons.contains("UIA_IsInvokePatternAvailablePropertyId"));
+    let focused = source
+        .split_once("fn focused_entry(")
+        .unwrap()
+        .1
+        .split_once("fn describe(")
+        .unwrap()
+        .0;
+    assert!(focused.contains("boolean(uia, &focus, UIA_IsPasswordPropertyId, || true)?"));
+}
+
+#[test]
 fn url_route_uses_the_sta_shell_call_after_the_final_cancellation_check() {
     let control = include_str!("../src/control/native.rs");
     let dispatch = control
