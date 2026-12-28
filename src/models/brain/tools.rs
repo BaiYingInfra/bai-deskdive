@@ -181,9 +181,9 @@ pub(super) fn profiled(
             "annotate",
             "Draw up to 16 shapes in one update. Use at most one drawing tool call per turn. Points use [0,1], boxes use desktop pixels, and radius_px > 0.",
             json!({"shapes":{
-                "type":"array",
+                "type":"array","minItems":1,"maxItems":16,
                 "description":"1 to 16 overlay shapes; each item supplies one of circle, box, arrow, or label.",
-                "items":{"type":"object","properties":{
+                "items":{"type":"object","additionalProperties":false,"minProperties":1,"maxProperties":1,"properties":{
                     "circle":{"type":"object","properties":{
                         "center":point,"radius_px":{"type":"number"}
                     },"required":["center","radius_px"]},
@@ -1176,6 +1176,25 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn annotate_schema_matches_shape_validation() {
+        let shapes = &schema("annotate").unwrap()["parameters"]["properties"]["shapes"];
+        assert_eq!(shapes["minItems"], 1);
+        assert_eq!(shapes["maxItems"], 16);
+        let item = &shapes["items"];
+        assert_eq!(item["minProperties"], 1);
+        assert_eq!(item["maxProperties"], 1);
+        assert_eq!(item["additionalProperties"], false);
+
+        let circle = json!({"center":{"x":0.5,"y":0.5},"radius_px":4});
+        let label = json!({"at":{"x":0.1,"y":0.2},"text":"ok"});
+        let separate = json!({"shapes":[{"circle":circle},{"label":label}]});
+        let combined = json!({"shapes":[{"circle":circle,"label":label}]});
+        assert!(update("annotate", separate).is_ok());
+        assert!(update("annotate", combined).is_err());
+        assert!(update("annotate", json!({"shapes":[{}]})).is_err());
     }
 
     #[test]
