@@ -1,7 +1,12 @@
 //! One XTEST writer. Only the writer issues edges. Neither the ledger nor
 //! the writer is held while waiting for layout discovery or checked replies.
 
-use std::{sync::mpsc, thread};
+use std::{
+    io,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant as Clock},
+};
 
 use x11rb::{
     cookie::VoidCookie,
@@ -10,7 +15,6 @@ use x11rb::{
 };
 
 use super::*;
-use crate::runtime_scope::RuntimeScope;
 
 type Ack = Result<(), ReplyError>;
 type Pending = mpsc::Receiver<Ack>;
@@ -81,24 +85,39 @@ pub(super) struct Worker {
     ledger: Mutex<Ledger>,
 }
 
-fn wait(pending: Pending) -> Ack {
-    pending.recv().unwrap_or(Err(ReplyError::ConnectionError(
-        ConnectionError::UnknownError,
-    )))
+// The core releases chord members serially. Leave room for the other
+// members and reconciliation within the 100 ms intervention bound.
+const RELEASE_LIMIT: Duration = Duration::from_millis(20);
+const INPUT_LIMIT: Duration = Duration::from_millis(60);
+
+fn wait(pending: Pending, deadline: Clock) -> Ack {
+    pending
+        .recv_timeout(deadline.saturating_duration_since(Clock::now()))
+        .map_err(|error| {
+            ConnectionError::IoError(match error {
+                mpsc::RecvTimeoutError::Timeout => {
+                    io::Error::new(io::ErrorKind::TimedOut, "XTEST acknowledgement timed out")
+                }
+                mpsc::RecvTimeoutError::Disconnected => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "XTEST writer disconnected")
+                }
+            })
+        })?
 }
 
 impl Worker {
     pub(super) fn open(root: Window) -> XResult<Self> {
         // Reuse the process-pinned address, including the screen. Never let
         // an unqualified DISPLAY select a different server or fall back to TCP.
-        let display = RuntimeScope::from_display(session::x11_display().ok_or("DISPLAY")?)
-            .x11_display()
-            .ok_or("XTEST needs a local X11 display")?;
-        let (conn, screen) = x11rb::connect(Some(&display))?;
+        let display = session::local_x11_display().ok_or("XTEST needs a local X11 display")?;
+        let (conn, screen) = x11rb::connect(Some(display))?;
         if conn.setup().roots[screen].root != root {
             return Err("XTEST root changed".into());
         }
-        conn.xtest_get_version(2, 2)?.reply()?;
+        let version = conn.xtest_get_version(2, 2)?.reply()?;
+        if version.major_version < 2 {
+            return Err("XTEST 2 unavailable".into());
+        }
         Self::start(conn, root, check)
     }
 
@@ -132,13 +151,20 @@ impl Worker {
     }
 
     pub(super) fn motion(&self, x: i16, y: i16) -> Result<(), DesktopError> {
-        wait(self.enqueue(xproto::MOTION_NOTIFY_EVENT, 0, (x, y), false)).map_err(backend)
+        wait(
+            self.enqueue(xproto::MOTION_NOTIFY_EVENT, 0, (x, y), false),
+            Clock::now() + INPUT_LIMIT,
+        )
+        .map_err(backend)
     }
 
     pub(super) fn wheel(&self, detail: u8) -> Result<(), DesktopError> {
+        let deadline = Clock::now() + INPUT_LIMIT;
         let down = self.enqueue(xproto::BUTTON_PRESS_EVENT, detail, (0, 0), false);
         let up = self.enqueue(xproto::BUTTON_RELEASE_EVENT, detail, (0, 0), false);
-        wait(down).and(wait(up)).map_err(backend)
+        wait(down, deadline)
+            .and(wait(up, deadline))
+            .map_err(backend)
     }
 
     pub(super) fn held(&self, input: &Held) -> bool {
@@ -172,6 +198,7 @@ impl Worker {
     /// Text is a single synchronous tap. Queue both ups before waiting for
     /// any ordinary reply, including for a shifted character.
     pub(super) fn tap(&self, name: &str, shift: Option<u8>, code: u8) -> Result<(), DesktopError> {
+        let deadline = Clock::now() + INPUT_LIMIT;
         let input = Held::Key(name.into());
         let pending = {
             let mut ledger = self.ledger.lock().unwrap();
@@ -196,7 +223,7 @@ impl Worker {
         };
         let mut result = self.release(&input);
         for down in pending {
-            if let Err(error) = wait(down) {
+            if let Err(error) = wait(down, deadline) {
                 result = Err(backend(error));
             }
         }
@@ -210,6 +237,7 @@ impl Worker {
     ) -> Result<(), DesktopError> {
         let generation = self.ledger.lock().unwrap().generation;
         let (shift, code) = resolve()?;
+        let deadline = Clock::now() + INPUT_LIMIT;
         let key = matches!(input, Held::Key(_));
         let kind = if key {
             xproto::KEY_PRESS_EVENT
@@ -241,7 +269,7 @@ impl Worker {
                 ledger.strokes.push((input.clone(), stroke));
                 self.enqueue(kind, stroke, (0, 0), false)
             };
-            if let Err(error) = wait(pending) {
+            if let Err(error) = wait(pending, deadline) {
                 if matches!(error, ReplyError::X11Error(_)) {
                     self.forget(input, stroke);
                 }
@@ -259,6 +287,7 @@ impl Worker {
     }
 
     pub(super) fn release(&self, input: &Held) -> Result<(), DesktopError> {
+        let deadline = Clock::now() + RELEASE_LIMIT;
         let kind = match input {
             Held::Key(_) => xproto::KEY_RELEASE_EVENT,
             Held::Button(_) => xproto::BUTTON_RELEASE_EVENT,
@@ -276,7 +305,7 @@ impl Worker {
         };
         let mut result = Ok(());
         for (code, reply) in pending {
-            match wait(reply) {
+            match wait(reply, deadline) {
                 Ok(()) => self.forget(input, code),
                 Err(error) => result = Err(backend(error)),
             }
@@ -314,14 +343,41 @@ mod tests {
     }
 
     #[test]
+    fn stalled_shifted_release_shares_one_deadline_and_retains_unanswered_strokes() {
+        let (worker, requests) = worker();
+        let input = Held::Key("!".into());
+        worker.ledger.lock().unwrap().strokes = vec![(input.clone(), 50), (input.clone(), 51)];
+        // Keep both reply channels open without answering the first request.
+        thread::scope(|scope| {
+            let start = Clock::now();
+            let up = scope.spawn(|| worker.release(&input));
+            let stalled = requests.recv_timeout(INPUT_LIMIT).unwrap();
+            let shift = requests.recv_timeout(INPUT_LIMIT).unwrap();
+            assert_eq!((stalled.detail, shift.detail), (51, 50));
+            shift.done.send(Ok(())).unwrap();
+            let error = up.join().unwrap().unwrap_err();
+            assert!(error.to_string().contains("timed out"));
+            assert!(start.elapsed() < Duration::from_millis(100));
+            assert!(stalled.done.send(Ok(())).is_err());
+            assert_eq!(worker.keycode("!"), Some(51));
+            let retry = scope.spawn(|| worker.release(&input));
+            let request = requests.recv_timeout(INPUT_LIMIT).unwrap();
+            assert!(request.priority && request.detail == 51);
+            request.done.send(Ok(())).unwrap();
+            retry.join().unwrap().unwrap();
+            assert!(!worker.held(&input));
+        });
+    }
+
+    #[test]
     fn late_down_after_a_failed_priority_up_stays_pending_until_retry() {
         let (worker, requests) = worker();
         let input = Held::Button(MouseButton::Left);
         thread::scope(|scope| {
             let down = scope.spawn(|| worker.press(&input, || Ok((None, 1))));
-            let pending = requests.recv().unwrap();
+            let pending = requests.recv_timeout(Duration::from_secs(1)).unwrap();
             let up = scope.spawn(|| worker.release(&input));
-            let first = requests.recv().unwrap();
+            let first = requests.recv_timeout(Duration::from_secs(1)).unwrap();
             assert!(first.priority);
             assert_eq!(
                 (first.kind, first.detail),
@@ -333,7 +389,12 @@ mod tests {
             assert!(matches!(down.join().unwrap(), Err(DesktopError::Cancelled)));
             assert!(worker.held(&input));
             let retry = scope.spawn(|| worker.release(&input));
-            requests.recv().unwrap().done.send(Ok(())).unwrap();
+            requests
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .done
+                .send(Ok(()))
+                .unwrap();
             retry.join().unwrap().unwrap();
             assert!(!worker.held(&input));
         });
@@ -348,7 +409,7 @@ mod tests {
             let (worker, requests) = worker();
             thread::scope(|scope| {
                 let down = scope.spawn(|| worker.press(&input, || Ok((None, code))));
-                let pending = requests.recv().unwrap();
+                let pending = requests.recv_timeout(Duration::from_secs(1)).unwrap();
                 assert!(worker.held(&input));
                 assert!(!pending.priority);
                 assert_eq!(pending.detail, code);
@@ -376,7 +437,7 @@ mod tests {
                     }
                 });
                 let accept = |kind, code, ok| {
-                    let write = requests.recv().unwrap();
+                    let write = requests.recv_timeout(Duration::from_secs(1)).unwrap();
                     assert_eq!((write.kind, write.detail), (kind, code));
                     if ok {
                         write.done.send(Ok(())).unwrap();
@@ -394,5 +455,15 @@ mod tests {
                 assert!(!worker.held(&input));
             });
         }
+    }
+
+    #[test]
+    fn xtest_display_scope_resolves_local_unix_socket() {
+        assert_eq!(
+            crate::runtime_scope::RuntimeScope::from_display(":97")
+                .x11_display()
+                .as_deref(),
+            Some("unix/:97.0")
+        );
     }
 }

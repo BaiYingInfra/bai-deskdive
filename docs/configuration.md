@@ -1,208 +1,176 @@
-# Configuration Guide (`deskdive.toml` v1)
+# Configuration Guide (`deskdive.toml` v2)
 
 DeskDive stores configuration in `~/.config/deskdive/deskdive.toml` (or pass `--config <FILE>` on any command). Secrets never belong in `deskdive.toml`.
 
-Start with the [annotated template](../deskdive.example.toml) or jump to the [action matrix](#action-matrix), [runtime matrix](#runtime-matrix), [recipes A to G](#operational-recipes) or [DSH setup](./cli-and-tui.md#dsh-official-manual-recipes). The [safety guide](../SECURITY.md#what-can-go-wrong-and-how-to-stop) covers the risks and stop controls for each choice.
+Start with the [annotated template](../deskdive.example.toml) or jump to [task kinds and boundaries](#task-kinds-and-boundaries), the [runtime matrix](#runtime-matrix), [recipes A to G](#operational-recipes) or [DSH setup](./cli-and-tui.md#dsh-official-manual-recipes). The [safety guide](../SECURITY.md#what-can-go-wrong-and-how-to-stop) covers the risks and stop controls for each choice.
 
 ## Options reference
 
-The **Owner** is the process that controls the desktop. A client attached to a daemon uses that daemon's settings. The review and handoff controls below describe DeskDive v0.5.0. Check the Owner's effective settings before allowing input.
+The **Owner** is the process that controls the desktop. A client attached to a daemon uses that daemon's settings. DeskDive `v0.6.0` uses TOML schema `version = 2` with autonomous task kinds and explicit boundaries.
 
-Dotted keys name the TOML table and field. For example, `control.review_policy` means `review_policy` under `[control]`. File edits take effect when you restart the Owner. Reconnecting a client or reloading memory does not reread these settings.
+Dotted keys name the TOML table and field. For example, `control.task_kind` means `task_kind` under `[control]`. File edits take effect when you restart the Owner. Reconnecting a client or reloading memory does not reread these settings.
 
 | TOML key | Default | Allowed values | CLI / TUI | Reload / restart | Key effect |
 | --- | --- | --- | --- | --- | --- |
-| `control.execution_mode` | `"standard"` | `standard`, `step_confirm`, `dry_run`, `guide` | Setup wizard / TUI System / local HUD | Live mode control, restart for file edits | Sets whether actions may run. The wizard saves **Confirm each step** as `step_confirm`. An attached TUI can only tighten the mode. |
+| `control.task_kind` | `"run"` | `run`, `plan`, `guide` | TOML / CLI | Owner launch | Sets whether tasks execute (`run`), only plan (`plan`), or only observe and annotate (`guide`). |
 | `control.pacing` | `"standard"` | `calm`, `standard`, `fast` | Setup wizard / TUI System / local HUD | Live pacing control, restart for file edits | Adjusts [pointer speed and the pause before a click](#pacing-grounding-and-hud-settings). |
-| `control.review_policy` | `"standard"` | `standard`, `reduced`, `unattended` | `--review-policy` / local TUI startup | Owner launch | Selects built-in prompts in Standard execution. Unattended needs a local launch choice. |
-| `control.unknown_text_focus` | `"block"` | `block`, `confirm` | TOML | Restart | On macOS, permit a local review for a narrow case of unknown focus. Strict entry takes priority. |
-| `control.action_block_enabled` | `false` | `true`, `false` | TOML | Restart | Enable Brain `action_block` and legacy MCP `update.block`, up to three steps each. Explicit `desktop_act.workflow` has its own capability check. |
+| `control.default_capture_source` | `"foreground_display"` | `foreground_display`, `full_desktop` | TOML | Restart | Chooses the display with largest foreground overlap when `monitor_id` and `roi` are omitted. |
+| `control.visual_history` | `"luma"` | `luma`, `i420`, `off` | TOML | Restart | Single memory-only low-detail ring (`<= 4 MiB`, `<= 5 s` TTL, zeroized on revoke). |
+| `control.color_change_detection` | `false` | `true`, `false` | TOML | Restart | Advisory equal-luma tile color change detector. |
+| `control.visible_reply_bytes` | `32768` | Integer `2000` to `262144` | TOML | Restart | UTF-8 cap for visible replies, independent of the `2000`-character rolling summary. |
+| `control.audio_topology` | `profile = "unknown"` | `unknown`, `shared_acoustic`, `isolated` | TOML | Restart | Explicit echo-gate topology profile; `isolated` requires matching active input and output IDs. |
 | `routing.prompt_target` | `"local_brain"` | `local_brain`, `agent_shell` | Live picker | Session or restart | Choose a prompt destination independently of the five roles. |
 | `shell.selected` | Unset | Configured profile ID | Live picker | Session or restart | Select an installed agent. Required for `agent_shell`. |
 | `shell.timeout_secs` | `120` | Integer `1` to `120` | TOML | Restart | Bound the whole agent turn. |
 | `ui.voice_transcript` | `false` | Boolean | TOML | Restart | Show one private speech line on the HUD. |
 | `ui.native_ocr` | `false` | Boolean | TOML | Restart | Allow macOS Vision to supplement eligible image replies. |
 | `screenshots.macos_stream_idle_secs` | `0` | Nonnegative integer | TOML | Restart | Leave at `0` for one-shot capture. A positive value sets the idle timeout in seconds for a reusable [macOS capture stream](./macos.md#display-capture-screencapturekit-and-quartz-fallback). |
-| `control.max_hold_ms` | `250` | Integer `1` to `1000` | TOML | Restart | Reject longer holds before pressing. Interruptions release held input early. |
 | `control.max_session_micro_usd` | Unset | Nonnegative integer in millionths of a US dollar | TOML | Restart | Limit metered calls. `0` permits only free local routes. |
 | `control.monitor_id` | Default desktop area | Display ID string | TOML | Restart | Sets the default display for capture. Clients can override the display per observation request. If the selected display disappears, capture fails until it returns or you change the setting. |
-| `control.conversational_pointing` | `false` | `true`, `false` | Hold physical F8 when enabled | Restart | Point out a location during conversation without issuing a click or approval. |
-| `policy.allowed_apps` | `[]` | Array of exact app IDs | TOML | Restart | A nonempty list limits app targets to those IDs. |
-| `policy.denied_apps` | `[]` | Array of app IDs | TOML | Restart | Block matching app targets even if also allowed. |
-| `policy.allowed_url_hosts` | `[]` | Array of hostnames | TOML | Restart | A nonempty list limits explicit `open_url` requests to those hosts. |
-| `policy.denied_actions` | `[]` | Array of public action classes | TOML | Restart | Refuse these effects before review. |
-| `policy.review_actions` | `[]` | Array of public action classes | TOML | Restart | Require local confirmation for these effects under every review policy. |
-| `policy.require_verified_non_protected_entry` | `false` | `true`, `false` | TOML / TUI summary | Restart | Require positive evidence of an unprotected field for text entry. |
-| `policy.external` | Unset | Table with `program` and optional `args` string array | TOML | Restart | Run a local evaluator that can require review or deny a step. Failure blocks that step. |
-| `privacy.excluded_apps` | `[]` | Array of app IDs | TOML | Restart | Exclude semantic reads and withhold observations if the capture source includes an excluded or unidentified app. |
-| `session_events.enabled` | `false` | `true`, `false` | Read via `events --jsonl` | Restart | Keep a bounded, read-only stream of session facts. |
-| `frame_tap.enabled` | `false` | `true`, `false` | TOML / status | Restart | Allow a local subscriber to receive clean frames while the indicator and exclusion checks hold. |
-| `surface.source` / `surface.external.allow_control` | `"native"` / `false` | `native`, `external` / `true`, `false` | TOML / status | Restart | Bind one surface. External requires `surface.external.program` and starts capture-only. Literal text also requires `surface.external.allow_text`. |
-| `logging.level` / `logging.max_file_bytes` | `"warn"` / `2097152` | `off`, `error`, `warn`, `info`, `debug`, `trace` or domain filters / `0` or `4096` to `16777216` | `--log` for level, TOML for size | Process launch | Filter diagnostics and cap each log file. `0` disables file writes. |
+| `control.conversational_pointing` | `false` | `true`, `false` | Hold physical F8 when enabled | Restart | Point out a location during conversation without issuing a click. |
+| `boundaries.private_apps` | `[]` | Array of exact app IDs | TOML / `deskdive config private-app` | Restart | Hide matching apps from capture and block actuation. |
+| `boundaries.blocked_apps` | `[]` | Array of exact app IDs | TOML / `deskdive config block-app` | Restart | Block actuation against matching app targets. |
+| `boundaries.blocked_regions` | `[]` | Array of `{display, x, y, width, height}` | TOML / `deskdive config block-region` | Restart | Display-local pixel rectangles off-limits to moves, clicks, drag segments, scrolls, holds, and continuous motor points. |
+| `boundaries.only_apps` | `[]` | Array of exact app IDs | TOML | Restart | When nonempty, restricts actuation to these exact app IDs. |
+| `boundaries.open_url_hosts` | `[]` | Array of hostnames | TOML | Restart | When nonempty, limits explicit `open_url` requests to these hosts. |
+| `boundaries.blocked_actions` | `[]` | Array of public action classes | TOML | Restart | Refuse listed effect classes before dispatch. |
+| `boundaries.protect_password_managers` | `true` | `true`, `false` | TOML | Restart | Protect unminimized, uncloaked recognized password managers independently of `[privacy] excluded_apps`. |
+| `privacy.excluded_apps` | `[]` | Array of exact app IDs | TOML | Restart | Hide matching apps from capture; always overrides `privacy.allowed_apps`. |
+| `privacy.allowed_apps` | `[]` | Array of exact app IDs | TOML | Restart | Independent observation allowlist; unverified identity or incomplete Wayland coverage fails closed. |
+| `privacy.allow_desktop` | `false` | `true`, `false` | TOML | Restart | Include desktop background when an observation allowlist is active. |
+| `privacy.allow_primary_taskbar` | `false` | `true`, `false` | TOML | Restart | Include primary taskbar/panel when an observation allowlist is active. |
+| `background.apps` | `[]` | Array of exact app IDs | TOML | Restart | Optional apps eligible for supported background button actions. |
+| `frame_tap.enabled` | `false` | `true`, `false` | TOML | Restart | Share clean frames with a local authenticated subscriber while active. |
+| `session_events.enabled` | `false` | `true`, `false` | TOML | Restart | Keep the local [Schema 1 event stream](./session-events.md) for `deskdive events`. |
 
-The TUI shows a read-only summary of effective review, app scope and strict entry, the config path and a restart hint. When attached to a live daemon, the summary reflects the daemon while the displayed path is the local client configuration path, labeled Client config. Edit policy lists in the Owner's file with your own editor. There is no embedded TOML editor. The separate execution mode picker also accepts live changes. TOML accepts `step-confirm` and `dry-run` as aliases for `step_confirm` and `dry_run`.
+`Bounded Hold` uses an immutable internal ceiling of `1` to `1000 ms` (default `250 ms`); interruptions release held input early and `Release` / `Stop` always remain exempt from boundaries.
 
-### Policy rules in TOML v1
+The TUI shows a read-only summary of effective task kind, boundaries, observation policy, config path, and a restart hint. Edit boundary lists in the Owner's file with your own editor or via `deskdive config block-app|unblock-app|private-app|block-region|unblock-region`. There is no embedded TOML editor.
 
-Keep `version = 1`. The new `[policy]` lists `denied_apps`, `denied_actions` and `review_actions` default to empty. An empty list adds no restriction. Use only these 11 public `ActionClass` names in either action list.
+### Boundary rules in TOML v2
 
-`move`, `click`, `drag`, `scroll`, `key`, `text`, `hold`, `focus_window`, `launch_app`, `open_url`, `still_export`.
+Use `version = 2`. All `[boundaries]` lists default to empty, and `protect_password_managers` defaults to `true`. An empty list adds no restriction. Use only these 11 public `ActionClass` names in `blocked_actions`:
 
-`read_only` is internal and invalid in a rule. A rule on `text` alone cannot stop keystrokes or a paste shortcut. Match the actual effect, including `key` and `hold` where appropriate. Cleanup and releases always work independently of the lists.
+`move`, `click`, `scroll`, `drag`, `text`, `key`, `hold`, `launch_app`, `focus_window`, `open_url`, `still_export`.
 
-App IDs are trimmed. Empty IDs, control characters and bidirectional formatting controls are invalid. Use the actual application identity. Window titles, substrings, wildcards and regular expressions do not select apps.
+Other internal classes are rejected. App lists match exact identifiers: `.desktop` ID on Linux, executable filename (or `.exe` stem) or `AppUserModelID` on Windows, and Bundle ID on macOS. Wildcards and regexes are rejected. Region entries use display-local physical pixels (`display`, `x`, `y`, `width`, `height`) mapped to signed virtual-desktop half-open rectangles; if display geometry changes or shrinks and a region cannot be resolved safely, actuation fails closed with `boundary_unresolved`.
 
-- **Windows** resolves `launch_app` to either an executable filename or a registered Start-app `AppUserModelID` (AUMID). `denied_apps` matches an exact executable filename or its `.exe` stem, ignoring ASCII case (`cmd` matches `CMD.EXE` but misses `mycmd.exe`). A filename rule does not necessarily match a registered `AppUserModelID`, so include both the executable name and the registered `AppUserModelID` when restricting a packaged or Start app. `allowed_apps` always requires the exact ID, including the extension when present. See [Windows app identity](./windows.md#app-identity-and-privilege-boundaries).
-- **macOS** uses the exact Bundle ID even with an empty exclusion list. A localized display name can change. See [macOS focus checks](./macos.md#focused-text-entry-checks-and-ime).
-- **Linux** uses the exact X11 `WM_CLASS` for windows and the exact desktop ID for an app launch. See [Wayland and X11 coverage](./wayland.md#app-exclusion-coverage-at-spi2-and-hold-disclosure).
+`open_url` checks the normalized HTTP or HTTPS hostname against `open_url_hosts` without resolving a default browser. Host matches are exact and case-insensitive. Include subdomains separately. Browser navigation, redirects and URLs typed into another app are outside this check. To block explicit URL launches, add `blocked_actions = ["open_url"]` under `[boundaries]`.
 
-DeskDive checks the foreground for keys and text, the hit window for pointer input, the corresponding target for a hold, both drag endpoints, the destination of `focus_window` and the resolved app for `launch_app`. Missing identity under an active app rule blocks the effect. If a target changes mid-drag, movement stops and the button is released.
+[Guarded workflows](./host-protocol.md#guarded-desktop-workflows) are available by default on capable native hosts. The Owner checks every step against `[boundaries]` and protected-entry rules before dispatch.
 
-**Upgrade note for `allowed_apps` users.** Explicit `open_url` now ignores both app lists. DeskDive checks the normalized HTTP or HTTPS hostname against `allowed_url_hosts` without resolving a default browser. Host matches are exact and case-insensitive. Include subdomains separately. Browser navigation, redirects and URLs typed into another app are outside this check. To block explicit URL launches, add `denied_actions = ["open_url"]` under `[policy]` or append `"open_url"` to your existing list.
+## Task kinds and boundaries
 
-[Guarded workflows](./host-protocol.md#guarded-desktop-workflows) are available by default on capable native hosts even when `action_block_enabled = false`. The Owner checks every step and never grants advance approval to the remaining steps.
+<a id="action-matrix"></a>
 
-## Scope and precedence
+DeskDive `v0.6.0` decouples autonomous `Task` execution from individual `Utterance` turns (`turnComplete` / `response.done` never end a task; only the `finish` tool, task-kind completion rules, user stop, or internal task budget ends it) and replaces legacy review prompts with three task kinds plus explicit boundaries:
 
-### Choosing review at startup
-
-`execution_mode` sets the maximum effect. Restrictions combine in the order `Standard < StepConfirm < DryRun < Guide`. In Standard execution, `review_policy` controls which built-in prompts appear. A stricter mode always wins. For example, a missing credential for a required risk route at host setup forces at least StepConfirm.
-
-- **Standard** is the default. It keeps editing prompts, high-impact prompts and optional risk advice.
-- **Reduced** can come from a user-owned default file in the OS account's home directory, a user-owned file chosen with `--config`, or `--review-policy reduced`. If `HOME` or `USERPROFILE` redirects the default path away from the account directory, DeskDive refuses implicit Reduced there. Standard still works. Choose a trusted file explicitly to use a different path.
-- **Unattended** requires `--review-policy unattended` on the local Owner or an explicit interactive local TUI startup choice. Setting `review_policy = "unattended"` in TOML alone **fails Owner startup**. It never silently selects another policy. Neither app lists nor strict entry are prerequisites.
-
-Pass `--review-policy <standard|reduced|unattended>` at [Owner startup](./cli-and-tui.md#choosing-review-at-owner-startup) with `run`, `daemon run` or standalone `mcp`. `daemon start` forwards the flag only when explicitly supplied. `mcp --print-config` refuses Unattended. Environment variables, project discovery, attached clients, model requests and companion signals cannot relax review.
-
-### Action matrix
-
-The first three columns use Standard execution. **Direct** means no built-in prompt for that condition. A later rule or optional risk advice can still require review. **Confirm** requires a trusted local physical click. **Plan** sends no input. **Guide** permits observation and annotations without desktop input or launches.
-
-| Condition | Standard | Reduced | Unattended | StepConfirm | DryRun | Guide |
-| --- | --- | --- | --- | --- | --- | --- |
-| Plain move, click or scroll | Direct | Direct | Direct | Confirm each step | Plan | No input |
-| Plain Enter, Return, KP_Enter, Delete or Del | Confirm | Direct | Direct | Confirm | Plan | No input |
-| Single Backspace with / without verified editable focus | Direct / Confirm | Direct / Direct | Direct / Direct | Confirm both | Plan | No input |
-| Plain multiline text or paste with only `\r` or `\n` as controls | Confirm | Direct | Direct | Confirm | Plan | No input |
-| Risky modified combinations, close shortcuts and risky holds | Confirm | Confirm | Direct | Confirm | Plan | No input |
-| `shell()` matches, destructive labels (e.g. `删除`, `удалить`), embedded `\x08` or `\x7f`, risky nodes or launches | Confirm | Confirm | Direct | Confirm | Plan | No input |
-| Optional `Decider` risk advice | Can add review | Skipped | Skipped | Already requires review | No dispatch | No dispatch |
-| `allowed_apps`, `denied_apps`, `allowed_url_hosts` | Enforced | Enforced | Enforced | Enforced before approval | No effect to authorize | No effect to authorize |
-| `denied_actions`, `review_actions`, external evaluator | Enforced | Enforced | Enforced | Deny still wins | No dispatch | No dispatch |
-| `ProtectedEntry` or missing evidence under strict entry | Block | Block | Block | Block | No entry | No entry |
-| `StillExport` with eligible source and directory | Policy applies | Policy applies | Policy applies | Confirm each save | No write | Disabled |
-| `PhysicalTakeover` and `Resume` | Pause, retain Standard | Pause, retain Reduced | Pause, local Resume into Standard | Revoke pending approval, keep mode | No input to resume | Free pointer motion during guidance |
-
-A single raw `\x08` becomes Backspace before classification. Clear protection evidence alone does not establish editability. Reduced skips routine editing prompts (`RoutineEdit`) and optional advice. A risky hold or key combination such as Ctrl+Enter, Shift+Delete, Ctrl+Backspace, Ctrl/Cmd+W, Ctrl/Cmd+Q or Alt+F4 still prompts.
-
-The token `del` is evaluated in command and key fields. Its presence in ordinary prose, app IDs or URL paths alone does not trigger a destructive-command warning. After approval, only `open_url` and `launch_app` skip the foreground pixel comparison. They still require stable focus, geometry, evidence and policy checks.
-
-The `HighImpact` checks also cover risky resolved app launches, semantic nodes, Chinese labels such as `付款` and Russian labels such as `опубликовать`. The `shell()` check looks for specific words in text, such as `rm` and `Remove-Item`. It cannot recognize every command. Unattended skips both built-in bands. It cannot waive explicit reviews or create approvals.
-
-Confirmed protected fields block typing, printable keys and paste, including Shift+Insert. A probe timeout cannot clear earlier protection for the same target. Windows and Linux can admit ordinary typing without optional accessibility evidence by default. Strict entry refuses missing evidence with `entry_evidence_required`. On macOS it also overrides the narrow [unknown focus exception](./macos.md#focused-text-entry-checks-and-ime).
-
-Still export requires `[screenshots] dir`, an eligible native session, capture and a visible HUD. The Brain may request one clean frame per turn. `review_actions = ["still_export"]` adds a prompt. No review policy enables an unavailable export.
+| Condition | `run` (default) | `plan` | `guide` |
+| --- | --- | --- | --- |
+| Desktop observation & planning | Allowed within `[privacy]` | Allowed within `[privacy]` | Allowed within `[privacy]` |
+| Pointer / keyboard dispatch | Allowed within `[boundaries]` | Blocked | Blocked (annotations only) |
+| `launch_app`, `open_url`, `still_export` | Allowed within `[boundaries]` | Blocked | Blocked |
+| `blocked_regions` & drag segments | Enforced (`Release`/`Stop` exempt) | No dispatch | No dispatch |
+| Confirmed protected/secure text entry | Blocked + manual handoff | No dispatch | No dispatch |
+| Ordinary unknown-editability text fields | Allowed (focus still checked) | No dispatch | No dispatch |
+| Physical takeover (`InputUse::Actuating`) | Immediate stop + release | N/A | N/A |
+| `deskdive stop`, `SIGUSR1`, HUD `Stop`, Esc x2 | Immediate stop + release | Stops planning | Stops guidance |
 
 ### Runtime matrix
 
-Check the effective `ReviewStatus` after startup and after a pause. If `review` is missing, treat it as **unknown**. Neither a visible HUD nor a review policy proves confirmation is available. A required review without a trusted local surface returns `confirmation_unavailable` immediately.
-
-| Runtime | Activation | Confirmation available | After an Unattended pause | `ReviewStatus` disclosure |
-| --- | --- | --- | --- | --- |
-| Native + HUD | Local Owner launch | Physical Confirm on a trusted HUD with live intervention | Physical HUD Resume or Owner's local console | HUD, console and `SupervisionStatus` |
-| Native + Headless | Owner with `--headless` on a connected display | No | Owner's local console or restart locally | Startup and supervision status where available |
-| Standalone MCP | `deskdive mcp` owns the session | Only via a trusted local HUD | Local Resume only. Restart locally if headless without an interactive console. | `session_status` and `HostCapabilities` |
-| Attached MCP | Inherits daemon policy | Only on the Owner's trusted HUD | Owner must resume locally. MCP cannot clear the pause. | Daemon supervision and refreshed `HostCapabilities` |
-| ExternalSurface Capture/Control | Owner binds one adapter. Control requires `allow_control`. | Capture cannot act. Control needs a trusted local surface for review. | Local Owner only. Adapter reports cannot resume. | Owner supervision and host capabilities |
-| Companion | Owner opts in under `[companion]` | Cannot confirm | Cannot resume | Read-only `SecondaryStatus` |
-| No-Display | Linux headless conversation or MCP discovery | No desktop capture, input or Confirm | No desktop control to restore. Start locally with a display for input. | Owner status where available, otherwise unknown |
-
-On physical takeover, DeskDive revokes grants and pending approvals and releases held input. A pause, takeover or loss of the physical input monitor disarms Unattended to Standard and requires local Resume. Tightening execution mode also disarms Unattended for the rest of that session. Relaxing the mode, resetting the session or reconnecting cannot restore it.
-
-Only a verified physical HUD click or the Owner's local interactive console can clear a local-only pause. An attached TUI, `deskdive session resume` over IPC and MCP requests cannot. Resume starts with fresh authority and never replays the interrupted step. [Credential handoff](#d-manual-credential-handoff) also requires local Resume, even under Standard or Reduced.
+| Launch shape | Display / HUD | Emergency stop & resume |
+| --- | --- | --- |
+| `deskdive run` | Visible HUD pill | Physical takeover during actuation, Esc x2, HUD `Stop`, `deskdive stop`, Unix `SIGUSR1`. |
+| `deskdive run --headless` | HUD hidden | Esc x2 (when monitored), `deskdive stop`, Unix `SIGUSR1`. |
+| `deskdive daemon start` | Shared resident Owner | Clients attach via local IPC v2; daemon keeps its own `task_kind` and `[boundaries]`. |
+| `deskdive mcp` (standalone) | Optional display / HUD | Acquires `runtime.lock` for `run` tasks; `plan` and `guide` skip `runtime.lock`. |
+| Protected handoff | Capture/sharing paused | Wait for `handoff_ready: true` before typing secrets; resume locally once focus leaves the secret field. |
 
 ### Precedence
 
-DeskDive applies these checks in order (`0 -> 8`) to each real effect, including each step in a block. **`Deny > RequireReview > Pass`**. A pass cannot cancel a review, and an approval cannot override a denial.
+For every candidate step, the Owner evaluates in order:
 
-0. Handle Stop, Pause, revocation, Release, ReleaseAll and held-input cleanup immediately. They bypass review and the evaluator.
-1. Check execution mode, authority, origin, cancellation, deadline and physical input monitoring.
-2. Validate the target, observation, semantic node, display topology, capabilities and `excluded_apps` coverage.
-3. Block `ProtectedEntry` and enforce strict entry evidence.
-4. Apply `denied_apps`, `denied_actions`, `allowed_apps` and `allowed_url_hosts`. A local denial ends the check before the evaluator starts.
-5. Apply `ReviewPolicy` to the built-in risk bands and optional `Decider` advice.
-6. Apply `review_actions` and the external evaluator. Its limits are 250 ms, an 8 KiB request and a 256-byte reply. Failure or an invalid verdict denies the effect.
-7. If review is required, obtain physical approval for the displayed proposal and recheck it twice.
-8. Recheck immediately before dispatch, send the effect, release held input and verify as applicable. Stale evidence, a changed rule revision or expiry requires fresh admission.
+1. Active stop, pause, takeover, or protected handoff (`Release` and `Stop` always proceed).
+2. `task_kind` (`guide` allows annotations only; `plan` dispatches nothing).
+3. Confirmed protected text field isolation and `protect_password_managers` display coverage checks.
+4. `boundaries.private_apps`, `boundaries.blocked_apps`, `boundaries.only_apps`, `boundaries.blocked_actions`, `boundaries.open_url_hosts`, and `boundaries.blocked_regions` (including drag segments and continuous motor sample points).
+5. Live target/focus preflight right before press edges, then dispatch and post-action verification.
 
 ## Operational recipes
 
-Choose one starting point. Merge snippets into the corresponding tables in your config, keeping each header and key only once. Restart the Owner after editing. The `run` examples need a [configured Brain](#why-five-roles-and-why-you-only-need-one-model). If a daemon is already running, check `deskdive daemon status --json` before starting another client.
+Choose one starting point. Merge snippets into the corresponding tables in your config, keeping each header and key only once. Restart the Owner after editing. If a daemon is already running, check `deskdive daemon status --json` before starting another client.
 
-### A. Attended daily dev
+<a id="a-attended-daily-dev"></a>
 
-Keep the HUD visible while working in an editor. Start with Standard review and make app launches and explicit URL opens ask every time.
+### A. Autonomous daily dev
+
+Keep the HUD visible while working in an editor. `run` executes directly within any configured `[boundaries]`.
 
 ```toml
-[control]
-execution_mode = "standard"
-review_policy = "standard"
+version = 2
 
-[policy]
-review_actions = ["launch_app", "open_url"]
+[control]
+task_kind = "run"
+
+[boundaries]
+blocked_actions = []
 ```
 
 ```sh
-deskdive run --text-only --review-policy standard
+deskdive run --text-only
 ```
-
-For fewer editing prompts on a later launch, use `--review-policy reduced`. Plain Enter can run a command or submit a form. Plain Delete can remove a file. Both can happen without a prompt under Reduced. Use `step_confirm` if you need to inspect each action.
 
 ### B. Trusted local sandbox
 
-Run an autonomous coding agent in a disposable desktop with only the files and accounts it needs. This example blocks explicit launches and still exports and asks for verified text fields.
+Run an autonomous coding agent in a disposable desktop with only the files and accounts it needs. Block explicit app launches, URL opens, and still exports.
 
 ```toml
-[control]
-execution_mode = "standard"
+version = 2
 
-[policy]
-allowed_apps = []
-denied_apps = []
-denied_actions = ["launch_app", "open_url", "still_export"]
-require_verified_non_protected_entry = true
+[control]
+task_kind = "run"
+
+[boundaries]
+only_apps = []
+blocked_apps = []
+blocked_actions = ["launch_app", "open_url", "still_export"]
 ```
 
-With no resident daemon, use this as the standalone stdio server command in the sandbox.
+With no resident daemon, run standalone stdio MCP in the sandbox:
 
 ```sh
-deskdive mcp --review-policy unattended
+deskdive mcp
 ```
 
-Check `session_status` for `review_policy: unattended` and **`app_scope: unrestricted`**. Both app lists are empty, so every reachable app is in scope. Even an allowlist containing only an IDE can expose its integrated terminal. An agent can type commands there, and its own tools operate outside DeskDive. Restrict the sandbox itself. After takeover, [resume locally](#runtime-matrix) into Standard.
+An IDE inside `only_apps` can still expose its integrated terminal, and an agent's own shell tools run outside DeskDive. Restrict the sandbox itself.
 
 ### C. Shell and password manager
 
 Block input to sensitive apps and separately exclude them from observations. This Windows example uses executable names for both lists; if you restrict a packaged or Start app launched by `AppUserModelID`, add its registered `AppUserModelID` too. Check which program actually owns the window, especially when a terminal hosts the shell.
 
 ```toml
-# denied_apps governs actions. Use excluded_apps for screen privacy.
-[policy]
-denied_apps = ["cmd.exe", "powershell.exe", "pwsh.exe", "WindowsTerminal.exe", "KeePassXC.exe"]
+version = 2
+
+# blocked_apps governs actions. private_apps and privacy.excluded_apps hide pixels.
+[boundaries]
+blocked_apps = ["cmd.exe", "powershell.exe", "pwsh.exe", "WindowsTerminal.exe", "KeePassXC.exe"]
+protect_password_managers = true
 
 [privacy]
 excluded_apps = ["cmd.exe", "powershell.exe", "pwsh.exe", "WindowsTerminal.exe", "KeePassXC.exe"]
 ```
 
-`denied_apps` alone leaves pixels visible. `excluded_apps` can block the entire observation before cropping, including a crop over a different app. Hide excluded windows before retrying. Substitute [Bundle IDs or X11 classes](#policy-rules-in-toml-v1) on other systems. A password manager's browser extension may share the browser's identity.
+`blocked_apps` alone leaves pixels visible. `private_apps` or `privacy.excluded_apps` blocks observation of covered displays before cropping. Hide excluded windows before retrying. Substitute Bundle IDs on macOS or desktop entry IDs on Linux. A password manager's browser extension may share the browser's identity.
 
 ### D. Manual credential handoff
 
-Require verified entry evidence, leave Frame Tap off and disable passive Watch. Keep credentials out of prompts and the clipboard.
+Leave Frame Tap off and disable passive Watch. Keep credentials out of prompts and the clipboard.
 
 ```toml
-[policy]
-require_verified_non_protected_entry = true
+version = 2
+
+[boundaries]
+protect_password_managers = true
 
 [frame_tap]
 enabled = false
@@ -211,9 +179,9 @@ enabled = false
 enabled = false
 ```
 
-1. On `protected_entry`, DeskDive refuses automated entry, pauses, revokes control, releases held input and clears pending sensitive data. Check any partial result before continuing. Missing evidence alone can instead return `entry_evidence_required`.
-2. **Do not type while `HandoffPending`.** Wait for `HandoffReady` (`handoff_ready: true`). Capture, queued frame delivery, Frame Tap, Watch and recording must be quiet. If they cannot stop, keep the session paused, stop recording and shut down the Owner before typing.
-3. Type directly into the app, finish sign-in and move focus away from secrets. Check the screen before a physical HUD Resume or `/resume` in the Owner's own console. Sharing and recording stay off. Handoff takes no automatic screenshot and never replays an interrupted entry.
+1. On a confirmed protected text field, DeskDive refuses automated entry, pauses, revokes control, releases held input, and clears pending sensitive data. Check any partial result before continuing.
+2. **Do not type while `handoff_ready` is `false`.** Wait for `handoff_ready: true`. Capture, queued frame delivery, Frame Tap, Watch, and recording must be quiet. If they cannot stop, keep the session paused, stop recording, and shut down the Owner before typing.
+3. Type directly into the app, finish sign-in, and move focus away from secrets. Check the screen before resuming via the HUD or `/resume` in the Owner's console. Sharing and recording stay off. Handoff takes no automatic screenshot and never replays an interrupted entry.
 
 ### E. WSL2, WSLg and read-only containers
 
@@ -252,7 +220,7 @@ $LASTEXITCODE
 Use a separate `deskdive.toml` with only local routes. This example assumes a vision-capable Ollama model installed under the tag `local-vision`. Substitute your installed tag and, if needed, the address of a trusted isolated LAN server. Start the Owner with this file. If you attach to a running daemon, its existing routes and budget still apply.
 
 ```toml
-version = 1
+version = 2
 
 [providers.lan]
 kind = "ollama"
@@ -314,8 +282,8 @@ Built-in foreground `agent_shell` presets (14 named presets plus `custom`):
 
 | Preset `kind` | Tier | Executable | Transport | Desktop attachment |
 | --- | --- | --- | --- | --- |
-| `claude` | A | `claude` | `ndjson` | Supported (`claude_config`) |
-| `codex` | A | `codex` | `ndjson` | Supported (`codex_override`) |
+| `claude` | A | `claude` | `ndjson` | Supported (`claude_config`, honors `CLAUDE_CONFIG_DIR`) |
+| `codex` | A | `codex` | `ndjson` | Supported (`codex_override`, honors `CODEX_HOME`) |
 | `agy` | A | `agy` | `acp` | Supported (`acp`) |
 | `opencode` | A | `opencode` | `acp` | Supported (`acp`) |
 | `gemini` | A | `gemini` | `acp` | Supported (`acp`) |
@@ -332,7 +300,7 @@ Built-in foreground `agent_shell` presets (14 named presets plus `custom`):
 
 Aliases match the whole phrase after case, spacing and terminal punctuation normalization, up to 80 characters. The allowed `action` values are `clear`, `scroll_up`, `scroll_down`, `page_up` and `page_down`. URLs must be literal HTTP or HTTPS addresses. Patterns, recursion, command templates and reserved controls such as Stop are rejected.
 
-Only CLI, TUI, local text and positively addressed final speech can trigger aliases. An unavailable or denied match ends locally. The expanded operation still needs normal policy and review. Use exact desktop entry IDs on Linux, executable names on Windows and bundle IDs on macOS. Focusing requires one matching window.
+Only CLI, TUI, local text and positively addressed final speech can trigger aliases. An unavailable or denied match ends locally. The expanded operation still checks `[boundaries]`. Use exact desktop entry IDs on Linux, executable names on Windows and bundle IDs on macOS. Focusing requires one matching window.
 
 ## Why five roles (and why you only need one model)
 
@@ -342,14 +310,14 @@ DeskDive separates desktop automation into five independent roles under `[routin
 | --- | --- | --- |
 | `speech` | Turns voice into text or forwards realtime audio | `"disabled"` (or `"passthrough"` for realtime voice and screen models) |
 | `brain` | Reads the goal and screenshot, plans the next step | `"disabled"` until configured for local reasoning |
-| `decide` | Fast yes/no/choice guardrails (addressability, risk checks) | `"local"` (built-in deterministic rules) |
+| `decide` | Fast yes/no/choice guardrails (addressability, predicates) | `"local"` (built-in deterministic rules) |
 | `motor` | Translates a target into pointer coordinates | `"direct"` (direct coordinates, zero CUDA) |
 | `verify` | Checks whether an action changed the expected screen/window state | `"os"` (instant OS predicate checks, zero CUDA) |
 
 You can reuse one provider across multiple roles and override `model` per role:
 
 ```toml
-version = 1
+version = 2
 
 [providers.shared]
 kind = "deepseek-chat"
@@ -366,8 +334,8 @@ motor = "direct"
 verify = { provider = "shared", model = "deepseek-reasoner" }
 
 [control]
+task_kind = "run"
 model_timeout_secs = 60
-action_block_enabled = false
 
 [ui]
 locale = "en"
@@ -404,18 +372,13 @@ Local loopback endpoints (`127.0.0.1`, `localhost`) skip API keys unless you exp
 
 ## Pacing, grounding and HUD settings
 
-The [options reference](#options-reference) covers execution mode, review and hold limits. Other `[control]` fields adjust how the desktop reacts.
+The [options reference](#options-reference) covers task kinds and boundaries. Other `[control]` fields adjust how the desktop reacts.
 
 - `grounding_space` sets the coordinate units for an `openai-grounding` motor. Choose `"pixel"` for zero-based pixels in the image sent to the model, `"normalized"` for values from 0 to 1, or `"norm1000"` for integers from 0 to 1000. Leave it unset to use the adapter's default. DeskDive maps the returned point from the delivered image to the desktop once.
 - `pacing` defaults to `"standard"` for human-readable motion. `"fast"` minimizes the pre-click pause. `"calm"` adds a 300 ms guard before clicking. After the guard, DeskDive cancels the click if it cannot read the pointer position or the pointer is at least 3 pixels from the target.
-- `interrupt_on_external_input` defaults to `false`. When enabled, external injected input may pause or trigger double-Escape. It cannot approve requests, send F8 cues or restore monitor health.
 - `wayland_monitor` defaults to `false`. It enables read-only evdev monitoring for physical interruption tracking on Linux Wayland.
-- `wayland_input` defaults to `false`. Opt-in gate for Wayland RemoteDesktop portal input experiments; remains hardware-gated without verified Hold release and confirmation origin on the target compositor.
-- `wayland_restore_token` defaults to `false`. It permits storing only the ScreenCast selection token privately so repeated Wayland captures can reuse the chosen screen. It grants no input or approval rights.
-
-### Local `llama-server` grounders
-
-When running a local `llama-server` (`llama.cpp`) vision model behind an `openai-grounding` route, start the server with `--image-min-tokens 1024`. Without a minimum vision-token floor, small UI targets can lose patch resolution on high-DPI desktops: in Windows 11 `2560x1440` (`125%` DPI, RTX 4060 Laptop 8 GB) `deskdive bench` testing with `Qwen3-VL-4B`, adding `--image-min-tokens 1024` lowered mean localization error from `621.74 px` (`2/3` pass) to `5.69 px` (`3/3` pass). On NVIDIA GPUs, prefer CUDA builds of `llama-server` over Vulkan to avoid small-crop stalls (observed as a `9.3 s` stall under default flags). See [#342](https://github.com/lymvista/DeskDive/issues/342) for full benchmark notes.
+- `wayland_input` defaults to `false`. Opt-in gate for Wayland RemoteDesktop portal input experiments; remains hardware-gated without verified Hold release on the target compositor.
+- `wayland_restore_token` defaults to `false`. It permits storing only the ScreenCast selection token privately so repeated Wayland captures can reuse the chosen screen. It grants no input rights.
 
 ### Voice capture timing and wake words
 
@@ -431,7 +394,7 @@ Under `[control]`, optional voice settings govern local speech segmentation and 
 **Wake-word matching rules:**
 - Matching checks the start of the transcript after trimming leading whitespace, case-insensitively for ASCII wake words.
 - ASCII wake words require a boundary after the word (end of text, whitespace, or an ASCII or fullwidth comma, colon or exclamation mark) so `"Dive"` does not match `"Diver"`. Non-ASCII wake words match as a direct prefix without requiring a space.
-- If multiple entries match, the longest wake word wins and the matched prefix plus trailing separators are stripped before execution. Spoken `stop` / `cancel` cues during an active or reviewing turn still work with or without a wake word.
+- If multiple entries match, the longest wake word wins and the matched prefix plus trailing separators are stripped before execution. Spoken `stop` / `cancel` cues during an active turn still work with or without a wake word.
 
 **Local transcription requirement:**
 - When `wake_enabled = true`, DeskDive refuses to stream raw microphone PCM to remote speech endpoints (`"Wake words require local transcription"`). Pair `wake_enabled = true` with a loopback HTTP transcriber (`127.0.0.1`, `::1`, or `localhost`, such as `whisper.cpp`, `faster-whisper`, or `LocalAI` using `kind = "openai-transcribe"`).
@@ -441,28 +404,23 @@ Under `[control]`, optional voice settings govern local speech segmentation and 
 
 Set the following fields under `[ui]`.
 
-- `locale`: `"en"`, `"zh-cn"`, `"ja"`, `"ko"`, `"es"`, `"pt-br"`, `"ru"`, `"de"`
+- `locale`: `"en"`, `"zh-cn"`, `"ja"`, `"ko"`, `"es"`, `"pt-br"`, `"ru"`, `"de"`, `"tr"`
 - `hud_style`: `"pill"`, `"companion"`, `"tray-only"`
 - `hud_anchor`: `"top-left"`, `"top-right"`, `"middle-left"`, `"middle-right"`, `"bottom-left"`, `"bottom-right"`
 - `hud_scale`: `0.5` to `3.0`
 - `hud_monitor`: optional display identifier pinning HUD placement independently of the captured display. Can be overridden per invocation with `--hud-monitor <ID>`.
-- `share_annotations`: `false` by default. On Windows, allows only the separate non-interactive passive annotation layer to be shared when display affinity exclusion is effective. Pill, Panel, Canvas, Confirm, review previews, and REC remain excluded.
+- `share_annotations`: `false` by default. On Windows, allows only the separate non-interactive passive annotation layer to be shared when display affinity exclusion is effective. Pill, Panel, Canvas, PlanPreview, and REC remain excluded.
 
 CLI HUD overrides (per invocation):
 - `--hud auto`: falls back gracefully without failing when no overlay surface is available (disclosed in host status).
 - `--hud-monitor <ID>`: overrides `[ui] hud_monitor` for the invocation.
 - `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, `--hud-top-offset`, `--skin`.
 
-## Privacy, Policy, Surface, Frame Tap, Events, Companion, and Voice Output
+## Privacy, Boundaries, Surface, Frame Tap, Events, Companion, and Voice Output
 
-These optional tables reject unknown keys. See the [options reference](#options-reference) for defaults and [policy rules](#policy-rules-in-toml-v1) for target matching. Configure only helpers you trust.
+These optional tables reject unknown keys. See the [options reference](#options-reference) for defaults and [boundary rules](#boundary-rules-in-toml-v2) for target matching. Configure only helpers you trust.
 
 ```toml
-# Uncomment to run an evaluator for each eligible step.
-# [policy.external]
-# program = "/path/to/evaluator"
-# args = []
-
 [surface]
 source = "native"
 
@@ -500,8 +458,12 @@ enabled = false
 # sample_rate = 24000
 ```
 
-- `[policy.external]` accepts a program and arguments for a supervised local evaluator. See the [host protocol](./host-protocol.md) for decisions, refusal codes and the exclusive external surface contract.
-- `[frame_tap] max_fps` accepts 1 to 30 and defaults to 15. Sharing stops on unverified exclusion, protected entry, review, pause or stop.
+- `[privacy]` enforces an independent Observation Allowlist (`allowed_apps`, `allow_desktop`, `allow_primary_taskbar`) alongside `excluded_apps`. Exclusions always override inclusions, desktop and primary taskbar each default off, and unverified identity or incomplete Wayland window coverage fails closed.
+- `[control] default_capture_source` defaults to `"foreground_display"` (selecting the display with the largest physical-pixel overlap with the foreground window when `monitor_id` and `roi` are omitted). Set `"full_desktop"` or pass explicit `full_desktop = true` / `monitor_id` to override. Display switches invalidate prior targets even at identical dimensions.
+- `[control] audio_topology` defaults to `profile = "unknown"` (conservative echo suppression). Only explicit `profile = "isolated"` matched to verified active `verified_input_id` and `verified_output_id` bypasses energy-based echo suppression; emergency stop always runs before echo filtering.
+- `[control] visual_history` selects one memory-only low-detail ring (`"luma"` at `256x160` 15 FPS default, `"i420"` at `256x160` 12 FPS, or `"off"`, `<= 4 MiB` total, `<= 5 s` TTL, immediately revoked and scrubbed on privacy change, pause, reset, or rebinding). `[control] color_change_detection` (default `false`) enables advisory equal-luma tile color change detection.
+- `[control] visible_reply_bytes` defaults to `32768` (`2000` to `262144` UTF-8 bytes) independently of the `2000`-character Session Memory rolling summary.
+- `[frame_tap] max_fps` accepts 1 to 30 and defaults to 15. Sharing stops on unverified exclusion, protected entry, pause or stop.
 - When events are enabled, run `deskdive events --jsonl --after <sequence>` to read the [Schema 1 event stream](./session-events.md).
 - `[logging]` accepts per-domain levels such as `"warn,control=debug"`, `format` as `"text"` or `"jsonl"` and an optional `file`. Use `--log`, `--log-format` or `--log-file` for one invocation. A valid `RUST_LOG` overrides the level filter. Read rotated logs with `deskdive daemon logs`.
 - `[companion]` controls companion prompts, voice gating and pointer hints. Physical takeover and F8 always supersede companion hints.
@@ -528,7 +490,7 @@ Ollama Cloud credentials: only HTTPS requests targeting `ollama.com` resolve the
 ## Optional local recording, screenshots, watch, and EOT
 
 - `[recording]` (human-initiated only via CLI/TUI/popover; never exposed to AI models or MCP): `output_dir`, `include_hud` (`true` by default), `max_disk_mb` (optional cap; old recordings are never auto-deleted).
-- `[screenshots]` (Still Export, off by default): set `dir` to enable one clean frame export per turn via `save_screenshot` in `"standard"` or `"step_confirm"`. Paths and image bytes never enter model feedback or memory.
+- `[screenshots]` (Still Export, off by default): set `dir` to enable one clean frame export per turn via `save_screenshot` in `run` tasks. Paths and image bytes never enter model feedback or memory.
 - `[watch]`: optional passive monitor (`enabled = false`, `interval_ms = 2000`, `allow_remote = false`, optional `max_calls`, `condition`).
 - `[control.speech_eot]`: optional external HTTP end-of-turn sidecar (`enabled = false`, optional `endpoint`, `timeout_ms`, `threshold`).
 
@@ -536,9 +498,9 @@ Ollama Cloud credentials: only HTTPS requests targeting `ollama.com` resolve the
 
 Model HTTP requests and WebSocket upgrades honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and lowercase variants) plus `NO_PROXY`, supporting `http://` CONNECT tunnels and `socks5://` / `socks5h://` proxies. When no explicit proxy rule applies, system proxy settings are consulted on macOS and Windows. A failed WebSocket tunnel is never retried directly. Unsupported proxy schemes fail cleanly without leaking credentials. Provider-configured `http_headers` are never attached to proxy handshakes or WebSocket upgrade requests. Default `doctor` and `provider test` probes connect directly without authentication headers. Use `doctor --auth` to check active routes through the configured transport with their credentials.
 
-## Upgrading from v0.3
+## Upgrading from v1 and v0.3
 
-Existing `v0.3` configs (`[profiles.*]` + string `[routing]`) continue to load automatically in `v0.5.0`. To convert to `version = 1`:
+DeskDive `v0.6.0` inspects legacy `version = 1` and `v0.3` documents directly with `toml_edit` before validating the candidate `v2` configuration. Common retired flags (such as `review_policy = "standard"|"reduced"|"unattended"`, `unknown_text_focus = "block"`, `action_block_enabled`, `interrupt_on_external_input`, `mcp_ignore_pure_pointer_motion`, and `max_hold_ms`) migrate smoothly with a single-line notice. Explicit hard legacy approval walls (`execution_mode = "step_confirm"`, `[policy.external]`, nonempty `policy.review_actions`, `require_verified_non_protected_entry = true`, `unknown_text_focus = "confirm"`, or enabled `background` confirm-always rules) fail closed at startup with exit code `3` and guide you to preview and apply migration explicitly:
 
 ```sh
 # Preview the exact unified diff without modifying anything
@@ -548,4 +510,4 @@ deskdive config migrate --preview
 deskdive config migrate --apply
 ```
 
-Run `deskdive config show --json` afterwards to verify the resolved providers and role bindings.
+Run `deskdive config show --json` afterwards to verify the resolved providers, task kind, and boundary rules.

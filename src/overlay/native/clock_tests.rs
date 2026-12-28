@@ -16,15 +16,10 @@ struct Display {
     last_canvas: (bool, Option<usize>),
     region: Option<Rect>,
     inputs: Vec<UiInput>,
-    scroll_hit: Option<(u64, Rect)>,
     panel: bool,
     panel_dirty: Vec<bool>,
 }
 impl Surfaces for Display {
-    fn review_scroll_hit(&mut self, hit: Option<(u64, Rect)>) {
-        self.scroll_hit = hit;
-    }
-
     fn poll_interval(&self) -> Option<Duration> {
         self.poll
     }
@@ -234,7 +229,7 @@ async fn paused_helmet_is_static_and_distinct_from_ready() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn drag_never_toggles_or_resumes_and_review_disables_drag() {
+async fn drag_never_toggles_or_resumes_and_handoff_closes_panel() {
     let mut h = hud(PillState::Paused);
     let mut events = h.events.stream();
     let mut actions = h.shared.actions.stream();
@@ -258,15 +253,19 @@ async fn drag_never_toggles_or_resumes_and_review_disables_drag() {
     h.poll().unwrap();
     assert!(h.windows.panel);
     assert!(events.next().now_or_never().is_none());
-    let mut scene = h.scene.clone().unwrap();
-    scene.pill = PillState::Reviewing(ReviewPrompt {
-        review_id: 1,
-        presentation_id: 1,
-        details: ReviewDetails::from_summary("Review"),
-        deadline: Instant::now() + Duration::from_secs(5),
-    });
-    h.present_context(scene, Some(HudContext::default()))
-        .unwrap();
+    let scene = h.scene.clone().unwrap();
+    h.present_context(
+        scene,
+        Some(HudContext {
+            handoff: Some(crate::control::HandoffStatus {
+                app_scope: crate::control::AppScope::Unrestricted,
+                local_resume_required: true,
+                handoff_ready: Some(false),
+            }),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
     assert!(!h.windows.panel);
     h.windows
         .inputs
@@ -424,9 +423,6 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
             let (lock, _) = &*self.state;
             lock.lock().unwrap().wake_cb = Some(wake);
         }
-        fn supports_confirmation(&self) -> bool {
-            false
-        }
         fn workspace(&self) -> ResultOf<Rect> {
             Ok(SCREEN)
         }
@@ -477,7 +473,6 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
         false,
     )
     .unwrap();
-    assert!(!overlay.supports_confirmation());
     assert!(overlay.is_visible_surface());
     {
         let (lock, cvar) = &*state;
@@ -515,60 +510,6 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
         }
     }
     drop(overlay);
-}
-
-#[tokio::test(start_paused = true)]
-async fn trusted_scroll_expires_with_the_displayed_review_and_never_moves_decisions() {
-    let mut h = hud(PillState::Running);
-    let mut events = h.events.stream();
-    let prompt = ReviewPrompt {
-        review_id: 12,
-        presentation_id: 31,
-        deadline: Instant::now() + Duration::from_secs(2),
-        details: Arc::new(ReviewDetails {
-            action: ReviewAction::Move,
-            target: None,
-            application: None,
-            display: None,
-            effect: Some("Check the destination. ".repeat(160)),
-        }),
-    };
-    let mut scene = h.scene.clone().unwrap();
-    scene.pill = PillState::Reviewing(prompt.clone());
-    let context = HudContext {
-        presentation: HudPresentation::Trusted(TrustedPresentation::DesktopReview {
-            prompt,
-            preview: None,
-        }),
-        ..Default::default()
-    };
-    h.present_context(scene.clone(), Some(context)).unwrap();
-    let (id, hit) = h.windows.scroll_hit.unwrap();
-    let layout = h.layout.as_ref().unwrap();
-    let controls = layout.interactive(&scene.pill);
-    assert_eq!(id, 31);
-    for r in [layout.stop, layout.confirm, layout.cancel]
-        .into_iter()
-        .flatten()
-    {
-        assert!(layout::intersection(hit, r).is_none());
-    }
-    let offset = |h: &Hud<Display>| h.layout.as_ref().unwrap().card.as_ref().unwrap().scroll;
-    h.windows.inputs = vec![UiInput::CardScroll(0), UiInput::CardScroll(1)];
-    h.poll().unwrap();
-    assert_eq!(offset(&h), 20);
-    assert!(controls == h.layout.as_ref().unwrap().interactive(&scene.pill));
-    assert!(events.next().now_or_never().is_none());
-    advance(Duration::from_secs(2)).await;
-    h.windows.inputs.push(UiInput::CardScroll(2));
-    h.poll().unwrap();
-    assert_eq!(h.windows.scroll_hit, None);
-    assert_eq!(offset(&h), 20);
-    assert_eq!(
-        events.next().now_or_never().unwrap().unwrap().unwrap(),
-        OverlayEvent::CancelClicked(12)
-    );
-    assert!(events.next().now_or_never().is_none());
 }
 
 #[tokio::test(start_paused = true)]

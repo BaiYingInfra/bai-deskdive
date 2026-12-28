@@ -6,10 +6,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     desktop::{FocusMatch, Primitive, TextEntryEvidence, focus::pick_focus_window},
     models::{Check, Ctx, Decider, Motor, MotorGoal, OsPredicate, Verify, motor::telemetry},
-    overlay::{
-        ConfirmPreview, HudContext, HudPresentation, PillState, ReviewPrompt, Scene,
-        TrustedPresentation,
-    },
+    overlay::{HudContext, Scene},
 };
 
 use super::owner::session::Location;
@@ -23,7 +20,7 @@ pub(super) struct SemanticBinding {
 }
 
 impl Update {
-    pub(super) fn node_ids(&self) -> impl Iterator<Item = u64> {
+    pub(crate) fn node_ids(&self) -> impl Iterator<Item = u64> {
         let targets = match self {
             Self::Ready(
                 Action::Move { target }
@@ -51,7 +48,6 @@ pub(super) struct Work {
     pub semantic: Option<Arc<SemanticBinding>>,
     pub policy: Arc<execution::Policy>,
     #[allow(dead_code)]
-    pub(super) review_policy: crate::control::ReviewPolicy,
     pub pacing: ActionPacing,
     pub post_action: PostAction,
     pub entry: Option<TextEntryEvidence>,
@@ -73,15 +69,15 @@ pub(super) struct Work {
 
 impl Workflow {
     /// Compute once at acceptance. Owner carries this same instant in the
-    /// context (including waits) and in each actuating attempt through review.
+    /// context (including waits) and in each actuating attempt through dispatch.
     pub fn deadline(accepted_at: Instant, turn: Instant, grant: Option<Instant>) -> Instant {
         let limit = accepted_at + Duration::from_secs(block::WORKFLOW_DEADLINE_SECS);
         limit.min(turn).min(grant.unwrap_or(turn))
     }
 }
 
-// A sequence of inconclusive tool results must not drive an unbounded
-// re-plan / re-apply loop, even if the model varies its proposed coordinates.
+// Only the task's response budget limits retries. Individual receipts never
+// trigger a session interruption.
 #[derive(Default)]
 pub(super) struct VerifyBudget {
     misses: u8,
@@ -102,7 +98,7 @@ impl VerifyBudget {
 }
 
 impl Work {
-    // Owner builds fresh work for review and verification. A new model timeout
+    // Owner builds fresh work for admission and verification. A new model timeout
     // cannot extend the original grant or the accepted workflow.
     fn deadline(&self) -> Instant {
         self.attempt
@@ -132,15 +128,14 @@ impl Work {
         Ok((center, bounds))
     }
 
-    /// Re-sample off the input loop, before policy and again after confirmation.
-    /// The press edge still uses only the ordinary lightweight native preflight.
-    pub(super) async fn check_nodes(
+    /// MCP checks the recipient's opaque view_correlation. Recheck the
+    /// underlying proposal and source again at dispatch.
+    fn check_view_correlation(
         &self,
-        update: &Update,
+        binding: &Arc<SemanticBinding>,
         frame: &Observation,
-    ) -> Result<bool, RefusalCode> {
-        use RefusalCode::{ProtectedEntry, StaleContext, StaleTarget};
-        let binding = self.semantic.as_ref().ok_or(StaleContext)?;
+    ) -> Result<(), RefusalCode> {
+        use RefusalCode::StaleContext;
         let sample = &binding.sample;
         let access = &binding.source.access;
         if self.binding.kind != SurfaceKind::Native
@@ -151,10 +146,55 @@ impl Work {
             || sample.binding != self.binding.reference
             || access.topology_revision != self.topology
             || sample.topology_revision != self.topology
+            || frame.observation_id == 0
             || frame.monitors != binding.monitors
         {
             return Err(StaleContext);
         }
+        if let Some(attempt) = &self.attempt {
+            if attempt
+                .resolved
+                .get()
+                .is_some_and(|pin| pin.bounds != frame.bounds)
+            {
+                return Err(RefusalCode::StaleTarget);
+            }
+            let source = attempt
+                .progress
+                .lock()
+                .unwrap()
+                .evidence
+                .proposed_from
+                .ok_or(RefusalCode::StaleTarget)?;
+            let id = source.observation_id.get();
+            if !attempt
+                .semantic
+                .as_ref()
+                .is_some_and(|pinned| Arc::ptr_eq(pinned, binding))
+                || source.surface_id != sample.binding.surface_id
+                || self.desktop.source_revision(id)
+                    != self.desktop.source_revision(frame.observation_id)
+                || self.desktop.layout_revision(id)
+                    != self.desktop.layout_revision(frame.observation_id)
+            {
+                return Err(StaleContext);
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-sample off the input loop before dispatch.
+    /// The press edge still uses only the ordinary lightweight native preflight.
+    pub(super) async fn check_nodes(
+        &self,
+        update: &Update,
+        frame: &Observation,
+    ) -> Result<(), RefusalCode> {
+        use RefusalCode::{ProtectedEntry, StaleContext, StaleTarget};
+        let binding = self.semantic.as_ref().ok_or(StaleContext)?;
+        self.check_view_correlation(binding, frame)?;
+        let sample = &binding.sample;
+        let access = &binding.source.access;
         let window = binding.geometry.ok_or(StaleTarget)?;
         if sample.window.id.trim().is_empty()
             || self.desktop.window_identity(frame).as_ref() != Some(&sample.window)
@@ -172,12 +212,12 @@ impl Work {
             return Err(StaleContext);
         }
         if sample.sampled_mono_us > started
+            || live.sampled_mono_us <= sample.sampled_mono_us
             || !(started..=now()).contains(&live.sampled_mono_us)
             || live.window != sample.window
         {
             return Err(StaleTarget);
         }
-        let mut review = false;
         for id in update.node_ids() {
             let (center, bounds) = self.node_location(id, frame.bounds)?;
             // The coordinator admits only parent-first trees with unique IDs.
@@ -195,7 +235,6 @@ impl Work {
                 if !sample.nodes.contains(node) {
                     return Err(StaleTarget);
                 }
-                review |= node.name.as_deref().is_some_and(gate::destructive);
                 current = node.parent.map(u64::from);
             }
             let visible = window.visible_frame_bounds.unwrap_or(window.outer_bounds);
@@ -211,7 +250,8 @@ impl Work {
                 return Err(StaleTarget);
             }
         }
-        Ok(review)
+        self.check_view_correlation(binding, frame)?;
+        Ok(())
     }
 
     // A short advisory call may expire independently of the enclosing action.
@@ -250,37 +290,6 @@ impl Work {
             }
             result = future => result.map_err(Into::into),
         }
-    }
-
-    pub(super) async fn present_review(
-        &self,
-        mut scene: Scene,
-        mut context: HudContext,
-        mut prompt: ReviewPrompt,
-        preview: Option<ConfirmPreview>,
-        timeout: Duration,
-        workflow_deadline: Option<Instant>,
-    ) -> Result<(), ControlError> {
-        scene.shapes.clear();
-        let limit = workflow_deadline.map_or(self.deadline(), |d| d.min(self.deadline()));
-        prompt.deadline = prompt.deadline.min(limit);
-        self.wait(self.overlay.present_trusted(
-            scene.clone(),
-            context.clone(),
-            TrustedPresentation::DesktopReview {
-                prompt: prompt.clone(),
-                preview: preview.clone(),
-            },
-        ))
-        .await?;
-        // The trusted slot has acknowledged the draw. Synchronize its immutable
-        // countdown with the owner, keeping the same target and presentation ID
-        // so the native 250 ms settle guard is neither bypassed nor restarted.
-        prompt.deadline = (Instant::now() + timeout).min(limit);
-        scene.pill = PillState::Reviewing(prompt.clone());
-        context.presentation =
-            HudPresentation::Trusted(TrustedPresentation::DesktopReview { prompt, preview });
-        self.wait(self.overlay.present_hud(scene, context)).await
     }
 
     pub(super) async fn capture_raw(
@@ -329,6 +338,7 @@ impl Work {
                     self.ctx.cancellation_token.cancel();
                     return Err(ModelError::DeadlineExceeded.into());
                 }
+                self.policy.regions.bind(&observation.monitors);
                 Ok(observation)
             }
             Err(ControlError::Model(ModelError::Cancelled))
@@ -349,6 +359,16 @@ impl Work {
         Ok(result?)
     }
 
+    pub async fn capture_bounds(
+        &self,
+        request: &CaptureRequest,
+    ) -> Option<Result<(Option<String>, Rect), ControlError>> {
+        self.desktop
+            .capture_bounds(request)
+            .await
+            .map(|result| result.map_err(ControlError::from))
+    }
+
     pub async fn capture(&mut self, request: CaptureRequest) -> Result<Observation, ControlError> {
         let observation = self.capture_raw(request.clone(), None).await?;
         self.capture_request = request;
@@ -365,6 +385,15 @@ impl Work {
 
     // A failed refresh after an input cannot leave its original frame current.
     pub async fn after(&mut self, receipt: Receipt) -> Result<Observation, ResultMsg> {
+        // Wait has no actuation attempt. It already captured the result
+        // frame after the timer elapsed, so hand that same frame to the caller.
+        if self.attempt.is_none()
+            && let Some(frame) = &self.last
+            && frame.observation_id == receipt.observation_id
+            && frame.captured_at >= receipt.completed_at
+        {
+            return Ok(frame.clone());
+        }
         self.last = None;
         let capture = || async {
             self.capture_raw(self.capture_request.clone(), None)
@@ -400,11 +429,7 @@ impl Work {
         if self.ctx.cancellation_token.is_cancelled() {
             return Err(DesktopError::Cancelled.into());
         }
-        if self
-            .ctx
-            .execution_mode
-            .is_stricter_than(ExecutionMode::StepConfirm)
-        {
+        if self.ctx.task_kind != TaskKind::Run {
             return Err(ControlError::InvalidRequest(
                 "Desktop input disabled".into(),
             ));
@@ -413,7 +438,6 @@ impl Work {
             .await
     }
 
-    // A step resolved at dispatch has no prior confirmation for this decision.
     pub(super) async fn evaluate_at_dispatch(
         &self,
         frame: &Observation,
@@ -424,10 +448,7 @@ impl Work {
             bounds: frame.bounds,
             step,
         };
-        if let PolicyDecision::RequireReview { .. } = self.evaluate(frame, &pin).await? {
-            let a = self.attempt.as_ref().expect("admitted step");
-            return Err(a.refuse(RefusalCode::ConfirmationUnavailable));
-        }
+        self.evaluate(frame, &pin).await?;
         Ok(())
     }
 
@@ -536,6 +557,7 @@ impl Work {
             self.pacing,
             self.ctx.cancellation_token.clone(),
         );
+        let action = <dyn DesktopBackend>::with_regions(&self.policy.regions, action);
         let result = if let Some((pin, destination)) = pin {
             let foreground = pin.evidence.foreground.clone();
             let dispatch = <dyn DesktopBackend>::with_target_detail(
@@ -657,7 +679,7 @@ impl Work {
                         chord: self.desktop.paste_chord(),
                     },
                     "clipboard_paste" => ResolvedStep::Text(target.clone()),
-                    name if name == "click" || gate::destructive(name) => ResolvedStep::Click {
+                    "click" => ResolvedStep::Click {
                         target: self
                             .locate(frame, source, &Target::Query(target.clone()), "click")
                             .await?,
@@ -720,9 +742,7 @@ impl Work {
                     button: MouseButton::Left,
                 },
                 _ => {
-                    return Err(ControlError::ReviewRejected(
-                        ReviewRejection::EvidenceUnavailable,
-                    ));
+                    return Err(DesktopError::Preflight(RefusalCode::StaleTarget).into());
                 }
             };
             let roi = match pin.step {
@@ -921,16 +941,23 @@ impl Work {
                 Ok::<_, ModelError>(())
             })
             .await?;
-            let observation_id = self
-                .last
-                .as_ref()
-                .map(|o| o.observation_id)
-                .unwrap_or_default();
+            let completed_at = Instant::now();
+            let observation_id = if self.desktop.capabilities().capture {
+                self.last = None;
+                let frame = self.capture(self.capture_request.clone()).await?;
+                if frame.captured_at < completed_at {
+                    self.last = None;
+                    return Err(DesktopError::StaleObservation(frame.observation_id).into());
+                }
+                frame.observation_id
+            } else {
+                0
+            };
             return Ok(executed(
                 Receipt {
                     observation_id,
                     started_at,
-                    completed_at: Instant::now(),
+                    completed_at,
                 },
                 None,
             ));
@@ -946,7 +973,12 @@ impl Work {
                 return Ok(ResultMsg::Failed(code.label().into()));
             }
         }
-        if matches!(update, Update::Ready(Action::Inspect { target: None })) {
+        if matches!(
+            update,
+            Update::Ready(Action::Inspect {
+                target: None | Some(Target::Point(_))
+            })
+        ) {
             let started_at = Instant::now();
             let observation_id = self
                 .capture(self.capture_request.clone())
@@ -1145,7 +1177,12 @@ impl Work {
                             )
                             .await);
                         }
-                        if name == "launch_app" && self.policy.win32() {
+                        if name == "launch_app" {
+                            // A successful launcher reports dispatch. Focus is a
+                            // separate operation on platforms without activation evidence.
+                            if !self.policy.win32() {
+                                return Ok(executed(receipt, None));
+                            }
                             let result = native::reconcile_foreground(self, &target, receipt).await;
                             return Ok(match result {
                                 Ok(evidence) => ResultMsg::Verified(evidence),
@@ -1159,14 +1196,9 @@ impl Work {
                         }
                         (receipt, None)
                     }
-                    name if name == "click" || gate::destructive(name) => {
-                        let query = if target.trim().is_empty() {
-                            intent
-                        } else {
-                            target
-                        };
+                    "click" => {
                         let goal = motion::goal(Action::Click {
-                            target: Target::Query(query),
+                            target: Target::Query(target),
                             button: MouseButton::Left,
                             count: 1,
                         })?;
@@ -1294,7 +1326,7 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn workflow_deadline_is_absolute_across_review_and_verification() {
+    async fn workflow_deadline_is_absolute_across_admission_and_verification() {
         let accepted = Instant::now();
         let at = |seconds| accepted + Duration::from_secs(seconds);
         assert_eq!(Workflow::deadline(accepted, at(7), Some(at(8))), at(7));

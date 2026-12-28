@@ -25,7 +25,7 @@ async fn live_requires_registered_escape_and_loss_precedes_the_error() {
             file: std::os::fd::OwnedFd::from(socket).into(),
             group: "test".into(),
             escape: true,
-            buttons_only: false,
+            touchpad: false,
         }))
     };
     let mut input = monitor_in(dir.path(), open, health.clone());

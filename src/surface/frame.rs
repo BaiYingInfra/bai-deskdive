@@ -8,9 +8,10 @@ use std::{
     },
 };
 
-use image::{ImageDecoder, codecs::jpeg::JpegDecoder};
+use image::{DynamicImage, ImageDecoder, codecs::jpeg::JpegDecoder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::time::Instant;
 
 use crate::{decimal, desktop::Rect, surface::SurfaceBindingRef};
 
@@ -33,6 +34,7 @@ pub enum FrameFormat {
 }
 
 pub type FrameFormats = Vec<FrameFormat>;
+type ParsedRecord<'a> = (FrameMetadata, FrameFormat, &'a [u8], &'a [u8]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FrameSequence {
@@ -56,6 +58,30 @@ pub struct FrameMetadata {
     pub repeat_base: Option<FrameSequence>,
 }
 
+/// Only capture times on the session clock establish observation freshness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameTiming {
+    pub captured_at: Option<Instant>,
+    pub received_at: Instant,
+    pub decoded_at: Instant,
+}
+
+impl FrameTiming {
+    pub fn capture_age(&self, now: Instant) -> Option<std::time::Duration> {
+        now.checked_duration_since(self.captured_at?)
+    }
+}
+
+// The legacy Observation stamp is mandatory. Keep unknown captures expired
+// even for consumers that cannot yet represent an absent timestamp.
+pub(crate) static UNKNOWN_CAPTURE: std::sync::LazyLock<Instant> =
+    std::sync::LazyLock::new(|| Instant::now() - std::time::Duration::from_secs(1));
+
+pub(super) struct ValidatedJpeg {
+    pub image: DynamicImage,
+    _charge: FrameReservation,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct LocalFrame {
     pub metadata: FrameMetadata,
@@ -77,6 +103,23 @@ impl std::fmt::Debug for LocalFrame {
 pub enum FrameAck {
     Delivered(FrameSequence),
     Skipped(FrameSequence),
+}
+
+/// Recipient pacing signal separating benign frame replacement from transport congestion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacingFeedback {
+    Delivered(FrameSequence),
+    Coalesced(FrameSequence),
+    CongestionDrop(FrameSequence),
+}
+
+impl From<FrameAck> for PacingFeedback {
+    fn from(ack: FrameAck) -> Self {
+        match ack {
+            FrameAck::Delivered(seq) => Self::Delivered(seq),
+            FrameAck::Skipped(seq) => Self::CongestionDrop(seq),
+        }
+    }
 }
 
 /// Per recipient. A newer successor may replace only the queued frame.
@@ -357,7 +400,7 @@ impl FrameChannel {
         meta: &FrameMetadata,
         format: FrameFormat,
         data: &[u8],
-    ) -> Result<(), FrameError> {
+    ) -> Result<Option<ValidatedJpeg>, FrameError> {
         let pixels = meta.pixels()?;
         if data.len() > MAX_PAYLOAD_BYTES {
             return Err(FrameError::Length);
@@ -367,16 +410,16 @@ impl FrameChannel {
         }
         let rgb = pixels.checked_mul(3).ok_or(FrameError::Dimensions)?;
         match format {
-            FrameFormat::Rgb3 if data.len() == rgb => Ok(()),
+            FrameFormat::Rgb3 if data.len() == rgb => Ok(None),
             FrameFormat::I420
                 if meta.width.is_multiple_of(2)
                     && meta.height.is_multiple_of(2)
                     && data.len() == rgb / 2 =>
             {
-                Ok(())
+                Ok(None)
             }
-            FrameFormat::Jpeg => self.validate_jpeg(meta, data),
-            FrameFormat::Rept if data.is_empty() => self.require_base(meta),
+            FrameFormat::Jpeg => self.validate_jpeg(meta, data).map(Some),
+            FrameFormat::Rept if data.is_empty() => self.require_base(meta).map(|()| None),
             _ => Err(FrameError::Payload),
         }
     }
@@ -388,7 +431,11 @@ impl FrameChannel {
         Ok(())
     }
 
-    fn validate_jpeg(&self, meta: &FrameMetadata, data: &[u8]) -> Result<(), FrameError> {
+    fn validate_jpeg(
+        &self,
+        meta: &FrameMetadata,
+        data: &[u8],
+    ) -> Result<ValidatedJpeg, FrameError> {
         if !data.starts_with(&[0xff, 0xd8]) || !data.ends_with(&[0xff, 0xd9]) {
             return Err(FrameError::Payload);
         }
@@ -400,10 +447,12 @@ impl FrameChannel {
             return Err(FrameError::Dimensions);
         }
         let bytes = usize::try_from(decoder.total_bytes()).map_err(|_| FrameError::Dimensions)?;
-        let _output = self.budget.reserve(bytes)?;
-        decoder
-            .read_image(&mut vec![0; bytes])
-            .map_err(|_| FrameError::Payload)
+        let charge = self.budget.reserve(bytes)?;
+        let image = DynamicImage::from_decoder(decoder).map_err(|_| FrameError::Payload)?;
+        Ok(ValidatedJpeg {
+            image,
+            _charge: charge,
+        })
     }
 
     pub fn encode(&self, frame: &LocalFrame) -> Result<EncodedFrame, FrameError> {
@@ -475,13 +524,12 @@ impl FrameChannel {
     /// Decode directly into the mailbox. Validate and reserve before copying
     /// the payload, with the same replacement semantics as enqueue.
     pub fn decode(&mut self, record: &[u8]) -> Result<Option<FrameAck>, FrameError> {
-        let (metadata, format, data) = Self::parse_record(record)?;
-        self.enqueue_record(metadata, format, data)
+        let (metadata, format, data, _) = Self::parse_record(record)?;
+        self.validate(&metadata, format, data)?;
+        self.queue(metadata, format, data.len(), || Arc::from(data))
     }
 
-    pub(super) fn parse_record(
-        record: &[u8],
-    ) -> Result<(FrameMetadata, FrameFormat, &[u8]), FrameError> {
+    pub(super) fn parse_record(record: &[u8]) -> Result<ParsedRecord<'_>, FrameError> {
         let (prefix, body) = record.split_first_chunk::<4>().ok_or(FrameError::Length)?;
         if record_length(*prefix)? != body.len() {
             return Err(FrameError::Length);
@@ -501,17 +549,20 @@ impl FrameChannel {
         if reader.position() != meta_len as u64 {
             return Err(FrameError::Metadata);
         }
-        Ok((metadata, format, data))
+        Ok((metadata, format, data, meta))
     }
 
-    pub(super) fn enqueue_record(
+    // External capture has one pending request and immediately consumes its raster.
+    pub(super) fn receive_capture(
         &mut self,
         metadata: FrameMetadata,
         format: FrameFormat,
         data: &[u8],
-    ) -> Result<Option<FrameAck>, FrameError> {
-        self.validate(&metadata, format, data)?;
-        self.queue(metadata, format, data.len(), || Arc::from(data))
+    ) -> Result<(LocalFrame, Option<ValidatedJpeg>), FrameError> {
+        let jpeg = self.validate(&metadata, format, data)?;
+        self.queue(metadata, format, data.len(), || Arc::from(data))?;
+        let frame = self.take_next()?.ok_or(FrameError::Stale)?;
+        Ok((frame, jpeg))
     }
 }
 
@@ -692,6 +743,23 @@ mod tests {
         let mut oversized = rgb(1);
         oversized.payload = vec![0; MAX_PAYLOAD_BYTES + 1].into();
         assert_eq!(c.enqueue(oversized), Err(FrameError::Length));
+    }
+
+    #[test]
+    fn capture_retains_one_validated_jpeg_and_releases_its_charge() {
+        let mut c = channel();
+        let frame = jpeg();
+        let (queued, raster) = c
+            .receive_capture(frame.metadata.clone(), frame.format, &frame.payload)
+            .unwrap();
+        let raster = raster.unwrap();
+        assert_eq!(raster.image.as_rgb8().unwrap().dimensions(), (2, 2));
+        assert_eq!(c.budget.used(), frame.payload.len() + 12);
+        drop(raster);
+        assert_eq!(c.budget.used(), frame.payload.len());
+        c.acknowledge(FrameAck::Delivered(queued.metadata.frame))
+            .unwrap();
+        assert_eq!(c.budget.used(), 0);
     }
 
     #[test]

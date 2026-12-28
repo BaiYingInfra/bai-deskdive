@@ -21,12 +21,9 @@ async fn interrupt_on_external_input_changes_takeover_only_for_other_injectors()
     for (settings, source, cause) in [
         ("", ExternalInjected, None),
         ("", Physical, Some(PauseCause::PhysicalTakeover)),
+        // interrupt_on_external_input is retired and ignored on v1->v2 migration.
         ("interrupt_on_external_input = true", Synthetic, None),
-        (
-            "interrupt_on_external_input = true",
-            ExternalInjected,
-            Some(PauseCause::ExternalInput),
-        ),
+        ("interrupt_on_external_input = true", ExternalInjected, None),
     ] {
         let io = Arc::new(support::Harness::default());
         let owner = io.start_with_config(control_settings(settings)).await;
@@ -98,22 +95,31 @@ async fn unknown_text_focus_confirm_requires_a_matching_ax_window_and_local_revi
         }
     }
 
-    const CONFIRM: &str = "unknown_text_focus = 'confirm'";
-    for (settings, id, review) in [
-        ("", "42", false),
-        (CONFIRM, "43", false),
-        (CONFIRM, "42", true),
+    for (entry, expect_applied) in [
+        (
+            TextEntryEvidence::UnknownFocus {
+                application: "Editor".into(),
+                window_id: "42".into(),
+            },
+            true,
+        ),
+        (
+            TextEntryEvidence::UnknownFocus {
+                application: "Editor".into(),
+                window_id: "43".into(),
+            },
+            false,
+        ),
+        (TextEntryEvidence::Protected, false),
     ] {
+        let protected = matches!(entry, TextEntryEvidence::Protected);
         let io = Arc::new(support::Harness {
             window: 42.into(),
-            entry: Some(TextEntryEvidence::UnknownFocus {
-                application: "Editor".into(),
-                window_id: id.into(),
-            }),
+            entry: Some(entry),
             ..Default::default()
         });
         let owner = start_control(
-            control_settings(settings),
+            control_settings(""),
             Arc::new(Quartz(io.clone())),
             io.clone(),
             None,
@@ -132,31 +138,40 @@ async fn unknown_text_focus_confirm_requires_a_matching_ax_window_and_local_revi
         let result = owner
             .submit(envelope, Update::Ready(Action::Text("draft".into())))
             .await;
-        assert_eq!(
-            owner.status().await.unwrap().review_id.is_some(),
-            review,
-            "{result:?}"
-        );
-        if review {
-            assert!(matches!(result, Ok(ResultMsg::Nack { .. })));
-            assert_eq!(
-                io.last_review().details.application.as_deref(),
-                Some("Editor")
-            );
-        } else if id != "42" {
+        let status = owner.status().await.unwrap();
+        assert!(status.review_id.is_none(), "{result:?}");
+        if expect_applied {
             assert!(
                 matches!(
                     result,
-                    Err(ControlError::ReviewRejected(ReviewRejection::FocusChanged))
+                    Ok(ResultMsg::Executed { .. } | ResultMsg::AppliedUnverified { .. })
                 ),
                 "{result:?}"
             );
+            assert!(!io.applied.lock().unwrap().is_empty());
         } else {
-            assert!(
-                matches!(result, Ok(ResultMsg::Failed(reason)) if reason == "entry_evidence_required")
-            );
+            assert!(io.applied.lock().unwrap().is_empty(), "{result:?}");
+            if protected {
+                assert!(
+                    matches!(result, Ok(ResultMsg::Failed(ref reason)) if reason == "protected_entry")
+                        || matches!(result, Ok(ResultMsg::Nack { .. })),
+                    "{result:?}"
+                );
+                assert_eq!(
+                    status.state,
+                    deskdive::control::SessionState::Paused,
+                    "{status:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(ControlError::ReviewRejected(ReviewRejection::FocusChanged))
+                    ) || matches!(result, Ok(ResultMsg::Failed(_))),
+                    "{result:?}"
+                );
+            }
         }
-        assert!(io.applied.lock().unwrap().is_empty());
         owner.stop().await.unwrap();
     }
 }
@@ -186,6 +201,7 @@ async fn retained_4k_ids_resolve_after_pixel_eviction() {
             .observe(CaptureRequest {
                 monitor_id: Some(display.id.clone()),
                 max_size: None,
+                full_desktop: false,
             })
             .await
             .unwrap();

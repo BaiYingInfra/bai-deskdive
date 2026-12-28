@@ -36,6 +36,21 @@ impl LocalHost {
         }
     }
 
+    pub(crate) fn with_desktop(
+        mut self,
+        desktop: Option<Arc<dyn crate::desktop::DesktopBackend>>,
+    ) -> Self {
+        Arc::get_mut(&mut self.observations).unwrap().desktop = desktop;
+        self
+    }
+
+    fn visibility_revision(&self) -> u64 {
+        self.observations
+            .desktop
+            .as_ref()
+            .map_or(0, |d| d.visibility_revision())
+    }
+
     /// Actual JPEG encoder invocations across clones of this host.
     pub fn jpeg_encodes(&self) -> u64 {
         self.jpeg_encodes.load(Ordering::Relaxed)
@@ -51,8 +66,9 @@ impl LocalHost {
         mut self,
         provider: Arc<dyn crate::desktop::semantic::SemanticProvider>,
     ) -> Self {
+        let desktop = self.observations.desktop.clone();
         self.observations = Arc::new(Observations::new(Some(provider), self.control.native_ocr));
-        self
+        self.with_desktop(desktop)
     }
 
     /// Preserve native geometry and pixels for local consumers (pointer checks,
@@ -92,6 +108,7 @@ impl LocalHost {
         request: CaptureRequest,
         roi: Option<Rect>,
         since: Option<ObserveToken>,
+        visibility_revision: u64,
     ) -> Result<(ObserveResult, ObserveToken, (u32, u32)), HostError> {
         let encodes = self.jpeg_encodes.clone();
         tokio::task::spawn_blocking(move || {
@@ -99,7 +116,7 @@ impl LocalHost {
                 roi.map(|r| super::observation::crop(&obs.frame, obs.bounds, r, request.max_size));
             let pixels = cropped.as_ref().unwrap_or(&obs.frame);
             let raster = pixels.dimensions();
-            let token = ObserveToken::from_frame(&obs, request, roi, pixels);
+            let token = ObserveToken::from_frame(&obs, request, roi, pixels, visibility_revision);
             let result = if since.as_ref() == Some(&token) {
                 ObserveResult::Unchanged {
                     observation_id: obs.observation_id,
@@ -133,12 +150,6 @@ impl ExternalHost for LocalHost {
     fn request(&self, request: ExternalRequest) -> BoxFuture<'_, Result<ExternalReply, HostError>> {
         Box::pin(async move {
             request.validate_selectors()?;
-            let after_crop = || {
-                HostError::Invalid(
-                    "After a crop, omit return_observation and use desktop_observe with roi."
-                        .into(),
-                )
-            };
             match request {
                 ExternalRequest::Observe {
                     client,
@@ -151,10 +162,13 @@ impl ExternalHost for LocalHost {
                     roi,
                     max_size,
                     since_observation_id,
+                    full_desktop,
                     ..
                 } => {
+                    let monitor_id = self.monitor(monitor_id);
                     let request = CaptureRequest {
-                        monitor_id: self.monitor(monitor_id),
+                        full_desktop: full_desktop || (monitor_id.is_none() && roi.is_some()),
+                        monitor_id,
                         max_size,
                     };
                     self.observations
@@ -170,6 +184,7 @@ impl ExternalHost for LocalHost {
                     let request = CaptureRequest {
                         monitor_id: None,
                         max_size,
+                        full_desktop: false,
                     };
                     self.observations
                         .image(self, client, request, Some(roi), None, Some(source))
@@ -191,14 +206,20 @@ impl ExternalHost for LocalHost {
                     || matches!(action.action, super::ExternalAction::Workflow(_)))
                     && self.observations.cropped_source(client) == Some(action.observation) =>
                 {
-                    Err(after_crop())
+                    Err(HostError::Invalid(
+                        super::crop_guidance(matches!(
+                            action.action,
+                            super::ExternalAction::Workflow(_)
+                        ))
+                        .into(),
+                    ))
                 }
                 ExternalRequest::LegacySubmit {
                     client, options, ..
                 } if options.return_observation
                     && self.observations.cropped_source(client).is_some() =>
                 {
-                    Err(after_crop())
+                    Err(HostError::Invalid(super::crop_guidance(false).into()))
                 }
                 // Owner serializes reservations and settlement. Its control channel
                 // remains live during a Hold, including Release and GetResult.
@@ -223,11 +244,16 @@ impl Host for LocalHost {
         roi: Option<Rect>,
     ) -> BoxFuture<'_, Result<HostObservation, HostError>> {
         Box::pin(async move {
+            let revision = self.visibility_revision();
             let obs = self.capture(request, roi).await?;
             let encodes = self.jpeg_encodes.clone();
-            tokio::task::spawn_blocking(move || encode(obs, None, &encodes))
+            let frame = tokio::task::spawn_blocking(move || encode(obs, None, &encodes))
                 .await
-                .map_err(|_| HostError::Unavailable("capture encode task aborted".into()))?
+                .map_err(|_| HostError::Unavailable("capture encode task aborted".into()))??;
+            if revision != self.visibility_revision() {
+                return Err(HostError::Unavailable("stale_context".into()));
+            }
+            Ok(frame)
         })
     }
 
@@ -239,8 +265,12 @@ impl Host for LocalHost {
     ) -> BoxFuture<'_, Result<ObserveResult, HostError>> {
         Box::pin(async move {
             request.monitor_id = self.monitor(request.monitor_id);
+            let revision = self.visibility_revision();
             let obs = self.capture_view(&request, roi).await?;
-            let (result, _, _) = self.render(obs, request, roi, since).await?;
+            let (result, _, _) = self.render(obs, request, roi, since, revision).await?;
+            if revision != self.visibility_revision() {
+                return Err(HostError::Unavailable("stale_context".into()));
+            }
             Ok(result)
         })
     }
@@ -268,6 +298,7 @@ impl Host for LocalHost {
     ) -> BoxFuture<'_, Result<super::SubmitReply, HostError>> {
         Box::pin(async move {
             options.validate(owner, &update)?;
+            let revision = self.visibility_revision();
             // An omitted wire owner must never bypass the execution grant.
             let mut res = self
                 .control
@@ -322,11 +353,15 @@ impl Host for LocalHost {
             } else {
                 None
             };
-            Ok(super::SubmitReply {
+            let mut reply = super::SubmitReply {
                 review_progress: None,
                 outcome,
-                observation,
-            })
+                observation: observation.filter(|_| revision == self.visibility_revision()),
+                review_metadata: None,
+                observation_error: None,
+            };
+            reply.check_post_image(options.return_observation);
+            Ok(reply)
         })
     }
 
@@ -461,10 +496,7 @@ pub(crate) async fn test_host() -> (LocalHost, Arc<crate::desktop::FakeDesktop>)
         .unwrap(),
     );
     let control = start_control(
-        ControlConfig {
-            max_hold_ms: 1000,
-            ..Default::default()
-        },
+        ControlConfig::default(),
         desktop.clone(),
         Arc::new(FakeOverlay::new()),
         None,
@@ -504,6 +536,7 @@ mod tests {
                 max_size: Some((40, 30)),
                 roi: None,
                 since_observation_id: None,
+                full_desktop: false,
             })
             .await
             .unwrap()

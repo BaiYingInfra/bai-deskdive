@@ -21,6 +21,7 @@ pub enum CompanionState {
     Listening,
     Thinking,
     Acting,
+    /// Accepted in older skin manifests, never selected by the HUD.
     Confirm,
     Done,
 }
@@ -114,7 +115,7 @@ impl CompanionSurface {
     }
 }
 
-/// Untrusted TOML. Only the catalog resolves assets. Confirm art is passive.
+/// Untrusted TOML. Only the catalog resolves assets.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkinManifest {
@@ -282,7 +283,7 @@ impl Motion {
             || (frames == 0 && matches!(state, Thinking | Listening | Acting))
         {
             Some(now + CADENCE)
-        } else if frames > 1 && !matches!(state, Idle | Confirm) {
+        } else if frames > 1 && state != Idle {
             Some(now + Duration::from_secs_f64(1. / skin.unwrap().fps() as f64).max(CADENCE))
         } else if idle && !tuck {
             self.rest
@@ -302,7 +303,6 @@ pub(super) fn expression(
     use super::{HudPhase::*, PillState as P};
     use CompanionState::*;
     match pill {
-        P::Reviewing(_) => Confirm,
         P::Listening if speech_active => Listening,
         P::Ready | P::Listening | P::Running if done.is_some_and(|at| now < at + CELEBRATE) => Done,
         P::Running if done.is_some() => Idle,

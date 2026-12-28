@@ -69,9 +69,7 @@ impl QuickPanel {
         if self.recording.is_active() {
             Some((catalog.text(MsgKey::RecStop), PanelAction::StopRecording))
         } else if self.recording.state == RecordingState::Unavailable
-            || self
-                .review
-                .is_some_and(|review| review.handoff_ready.is_some())
+            || self.handoff.is_some_and(|h| h.handoff_ready.is_some())
         {
             None
         } else {
@@ -244,15 +242,6 @@ impl Sheet<'_> {
             room -= watch.width + 12.;
             self.text(watch, 38. + room + 12., self.y, SECONDARY);
         }
-        if panel.review.is_none() {
-            let label = self.label(
-                self.locale.text(MsgKey::ReviewStatusUnknown),
-                Type::Route,
-                room * 0.55,
-            );
-            room -= label.width + 8.;
-            self.text(label, 38. + room + 8., self.y, SECONDARY);
-        }
         let route = self.label(panel.route(), Type::Route, room);
         let bottom = self.y + route.height;
         self.text(route, 38., self.y, SECONDARY);
@@ -281,7 +270,7 @@ impl Sheet<'_> {
                 (self.width - 40.) / 2.
             };
             if action == PanelAction::Resume
-                && panel.review.is_some_and(|r| r.local_resume_required)
+                && panel.handoff.is_some_and(|r| r.local_resume_required)
             {
                 let hint = format!(
                     "{} → {}",
@@ -516,18 +505,13 @@ impl Sheet<'_> {
         let settings = &model.settings;
         match picker {
             Mode => {
-                for (mode, desc) in [
-                    (ExecutionMode::Guide, MsgKey::ModeGuideDesc),
-                    (ExecutionMode::DryRun, MsgKey::ModeDryRunDesc),
-                    (ExecutionMode::StepConfirm, MsgKey::ModeStepDesc),
-                    (ExecutionMode::Standard, MsgKey::ModeStdDesc),
-                ] {
+                for mode in [TaskKind::Guide, TaskKind::Plan, TaskKind::Run] {
                     self.row(
                         l.text(mode.label()),
                         None,
                         Some(Action(SetMode(mode))),
                         mode == settings.mode,
-                        Some(l.text(desc)),
+                        mode.description().map(|key| l.text(key)),
                     );
                 }
             }
@@ -682,15 +666,6 @@ impl Popover {
             sheet.header(model);
             sheet.immediate(model, labels);
         }
-        // Keep the effective settings with the fixed controls while the list scrolls.
-        if let Some(review) = model.review {
-            let [policy, scope, entry, state] = review.posture_labels().map(|key| locale.text(key));
-            let posture = format!("{policy} · {scope}\n{entry}    {state}");
-            let label = sheet.label(&posture, Type::Hint, sheet.width - 48.);
-            let y = sheet.y + 8.;
-            sheet.y = y + label.height + 2.;
-            sheet.text(label, 24., y, PAUSE);
-        }
         let split = sheet.items.len();
         let top = sheet.y;
         let mut bounds;
@@ -731,8 +706,9 @@ impl Popover {
                 }
             } else {
                 for (key, ink) in
-                    crate::control::ReviewStatus::notices(model.review, model.handoff_stop_failed)
+                    crate::control::HandoffStatus::notices(model.handoff, model.handoff_stop_failed)
                         .map(|key| (key, PAUSE))
+                        .chain(model.handoff.map(|h| (h.app_scope.label(), SECONDARY)))
                         .chain(
                             [
                                 self.pause_cause.map(|cause| (cause.message_key(), PAUSE)),

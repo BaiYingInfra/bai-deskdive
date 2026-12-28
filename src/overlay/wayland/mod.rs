@@ -261,10 +261,6 @@ impl Surfaces for Windows {
         let _ = self.receiver.read(&mut [0; 1024]);
         Ok(())
     }
-    fn supports_confirmation(&self) -> bool {
-        false
-    }
-
     fn supports_text_entry(&self) -> bool {
         self.shell.keyboard
     }
@@ -341,12 +337,16 @@ impl Surfaces for Windows {
         if self.usable.as_ref().is_some_and(|(id, _)| *id != screen.id) {
             self.usable = None;
         }
-        let (role, mask) = match update.face {
-            FaceKind::Companion => (Role::Companion, update.pill_input),
-            FaceKind::Pill => (Role::Pill, update.pill_input),
-            // Layer shell has no attested source for approval.
-            FaceKind::Trusted => (Role::Pill, None),
+        let role = if update.face == FaceKind::Companion {
+            Role::Companion
+        } else if update.face == FaceKind::Pill {
+            Role::Pill
+        } else {
+            return Err(OverlayError::Unavailable(
+                "Unsupported Wayland HUD surface".into(),
+            ));
         };
+        let mask = update.pill_input;
         if role == Role::Companion && mask.is_none() {
             // Tray-only has no chrome: even a transparent 1px stand-in is
             // invalid with set_buffer_scale(2) and no viewporter.

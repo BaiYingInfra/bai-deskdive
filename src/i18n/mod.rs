@@ -623,6 +623,14 @@ msg_keys! {
     ShellScopeDisclosure,
     SpeechNotAddressed,
     DoctorCheckSupervisedActions,
+    McpMotionExemptActive,
+    ObservationAllowlistActive,
+    ObservationCoverageIncomplete,
+    DisplaySwitchedNotice,
+    ReviewEnterLocalConfirm,
+    AudioTopologyIsolated,
+    AudioTopologyConservative,
+    SpeechEotFallbackNotice,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -691,7 +699,7 @@ mod tests {
     #[test]
     fn all_485_keys_have_clean_translations_and_ascii_fallbacks() {
         assert_eq!(Locale::ALL.len(), 9);
-        assert_eq!(MsgKey::ALL.len(), 478);
+        assert_eq!(MsgKey::ALL.len(), 486);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {

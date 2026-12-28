@@ -7,6 +7,7 @@ use crate::{
     desktop::ObservationRef,
     models::brain::history::{AnchorKind, PinnedAnchors, SessionMemory},
 };
+use std::collections::HashMap;
 
 pub struct Objective {
     pub turn_id: u64,
@@ -40,6 +41,10 @@ impl TaskRecord {
         }
     }
 
+    pub(super) fn settled(&self) -> bool {
+        self.dispatch.is_some() || self.verification.is_some() || self.refusal.is_some()
+    }
+
     // A later verification often carries only the post-action observation.
     fn retain_prior(&mut self, prior: &Self) {
         self.effect = prior.effect;
@@ -57,6 +62,13 @@ impl TaskRecord {
     }
 }
 
+/// Local dependency of a proposal or review ticket. Carries no authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskRevision {
+    step: StepRef,
+    revision: u64,
+}
+
 /// Unresolved receipts remain with Owner outside this evictable context.
 #[derive(Default)]
 pub struct SessionContext {
@@ -65,6 +77,7 @@ pub struct SessionContext {
     pub pins: Vec<PinnedAnchor>,
     pub conversation: SessionMemory,
     pub tasks: Vec<TaskRecord>,
+    task_revisions: HashMap<StepRef, u64>,
     pub(super) screen_truth: Option<(ObservationRef, ScreenTruthFact)>,
     pub memory: Option<MemorySnapshot>,
     pub local_evictions: u64,
@@ -146,6 +159,7 @@ impl SessionContext {
     /// Record a projection only. Owner keeps any unresolved execution receipt
     /// independently until reconciliation, including after eviction or reset.
     pub fn record_task(&mut self, mut record: TaskRecord) {
+        let step = record.step.clone();
         let latest =
             if let Some(index) = self.tasks.iter().position(|task| task.step == record.step) {
                 let prior = &mut self.tasks[index];
@@ -157,7 +171,8 @@ impl SessionContext {
                 index + 1 == self.tasks.len()
             } else {
                 if self.tasks.len() == Self::MAX_TASKS {
-                    self.tasks.remove(0);
+                    let evicted = self.tasks.remove(0);
+                    self.task_revisions.remove(&evicted.step);
                 }
                 self.tasks.push(record);
                 true
@@ -183,6 +198,45 @@ impl SessionContext {
             }
         }
         self.context_revision += 1;
+        self.task_revisions.insert(step, self.context_revision);
+    }
+
+    pub fn task_revision(&self, step: &StepRef) -> Option<TaskRevision> {
+        Some(TaskRevision {
+            revision: *self.task_revisions.get(step)?,
+            step: step.clone(),
+        })
+    }
+
+    /// Owner checks this before using a dependent proposal or ticket.
+    pub fn is_current(&self, dependency: &TaskRevision) -> bool {
+        self.task_revisions.get(&dependency.step) == Some(&dependency.revision)
+    }
+
+    /// Correct the current projection in place. Only Owner settlement can
+    /// supply dispatch, verification, refusal or review evidence.
+    pub fn supersede_task(&mut self, supersedes: &TaskRevision, correction: TaskRecord) -> bool {
+        if correction.step != supersedes.step || !self.is_current(supersedes) {
+            return false;
+        }
+        let Some(current) = self.tasks.iter_mut().find(|t| t.step == correction.step) else {
+            return false;
+        };
+        let proposed_from = correction.evidence.proposed_from;
+        if current.evidence.proposed_from == proposed_from
+            && (current.settled() || current.effect == correction.effect)
+        {
+            return false;
+        }
+        if !current.settled() {
+            current.effect = correction.effect;
+            current.evidence = EvidenceRefs::default();
+        }
+        current.evidence.proposed_from = proposed_from;
+        self.context_revision += 1;
+        self.task_revisions
+            .insert(correction.step, self.context_revision);
+        true
     }
 
     pub fn pin(&mut self, kind: AnchorKind, text: impl Into<String>) -> Result<(), &'static str> {
@@ -327,11 +381,92 @@ mod tests {
         }
     }
 
+    fn proposed(id: u64, source: u64) -> TaskRecord {
+        let mut record = TaskRecord::new(step(id), Effect::DesktopInput);
+        record.evidence.proposed_from = Some(ObservationRef {
+            surface_id: 5,
+            observation_id: source.try_into().unwrap(),
+        });
+        record
+    }
+
+    #[test]
+    fn supersedes_invalidates_only_dependencies_on_the_current_step() {
+        let mut context = SessionContext::default();
+        let mut original = proposed(1, 10);
+        original.evidence.reviewed = original.evidence.proposed_from;
+        context.record_task(original.clone());
+        let proposal = context.task_revision(&step(1)).unwrap();
+        let review = proposal.clone();
+        context.record_task(proposed(2, 11));
+        let other = context.task_revision(&step(2)).unwrap();
+        assert!(context.is_current(&proposal));
+
+        let mut correction = proposed(1, 12);
+        correction.evidence.reviewed = original.evidence.reviewed;
+        correction.dispatch = Some(DispatchDisposition::Dispatched);
+        assert!(context.supersede_task(&proposal, correction));
+        assert!(!context.is_current(&proposal));
+        assert!(!context.is_current(&review));
+        assert!(context.is_current(&other));
+        assert_eq!(context.tasks, [proposed(1, 12), proposed(2, 11)]);
+
+        let current = context.task_revision(&step(1)).unwrap();
+        let revision = context.context_revision;
+        assert!(!context.supersede_task(&proposal, original));
+        assert!(!context.supersede_task(&current, proposed(1, 12)));
+        assert!(!context.supersede_task(&current, proposed(2, 13)));
+        let mut foreign = proposed(1, 13);
+        foreign.step.origin.turn_id += 1;
+        assert!(!context.supersede_task(&current, foreign));
+        let mut foreign = proposed(1, 13);
+        foreign.step.origin.session_id.push('2');
+        assert!(!context.supersede_task(&current, foreign));
+        assert_eq!(context.context_revision, revision);
+        assert_eq!(context.tasks, [proposed(1, 12), proposed(2, 11)]);
+        assert!(context.is_current(&current) && context.is_current(&other));
+    }
+
+    #[test]
+    fn supersedes_preserves_settlement_and_cannot_recreate_retired_records() {
+        let mut context = SessionContext::default();
+        context.record_task(proposed(1, 10));
+        let pending = context.task_revision(&step(1)).unwrap();
+        let mut settled = proposed(1, 10);
+        settled.dispatch = Some(DispatchDisposition::Partial);
+        settled.verification = Some(VerificationDisposition::Uncertain);
+        settled.evidence.dispatched_against = proposed(1, 11).evidence.proposed_from;
+        settled.evidence.observed_after = proposed(1, 12).evidence.proposed_from;
+        context.record_task(settled.clone());
+        assert!(!context.supersede_task(&pending, proposed(1, 13)));
+        let before = context.interactive_projection().tasks;
+        let ticket = context.task_revision(&step(1)).unwrap();
+        let mut correction = proposed(1, 13);
+        correction.effect = Effect::ReadOnly;
+        correction.verification = Some(VerificationDisposition::Confirmed);
+        assert!(context.supersede_task(&ticket, correction));
+        settled.evidence.proposed_from = proposed(1, 13).evidence.proposed_from;
+        assert_eq!(context.tasks, [settled]);
+        assert_eq!(context.interactive_projection().tasks, before);
+
+        let current = context.task_revision(&step(1)).unwrap();
+        for id in 2..=SessionContext::MAX_TASKS as u64 + 1 {
+            context.record_task(proposed(id, id));
+        }
+        assert_eq!(context.task_revisions.len(), SessionContext::MAX_TASKS);
+        assert!(!context.supersede_task(&current, proposed(1, 14)));
+        assert!(context.task_revision(&step(1)).is_none());
+        context.reset();
+        context.record_task(proposed(1, 10));
+        assert!(!context.supersede_task(&pending, proposed(1, 14)));
+        assert_eq!(context.tasks, [proposed(1, 10)]);
+    }
+
     #[test]
     fn only_a_fresh_observation_can_refresh_an_unverified_screen() {
-        use crate::{control::ExecutionMode, models::CapabilityRole};
+        use crate::{control::TaskKind, models::CapabilityRole};
         let mut context = SessionContext::default();
-        let mode = ExecutionMode::Standard;
+        let mode = TaskKind::Run;
         let mut http = context.http_projection(mode, 1_024, 2_048).unwrap();
         let epoch = http.prompt_epoch();
         let source = |id: u64| ObservationRef {

@@ -7,8 +7,8 @@ use std::{sync::Arc, time::Duration};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
     control::{
-        Action, ControlHandle, ExecutionMode, PauseCause, ResultMsg, SessionEvent, SessionState,
-        Update, start_control,
+        Action, ControlHandle, PauseCause, ResultMsg, SessionEvent, SessionState, TaskKind, Update,
+        start_control,
     },
     desktop::{
         DesktopBackend, InputEvent, InputKind, InputSource, MouseButton, NormPoint, Observation,
@@ -128,7 +128,7 @@ async fn gemini_live_probe_uses_the_selected_voice_and_generation_settings() {
 fn live_context(session_id: &str) -> Ctx {
     Ctx {
         budget: None,
-        execution_mode: Default::default(),
+        task_kind: Default::default(),
         command_origin: None,
         memory: Default::default(),
         session_id: session_id.into(),
@@ -350,7 +350,7 @@ async fn live_rejects_out_of_range_click_then_runs_a_correction_on_the_same_sock
     .await;
     assert_eq!(
         live.events.next().await.unwrap().unwrap(),
-        BrainEvent::Finished
+        BrainEvent::UtteranceComplete
     );
 }
 
@@ -789,95 +789,11 @@ async fn duplex_with_adapter(
     mic.unbounded_send(vec![2_048; 4_800]).unwrap();
     let (mut socket, _) = handshake(listener).await;
     assert!(receive(&mut socket).await["realtimeInput"]["audio"].is_object());
-    assert!(receive(&mut socket).await["realtimeInput"]["video"].is_object());
-    (io, control, socket)
-}
-
-async fn pcm(io: &support::Harness, socket: &mut Socket, sample: i16) {
-    io.microphones.lock().unwrap()[0]
-        .unbounded_send(vec![sample])
-        .unwrap();
-    assert_eq!(
-        receive(socket).await["realtimeInput"]["audio"]["data"],
-        STANDARD.encode(sample.to_le_bytes())
-    );
-}
-
-#[tokio::test]
-async fn duplex_correction_requires_local_confirm_then_barge_in_keeps_the_same_socket() {
-    let (io, control, mut socket) = duplex().await;
-    let mut events = control.events().await.unwrap();
-
-    send(
-        &mut socket,
-        json!({"toolCall":{"functionCalls":[{
-            "id":"bad","name":"click","args":{"target":{"point":{"x":600,"y":800}}}
-        }]}}),
-    )
-    .await;
     assert!(
-        receive(&mut socket).await["toolResponse"]["functionResponses"][0]["response"]["error"]
-            .is_string()
+        receive(&mut socket).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]
+            .is_object()
     );
-    send(
-        &mut socket,
-        json!({"toolCall":{"functionCalls":[{
-            "id":"corrected","name":"click","args":{"target":"Delete"}
-        }]}}),
-    )
-    .await;
-    assert!(matches!(
-        timeout(Duration::from_secs(2), events.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-        SessionEvent::State(SessionState::Reviewing)
-    ));
-    let review = control.status().await.unwrap().review_id.unwrap();
-    assert!(io.applied.lock().unwrap().is_empty());
-    assert!(click_confirm(&io, &control, review + 1).await.is_err());
-    assert!(io.applied.lock().unwrap().is_empty());
-    click_confirm(&io, &control, review).await.unwrap();
-    let answer = receive(&mut socket).await;
-    let response = &answer["toolResponse"]["functionResponses"][0];
-    assert_eq!(response["id"], "corrected");
-    assert_eq!(response["response"]["result"]["status"], "verified");
-    assert_eq!(io.applied.lock().unwrap().len(), 1);
-
-    let before = control.status().await.unwrap();
-    let mut events = control.events().await.unwrap();
-    pcm(&io, &mut socket, 10).await;
-    send(&mut socket, json!({"serverContent":{"interrupted":true}})).await;
-    // The interrupted reply can still end after the next utterance has begun.
-    send(&mut socket, json!({"serverContent":{"turnComplete":true}})).await;
-    send(
-        &mut socket,
-        json!({"serverContent":{"outputTranscription":{"text":"new turn"}}}),
-    )
-    .await;
-    assert!(matches!(
-        timeout(Duration::from_secs(2), events.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-        SessionEvent::Text(text) if text == "new turn"
-    ));
-    let after = control.status().await.unwrap();
-    assert_eq!(after.state, SessionState::Running);
-    assert!(after.generation_id > before.generation_id);
-    assert_eq!(after.observation_id, None);
-    assert_eq!(io.microphones.lock().unwrap().len(), 1);
-    pcm(&io, &mut socket, 11).await;
-    send(
-        &mut socket,
-        json!({"toolCall":{"functionCalls":[{"id":"next","name":"inspect"}]}}),
-    )
-    .await;
-    let response = receive(&mut socket).await;
-    let call = &response["toolResponse"]["functionResponses"][0];
-    assert_eq!(call["id"], "next");
-    assert_eq!(call["response"]["result"]["status"], "executed");
-    control.stop().await.unwrap();
+    (io, control, socket)
 }
 
 #[tokio::test]
@@ -904,13 +820,13 @@ async fn live_tool_response_waits_for_the_clean_post_action_image() {
     live.input
         .unbounded_send(BrainInput::Text("Click once".into()))
         .unwrap();
+    live.input.unbounded_send(offer(before.clone())).unwrap();
+    let initial = receive(&mut live.socket).await;
+    assert!(initial["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object());
     assert_eq!(
         receive(&mut live.socket).await["realtimeInput"]["text"],
         "Click once"
     );
-    live.input.unbounded_send(offer(before.clone())).unwrap();
-    let initial = receive(&mut live.socket).await;
-    assert!(initial["realtimeInput"]["video"].is_object());
     let Some(Ok(BrainEvent::FrameDelivery {
         epoch,
         delivery: deskdive::frame::FrameDelivery::Sent(id),
@@ -961,7 +877,7 @@ async fn live_tool_response_waits_for_the_clean_post_action_image() {
     let id = after.observation_id;
     live.input.unbounded_send(offer(after)).unwrap();
     let post_action = receive(&mut live.socket).await;
-    assert!(post_action["realtimeInput"]["video"].is_object());
+    assert!(post_action["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object());
     assert_ne!(post_action, initial);
     assert_eq!(
         live.events.next().await.unwrap().unwrap(),
@@ -982,137 +898,13 @@ async fn live_tool_response_waits_for_the_clean_post_action_image() {
     .await;
     assert_eq!(
         live.events.next().await.unwrap().unwrap(),
-        BrainEvent::Finished
+        BrainEvent::UtteranceComplete
     );
     assert!(
         timeout(Duration::from_millis(80), live.socket.next())
             .await
             .is_err()
     );
-}
-
-#[tokio::test]
-async fn live_visual_timeout_reports_the_settled_click_without_a_second_dispatch() {
-    let (listener, inner) = adapter().await;
-    let (events, mut observed) = unbounded();
-    let (withheld, mut withheld_frames) = unbounded();
-    let brain = Arc::new(ObservedBrain {
-        inner,
-        events,
-        withheld: Some(withheld),
-    });
-    let (io, owner, mut ws) = duplex_with_adapter(&listener, brain.clone()).await;
-    assert!(matches!(
-        observed_event(&mut observed).await,
-        BrainEvent::EpochStarted { .. }
-    ));
-    let baseline = frame_receipt(&mut observed, FrameView::Clean).await;
-    let mut state = owner.events().await.unwrap();
-    send(
-        &mut ws,
-        json!({"toolCall":{"functionCalls":[{
-            "id":"delete-once","name":"click","args":{"target":"Delete","count":1}
-        }]}}),
-    )
-    .await;
-    assert!(
-        matches!(observed_event(&mut observed).await, BrainEvent::Update { envelope, update: Update::Ready(Action::Click { count: 1, .. }) } if envelope.command_id == "delete-once")
-    );
-    assert!(matches!(
-        timeout(Duration::from_secs(2), state.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-        SessionEvent::State(SessionState::Reviewing)
-    ));
-    let review = owner.status().await.unwrap().review_id.unwrap();
-    let ResultMsg::Verified(evidence) = click_confirm(&io, &owner, review).await.unwrap() else {
-        panic!("expected a single verified dispatch");
-    };
-    let delayed = timeout(Duration::from_secs(2), withheld_frames.next())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(delayed.observation_id, evidence.observation_id);
-    assert_ne!(delayed.observation_id, baseline.source.observation_id.get());
-    assert_eq!(io.applied.lock().unwrap().len(), 1);
-    // The next microphone write proves the adapter remains responsive while
-    // the post-action observation is withheld.
-    pcm(&io, &mut ws, 73).await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(700)).await;
-    tokio::time::resume();
-    assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
-    assert!(observed.try_recv().is_err());
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(350)).await;
-    tokio::time::resume();
-    let packet = receive(&mut ws).await;
-    let tool = &packet["toolResponse"]["functionResponses"][0];
-    assert_eq!(tool["id"], "delete-once");
-    let result = &tool["response"]["result"];
-    assert_eq!(result["status"], "verified");
-    assert_eq!(result["frame_delivery"], "frame_delivery_timeout");
-    assert_eq!(result["retryable"], false);
-    assert_eq!(io.applied.lock().unwrap().len(), 1);
-    assert_eq!(brain.usage().retries, 0);
-    assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
-    pcm(&io, &mut ws, 74).await;
-    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
-    assert_eq!(observed_event(&mut observed).await, BrainEvent::Finished);
-    assert_eq!(io.applied.lock().unwrap().len(), 1);
-    owner.stop().await.unwrap();
-}
-
-#[tokio::test]
-async fn live_withdrawal_during_review_prevents_execution_on_confirm() {
-    let (io, control, mut socket) = duplex().await;
-    let mut events = control.events().await.unwrap();
-    send(
-        &mut socket,
-        json!({"toolCall":{"functionCalls":[
-            {"id":"review","name":"key","args":{"chord":["Delete"]}}
-        ]}}),
-    )
-    .await;
-    assert!(matches!(
-        timeout(Duration::from_secs(2), events.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-        SessionEvent::State(SessionState::Reviewing)
-    ));
-    let id = control.status().await.unwrap().review_id.unwrap();
-    send(
-        &mut socket,
-        json!({"toolCallCancellation":{"ids":["review"]}}),
-    )
-    .await;
-    // A diagnostic response proves the adapter read the preceding cancellation.
-    send(
-        &mut socket,
-        json!({"toolCall":{"functionCalls":[
-            {"id":"bad","name":"click","args":{}}
-        ]}}),
-    )
-    .await;
-    assert_eq!(
-        receive(&mut socket).await["toolResponse"]["functionResponses"][0]["id"],
-        "bad"
-    );
-    assert_eq!(control.status().await.unwrap().review_id, Some(id));
-    let captures = io.captures.load(std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(
-        click_confirm(&io, &control, id).await.unwrap(),
-        ResultMsg::Failed("Tool call cancelled before confirmation".into())
-    );
-    assert_eq!(
-        io.captures.load(std::sync::atomic::Ordering::Relaxed),
-        captures
-    );
-    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-    assert!(io.applied.lock().unwrap().is_empty());
-    control.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -1140,21 +932,37 @@ async fn wait_after_barge_in_gets_feedback_before_inspect_and_action() {
             json!({"toolCall":{"functionCalls":[{"id":name,"name":name,"args":args}]}}),
         )
         .await;
+        if name == "inspect" || name == "wait" {
+            assert!(
+                timeout(Duration::from_secs(2), receive(&mut socket))
+                    .await
+                    .unwrap()["clientContent"]["turns"][0]["parts"][0]["inlineData"]
+                    .is_object()
+            );
+        }
         let response = timeout(Duration::from_secs(2), receive(&mut socket))
             .await
             .unwrap();
         let call = &response["toolResponse"]["functionResponses"][0];
         assert_eq!(call["id"], name, "{response}");
         assert_eq!(
-            call["response"]["result"]["status"], "executed",
+            call["response"]["result"]["status"],
+            if name == "text" {
+                "applied_unverified"
+            } else {
+                "executed"
+            },
             "{response}"
         );
+        if name == "inspect" {
+            assert_eq!(call["parts"][0]["inlineData"]["mimeType"], "image/jpeg");
+        }
         if name != "text" {
-            assert!(receive(&mut socket).await["realtimeInput"]["video"].is_object());
             io.pixel.store(255, std::sync::atomic::Ordering::Relaxed);
         }
     }
     assert_eq!(io.applied.lock().unwrap().len(), 1);
+    send(&mut socket, json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"done"}}]}})).await;
     send(&mut socket, json!({"serverContent":{"turnComplete":true}})).await;
     wait_listening(&control).await;
     control.stop().await.unwrap();
@@ -1165,26 +973,52 @@ async fn live_redirect_preserves_the_original_deadline_on_the_same_mic_and_socke
     let (io, control, mut socket) = duplex().await;
     let mut events = control.events().await.unwrap();
     let limit = support::config().model_timeout;
-    tokio::time::pause();
-    tokio::time::advance(limit - Duration::from_secs(5)).await;
-    tokio::time::resume();
-    pcm(&io, &mut socket, 101).await;
-    send(&mut socket, json!({"serverContent":{"interrupted":true}})).await;
-    send(
-        &mut socket,
-        json!({"serverContent":{"outputTranscription":{"text":"next"}}}),
-    )
-    .await;
-    assert!(matches!(
-        timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap(),
-        SessionEvent::Text(s) if s == "next"
-    ));
+    let task_limit = Duration::from_secs(15 * 60);
+    let hop = limit - Duration::from_secs(5);
+    let mut elapsed = Duration::ZERO;
+    let mut seq = 101;
+    let pcm_audio = async |io: &support::Harness, socket: &mut Socket, sample: i16| {
+        io.microphones.lock().unwrap()[0]
+            .unbounded_send(vec![sample])
+            .unwrap();
+        loop {
+            let pkt = receive(socket).await;
+            if pkt["clientContent"].is_object() {
+                continue;
+            }
+            assert_eq!(
+                pkt["realtimeInput"]["audio"]["data"],
+                STANDARD.encode(sample.to_le_bytes()),
+                "{pkt}"
+            );
+            break;
+        }
+    };
+    while elapsed < task_limit - Duration::from_secs(5) {
+        let step = hop.min((task_limit - Duration::from_secs(5)) - elapsed);
+        tokio::time::pause();
+        tokio::time::advance(step).await;
+        tokio::time::resume();
+        elapsed += step;
+        pcm_audio(&io, &mut socket, seq).await;
+        seq += 1;
+        send(&mut socket, json!({"serverContent":{"interrupted":true}})).await;
+        send(
+            &mut socket,
+            json!({"serverContent":{"outputTranscription":{"text":"next"}}}),
+        )
+        .await;
+        assert!(matches!(
+            timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap(),
+            SessionEvent::Text(s) if s == "next"
+        ));
+    }
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(4)).await;
     tokio::time::resume();
     tokio::task::yield_now().await;
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
-    pcm(&io, &mut socket, 102).await;
+    pcm_audio(&io, &mut socket, seq).await;
     assert_eq!(io.microphones.lock().unwrap().len(), 1);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(2)).await;
@@ -1192,7 +1026,10 @@ async fn live_redirect_preserves_the_original_deadline_on_the_same_mic_and_socke
     assert!(
         matches!(timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap(), SessionEvent::Error(s) if s == ModelError::DeadlineExceeded.to_string())
     );
-    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    assert_eq!(
+        control.status().await.unwrap().state,
+        SessionState::Listening
+    );
 }
 
 async fn block_action(io: &support::Harness, socket: &mut Socket) {
@@ -1222,8 +1059,10 @@ async fn withdrawing_an_active_tool_keeps_its_queued_sibling_and_allows_rotation
     let (listener, io, handle) = routed_live().await;
     handle.command("abandoned request".into()).await.unwrap();
     let (mut ws, _) = handshake(&listener).await;
+    assert!(
+        receive(&mut ws).await["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object()
+    );
     assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
-    assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
     send(
         &mut ws,
         json!({"toolCall":{"functionCalls":[
@@ -1240,12 +1079,17 @@ async fn withdrawing_an_active_tool_keeps_its_queued_sibling_and_allows_rotation
     .await
     .unwrap();
     send(&mut ws, json!({"toolCallCancellation":{"ids":["a"]}})).await;
+    assert!(
+        receive(&mut ws).await["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object()
+    );
     let reply = receive(&mut ws).await;
     let result = &reply["toolResponse"]["functionResponses"][0];
     assert_eq!(result["id"], "b", "{reply}");
     assert_eq!(result["response"]["result"]["status"], "executed");
+    assert_eq!(result["parts"][0]["inlineData"]["mimeType"], "image/jpeg");
     assert!(io.tokens.lock().unwrap()[0].is_cancelled());
     assert!(io.applied.lock().unwrap().is_empty());
+    send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"done"}}]}})).await;
     send(
         &mut ws,
         json!({"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":96000}}),
@@ -1268,10 +1112,15 @@ async fn live_tool_cancellation_preempts_a_blocked_job_without_answering_the_can
         json!({"toolCall":{"functionCalls":[{"id":"next","name":"inspect"}]}}),
     )
     .await;
+    assert!(
+        receive(&mut socket).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]
+            .is_object()
+    );
     let response = receive(&mut socket).await;
     let call = &response["toolResponse"]["functionResponses"][0];
     assert_eq!(call["id"], "next");
     assert_eq!(call["response"]["result"]["status"], "executed");
+    assert_eq!(call["parts"][0]["inlineData"]["mimeType"], "image/jpeg");
     assert!(matches!(events.try_recv(), Ok(SessionEvent::Text(text)) if text == "queued"));
     assert!(events.try_recv().is_err());
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
@@ -1289,7 +1138,10 @@ async fn live_protocol_error_behind_queued_output_preempts_a_blocked_job() {
         timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap(),
         SessionEvent::Error(s) if s.contains("nonempty functionCalls")
     ));
-    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    assert_eq!(
+        control.status().await.unwrap().state,
+        SessionState::Listening
+    );
     assert!(io.tokens.lock().unwrap()[0].is_cancelled());
     assert!(io.applied.lock().unwrap().is_empty());
 }
@@ -1369,7 +1221,7 @@ async fn aggregate_distinguishes_typed_withdrawal_from_ordinary_cancellation() {
             .await
             .unwrap()
             .unwrap(),
-        SessionEvent::State(SessionState::Paused)
+        SessionEvent::State(SessionState::Ready)
     ));
 }
 
@@ -1574,28 +1426,13 @@ async fn live_scroll_stops_on_the_third_refusal_despite_argument_corrections() {
     ));
 }
 
-async fn click_confirm(
-    io: &support::Harness,
-    control: &ControlHandle,
-    id: u64,
-) -> Result<ResultMsg, Arc<deskdive::control::ControlError>> {
-    let mut outcomes = control.review_outcomes();
-    io.confirm(id);
-    let (attempt, result) = tokio::time::timeout(Duration::from_secs(3), outcomes.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(attempt, id);
-    result
-}
-
 #[tokio::test]
 async fn guide_restricts_live_tools_and_accounts_for_terminal_usage() {
     let (listener, brain) = adapter().await;
     let (_input, rx) = unbounded();
     let ctx = Ctx {
         budget: None,
-        execution_mode: deskdive::control::ExecutionMode::Guide,
+        task_kind: deskdive::control::TaskKind::Guide,
         command_origin: None,
         memory: Default::default(),
         session_id: "guide".into(),
@@ -1631,7 +1468,10 @@ async fn guide_restricts_live_tools_and_accounts_for_terminal_usage() {
             events.next().await.unwrap().unwrap(),
             BrainEvent::EpochStarted { .. }
         ));
-        assert_eq!(events.next().await.unwrap().unwrap(), BrainEvent::Finished);
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            BrainEvent::UtteranceComplete
+        );
     };
     tokio::join!(server, client);
     let usage = brain.usage();
@@ -1651,7 +1491,7 @@ async fn guide_restricts_live_tools_and_accounts_for_terminal_usage() {
 async fn live_local_eviction_reuses_the_socket_until_one_granted_go_away() {
     use brain::{EpochRotation, history::EpochRotationReason};
     let mut ctx = live_context("compaction");
-    ctx.execution_mode = deskdive::control::ExecutionMode::Guide;
+    ctx.task_kind = deskdive::control::TaskKind::Guide;
     let (mut live, listener) = Live::open_with_context(ctx).await;
     let Some(Ok(BrainEvent::EpochStarted {
         connection_id,
@@ -1681,7 +1521,7 @@ async fn live_local_eviction_reuses_the_socket_until_one_granted_go_away() {
         );
         assert_eq!(
             live.events.next().await.unwrap().unwrap(),
-            BrainEvent::Finished
+            BrainEvent::UtteranceComplete
         );
     }
     assert!(
@@ -1704,7 +1544,7 @@ async fn live_local_eviction_reuses_the_socket_until_one_granted_go_away() {
     let expected = EpochRotation {
         connection_id,
         prompt_epoch,
-        reason: EpochRotationReason::ContextBudget,
+        reason: EpochRotationReason::ServerGoAway,
     };
     send(&mut live.socket, json!({"goAway":{"timeLeft":"20s"}})).await;
     send(&mut live.socket, json!({"goAway":{"timeLeft":"19s"}})).await;
@@ -1729,7 +1569,7 @@ async fn live_local_eviction_reuses_the_socket_until_one_granted_go_away() {
     );
     assert_eq!(
         live.events.next().await.unwrap().unwrap(),
-        BrainEvent::Finished
+        BrainEvent::UtteranceComplete
     );
     let Some(Ok(BrainEvent::BarrierReady(rotation))) =
         timeout(Duration::from_secs(2), live.events.next())
@@ -1781,7 +1621,7 @@ async fn live_local_eviction_reuses_the_socket_until_one_granted_go_away() {
     send(&mut next, json!({"serverContent":{"turnComplete":true}})).await;
     assert_eq!(
         live.events.next().await.unwrap().unwrap(),
-        BrainEvent::Finished
+        BrainEvent::UtteranceComplete
     );
     assert!(
         timeout(Duration::from_millis(100), listener.accept())
@@ -1798,7 +1638,7 @@ async fn live_local_eviction_reuses_the_socket_until_one_granted_go_away() {
 #[tokio::test]
 async fn withdrawing_one_sibling_discards_the_whole_staged_turn_before_rotation() {
     let mut ctx = live_context("withdrawal");
-    ctx.execution_mode = deskdive::control::ExecutionMode::Guide;
+    ctx.task_kind = deskdive::control::TaskKind::Guide;
     let (mut live, listener) = Live::open_with_context(ctx).await;
     assert!(matches!(
         live.events.next().await,
@@ -1857,7 +1697,7 @@ async fn withdrawing_one_sibling_discards_the_whole_staged_turn_before_rotation(
         );
         assert_eq!(
             live.events.next().await.unwrap().unwrap(),
-            BrainEvent::Finished
+            BrainEvent::UtteranceComplete
         );
     }
     send(
@@ -1886,7 +1726,7 @@ async fn withdrawing_one_sibling_discards_the_whole_staged_turn_before_rotation(
 async fn live_commits_frame_then_drains_before_replacing_the_prefix() {
     use deskdive::{
         config::EpochSnapshot,
-        control::ExecutionMode,
+        control::TaskKind,
         frame::FrameDelivery,
         models::brain::{
             EpochRotation,
@@ -1901,7 +1741,7 @@ async fn live_commits_frame_then_drains_before_replacing_the_prefix() {
         budget: Some(deskdive::models::BudgetGuard::new(move || {
             meter.usage().images_sent > 0
         })),
-        execution_mode: ExecutionMode::Guide,
+        task_kind: TaskKind::Guide,
         command_origin: None,
         memory: Default::default(),
         session_id: "rotate".into(),
@@ -1956,7 +1796,9 @@ async fn live_commits_frame_then_drains_before_replacing_the_prefix() {
     .unwrap();
     tx.unbounded_send(BrainInput::Audio(vec![12])).unwrap();
     assert!(receive(&mut old).await["realtimeInput"]["audio"].is_object());
-    let data = receive(&mut old).await["realtimeInput"]["video"]["data"].take();
+    let data =
+        receive(&mut old).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]["data"]
+            .take();
     assert!(data.as_str().unwrap().len() <= 256 * 1024);
     assert_eq!(
         events.next().await.unwrap().unwrap(),
@@ -1972,7 +1814,7 @@ async fn live_commits_frame_then_drains_before_replacing_the_prefix() {
     tx.unbounded_send(BrainInput::FlushEpoch {
         rotation,
         replacement: Arc::new(EpochSnapshot {
-            execution_mode: ExecutionMode::Standard,
+            task_kind: TaskKind::Run,
             anchors,
             summary: "folded history".into(),
             memory: None,
@@ -1987,7 +1829,10 @@ async fn live_commits_frame_then_drains_before_replacing_the_prefix() {
             .is_err()
     );
     send(&mut old, json!({"serverContent":{"turnComplete":true}})).await;
-    assert_eq!(events.next().await.unwrap().unwrap(), BrainEvent::Finished);
+    assert_eq!(
+        events.next().await.unwrap().unwrap(),
+        BrainEvent::UtteranceComplete
+    );
     assert_eq!(
         events.next().await.unwrap().unwrap(),
         BrainEvent::BarrierReady(rotation)
@@ -2018,7 +1863,10 @@ async fn live_commits_frame_then_drains_before_replacing_the_prefix() {
     assert_ne!(prompt_epoch, new_epoch);
     assert_eq!(brain.usage().rotations, 1);
     send(&mut new, json!({"serverContent":{"inputTranscription":{"text":"one more turn"},"turnComplete":true}})).await;
-    assert_eq!(events.next().await.unwrap().unwrap(), BrainEvent::Finished);
+    assert_eq!(
+        events.next().await.unwrap().unwrap(),
+        BrainEvent::UtteranceComplete
+    );
     new.close(None).await.unwrap();
     assert!(events.next().await.is_none());
 
@@ -2121,17 +1969,24 @@ async fn owner_memory_reload_preserves_the_late_turn_once_with_empty_or_nonempty
                 .to_string()
                 .contains("old reference")
         );
+        assert!(
+            receive(&mut ws).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]
+                .is_object()
+        );
         assert_eq!(receive(&mut ws).await["realtimeInput"]["text"], first);
-        assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
         if earlier {
+            send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end1","name":"finish","args":{"status":"completed","summary":"earlier answer"}}]}})).await;
             send(&mut ws, json!({"serverContent":{"outputTranscription":{"text":"earlier answer"},"turnComplete":true}})).await;
             wait_listening(&owner).await;
             owner.command("late command".into()).await.unwrap();
+            assert!(
+                receive(&mut ws).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]
+                    .is_object()
+            );
             assert_eq!(
                 receive(&mut ws).await["realtimeInput"]["text"],
                 "late command"
             );
-            assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
         }
         store
             .replace(store.load().unwrap().revision, "new reference")
@@ -2142,6 +1997,7 @@ async fn owner_memory_reload_preserves_the_late_turn_once_with_empty_or_nonempty
                 .await
                 .is_err()
         );
+        send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end2","name":"finish","args":{"status":"completed","summary":"late answer"}}]}})).await;
         send(&mut ws, json!({"serverContent":{"inputTranscription":{"text":"unrelated microphone transcript"},"outputTranscription":{"text":"late answer"},"turnComplete":true}})).await;
         wait_listening(&owner).await;
         let (_next, setup) = live_setup(&listener).await;
@@ -2193,7 +2049,7 @@ async fn standalone_live_reload_splices_a_late_commit_once_even_with_an_empty_re
             text: text.into(),
         };
         let mut ctx = live_context("standalone-reload");
-        ctx.execution_mode = ExecutionMode::Guide;
+        ctx.task_kind = TaskKind::Guide;
         ctx.memory.enabled = true;
         ctx.memory.snapshot = Some(memory(1, "old reference"));
         let (mut live, listener) = Live::open_with_context(ctx).await;
@@ -2223,7 +2079,7 @@ async fn standalone_live_reload_splices_a_late_commit_once_even_with_an_empty_re
         );
         assert_eq!(
             live.events.next().await.unwrap().unwrap(),
-            BrainEvent::Finished
+            BrainEvent::UtteranceComplete
         );
         live.input
             .unbounded_send(BrainInput::Text("late command".into()))
@@ -2236,7 +2092,7 @@ async fn standalone_live_reload_splices_a_late_commit_once_even_with_an_empty_re
             .unbounded_send(BrainInput::FlushEpoch {
                 rotation,
                 replacement: Arc::new(EpochSnapshot {
-                    execution_mode: ExecutionMode::Guide,
+                    task_kind: TaskKind::Guide,
                     anchors: Default::default(),
                     summary: summary.into(),
                     memory: Some(memory(2, "new reference")),
@@ -2262,7 +2118,7 @@ async fn standalone_live_reload_splices_a_late_commit_once_even_with_an_empty_re
         );
         assert_eq!(
             live.events.next().await.unwrap().unwrap(),
-            BrainEvent::Finished
+            BrainEvent::UtteranceComplete
         );
         assert_eq!(
             live.events.next().await.unwrap().unwrap(),
@@ -2317,13 +2173,16 @@ async fn gemini_prefix_keeps_fixed_instructions_stable_across_direct_and_routed_
             .unwrap()
         };
         let mut ctx = live_context("prefix");
-        ctx.execution_mode = deskdive::control::ExecutionMode::Guide;
+        ctx.task_kind = deskdive::control::TaskKind::Guide;
         let (input, rx) = unbounded();
         let mut events = brain.open(ctx, rx.boxed());
         let ((mut old, first), event) = tokio::join!(live_setup(&listener), events.next());
         assert!(matches!(event, Some(Ok(BrainEvent::EpochStarted { .. }))));
         send(&mut old, json!({"serverContent":{"inputTranscription":{"text":"first question"},"turnComplete":true},"usageMetadata":{"promptTokenCount":96000}})).await;
-        assert_eq!(events.next().await.unwrap().unwrap(), BrainEvent::Finished);
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            BrainEvent::UtteranceComplete
+        );
         let BrainEvent::BarrierReady(rotation) = events.next().await.unwrap().unwrap() else {
             panic!()
         };
@@ -2354,12 +2213,12 @@ async fn routed_gemini_text_uploads_first_screenshot_without_pcm() {
     handle.command("Describe the screen".into()).await.unwrap();
     let (mut ws, _) = handshake(&listener).await;
     assert_eq!(
-        receive(&mut ws).await["realtimeInput"]["text"],
-        "Describe the screen"
+        receive(&mut ws).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]["mimeType"],
+        "image/jpeg"
     );
     assert_eq!(
-        receive(&mut ws).await["realtimeInput"]["video"]["mimeType"],
-        "image/jpeg"
+        receive(&mut ws).await["realtimeInput"]["text"],
+        "Describe the screen"
     );
     handle.stop().await.unwrap();
 }
@@ -2372,7 +2231,7 @@ fn f8(pressed: bool) -> InputKind {
 }
 
 async fn pointing_session(
-    mode: ExecutionMode,
+    mode: TaskKind,
 ) -> (
     Arc<support::Harness>,
     ControlHandle,
@@ -2385,7 +2244,7 @@ async fn pointing_session(
 }
 
 async fn pointing_session_with_receipts(
-    mode: ExecutionMode,
+    mode: TaskKind,
     companion: bool,
 ) -> (
     Arc<support::Harness>,
@@ -2417,10 +2276,15 @@ async fn pointing_session_with_receipts(
     io.observations.lock().unwrap().push_back(source.clone());
     let mut config = support::config();
     config.conversational_pointing = true;
-    config.interrupt_on_external_input = true;
-    config.execution_mode = mode;
+    config.task_kind = mode;
     config.companion.enabled = companion;
     config.companion.allow_pointer_hint = companion;
+    let mut capabilities = ModelCapabilities {
+        brain_video: true,
+        brain_audio_input: true,
+        ..Default::default()
+    };
+    capabilities.declared.structured_tools = deskdive::models::StructuredTools::Declared;
     let owner = start_control(
         config,
         io.clone(),
@@ -2432,20 +2296,19 @@ async fn pointing_session_with_receipts(
             speech: io.clone(),
             motor: io.clone(),
             verify: io.clone(),
-            capabilities: ModelCapabilities {
-                brain_video: true,
-                brain_audio_input: true,
-                ..Default::default()
-            },
+            capabilities,
         },
     )
     .await
     .unwrap();
     owner.command("Describe this window".into()).await.unwrap();
     let (mut ws, _) = handshake(&listener).await;
-    assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
     let clean = receive(&mut ws).await;
-    assert_eq!(clean["realtimeInput"]["video"]["mimeType"], "image/jpeg");
+    assert_eq!(
+        clean["clientContent"]["turns"][0]["parts"][0]["inlineData"]["mimeType"],
+        "image/jpeg"
+    );
+    assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
     // The owner must have consumed the initial upload receipt before F8.
     let mut events = owner.events().await.unwrap();
     send(
@@ -2472,7 +2335,7 @@ async fn wait_for_stalled_canvas(io: &support::Harness) {
 
 #[tokio::test]
 async fn a_stalled_pointing_canvas_cannot_block_physical_escape() {
-    let (io, owner, _ws, _, _) = pointing_session(ExecutionMode::Standard).await;
+    let (io, owner, _ws, _, _) = pointing_session(TaskKind::Run).await;
     io.stall_canvas
         .store(true, std::sync::atomic::Ordering::Relaxed);
     io.physical(f8(true));
@@ -2497,7 +2360,7 @@ async fn pointer_hint_is_replaced_by_physical_f8_and_only_the_clear_restores_cle
     };
 
     let (io, owner, mut ws, source, clean, mut events) =
-        pointing_session_with_receipts(ExecutionMode::Standard, true).await;
+        pointing_session_with_receipts(TaskKind::Run, true).await;
     assert!(matches!(
         observed_event(&mut events).await,
         BrainEvent::EpochStarted { .. }
@@ -2607,12 +2470,14 @@ async fn pointer_hint_is_replaced_by_physical_f8_and_only_the_clear_restores_cle
 #[tokio::test]
 async fn physical_f8_delivers_short_and_moving_holds_without_recapturing_or_idle_work() {
     use std::sync::atomic::Ordering;
-    let (io, owner, mut ws, source, clean) = pointing_session(ExecutionMode::Standard).await;
+    let (io, owner, mut ws, source, clean) = pointing_session(TaskKind::Run).await;
     let before = owner.status().await.unwrap();
     let original = source.frame.as_raw().clone();
     let captures = io.captures.load(Ordering::Relaxed);
     let check_mark = |frame: Value, x| {
-        let data = frame["realtimeInput"]["video"]["data"].as_str().unwrap();
+        let data = frame["clientContent"]["turns"][0]["parts"][0]["inlineData"]["data"]
+            .as_str()
+            .unwrap();
         let image = image::load_from_memory(&STANDARD.decode(data).unwrap())
             .unwrap()
             .to_rgb8();
@@ -2651,6 +2516,14 @@ async fn physical_f8_delivers_short_and_moving_holds_without_recapturing_or_idle
     assert!(io.applied.lock().unwrap().is_empty());
     assert!(io.scenes.lock().unwrap().last().unwrap().shapes.is_empty());
 
+    send(&mut ws,json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"done"}}]}})).await;
+    timeout(Duration::from_secs(2), async {
+        while owner.status().await.unwrap().state != SessionState::Ready {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     let paints = io.scenes.lock().unwrap().len();
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(4)).await;
@@ -2664,7 +2537,7 @@ async fn physical_f8_delivers_short_and_moving_holds_without_recapturing_or_idle
 #[tokio::test]
 async fn finishing_a_turn_bounds_a_stalled_pointing_clear() {
     use std::sync::atomic::Ordering;
-    let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;
+    let (io, owner, mut ws, _, clean) = pointing_session(TaskKind::Run).await;
     io.physical(f8(true));
     assert_ne!(receive(&mut ws).await, clean);
     io.stall_canvas.store(true, Ordering::Relaxed);
@@ -2681,59 +2554,30 @@ async fn finishing_a_turn_bounds_a_stalled_pointing_clear() {
 
 #[tokio::test]
 async fn finishing_a_turn_clears_the_held_pointer_on_the_retained_socket() {
-    let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;
+    let (io, owner, mut ws, _, clean) = pointing_session(TaskKind::Run).await;
     io.physical(f8(true));
     assert_ne!(receive(&mut ws).await, clean);
     send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
     assert_eq!(receive(&mut ws).await, clean);
     io.physical(InputKind::Motion { dx: 40., dy: 0. });
     io.physical(f8(false));
-    assert_eq!(owner.status().await.unwrap().state, SessionState::Ready);
     assert!(io.scenes.lock().unwrap().last().unwrap().shapes.is_empty());
-    assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
-    owner.stop().await.unwrap();
-}
-
-#[tokio::test]
-async fn review_retires_the_hold_and_f8_cannot_change_the_pin_or_approve() {
-    let (io, owner, mut ws, source, clean) = pointing_session(ExecutionMode::StepConfirm).await;
-    let original = source.frame.as_raw().clone();
-    io.physical(f8(true));
-    assert_ne!(receive(&mut ws).await, clean);
-    let mut events = owner.events().await.unwrap();
-    send(
-        &mut ws,
-        json!({"toolCall":{"functionCalls":[
-            {"id":"review","name":"key","args":{"chord":["Delete"]}}
-        ]}}),
-    )
-    .await;
-    assert_eq!(receive(&mut ws).await, clean);
-    assert!(matches!(
-        timeout(Duration::from_secs(2), events.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-        SessionEvent::State(SessionState::Reviewing)
-    ));
-    let review = io.last_review();
-    let status = owner.status().await.unwrap();
-    io.physical(f8(false));
-    io.physical(f8(true));
-    io.physical(InputKind::Motion { dx: 40., dy: 0. });
-    io.physical(f8(false));
-    assert_eq!(owner.status().await.unwrap(), status);
-    assert_eq!(io.last_review(), review);
-    assert_eq!(source.frame.as_raw(), &original);
-    assert_eq!(*io.pointing_cue.lock().unwrap(), None);
-    assert!(io.applied.lock().unwrap().is_empty());
+    send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"done"}}]}})).await;
+    timeout(Duration::from_secs(2), async {
+        while owner.status().await.unwrap().state != SessionState::Ready {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(owner.status().await.unwrap().state, SessionState::Ready);
     assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
     owner.stop().await.unwrap();
 }
 
 #[tokio::test]
 async fn f8_during_actuation_cancels_the_job_revokes_authority_and_releases_inputs() {
-    let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;
+    let (io, owner, mut ws, _, clean) = pointing_session(TaskKind::Run).await;
     let before = owner.status().await.unwrap();
     io.physical(f8(true));
     assert_ne!(receive(&mut ws).await, clean);
@@ -2759,9 +2603,9 @@ async fn f8_during_actuation_cancels_the_job_revokes_authority_and_releases_inpu
 }
 
 #[tokio::test]
-async fn external_f8_can_only_interrupt_and_escape_still_stops_a_hold() {
+async fn external_f8_cannot_take_over_pointing_and_escape_still_stops_a_hold() {
     for external in [true, false] {
-        let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;
+        let (io, owner, mut ws, _, clean) = pointing_session(TaskKind::Run).await;
         io.physical(f8(true));
         assert_ne!(receive(&mut ws).await, clean);
         let escape = InputKind::Key {
@@ -2779,15 +2623,13 @@ async fn external_f8_can_only_interrupt_and_escape_still_stops_a_hold() {
             io.physical(escape.clone());
         }
         let status = owner.status().await.unwrap();
-        assert_eq!(status.state, SessionState::Paused);
-        assert_eq!(
-            status.pause_cause,
-            Some(if external {
-                PauseCause::ExternalInput
-            } else {
-                PauseCause::PhysicalTakeover
-            })
-        );
+        if external {
+            assert_eq!(status.state, SessionState::Running);
+            assert_eq!(status.pause_cause, None);
+        } else {
+            assert_eq!(status.state, SessionState::Paused);
+            assert_eq!(status.pause_cause, Some(PauseCause::PhysicalTakeover));
+        }
         io.physical(InputKind::Motion { dx: 24., dy: 0. });
         io.physical(f8(false));
         assert_eq!(owner.status().await.unwrap(), status);
@@ -2827,8 +2669,11 @@ async fn unexpected_dormant_tool_call_retires_the_socket_without_acting_or_pausi
     let (listener, io, handle) = routed_live().await;
     handle.command("Describe the display".into()).await.unwrap();
     let (mut ws, _) = handshake(&listener).await;
+    assert!(
+        receive(&mut ws).await["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object()
+    );
     assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
-    assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
+    send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"done"}}]}})).await;
     send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
     wait_listening(&handle).await;
     let mut events = handle.events().await.unwrap();
@@ -2844,6 +2689,10 @@ async fn unexpected_dormant_tool_call_retires_the_socket_without_acting_or_pausi
 
     handle.command("Describe it again".into()).await.unwrap();
     let (mut fresh, _) = handshake(&listener).await;
+    assert!(
+        receive(&mut fresh).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]
+            .is_object()
+    );
     assert_eq!(
         receive(&mut fresh).await["realtimeInput"]["text"],
         "Describe it again"
@@ -2857,8 +2706,12 @@ async fn dormant_terminal_events_keep_the_next_tool_withdrawal_on_the_right_turn
         let (listener, io, handle) = routed_live().await;
         handle.command("describe this screen".into()).await.unwrap();
         let (mut old, _) = handshake(&listener).await;
+        assert!(
+            receive(&mut old).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]
+                .is_object()
+        );
         assert!(receive(&mut old).await["realtimeInput"]["text"].is_string());
-        assert!(receive(&mut old).await["realtimeInput"]["video"].is_object());
+        send(&mut old, json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"done"}}]}})).await;
         send(&mut old, json!({"serverContent":{"turnComplete":true}})).await;
         wait_listening(&handle).await;
 
@@ -2882,8 +2735,11 @@ async fn dormant_terminal_events_keep_the_next_tool_withdrawal_on_the_right_turn
                 .is_close()
         );
         handle.command("continue the task".into()).await.unwrap();
+        assert!(
+            receive(&mut next).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]
+                .is_object()
+        );
         assert!(receive(&mut next).await["realtimeInput"]["text"].is_string());
-        assert!(receive(&mut next).await["realtimeInput"]["video"].is_object());
         block_action(&io, &mut next).await;
         let token = io.tokens.lock().unwrap()[0].clone();
         send(&mut next, json!({"toolCallCancellation":{"ids":["job"]}})).await;
@@ -2901,8 +2757,12 @@ async fn idle_rotation_keeps_setup_for_usage_only_and_retries_after_new_work() {
         let (listener, _io, handle) = routed_live().await;
         handle.command("Describe this screen".into()).await.unwrap();
         let (mut old, _) = handshake(&listener).await;
+        assert!(
+            receive(&mut old).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]
+                .is_object()
+        );
         assert!(receive(&mut old).await["realtimeInput"]["text"].is_string());
-        assert!(receive(&mut old).await["realtimeInput"]["video"].is_object());
+        send(&mut old, json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"done"}}]}})).await;
         send(&mut old, json!({"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":96000}})).await;
         wait_listening(&handle).await;
 
@@ -2929,11 +2789,15 @@ async fn idle_rotation_keeps_setup_for_usage_only_and_retries_after_new_work() {
             // A real Owner-admitted command revokes the in-flight setup. The
             // provider's transcript is not a second committed user prompt.
             handle.command("extra turn".into()).await.unwrap();
+            assert!(
+                receive(&mut old).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]
+                    .is_object()
+            );
             assert_eq!(
                 receive(&mut old).await["realtimeInput"]["text"],
                 "extra turn"
             );
-            assert!(receive(&mut old).await["realtimeInput"]["video"].is_object());
+            send(&mut old, json!({"toolCall":{"functionCalls":[{"id":"end2","name":"finish","args":{"status":"completed","summary":"late answer"}}]}})).await;
             send(&mut old, json!({"serverContent":{"inputTranscription":{"text":"background speech"},"outputTranscription":{"text":"late answer"},"turnComplete":true}})).await;
             wait_listening(&handle).await;
             let (retry, setup) = live_setup(&listener).await;
@@ -2952,6 +2816,10 @@ async fn idle_rotation_keeps_setup_for_usage_only_and_retries_after_new_work() {
                 .is_close()
         );
         handle.command("Continue".into()).await.unwrap();
+        assert!(
+            receive(&mut replacement).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]
+                .is_object()
+        );
         assert_eq!(
             receive(&mut replacement).await["realtimeInput"]["text"],
             "Continue"
@@ -2967,9 +2835,13 @@ async fn ordinary_utterances_share_one_socket_then_rotate_while_listening() {
     mic.unbounded_send(vec![2048; 4800]).unwrap();
     let (mut ws, _) = handshake(&listener).await;
     assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
-    assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
+    assert!(
+        receive(&mut ws).await["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object()
+    );
     let first = handle.status().await.unwrap();
-    send(&mut ws, json!({"serverContent":{"inputTranscription":{"text":"first question"},"outputTranscription":{"text":"first answer"},"turnComplete":true}})).await;
+    send(&mut ws, json!({"serverContent":{"inputTranscription":{"text":"first question"},"outputTranscription":{"text":"first answer"}}})).await;
+    send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end1","name":"finish","args":{"status":"completed","summary":"first answer"}}]}})).await;
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
     wait_listening(&handle).await;
     assert!(handle.status().await.unwrap().generation_id > first.generation_id);
     mic.unbounded_send(vec![0; 4800]).unwrap();
@@ -2985,7 +2857,13 @@ async fn ordinary_utterances_share_one_socket_then_rotate_while_listening() {
         .unwrap();
     assert!(data.ends_with(&3000_i16.to_le_bytes().repeat(4800)));
     assert_eq!(handle.status().await.unwrap().state, SessionState::Running);
-    send(&mut ws, json!({"serverContent":{"inputTranscription":{"text":"second question"},"outputTranscription":{"text":"second answer"},"turnComplete":true},"usageMetadata":{"promptTokenCount":96000}})).await;
+    send(&mut ws, json!({"serverContent":{"inputTranscription":{"text":"second question"},"outputTranscription":{"text":"second answer"}}})).await;
+    send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end2","name":"finish","args":{"status":"completed","summary":"second answer"}}]}})).await;
+    send(
+        &mut ws,
+        json!({"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":96000}}),
+    )
+    .await;
     wait_listening(&handle).await;
     let (mut next, setup) = live_setup(&listener).await;
     let instructions = setup["systemInstruction"]["parts"][0]["text"]
@@ -3008,7 +2886,7 @@ async fn ordinary_utterances_share_one_socket_then_rotate_while_listening() {
             let text = msg.into_text().unwrap();
             let value: Value = serde_json::from_str(&text).unwrap();
             assert!(
-                value["realtimeInput"]["video"].is_object()
+                value["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object()
                     || value["realtimeInput"]["audioStreamEnd"] == true,
                 "unexpected trailing frame on retiring socket: {value}"
             );
@@ -3019,11 +2897,13 @@ async fn ordinary_utterances_share_one_socket_then_rotate_while_listening() {
     .unwrap();
     assert!(closed, "retiring socket did not send Close");
     handle.command("Describe my display".into()).await.unwrap();
+    assert!(
+        receive(&mut next).await["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object()
+    );
     assert_eq!(
         receive(&mut next).await["realtimeInput"]["text"],
         "Describe my display"
     );
-    assert!(receive(&mut next).await["realtimeInput"]["video"].is_object());
     send(
         &mut next,
         json!({"toolCall":{"functionCalls":[{"id":"inspect","name":"inspect","args":{}}]}}),
@@ -3071,7 +2951,7 @@ async fn initial_memory_snapshot_is_not_read_again_on_reopen() {
         ctx.memory.enabled = true;
         ctx.generation_id = generation;
         if generation == 3 {
-            ctx.execution_mode = deskdive::control::ExecutionMode::Guide;
+            ctx.task_kind = deskdive::control::TaskKind::Guide;
         }
         let mut events = brain.open(ctx, futures::stream::pending().boxed());
         let ((mut ws, setup), event) = tokio::join!(live_setup(&listener), events.next());
@@ -3096,8 +2976,11 @@ async fn dormant_socket_has_no_turn_timeout_and_graceful_close_allows_next_comma
     let (listener, _io, handle) = routed_live().await;
     handle.command("Describe the display".into()).await.unwrap();
     let (mut ws, _) = handshake(&listener).await;
+    assert!(
+        receive(&mut ws).await["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object()
+    );
     assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
-    assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
+    send(&mut ws, json!({"toolCall":{"functionCalls":[{"id":"end","name":"finish","args":{"status":"completed","summary":"The editor is open"}}]}})).await;
     send(&mut ws, json!({"serverContent":{"outputTranscription":{"text":"The editor is open"},"turnComplete":true}})).await;
     wait_listening(&handle).await;
     let mut events = handle.events().await.unwrap();
@@ -3136,6 +3019,9 @@ async fn dormant_socket_has_no_turn_timeout_and_graceful_close_allows_next_comma
     assert!(
         instructions.contains("The editor is open"),
         "{instructions}"
+    );
+    assert!(
+        receive(&mut new).await["clientContent"]["turns"][0]["parts"][0]["inlineData"].is_object()
     );
     assert_eq!(
         receive(&mut new).await["realtimeInput"]["text"],

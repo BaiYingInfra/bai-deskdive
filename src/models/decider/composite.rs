@@ -1,7 +1,5 @@
 //! Local decisions with an optional model-backed fallback.
 use super::*;
-use crate::control::{Action, ExecutionMode};
-use std::time::Duration;
 
 #[derive(Clone)]
 pub struct CompositeDecider {
@@ -81,53 +79,6 @@ impl Decider for CompositeDecider {
         })
     }
 
-    fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation> {
-        self.risk_escalation_with_focus(ctx, input, None)
-    }
-
-    fn risk_escalation_with_focus(
-        &self,
-        mut ctx: Ctx,
-        input: RiskInput,
-        editable: Option<bool>,
-    ) -> Decision<RiskEscalation> {
-        let local = self.local.risk_escalation(ctx.clone(), input.clone());
-        let remote = self.remote.clone();
-        Box::pin(async move {
-            let verdict = local.await?;
-            let Some(remote) = remote else {
-                return Ok(verdict);
-            };
-            if verdict == RiskEscalation::Review {
-                return Ok(verdict);
-            }
-            if ctx.execution_mode == ExecutionMode::Standard {
-                let routine = match &input.update {
-                    Update::Ready(Action::Move { .. } | Action::Scroll { .. }) => true,
-                    Update::Ready(Action::Text(text)) => {
-                        editable == Some(true)
-                            && !text.is_empty()
-                            && !text.chars().any(char::is_control)
-                    }
-                    _ => false,
-                };
-                if routine {
-                    return Ok(RiskEscalation::Allow);
-                }
-                ctx.deadline = ctx
-                    .deadline
-                    .min(tokio::time::Instant::now() + Duration::from_millis(250));
-            }
-            let decision = remote.risk_escalation(ctx.clone(), input);
-            match cancellable(&ctx, decision).await {
-                Err(ModelError::Cancelled) if ctx.cancellation_token.is_cancelled() => {
-                    Err(ModelError::Cancelled)
-                }
-                Err(_) => Ok(RiskEscalation::Review),
-                Ok(verdict) => Ok(verdict),
-            }
-        })
-    }
     fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict> {
         let local = self.local.rerank_candidates(ctx.clone(), input.clone());
         let remote = self.remote.clone();

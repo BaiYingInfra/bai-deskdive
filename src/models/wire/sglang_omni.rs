@@ -227,6 +227,14 @@ impl InteractiveWire for SglangOmni {
                     ..Default::default()
                 },
             )?;
+            if result.capabilities.tools
+                && prefix.task_kind == crate::control::TaskKind::Run
+                && !self.allows_tool(crate::models::FINISH_TOOL_NAME)
+            {
+                return Err(ModelError::Config(
+                    "The granted tools for Run must include finish".into(),
+                ));
+            }
             result.capabilities.resume = false;
             Ok(result)
         })
@@ -332,7 +340,10 @@ mod tests {
     };
     use tokio_tungstenite::{
         accept_hdr_async,
-        tungstenite::handshake::server::{Request, Response},
+        tungstenite::{
+            Message,
+            handshake::server::{Request, Response},
+        },
     };
 
     fn profile(listener: &TcpListener) -> ProfileConfig {
@@ -351,7 +362,7 @@ mod tests {
             "output_modalities":["audio","text"],
             "input_audio_format":{"type":"audio/pcm","rate":16000},
             "output_audio_format":{"type":"audio/pcm","rate":24000},
-            "function_names":["inspect","not_a_desktop_tool"],
+            "function_names":["inspect","finish","not_a_desktop_tool"],
             "native_unit_ms":1000,
             "input_image_format":{"max_frames_per_unit":4}
         })
@@ -408,8 +419,13 @@ mod tests {
         .await;
         let setup = read(&mut ws).await;
         assert_eq!(setup["type"], "session.update");
-        assert_eq!(setup["session"]["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(setup["session"]["tools"][0]["name"], "inspect");
+        let names: Vec<_> = setup["session"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|declaration| declaration["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["finish", "inspect"]);
         assert_eq!(setup["session"]["audio"]["input"]["format"]["rate"], 16000);
         write(&mut ws,json!({"type":"session.updated","client_event_id":setup["event_id"],"session":{"id":"sg","sglang":{"granted":capabilities()}}})).await;
         assert!(matches!(
@@ -476,6 +492,36 @@ mod tests {
             events.next().await,
             Some(Err(ModelError::Protocol(_)))
         ));
+    }
+
+    #[tokio::test]
+    async fn task_seam_run_detects_a_grant_that_dropped_finish_before_upload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = client(&profile(&listener), Some("loopback"), MotorMode::Direct).unwrap();
+        let (input, mut events) = stream_client(&live);
+        input
+            .unbounded_send(BrainInput::Text("work".into()))
+            .unwrap();
+        preflight(&listener, "200 OK", capabilities()).await;
+        let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        write(
+            &mut ws,
+            json!({"type":"session.created","session":{"id":"s"}}),
+        )
+        .await;
+        let setup = read(&mut ws).await;
+        write(
+            &mut ws,
+            json!({"type":"session.updated","client_event_id":setup["event_id"],
+            "session":{"id":"s","sglang":{"granted":{"function_names":["inspect"]}}}}),
+        )
+        .await;
+        assert!(
+            matches!(events.next().await, Some(Err(ModelError::Config(message))) if message.contains("finish"))
+        );
+        assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
     }
 
     #[tokio::test]

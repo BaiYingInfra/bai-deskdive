@@ -1,5 +1,3 @@
-#[path = "../src/headless.rs"]
-mod headless;
 #[path = "fixtures/surface/semantic.rs"]
 pub mod semantic_fixture;
 #[path = "control_support.rs"]
@@ -13,17 +11,14 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
     config::AppConfig,
-    control::{
-        AppScope, ControlHandle, ExecutionMode, GrantOwner, ReviewPolicy, ReviewStatus,
-        SessionState,
-    },
+    control::{AppScope, ControlHandle, GrantOwner, HandoffStatus, SessionState, TaskKind},
     daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
     desktop::{FakeDesktop, InputKind, MonitorInfo, ObservationViewport, Primitive, Rect},
     host::{Host, HostCapabilities, IpcHost, LocalHost},
     mcp::{Dispatcher, serve_rw, serve_rw_attached, serve_rw_over_ipc},
     overlay::{FakeOverlay, NoopOverlay, PillState},
     telemetry::JsonlLedger,
-    ui_copy::{ERR_MCP_BLOCKED, ERR_REVIEW_UNAVAILABLE},
+    ui_copy::ERR_MCP_BLOCKED,
 };
 use serde_json::{Value, json};
 use support::*;
@@ -219,7 +214,7 @@ async fn queued_handoff_replies(policy: Option<&str>, attached: bool, pooled: bo
             .unwrap()
             .supervision
             .unwrap()
-            .review
+            .handoff
             .unwrap()
             .handoff_ready
             != Some(true)
@@ -367,7 +362,7 @@ async fn stalled_stdout_image(attached: bool) {
             .unwrap()
             .supervision
             .unwrap()
-            .review
+            .handoff
             .unwrap()
             .handoff_ready
             != Some(true)
@@ -447,7 +442,7 @@ async fn negotiated_controller_requires_retirement_ack_before_manual_entry() {
                     .unwrap()
                     .supervision
                     .unwrap()
-                    .review
+                    .handoff
                     .unwrap()
                     .handoff_ready
             };
@@ -510,7 +505,7 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
             let properties = &tool["inputSchema"]["properties"];
             if name == "desktop_act" {
                 let description = tool["description"].as_str().unwrap();
-                for term in ["Unattended", "StepConfirm", "explicit policy"] {
+                for term in ["Run", "Plan", "Guide", "configured boundaries"] {
                     assert!(description.contains(term), "{description}");
                 }
                 assert_eq!(
@@ -615,7 +610,7 @@ fn observed(reply: &Value) -> Value {
 }
 
 #[tokio::test]
-async fn legacy_requests_cannot_borrow_a_stateless_view_or_review() {
+async fn legacy_requests_cannot_borrow_a_stateless_view_or_receipt() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     let host = LocalHost::new(control.clone());
@@ -636,15 +631,17 @@ async fn legacy_requests_cannot_borrow_a_stateless_view_or_review() {
         assert_eq!(refused["error"]["message"], "stale_context", "{refused}");
     }
     assert!(io.applied.lock().unwrap().is_empty());
-    let review = send(scoped(&view["state_handle"], review_request())).await;
-    assert!(
-        review["result"]["structuredContent"]["review_id"].is_number(),
-        "{review}"
+    let applied = send(scoped(&view["state_handle"], key_request())).await;
+    assert_eq!(
+        applied["result"]["structuredContent"]["status"],
+        "applied_unverified"
     );
     let legacy = send(status()).await;
     let data = &legacy["result"]["structuredContent"];
-    assert_eq!(data["state"], "reviewing");
+    assert_eq!(data["state"], "ready");
     assert!(data["review_id"].is_null());
+    assert!(data["observation_id"].is_null());
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
     control.stop().await.unwrap();
 }
 
@@ -910,77 +907,12 @@ async fn discovery_and_request_metadata_do_not_change_legacy_tool_contracts() {
     control.stop().await.unwrap();
 }
 
-fn review_request() -> Value {
+fn key_request() -> Value {
     call(
         2,
         "desktop_act",
         json!({"request_id":"1","action":{"key":{"chord":["Delete"]}}}),
     )
-}
-
-#[tokio::test(start_paused = true)]
-async fn result_wait_validates_bounds_and_times_out_with_the_current_review() {
-    let io = Arc::new(Harness::default());
-    let control = io.start().await;
-    let host = LocalHost::new(control.clone());
-    let dispatcher = Dispatcher::new(&host);
-    let status = |args| dispatcher.dispatch(call(3, "session_status", args));
-    for args in [
-        json!({"get_result":"1","wait_ms":-1}),
-        json!({"get_result":"1","wait_ms":10001}),
-        json!({"get_result":"1","wait_ms":1.5}),
-        json!({"get_result":"1","wait_ms":null}),
-        json!({"get_result":"1","wait_ms":"25"}),
-        json!({"wait_ms":0}),
-    ] {
-        assert_eq!(status(args).await.unwrap()["error"]["code"], -32602);
-    }
-    dispatcher
-        .dispatch(call(1, "desktop_observe", json!({})))
-        .await
-        .unwrap();
-    let review = dispatcher.dispatch(review_request()).await.unwrap();
-    let data = &review["result"]["structuredContent"];
-    assert_eq!(data["status"], "reviewing", "{review}");
-    let start = tokio::time::Instant::now();
-    for args in [
-        json!({"get_result":"1"}),
-        json!({"get_result":"1","wait_ms":0}),
-    ] {
-        assert_eq!(status(args).await.unwrap()["result"], review["result"]);
-    }
-    assert_eq!(start.elapsed(), Duration::ZERO);
-    let timeout = status(json!({"get_result":"1","wait_ms":60}))
-        .await
-        .unwrap();
-    let mut expected = data.clone();
-    expected["timed_out"] = true.into();
-    assert_eq!(
-        timeout["result"]["structuredContent"], expected,
-        "{timeout}"
-    );
-    assert_eq!(
-        timeout["result"]["content"][0]["text"],
-        expected.to_string()
-    );
-    assert_eq!(start.elapsed(), Duration::from_millis(60));
-    assert!(io.applied.lock().unwrap().is_empty());
-
-    let mut outcomes = control.review_outcomes();
-    io.confirm(data["review_id"].as_u64().unwrap());
-    outcomes.recv().await.unwrap().1.unwrap();
-    let start = tokio::time::Instant::now();
-    let done = status(json!({"get_result":"1","wait_ms":10000}))
-        .await
-        .unwrap();
-    assert_eq!(
-        done["result"]["structuredContent"]["status"], "applied_unverified",
-        "{done}"
-    );
-    assert_eq!(start.elapsed(), Duration::ZERO);
-    assert_eq!(io.applied.lock().unwrap().len(), 1);
-    dispatcher.retire().await;
-    control.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1105,21 +1037,19 @@ async fn status_refreshes_admission_without_replacing_the_registered_client() {
     let first = status().await.unwrap();
     let caps = &first["result"]["structuredContent"]["host_capabilities"];
     assert_eq!(caps["action_admission"], true);
-    for mode in [ExecutionMode::Guide, ExecutionMode::Standard] {
-        control.set_execution_mode(mode).await.unwrap();
+    for mode in [TaskKind::Guide, TaskKind::Run] {
+        control.set_task_kind(mode).await.unwrap();
         let refreshed = status().await.unwrap();
         let current = &refreshed["result"]["structuredContent"]["host_capabilities"];
         assert_eq!(current["client_scope"], caps["client_scope"]);
-        assert_eq!(current["action_admission"], mode == ExecutionMode::Standard);
+        assert_eq!(current["action_admission"], mode == TaskKind::Run);
     }
     dispatcher.retire().await;
 }
 
-fn review_status(review_policy: ReviewPolicy) -> ReviewStatus {
-    ReviewStatus {
-        review_policy,
+fn handoff_status() -> HandoffStatus {
+    HandoffStatus {
         app_scope: AppScope::Unrestricted,
-        require_verified_non_protected_entry: false,
         local_resume_required: false,
         handoff_ready: None,
     }
@@ -1128,7 +1058,7 @@ fn review_status(review_policy: ReviewPolicy) -> ReviewStatus {
 // Exercise both optional IPC v2 disclosures independently of the daemon version.
 struct ReviewPeer {
     server: DaemonServer,
-    reports: std::sync::Mutex<(Option<ReviewStatus>, Option<ReviewStatus>)>,
+    reports: std::sync::Mutex<(Option<HandoffStatus>, Option<HandoffStatus>)>,
     lose_act_reply: bool,
 }
 
@@ -1157,10 +1087,10 @@ impl deskdive::daemon::DaemonIpc for ReviewPeer {
             let (supervision, capabilities) = *self.reports.lock().unwrap();
             match &mut reply {
                 IpcResponse::Status(status) => {
-                    status.session.supervision.as_mut().unwrap().review = supervision;
+                    status.session.supervision.as_mut().unwrap().handoff = supervision;
                 }
                 IpcResponse::External(ExternalReply::Registered(caps)) => {
-                    caps.review = capabilities
+                    caps.handoff = capabilities
                 }
                 _ => {}
             }
@@ -1170,20 +1100,26 @@ impl deskdive::daemon::DaemonIpc for ReviewPeer {
 }
 
 #[tokio::test]
-async fn attached_status_refreshes_review_without_rebinding_or_guessing_missing_fields() {
+async fn attached_status_refreshes_handoff_without_rebinding_or_guessing_missing_fields() {
     use deskdive::{control::PauseCause, overlay::OverlayEvent};
-    let unattended = review_status(ReviewPolicy::Unattended);
-    let standard = review_status(ReviewPolicy::Standard);
-    let reduced = review_status(ReviewPolicy::Reduced);
+    let isolated = HandoffStatus {
+        handoff_ready: Some(true),
+        local_resume_required: true,
+        ..handoff_status()
+    };
+    let ordinary = handoff_status();
+    let scoped = HandoffStatus {
+        app_scope: AppScope::Allowlist,
+        ..handoff_status()
+    };
     for (initial, pause, resumed) in [
-        (unattended, None, standard),
-        (unattended, Some(PauseCause::PhysicalTakeover), standard),
-        (unattended, Some(PauseCause::Operator), standard),
-        (reduced, Some(PauseCause::Operator), reduced),
+        (isolated, None, ordinary),
+        (isolated, Some(PauseCause::PhysicalTakeover), ordinary),
+        (isolated, Some(PauseCause::Operator), ordinary),
+        (scoped, Some(PauseCause::Operator), ordinary),
     ] {
         let io = Arc::new(Harness::default());
-        let mut cfg = config();
-        cfg.review_policy = initial.review_policy;
+        let cfg = config();
         let control = io.start_with_config(cfg).await;
         let dir = tempfile::tempdir().unwrap();
         let (server, _) = ipc_peer(&control, dir.path());
@@ -1213,8 +1149,9 @@ async fn attached_status_refreshes_review_without_rebinding_or_guessing_missing_
             } else {
                 control.pause().await.unwrap();
             }
-            let paused = ReviewStatus {
-                local_resume_required: initial == unattended,
+            let paused = HandoffStatus {
+                local_resume_required: initial == isolated,
+                handoff_ready: initial.handoff_ready,
                 ..resumed
             };
             let reply = status(Some(paused), None).await.unwrap();
@@ -1233,20 +1170,14 @@ async fn attached_status_refreshes_review_without_rebinding_or_guessing_missing_
                 verified_origin: true,
             });
         } else {
-            control
-                .set_execution_mode(ExecutionMode::Guide)
-                .await
-                .unwrap();
-            let tightened = status(Some(standard), Some(unattended)).await.unwrap();
+            control.set_task_kind(TaskKind::Guide).await.unwrap();
+            let tightened = status(Some(ordinary), Some(isolated)).await.unwrap();
             let data = &tightened["result"]["structuredContent"];
             assert_eq!(data["host_capabilities"]["action_admission"], false);
-            assert_eq!(data["host_capabilities"]["review"], json!(standard));
-            assert_eq!(data["review"], json!(standard));
+            assert_eq!(data["host_capabilities"]["review"], json!(ordinary));
+            assert_eq!(data["review"], json!(ordinary));
             assert_eq!(data["host_capabilities"]["client_scope"], *client);
-            control
-                .set_execution_mode(ExecutionMode::Standard)
-                .await
-                .unwrap();
+            control.set_task_kind(TaskKind::Run).await.unwrap();
         }
         let reply = status(None, Some(resumed)).await.unwrap();
         let data = &reply["result"]["structuredContent"];
@@ -1259,7 +1190,7 @@ async fn attached_status_refreshes_review_without_rebinding_or_guessing_missing_
         let legacy = status(None, None).await.unwrap();
         let data = &legacy["result"]["structuredContent"];
         assert_eq!(
-            control.status().await.unwrap().supervision.unwrap().review,
+            control.status().await.unwrap().supervision.unwrap().handoff,
             Some(resumed)
         );
         assert_eq!(data["host_capabilities"]["client_scope"], *client);
@@ -1271,74 +1202,13 @@ async fn attached_status_refreshes_review_without_rebinding_or_guessing_missing_
     }
 }
 
-#[tokio::test]
-async fn standalone_and_attached_review_status_with_hidden_hud_or_no_display() {
-    use deskdive::{
-        control::start_control,
-        mcp::serve_rw_standalone,
-        models::routing::{RoutingConfig, build_models},
-    };
-
-    for tier in [
-        ReviewPolicy::Standard,
-        ReviewPolicy::Reduced,
-        ReviewPolicy::Unattended,
-    ] {
-        for display in [true, false] {
-            let mut cfg = config();
-            cfg.review_policy = tier;
-            let overlay = Arc::new(NoopOverlay::new());
-            let control = if display {
-                Arc::new(Harness::default())
-                    .start_with_overlay(cfg, overlay)
-                    .await
-            } else {
-                start_control(
-                    cfg,
-                    Arc::new(headless::NoDisplay),
-                    overlay,
-                    None,
-                    build_models(&RoutingConfig::default()).unwrap(),
-                )
-                .await
-                .unwrap()
-            };
-            let requests = [call(1, "session_status", json!({}))];
-            let mut output = Vec::new();
-            serve_rw_standalone(
-                control.clone(),
-                request_lines(&requests).as_slice(),
-                &mut output,
-            )
-            .await
-            .unwrap();
-            for replies in [
-                parse_frames(&output),
-                exchange_on(&control, true, &requests).await,
-            ] {
-                assert_eq!(replies.len(), 1);
-                let data = &replies[0]["result"]["structuredContent"];
-                let caps = &data["host_capabilities"];
-                assert_eq!(data["supervision"]["hud_visible"], false, "{data}");
-                assert_eq!(caps["confirmation"], false);
-                assert_eq!(caps["operations"]["observe"], display);
-                assert_eq!(caps["action_admission"], display);
-                for object in [data, &data["supervision"], caps] {
-                    assert_eq!(object["review"], json!(review_status(tier)), "{data}");
-                }
-            }
-            control.stop().await.unwrap();
-        }
-    }
-}
-
 #[tokio::test(start_paused = true)]
-async fn polling_recovers_a_lost_review_reply_after_capability_refresh_without_replaying_input() {
+async fn polling_recovers_a_lost_action_reply_after_capability_refresh_without_replaying_input() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     let dir = tempfile::tempdir().unwrap();
     let (server, _) = ipc_peer(&control, dir.path());
-    let standard = Some(review_status(ReviewPolicy::Standard));
+    let standard = Some(handoff_status());
     let host = IpcHost::new(Arc::new(ReviewPeer {
         server,
         reports: (standard, standard).into(),
@@ -1351,25 +1221,16 @@ async fn polling_recovers_a_lost_review_reply_after_capability_refresh_without_r
         .await
         .unwrap();
     assert_eq!(observed["result"]["isError"], false);
-    let lost = dispatcher.dispatch(review_request()).await.unwrap();
+    let lost = dispatcher.dispatch(key_request()).await.unwrap();
     assert_eq!(lost["error"]["code"], -32000, "{lost}");
     let snapshot = status(json!({})).await.unwrap();
     let data = &snapshot["result"]["structuredContent"];
-    assert_eq!(data["state"], "reviewing");
+    assert_eq!(data["state"], "ready");
     assert_eq!(data["review"], json!(standard));
-    let review_id = data["review_id"].as_u64().unwrap();
-    let pending = status(json!({"get_result":"1","wait_ms":50}))
+    assert!(data["review_id"].is_null());
+    let done = status(json!({"get_result":"1","wait_ms":1000}))
         .await
         .unwrap();
-    let data = &pending["result"]["structuredContent"];
-    assert_eq!(data["review_id"], review_id);
-    assert_eq!(data["timed_out"], true);
-    assert!(io.applied.lock().unwrap().is_empty());
-    let (done, ()) = tokio::join!(status(json!({"get_result":"1","wait_ms":1000})), async {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        io.confirm(review_id);
-    });
-    let done = done.unwrap();
     assert_eq!(
         done["result"]["structuredContent"]["status"], "applied_unverified",
         "{done}"
@@ -1379,63 +1240,6 @@ async fn polling_recovers_a_lost_review_reply_after_capability_refresh_without_r
     assert_eq!(io.applied.lock().unwrap().len(), 1);
     dispatcher.retire().await;
     control.stop().await.unwrap();
-}
-
-#[tokio::test]
-async fn attached_review_allows_stop_but_never_remote_approval() {
-    let io = Arc::new(Harness::default());
-    let mut cfg = config();
-    cfg.execution_mode = ExecutionMode::StepConfirm;
-    cfg.review_policy = ReviewPolicy::Reduced;
-    let control = io.start_with_config(cfg).await;
-    let dir = tempfile::tempdir().unwrap();
-    let (server, _) = ipc_peer(&control, dir.path());
-    let reduced = Some(review_status(ReviewPolicy::Reduced));
-    let host = IpcHost::new(Arc::new(ReviewPeer {
-        server,
-        reports: (reduced, reduced).into(),
-        lose_act_reply: false,
-    }));
-    let dispatcher = Dispatcher::new(&host);
-    dispatcher
-        .dispatch(call(1, "desktop_observe", json!({})))
-        .await
-        .unwrap();
-    let review = dispatcher.dispatch(review_request()).await.unwrap();
-    let id = review["result"]["structuredContent"]["review_id"]
-        .as_u64()
-        .unwrap();
-    for request in [
-        call(3, "confirm_review", json!({"review_id":id})),
-        call(4, "session_resume", json!({"auto_confirm":true})),
-        call(
-            5,
-            "session_status",
-            json!({"get_result":"1","skip_review":true}),
-        ),
-        call(6, "session_stop", json!({"force_allow":true})),
-    ] {
-        assert_eq!(
-            dispatcher.dispatch(request).await.unwrap()["error"]["code"],
-            -32602
-        );
-    }
-    let status = dispatcher
-        .dispatch(call(7, "session_status", json!({})))
-        .await
-        .unwrap();
-    let data = &status["result"]["structuredContent"];
-    assert_eq!(data["review"], json!(reduced));
-    assert_eq!(data["review_id"], id);
-    let stopped = dispatcher
-        .dispatch(call(8, "session_stop", json!({})))
-        .await
-        .unwrap();
-    let data = &stopped["result"]["structuredContent"];
-    assert_eq!(data["state"], "terminated");
-    assert!(data["review_id"].is_null() && data["grant_owner"].is_null());
-    assert!(io.applied.lock().unwrap().is_empty());
-    dispatcher.retire().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1474,7 +1278,9 @@ async fn failed_reads_keep_the_registered_client_and_its_turn_results() {
         tokio::time::advance(Duration::from_secs(6 * 60)).await;
         let current = status().await.unwrap();
         let data = &current["result"]["structuredContent"];
-        assert_eq!(data["supervision"]["external_working"], true);
+        // The task deadline is independent of the renewed registration.
+        assert_eq!(data["supervision"]["external_working"], false);
+        assert_eq!(data["state"], "ready");
         assert_eq!(&data["host_capabilities"]["client_scope"], client);
         let lookup = dispatcher
             .dispatch(call(4, "session_status", json!({"get_result":"1"})))
@@ -2101,6 +1907,7 @@ async fn semantic_only_negotiation_never_falls_back_to_images_or_replaces_a_crop
                                 roi,
                                 max_size,
                                 since_observation_id,
+                                full_desktop,
                             },
                         ..
                     }) => {
@@ -2109,6 +1916,7 @@ async fn semantic_only_negotiation_never_falls_back_to_images_or_replaces_a_crop
                                 && roi.is_none()
                                 && max_size.is_none()
                                 && since_observation_id.is_none()
+                                && !full_desktop
                         );
                         if self.mode == Mode::UnavailableSnapshot {
                             return Ok(IpcResponse::Error {
@@ -2774,7 +2582,7 @@ async fn mcp_rejects_malformed_shapes_before_submission() {
 async fn mcp_accepts_scroll_limits_edge_points_and_empty_clipboard_target() {
     let io = Arc::new(Harness::default());
     let mut cfg = config();
-    cfg.execution_mode = ExecutionMode::DryRun;
+    cfg.task_kind = TaskKind::Plan;
     let control = io.start_with_config(cfg).await;
     let target = json!({"point":{"x":0.0,"y":1.0}});
     let scroll = |id, delta| {
@@ -2870,7 +2678,7 @@ async fn attached_mcp_declines_conflicting_actions_but_keeps_status_and_stop_ava
 }
 
 #[tokio::test]
-async fn attached_resume_cannot_end_editing_or_reverse_physical_takeover_during_review() {
+async fn attached_resume_cannot_end_editing_or_reverse_a_pause() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     control.begin_edit().await.unwrap();
@@ -2878,101 +2686,11 @@ async fn attached_resume_cannot_end_editing_or_reverse_physical_takeover_during_
     assert_blocked(&attached(&control, resume.clone()).await, "editing");
     assert_eq!(control.status().await.unwrap().state, SessionState::Editing);
     control.resume().await.unwrap();
-    let review = attached(
-        &control,
-        call(
-            2,
-            "desktop_act",
-            json!({"action":{"key":{"chord":["Delete"]}}}),
-        ),
-    )
-    .await;
-    assert_eq!(review["result"]["structuredContent"]["status"], "reviewing");
-    io.physical(InputKind::Key {
-        key: "Escape".into(),
-        pressed: true,
-    });
+    control.pause().await.unwrap();
     assert_blocked(&attached(&control, resume).await, "paused");
     assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
     assert!(io.applied.lock().unwrap().is_empty());
     assert_eq!(control.status().await.unwrap().grant_owner, None);
-}
-
-#[tokio::test]
-async fn attached_mcp_keeps_the_grant_through_local_review_and_execution_after_disconnect() {
-    let io = Arc::new(Harness::default());
-    let mut cfg = config();
-    cfg.execution_mode = ExecutionMode::StepConfirm;
-    let control = io.start_with_config(cfg).await;
-    let dir = tempfile::tempdir().unwrap();
-    let (server, client) = ipc_peer(&control, dir.path());
-    let task = spawn_ipc_server(client.endpoint(), server.clone()).unwrap();
-    // Each exchange closes its own MCP transport and drops its IpcHost.
-    let review = ipc_exchange(client.clone(), &[point_scroll("client_managed", true)])
-        .await
-        .remove(0);
-    let data = &review["result"]["structuredContent"];
-    assert_eq!(data["status"], "reviewing");
-    assert_eq!(review["result"]["content"].as_array().unwrap().len(), 1);
-    assert!(data.get("observation_error").is_none());
-    assert!(io.applied.lock().unwrap().is_empty());
-    let id = data["review_id"].as_u64().unwrap();
-    assert_eq!(
-        control.status().await.unwrap().grant_owner,
-        Some(GrantOwner::Mcp)
-    );
-    let replies = ipc_exchange(
-        client,
-        &[
-            call(3, "session_resume", json!({})),
-            call(4, "confirm_review", json!({"review_id":id})),
-        ],
-    )
-    .await;
-    assert_blocked(&replies[0], "reviewing");
-    assert_eq!(replies[1]["error"]["code"], -32602);
-    assert_eq!(control.status().await.unwrap().review_id, Some(id));
-
-    let hold = io.actuator.lock().await;
-    let mut outcomes = control.review_outcomes();
-    io.confirm(id);
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while control.status().await.unwrap().state != SessionState::Running {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        control
-            .acquire_grant(GrantOwner::Cli, None)
-            .await
-            .unwrap()
-            .err(),
-        Some(GrantOwner::Mcp)
-    );
-    drop(hold);
-    let (review_id, outcome) =
-        tokio::time::timeout(std::time::Duration::from_secs(3), outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(review_id, id);
-    assert!(matches!(
-        outcome.unwrap(),
-        deskdive::control::ResultMsg::Executed { .. }
-    ));
-    assert!(io.checks.lock().unwrap().is_empty());
-    assert_eq!(io.applied.lock().unwrap().len(), 1);
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while control.status().await.unwrap().grant_owner.is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    server.cancellation_token().cancel();
-    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -3245,20 +2963,20 @@ async fn stale_action_and_update_schemas_always_obey_the_local_execution_mode() 
         call(
             4,
             "desktop_act",
-            json!({"action":{"text":"bypass"},"execution_mode":"standard"}),
+            json!({"action":{"text":"bypass"},"task_kind":"standard"}),
         ),
         call(5, "overlay_annotate", json!({"shapes":[]})),
     ];
-    for mode in [ExecutionMode::Guide, ExecutionMode::DryRun] {
+    for mode in [TaskKind::Guide, TaskKind::Plan] {
         let io = Arc::new(Harness::default());
         let mut config = config();
-        config.execution_mode = mode;
+        config.task_kind = mode;
         let control = io.start_with_config(config).await;
         let replies = exchange(&control, &requests).await;
         for reply in &replies[..3] {
             let result = &reply["result"];
             let data = &result["structuredContent"];
-            if mode == ExecutionMode::Guide {
+            if mode == TaskKind::Guide {
                 assert_eq!(result["isError"], true);
                 assert_eq!(data["status"], "failed");
                 assert!(data["reason"].as_str().unwrap().contains("Guide"));
@@ -3275,66 +2993,6 @@ async fn stale_action_and_update_schemas_always_obey_the_local_execution_mode() 
         );
         assert!(io.applied.lock().unwrap().is_empty());
     }
-}
-
-#[tokio::test]
-async fn mcp_delete_requires_local_review_no_tool_can_confirm_or_bypass_it() {
-    let io = Arc::new(Harness::default());
-    let control = io.start().await;
-    let replies = exchange(
-        &control,
-        &[
-            call(
-                1,
-                "desktop_act",
-                json!({"action":{"key":{"chord":["Delete"]}}}),
-            ),
-            call(2, "session_resume", json!({})),
-            call(3, "desktop_act", json!({"action":{"text":"oops"}})),
-            call(4, "confirm_review", json!({"review_id":1})),
-        ],
-    )
-    .await;
-    let result = &replies[0]["result"]["structuredContent"];
-    assert_eq!(result["status"], "reviewing");
-    let review_id = result["review_id"].as_u64().unwrap();
-    assert!(matches!(&io.scenes.lock().unwrap().last().unwrap().pill,
-        PillState::Reviewing(prompt) if prompt.review_id == review_id));
-    assert_blocked(&replies[1], "reviewing");
-    assert_blocked(&replies[2], "reviewing");
-    assert_eq!(replies[3]["error"]["code"], -32602);
-    assert!(io.applied.lock().unwrap().is_empty());
-    assert_eq!(
-        control.status().await.unwrap().state,
-        SessionState::Reviewing
-    );
-    for key in ["Ctrl", "Enter"] {
-        io.input.push(deskdive::desktop::InputEvent {
-            server_time_ms: None,
-            source: deskdive::desktop::InputSource::Synthetic,
-            at: tokio::time::Instant::now(),
-            kind: InputKind::Key {
-                key: key.into(),
-                pressed: true,
-            },
-        });
-    }
-    assert_eq!(control.status().await.unwrap().review_id, Some(review_id));
-    assert!(io.applied.lock().unwrap().is_empty());
-    let mut outcomes = control.review_outcomes();
-    io.confirm(review_id);
-    let (attempt, result) = outcomes.recv().await.unwrap();
-    assert_eq!(attempt, review_id);
-    result.unwrap();
-    assert_eq!(
-        *io.applied.lock().unwrap(),
-        [(
-            3,
-            Primitive::Key {
-                chord: vec!["Delete".into()]
-            }
-        )]
-    );
 }
 
 #[tokio::test]
@@ -3530,8 +3188,7 @@ async fn partial_holds_and_uncertain_writes_keep_receipts_even_when_cleanup_fail
             partial,
             fail_cleanup,
         });
-        let mut cfg = config();
-        cfg.max_hold_ms = 1000;
+        let cfg = config();
         let control = start_control(
             cfg,
             desktop.clone(),
@@ -3639,7 +3296,7 @@ async fn scoped_release_and_lookup_overtake_queued_requests_during_a_hold() {
                 if let IpcResponse::External(deskdive::host::ExternalReply::Registered(caps)) =
                     &mut response
                 {
-                    caps.review = Some(review_status(ReviewPolicy::Standard));
+                    caps.handoff = Some(handoff_status());
                 }
                 if delay {
                     self.entered.notify_one();
@@ -3669,10 +3326,7 @@ async fn scoped_release_and_lookup_overtake_queued_requests_during_a_hold() {
     for remote in [false, true] {
         let desktop = Arc::new(FakeDesktop::new());
         let control = start_control(
-            deskdive::control::ControlConfig {
-                max_hold_ms: 1000,
-                ..config()
-            },
+            config(),
             desktop.clone(),
             Arc::new(FakeOverlay::new()),
             None,
@@ -3709,7 +3363,7 @@ async fn scoped_release_and_lookup_overtake_queued_requests_during_a_hold() {
         assert_eq!(caps["surface"]["max_hold_ms"], 1000);
         assert_eq!(caps["operations"]["release"], true);
         if remote {
-            assert_eq!(caps["review"], json!(review_status(ReviewPolicy::Standard)));
+            assert_eq!(caps["review"], json!(handoff_status()));
         }
         send(
             &mut writer,
@@ -4044,7 +3698,7 @@ async fn ipc_observation_preserves_monitor_window_and_pointer_geometry() {
         bounds: Some(monitors[0].bounds),
     };
     desktop.set_active_window(Some(window.clone()));
-    desktop.inject_physical(InputKind::Motion { dx: 199., dy: 99. });
+    desktop.inject_physical(InputKind::Motion { dx: 99., dy: 99. });
     let io = Arc::new(Recorder::default());
     let control = io.start_with(desktop, io.io.clone()).await;
     let dir = tempfile::tempdir().unwrap();
@@ -4106,7 +3760,7 @@ async fn ipc_observation_preserves_monitor_window_and_pointer_geometry() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn guide_can_draw_but_review_rejects_canvas_changes_on_both_transports() {
+async fn guide_can_draw_and_plan_never_dispatches_on_both_transports() {
     use deskdive::{
         config::AppConfig,
         daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
@@ -4117,8 +3771,7 @@ async fn guide_can_draw_but_review_rejects_canvas_changes_on_both_transports() {
     for remote in [false, true] {
         let io = Arc::new(Harness::default());
         let mut app = AppConfig::default();
-        app.control.execution_mode = ExecutionMode::Guide;
-        app.control.action_block_enabled = true;
+        app.control.task_kind = TaskKind::Guide;
         let control = io.start_with_config((&app).into()).await;
         let dir = tempfile::tempdir().unwrap();
         let server = DaemonServer::new(
@@ -4154,25 +3807,16 @@ async fn guide_can_draw_but_review_rejects_canvas_changes_on_both_transports() {
         let draw = request(annotation.clone()).await;
         assert_eq!(draw["result"]["structuredContent"]["status"], "executed");
         assert_eq!(io.scenes.lock().unwrap().last().unwrap().shapes.len(), 1);
-        control
-            .set_execution_mode(ExecutionMode::DryRun)
-            .await
-            .unwrap();
+        control.set_task_kind(TaskKind::Plan).await.unwrap();
         let plan=request(call(2,"desktop_act",json!({"update":{"block":[{"type_text":{"text":"first"}},{"type_text":{"text":"next"}}]}}))).await;
         assert_eq!(
             plan["result"]["structuredContent"]["outcome"],
             json!({"status":"planned","planned_steps":2})
         );
         assert_eq!(plan["result"]["structuredContent"]["executed"], false);
-        control
-            .set_execution_mode(ExecutionMode::StepConfirm)
-            .await
-            .unwrap();
-        let held = request(call(3, "desktop_act", json!({"action":{"text":"review"}}))).await;
-        assert_eq!(held["result"]["structuredContent"]["status"], "reviewing");
-        let id = io.last_review().review_id;
-        assert_blocked(&request(annotation).await, "reviewing");
-        assert_eq!(io.last_review().review_id, id);
+        let next = request(call(3, "desktop_act", json!({"action":{"text":"next"}}))).await;
+        assert_eq!(next["result"]["structuredContent"]["status"], "planned");
+        assert!(control.status().await.unwrap().review_id.is_none());
         assert!(io.applied.lock().unwrap().is_empty());
         if let Some(task) = task {
             server.cancellation_token().cancel();
@@ -4184,7 +3828,7 @@ async fn guide_can_draw_but_review_rejects_canvas_changes_on_both_transports() {
 }
 
 #[tokio::test]
-async fn headless_overlay_refuses_confirmation_gated_actions_without_entering_reviewing() {
+async fn headless_actions_run_without_confirmation_on_both_transports() {
     use deskdive::{
         config::AppConfig,
         daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
@@ -4192,7 +3836,6 @@ async fn headless_overlay_refuses_confirmation_gated_actions_without_entering_re
         overlay::Overlay,
         telemetry::JsonlLedger,
     };
-    let mut refusals = Vec::new();
     for remote in [false, true] {
         let io = Arc::new(Harness::default());
         let overlay: Arc<dyn Overlay> = Arc::new(NoopOverlay::new());
@@ -4227,67 +3870,38 @@ async fn headless_overlay_refuses_confirmation_gated_actions_without_entering_re
                 serde_json::from_slice(&out).unwrap()
             }
         };
-        let refused = tokio::time::timeout(
-            Duration::from_secs(1),
-            request(call(
-                1,
-                "desktop_act",
-                json!({"action":{"key":{"chord":["Delete"]}}}),
-            )),
-        )
-        .await
-        .expect("confirmation_unavailable must be immediate");
-        let refused = &refused["result"];
-        assert_eq!(refused["isError"], true);
-        assert_eq!(refused["structuredContent"]["status"], "failed");
+        let applied = request(call(
+            1,
+            "desktop_act",
+            json!({"action":{"key":{"chord":["Delete"]}}}),
+        ))
+        .await;
         assert_eq!(
-            refused["structuredContent"]["reason"],
-            ERR_REVIEW_UNAVAILABLE
+            applied["result"]["structuredContent"]["status"],
+            "applied_unverified"
         );
-        refusals.push(refused["structuredContent"].clone());
         let status = request(call(2, "session_status", json!({}))).await;
         let status = &status["result"]["structuredContent"];
         assert_eq!(status["state"], "ready");
         assert!(status["review_id"].is_null());
         assert!(status["grant_owner"].is_null());
         assert_eq!(status["host_capabilities"]["confirmation"], false);
-        assert!(io.applied.lock().unwrap().is_empty());
-        let safe = request(call(3, "desktop_act", json!({"action":{"text":"safe"}}))).await;
-        assert_eq!(
-            safe["result"]["structuredContent"]["status"],
-            "applied_unverified"
-        );
-        assert_eq!(
-            *io.applied.lock().unwrap(),
-            [(1, Primitive::Text("safe".into()))]
-        );
-        // Correlated requests must expose the same immediate refusal after
-        // observing, without a pending review or another desktop effect.
         let requests = [
             call(4, "desktop_observe", json!({})),
-            call(
-                5,
-                "desktop_act",
-                json!({"request_id":"1","action":{"key":{"chord":["Delete"]}}}),
-            ),
-            call(6, "session_status", json!({})),
+            key_request(),
+            call(6, "session_status", json!({"get_result":"1"})),
         ];
-        let scoped = tokio::time::timeout(Duration::from_secs(1), async {
-            if remote {
-                ipc_exchange(Arc::new(LocalIpcClient::new(&endpoint)), &requests).await
-            } else {
-                exchange(&control, &requests).await
-            }
-        })
-        .await
-        .expect("correlated confirmation refusal must be immediate");
-        assert_eq!(scoped[1]["result"]["isError"], true, "{}", scoped[1]);
-        refusals.push(scoped[1]["result"]["structuredContent"].clone());
-        let status = &scoped[2]["result"]["structuredContent"];
-        assert_eq!(status["state"], "ready");
-        assert!(status["review_id"].is_null());
-        assert!(status["grant_owner"].is_null());
-        assert_eq!(io.applied.lock().unwrap().len(), 1);
+        let scoped = if remote {
+            ipc_exchange(Arc::new(LocalIpcClient::new(&endpoint)), &requests).await
+        } else {
+            exchange(&control, &requests).await
+        };
+        assert_eq!(
+            scoped[1]["result"]["structuredContent"]["status"],
+            "applied_unverified"
+        );
+        assert_eq!(scoped[1]["result"], scoped[2]["result"]);
+        assert_eq!(io.applied.lock().unwrap().len(), 2);
         if let Some(task) = task {
             server.cancellation_token().cancel();
             task.await.unwrap().unwrap();
@@ -4295,32 +3909,6 @@ async fn headless_overlay_refuses_confirmation_gated_actions_without_entering_re
             control.stop().await.unwrap();
         }
     }
-    let fields: Vec<_> = refusals
-        .iter()
-        .map(|data| {
-            json!({
-                "status":data["status"],
-                "code":data["code"],
-                "review_required":data["review_required"],
-                "executed":data["executed"],
-                "retryable":data["retryable"]
-            })
-        })
-        .collect();
-    assert_eq!(
-        fields,
-        vec![
-            json!({
-                "status":"failed",
-                "code":"confirmation_unavailable",
-                "review_required":true,
-                "executed":false,
-                "retryable":false
-            });
-            4
-        ],
-        "local/IPC legacy and correlated refusal payloads: {refusals:?}"
-    );
 }
 
 #[tokio::test]
@@ -4435,13 +4023,14 @@ async fn mcp_rejects_return_observation_after_cropped_observe_until_full_observe
                 "unchanged"
             );
             for reply in [&replies[1], &replies[3]] {
-                assert_eq!(
-                    reply["error"],
-                    json!({
-                        "code": -32602,
-                        "message": "After a crop, omit return_observation and use desktop_observe with roi.",
-                    })
+                assert_eq!(reply["error"]["code"], -32602);
+                let guidance = reply["error"]["message"].as_str().unwrap();
+                assert!(
+                    guidance.contains("desktop_observe without roi"),
+                    "{guidance}"
                 );
+                assert!(guidance.contains("omit return_observation"), "{guidance}");
+                assert!(guidance.contains("desktop_observe with roi"), "{guidance}");
             }
             assert_eq!(replies[4]["result"]["content"][1]["mimeType"], "image/jpeg");
             assert_eq!(
@@ -4486,10 +4075,7 @@ async fn guide_mcp_keeps_annotations_on_the_drawn_monitor() {
                 Arc::new(FakeDesktop::with_monitors(vec![left.clone(), main.clone()]).unwrap());
             let io = Arc::new(Recorder::default());
             let control = io.start_with(desktop.clone(), io.io.clone()).await;
-            control
-                .set_execution_mode(ExecutionMode::Guide)
-                .await
-                .unwrap();
+            control.set_task_kind(TaskKind::Guide).await.unwrap();
             // Consecutive grant IDs detect even a briefly acquired and released Grant.
             let grant = control
                 .acquire_grant(GrantOwner::Cli, None)
@@ -4909,6 +4495,40 @@ async fn pooled_in_flight_ids_cannot_replace_an_unfinished_action_or_stop_it() {
     assert!(io.applied.lock().unwrap().is_empty());
 }
 
+// Keep a real request in flight while exercising result waiters. Completion
+// depends on the post-action capture, with no human approval step.
+async fn pending_action(
+    io: &Harness,
+    writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    handle: Option<&Value>,
+) {
+    io.stall_capture.store(true, Ordering::Relaxed);
+    let mut request = key_request();
+    request["params"]["arguments"]["return_observation"] = true.into();
+    if let Some(handle) = handle {
+        request = scoped(handle, request);
+    }
+    send_rpc(writer, request).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !io.trace.lock().unwrap().contains(&"capturing") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn action_receipt(reply: &Value) -> Value {
+    let result = &reply["result"];
+    assert_eq!(result["isError"], false);
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+fn finish_capture(io: &Harness) {
+    io.stall_capture.store(false, Ordering::Relaxed);
+    io.resume_capture.notify_one();
+}
+
 #[tokio::test]
 async fn pooled_waits_reject_collisions_and_cancel_only_with_the_matching_handle() {
     let io = Arc::new(Harness::default());
@@ -4924,23 +4544,7 @@ async fn pooled_waits_reject_collisions_and_cancel_only_with_the_matching_handle
         handles.push(observed(&recv_rpc(&mut lines).await)["state_handle"].clone());
     }
     let (other, owner) = (&handles[0], &handles[1]);
-    send_rpc(&mut writer, scoped(owner, review_request())).await;
-    let review = recv_rpc(&mut lines).await;
-    let review_id = review["result"]["structuredContent"]["review_id"]
-        .as_u64()
-        .unwrap();
-    for handle in [other, owner] {
-        send_rpc(
-            &mut writer,
-            scoped(handle, call(3, "session_status", json!({}))),
-        )
-        .await;
-        let status = recv_rpc(&mut lines).await;
-        assert_eq!(
-            status["result"]["structuredContent"]["review_id"].as_u64(),
-            (handle == owner).then_some(review_id)
-        );
-    }
+    pending_action(&io, &mut writer, Some(owner)).await;
     let wait = |id| {
         scoped(
             owner,
@@ -4996,15 +4600,23 @@ async fn pooled_waits_reject_collisions_and_cancel_only_with_the_matching_handle
         scoped(owner, call(9, "session_status", json!({"get_result":"1"}))),
     )
     .await;
-    assert_eq!(recv_rpc(&mut lines).await["result"], review["result"]);
-    io.confirm(review_id);
-    let settled = recv_rpc(&mut lines).await;
-    assert_eq!(settled["id"], 7, "{settled}");
-    assert_eq!(settled["result"]["_meta"]["state_handle"], *owner);
-    assert_eq!(
-        settled["result"]["structuredContent"]["status"],
-        "applied_unverified"
+    let immediate = recv_rpc(&mut lines).await;
+    assert_eq!(immediate["id"], 9, "{immediate}");
+    assert!(
+        immediate["result"]["structuredContent"]["state"]
+            .get("in_flight")
+            .is_some(),
+        "{immediate}"
     );
+    finish_capture(&io);
+    let mut expected = vec![json!(2), json!(7)];
+    while !expected.is_empty() {
+        let settled = recv_rpc(&mut lines).await;
+        assert!(expected.contains(&settled["id"]), "{settled}");
+        expected.retain(|id| id != &settled["id"]);
+        assert_eq!(settled["result"]["_meta"]["state_handle"], *owner);
+        assert_eq!(action_receipt(&settled)["status"], "applied_unverified");
+    }
     assert_eq!(io.applied.lock().unwrap().len(), 1);
     send_rpc(
         &mut writer,
@@ -5020,17 +4632,23 @@ async fn pooled_waits_reject_collisions_and_cancel_only_with_the_matching_handle
 }
 
 #[tokio::test]
-async fn four_waits_share_a_review_and_cancellation_only_matches_the_typed_rpc_id() {
+async fn four_waits_share_an_action_and_cancellation_only_matches_the_typed_rpc_id() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     let (mut writer, mut lines, task) = spawn_standalone_pipe(control.clone());
     send_rpc(&mut writer, call(1, "desktop_observe", json!({}))).await;
     assert_eq!(recv_rpc(&mut lines).await["result"]["isError"], false);
-    send_rpc(&mut writer, review_request()).await;
-    let review = recv_rpc(&mut lines).await;
-    let review_id = review["result"]["structuredContent"]["review_id"]
-        .as_u64()
-        .unwrap();
+    send_rpc(
+        &mut writer,
+        call(
+            14,
+            "session_status",
+            json!({"get_result":"1","wait_ms":10001}),
+        ),
+    )
+    .await;
+    assert_eq!(recv_rpc(&mut lines).await["error"]["code"], -32602);
+    pending_action(&io, &mut writer, None).await;
     let wait = |id| {
         call(
             id,
@@ -5049,16 +4667,6 @@ async fn four_waits_share_a_review_and_cancellation_only_matches_the_typed_rpc_i
     assert_eq!(busy["error"]["data"]["state"], "busy");
     send_rpc(
         &mut writer,
-        call(
-            14,
-            "session_status",
-            json!({"get_result":"1","wait_ms":10001}),
-        ),
-    )
-    .await;
-    assert_eq!(recv_rpc(&mut lines).await["error"]["code"], -32602);
-    send_rpc(
-        &mut writer,
         json!({
             "jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}
         }),
@@ -5072,18 +4680,19 @@ async fn four_waits_share_a_review_and_cancellation_only_matches_the_typed_rpc_i
     .await;
     let immediate = recv_rpc(&mut lines).await;
     assert_eq!(immediate["id"], 12, "{immediate}");
-    assert_eq!(immediate["result"], review["result"]);
-    assert_eq!(control.status().await.unwrap().review_id, Some(review_id));
-    io.confirm(review_id);
-    let mut expected = vec![json!("7"), json!(8), json!(9), json!(11)];
+    assert!(
+        immediate["result"]["structuredContent"]["state"]
+            .get("in_flight")
+            .is_some(),
+        "{immediate}"
+    );
+    finish_capture(&io);
+    let mut expected = vec![json!(2), json!("7"), json!(8), json!(9), json!(11)];
     while !expected.is_empty() {
         let reply = recv_rpc(&mut lines).await;
         assert!(expected.contains(&reply["id"]), "{reply}");
         expected.retain(|id| id != &reply["id"]);
-        assert_eq!(
-            reply["result"]["structuredContent"]["status"], "applied_unverified",
-            "{reply}"
-        );
+        assert_eq!(action_receipt(&reply)["status"], "applied_unverified");
     }
     assert_eq!(io.applied.lock().unwrap().len(), 1);
     send_rpc(&mut writer, call(13, "session_stop", json!({}))).await;
@@ -5134,9 +4743,7 @@ async fn standalone_stop_does_not_wait_for_a_result_deadline() {
     let (mut writer, mut lines, task) = spawn_standalone_pipe(control);
     send_rpc(&mut writer, call(1, "desktop_observe", json!({}))).await;
     recv_rpc(&mut lines).await;
-    send_rpc(&mut writer, review_request()).await;
-    let review = recv_rpc(&mut lines).await;
-    assert_eq!(review["result"]["structuredContent"]["status"], "reviewing");
+    pending_action(&io, &mut writer, None).await;
     send_rpc(
         &mut writer,
         call(
@@ -5147,13 +4754,17 @@ async fn standalone_stop_does_not_wait_for_a_result_deadline() {
     )
     .await;
     send_rpc(&mut writer, call(4, "session_stop", json!({}))).await;
-    let mut replies = [recv_rpc(&mut lines).await, recv_rpc(&mut lines).await];
+    let mut replies = [
+        recv_rpc(&mut lines).await,
+        recv_rpc(&mut lines).await,
+        recv_rpc(&mut lines).await,
+    ];
     replies.sort_by_key(|r| r["id"].as_u64());
-    assert_eq!(replies[0]["id"], 3);
-    assert_eq!(replies[0]["result"]["isError"], true);
-    assert_eq!(replies[1]["id"], 4);
+    assert_eq!(replies[0]["id"], 2);
+    assert_eq!(replies[1]["id"], 3);
+    assert_eq!(replies[2]["id"], 4);
     assert_eq!(
-        replies[1]["result"]["structuredContent"]["state"],
+        replies[2]["result"]["structuredContent"]["state"],
         "terminated"
     );
     tokio::time::timeout(Duration::from_secs(2), task)
@@ -5161,14 +4772,15 @@ async fn standalone_stop_does_not_wait_for_a_result_deadline() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(io.applied.lock().unwrap().is_empty());
+    assert!(io.applied.lock().unwrap().len() <= 1);
 }
 
 #[tokio::test]
 async fn standalone_stop_and_cancel_pass_32_completed_replies_on_blocked_stdout() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
 
-    let control = Arc::new(Harness::default()).start().await;
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
     let (client, server) = duplex(128);
     let (reader, writer) = tokio::io::split(server);
     let task = tokio::spawn(deskdive::mcp::serve_rw_standalone(
@@ -5180,11 +4792,7 @@ async fn standalone_stop_and_cancel_pass_32_completed_replies_on_blocked_stdout(
     let mut lines = BufReader::new(reader).lines();
     send_rpc(&mut writer, call(1, "desktop_observe", json!({}))).await;
     recv_rpc(&mut lines).await;
-    send_rpc(&mut writer, review_request()).await;
-    assert_eq!(
-        recv_rpc(&mut lines).await["result"]["structuredContent"]["status"],
-        "reviewing"
-    );
+    pending_action(&io, &mut writer, None).await;
     let mut requests = vec![
         call(
             3,
@@ -5207,14 +4815,19 @@ async fn standalone_stop_and_cancel_pass_32_completed_replies_on_blocked_stdout(
     })
     .await
     .expect("Stop must reach Owner before stdout drains");
-    for id in 4..37 {
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..35 {
         let reply = recv_rpc(&mut lines).await;
-        assert_eq!(reply["id"], id);
-        assert!(reply["result"].is_object());
+        let id = reply["id"].as_u64().unwrap();
+        assert!(ids.insert(id), "{reply}");
+        if id == 37 {
+            assert_eq!(reply["result"]["structuredContent"]["state"], "terminated");
+        }
+        if (4..36).contains(&id) {
+            assert!(reply["result"].is_object(), "{reply}");
+        }
     }
-    let stop = recv_rpc(&mut lines).await;
-    assert_eq!(stop["id"], 37);
-    assert_eq!(stop["result"]["structuredContent"]["state"], "terminated");
+    assert_eq!(ids, std::iter::once(2).chain(4..=37).collect());
     task.await.unwrap().unwrap();
     assert!(lines.next_line().await.unwrap().is_none());
 }
@@ -5454,59 +5067,6 @@ async fn standalone_mcp_stays_alive_on_pause_until_stop_or_eof() {
     drop((cli_w, lines));
 }
 
-#[tokio::test(start_paused = true)]
-async fn block_review_polls_keep_counts_and_settle_once_without_the_tail() {
-    let io = Arc::new(Harness::default());
-    let mut cfg = config();
-    cfg.action_block_enabled = true;
-    let control = io.start_with_config(cfg).await;
-    let host = LocalHost::new(control.clone());
-    let dispatcher = Dispatcher::new(&host);
-    dispatcher
-        .dispatch(call(1, "desktop_observe", json!({})))
-        .await
-        .unwrap();
-    let request = call(
-        2,
-        "desktop_act",
-        json!({"request_id":"1","update":{"block":[
-            {"wait":{"ms":1}}, {"press_key":{"chord":["Enter"]}}, {"type_text":{"text":"tail"}}
-        ]}}),
-    );
-    let first = dispatcher.dispatch(request.clone()).await.unwrap();
-    let data = &first["result"]["structuredContent"];
-    assert_eq!(data["status"], "reviewing", "{first}");
-    assert_eq!(
-        data["review_progress"],
-        json!({"completed_steps":1, "planned_steps":2})
-    );
-    assert_blocked(&dispatcher.dispatch(request).await.unwrap(), "reviewing");
-    let read = call(3, "session_status", json!({"get_result":"1"}));
-    for _ in 0..2 {
-        assert_eq!(
-            dispatcher.dispatch(read.clone()).await.unwrap()["result"],
-            first["result"]
-        );
-    }
-    let lookup = call(4, "session_status", json!({"get_result":"1","wait_ms":50}));
-    let polled = dispatcher.dispatch(lookup.clone()).await.unwrap();
-    let pending = &polled["result"]["structuredContent"];
-    assert_eq!(pending["timed_out"], true);
-    assert_eq!(pending["review_progress"], data["review_progress"]);
-    let mut outcomes = control.review_outcomes();
-    io.confirm(data["review_id"].as_u64().unwrap());
-    outcomes.recv().await.unwrap().1.unwrap();
-    let done = dispatcher.dispatch(lookup.clone()).await.unwrap();
-    assert_eq!(done["result"]["isError"], true, "{done}");
-    let outcome = &done["result"]["structuredContent"]["outcome"];
-    assert_eq!(outcome["completed_steps"], 2);
-    assert_eq!(outcome["planned_steps"], 1);
-    assert_eq!(dispatcher.dispatch(lookup).await.unwrap(), done);
-    assert_eq!(io.applied.lock().unwrap().len(), 1);
-    dispatcher.retire().await;
-    control.stop().await.unwrap();
-}
-
 fn workflow_request(steps: Value, checkpoints: Value, terminal: bool) -> Value {
     call(
         2,
@@ -5515,59 +5075,6 @@ fn workflow_request(steps: Value, checkpoints: Value, terminal: bool) -> Value {
         "steps":steps,"checkpoints":checkpoints
     }, "return_observation":terminal}),
     )
-}
-
-#[tokio::test]
-async fn workflow_review_discards_checkpoint_and_tail_and_settles_once() {
-    for (mode, completed) in [
-        (ExecutionMode::Standard, 2),
-        (ExecutionMode::StepConfirm, 1),
-    ] {
-        let io = Arc::new(Harness::default());
-        let control = io
-            .start_with_config(deskdive::control::ControlConfig {
-                execution_mode: mode,
-                ..config()
-            })
-            .await;
-        let host = LocalHost::new(control.clone());
-        let dispatcher = Dispatcher::new(&host);
-        dispatcher
-            .dispatch(call(1, "desktop_observe", json!({})))
-            .await
-            .unwrap();
-        let request = workflow_request(
-            json!([
-                {"wait":{"ms":0}}, {"press_key":{"chord":["Enter"]}}, {"type_text":{"text":"tail"}}
-            ]),
-            json!([1]),
-            true,
-        );
-        let first = dispatcher.dispatch(request).await.unwrap();
-        let review = &first["result"]["structuredContent"];
-        assert_eq!(review["status"], "reviewing", "{first}");
-        assert_eq!(
-            review["review_progress"],
-            json!({"completed_steps":completed-1,"planned_steps":4-completed})
-        );
-        let lookup = call(3, "session_status", json!({"get_result":"1"}));
-        assert_eq!(
-            dispatcher.dispatch(lookup.clone()).await.unwrap()["result"],
-            first["result"]
-        );
-        let mut outcomes = control.review_outcomes();
-        io.confirm(review["review_id"].as_u64().unwrap());
-        outcomes.recv().await.unwrap().1.unwrap();
-        let done = dispatcher.dispatch(lookup.clone()).await.unwrap();
-        assert_eq!(done["result"]["isError"], true, "{done}");
-        let outcome = &done["result"]["structuredContent"]["outcome"];
-        assert_eq!(outcome["completed_steps"], completed);
-        assert_eq!(outcome["planned_steps"], 3 - completed);
-        assert_eq!(dispatcher.dispatch(lookup).await.unwrap(), done);
-        assert_eq!(io.applied.lock().unwrap().len(), completed - 1);
-        dispatcher.retire().await;
-        control.stop().await.unwrap();
-    }
 }
 
 #[tokio::test]
@@ -5693,49 +5200,6 @@ async fn workflow_rejects_open_objects_and_ambiguous_arguments_before_dispatch()
         requests.push(call(requests.len() as i64, "desktop_act", args));
     }
     assert_invalid_before_submit(&requests).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn workflow_deadline_includes_review_and_cancellation_preserves_the_wait_prefix() {
-    let io = Arc::new(Harness::default());
-    let mut cfg = config();
-    cfg.review_timeout = Duration::from_secs(60);
-    let control = io.start_with_config(cfg).await;
-    let host = LocalHost::new(control.clone());
-    let dispatcher = Dispatcher::new(&host);
-    dispatcher
-        .dispatch(call(1, "desktop_observe", json!({})))
-        .await
-        .unwrap();
-    let accepted = tokio::time::Instant::now();
-    let review = dispatcher
-        .dispatch(workflow_request(
-            json!([
-                {"wait":{"ms":1000}},{"press_key":{"chord":["Enter"]}},{"type_text":{"text":"tail"}}
-            ]),
-            json!([]),
-            false,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(
-        review["result"]["structuredContent"]["status"], "reviewing",
-        "{review}"
-    );
-    assert_eq!(
-        io.last_review().deadline,
-        accepted + Duration::from_secs(12)
-    );
-    tokio::time::advance(Duration::from_secs(12)).await;
-    let lookup = call(3, "session_status", json!({"get_result":"1"}));
-    let done = dispatcher.dispatch(lookup.clone()).await.unwrap();
-    let outcome = &done["result"]["structuredContent"]["outcome"];
-    assert_eq!(outcome["completed_steps"], 1, "{done}");
-    assert_eq!(outcome["planned_steps"], 2);
-    assert_eq!(dispatcher.dispatch(lookup).await.unwrap(), done);
-    assert!(io.applied.lock().unwrap().is_empty());
-    dispatcher.retire().await;
-    control.stop().await.unwrap();
 }
 
 #[tokio::test]

@@ -165,17 +165,7 @@ fn endpoint(p: &ProviderConfig) -> Option<String> {
     if let Some(ep) = &p.endpoint {
         return Some(ep.clone());
     }
-    // Saving drops a voice the protocol rejects, so it must not hide the endpoint.
-    let p = ProviderConfig {
-        voice: None,
-        ..p.clone()
-    };
-    ROLES.into_iter().find_map(|role| {
-        Catalog
-            .resolve_provider(&p.kind, &p, role)
-            .ok()
-            .map(|r| r.endpoint.0)
-    })
+    p.resolved_access().ok()?.endpoint
 }
 fn thinking(p: &ProviderConfig) -> bool {
     match kind_of(p) {
@@ -436,16 +426,22 @@ impl ProviderForm {
             });
             return Err(k);
         }
-        if self.needs_model() && self.provider.model.is_none() {
+        if self.needs_model() && effective_model_id(&self.provider).is_none() {
             self.select(K::ModelsModelId);
             return Err(K::ModelsRequired);
         }
-        if self.setup
-            && self.secret.is_none()
-            && matches!(self.source, K::TuiMissing | K::ModelsKeyError)
+        let aggregate = kind_of(&self.provider) == "aggregate";
+        if self.secret.is_none()
+            && (self.setup || aggregate)
+            && (matches!(self.source, K::TuiMissing | K::ModelsKeyError)
+                || aggregate && self.source == K::ModelsKeyless)
         {
             self.select(K::ModelsApiKey);
-            return Err(self.source);
+            return Err(if self.source == K::ModelsKeyError {
+                self.source
+            } else {
+                K::TuiMissing
+            });
         }
         Ok(())
     }
@@ -1623,5 +1619,46 @@ fn effective<'a>(cfg: &'a AppConfig, role: Role, p: &'a ProviderConfig) -> &'a s
     match route(cfg, role) {
         RoleRoute::WithModel { model, .. } => model,
         _ => effective_model_id(p).unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_endpoint_and_invalid_field_are_independent_of_model_id() {
+        let cfg = AppConfig::default();
+        for setup in [false, true] {
+            let mut form = ProviderForm::new("ollama", setup);
+            assert_eq!(
+                endpoint(&form.provider).as_deref(),
+                Some("http://127.0.0.1:11434")
+            );
+            assert_eq!(form.validate(&cfg), Err(K::ModelsRequired));
+            assert_eq!(form.fields()[form.selected], K::ModelsModelId);
+            form.provider.endpoint = Some("invalid".into());
+            assert_eq!(form.validate(&cfg), Err(K::ModelsInvalidEndpoint));
+            assert_eq!(form.fields()[form.selected], K::ModelsEndpoint);
+            assert_eq!(form.provider.endpoint.as_deref(), Some("invalid"));
+            form.provider.endpoint = Some("http://localhost:1234".into());
+            form.provider.model = Some("selected".into());
+            assert_eq!(form.validate(&cfg), Ok(()));
+            assert_eq!(
+                endpoint(&form.provider).as_deref(),
+                Some("http://localhost:1234")
+            );
+            assert!(cfg.providers.is_empty());
+
+            let mut form = ProviderForm::new("aggregate", setup);
+            assert_eq!(form.validate(&cfg), Err(K::ModelsRequired));
+            assert_eq!(form.fields()[form.selected], K::ModelsEndpoint);
+            form.provider.endpoint = Some("http://localhost:8000".into());
+            form.source = K::TuiMissing;
+            assert_eq!(form.validate(&cfg), Err(K::TuiMissing));
+            assert_eq!(form.fields()[form.selected], K::ModelsApiKey);
+            form.secret = Some(SecretValue::new("test"));
+            assert_eq!(form.validate(&cfg), Ok(()));
+        }
     }
 }

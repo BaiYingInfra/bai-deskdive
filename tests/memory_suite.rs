@@ -372,8 +372,8 @@ fn session_context_retains_pins_and_typed_outcomes_across_220_mixed_commits() {
     use deskdive::{
         context::{BudgetAction, SessionContext, TaskRecord},
         control::{
-            DispatchDisposition, Effect, ExecutionEpoch, ExecutionMode, ProposalOrigin,
-            RefusalCode, StepRef, VerificationDisposition,
+            DispatchDisposition, Effect, ExecutionEpoch, ProposalOrigin, RefusalCode, StepRef,
+            TaskKind, VerificationDisposition,
         },
         desktop::ObservationRef,
         models::{
@@ -447,7 +447,7 @@ fn session_context_retains_pins_and_typed_outcomes_across_220_mixed_commits() {
     assert_eq!(task.evidence.observed_after, Some(observation(11)));
     assert_eq!(task.refusal, Some(RefusalCode::StaleTarget));
 
-    let brain = context.handover(CapabilityRole::Brain, ExecutionMode::Standard);
+    let brain = context.handover(CapabilityRole::Brain, TaskKind::Run);
     assert_eq!(brain.live.objective.as_deref(), Some("second objective"));
     assert_eq!(
         brain.live.pins.entries(),
@@ -458,7 +458,7 @@ fn session_context_retains_pins_and_typed_outcomes_across_220_mixed_commits() {
     assert!(brain.snapshot.summary.contains("event-220"));
     assert_eq!(brain.live.tasks[0].dispatch, task.dispatch);
     assert_eq!(brain.live.tasks[0].verification, task.verification);
-    let decider = context.handover(CapabilityRole::Decide, ExecutionMode::Standard);
+    let decider = context.handover(CapabilityRole::Decide, TaskKind::Run);
     assert_eq!(
         decider.snapshot.summary,
         context.decider_projection().join("\n")
@@ -469,7 +469,7 @@ fn session_context_retains_pins_and_typed_outcomes_across_220_mixed_commits() {
         CapabilityRole::Motor,
         CapabilityRole::Verify,
     ] {
-        let handover = context.handover(role, ExecutionMode::Standard);
+        let handover = context.handover(role, TaskKind::Run);
         assert!(handover.snapshot.reference_prefix().is_empty());
         assert!(handover.live.tasks.is_empty() && handover.live.objective.is_none());
     }
@@ -483,7 +483,7 @@ fn changing_epoch_anchors_and_summary_keeps_interactive_reference_bytes() {
     };
     let parts = |anchor: &str, summary: &str| {
         let mut epoch = EpochSnapshot {
-            execution_mode: Default::default(),
+            task_kind: Default::default(),
             anchors: Default::default(),
             summary: summary.into(),
             memory: Some(MemorySnapshot {
@@ -513,13 +513,11 @@ fn changing_epoch_anchors_and_summary_keeps_interactive_reference_bytes() {
 #[test]
 fn prompt_epoch_prefix_and_committed_provider_items_are_byte_stable_until_rebuild() {
     use deskdive::{
-        context::SessionContext, control::ExecutionMode, models::brain::history::AnchorKind,
+        context::SessionContext, control::TaskKind, models::brain::history::AnchorKind,
     };
     let mut context = SessionContext::default();
     context.commit_turn(1, "seed", "ready");
-    let mut projection = context
-        .http_projection(ExecutionMode::Standard, 512, 4096)
-        .unwrap();
+    let mut projection = context.http_projection(TaskKind::Run, 512, 4096).unwrap();
     let epoch = projection.prompt_epoch();
     let prefix = projection.snapshot().reference_prefix().into_bytes();
     let mut expected = Vec::new();
@@ -531,7 +529,7 @@ fn prompt_epoch_prefix_and_committed_provider_items_are_byte_stable_until_rebuil
         context.commit_turn(id, &format!("turn-{id} {}", "界".repeat(300)), "done");
         let item = format!(r#"["call-b-{id}","call-a-{id}","result-b-{id}","result-a-{id}"]"#)
             .into_bytes();
-        projection.prepare(&context, ExecutionMode::Standard);
+        projection.prepare(&context, TaskKind::Run);
         assert_eq!(projection.committed(), expected.as_slice());
         projection.append_turn(&context, item.clone());
         expected.push(item);
@@ -556,7 +554,7 @@ fn memory_reload_and_both_non_reset_flush_forms_keep_late_commits_once() {
     use deskdive::{
         config::{MemoryRevision, MemorySnapshot},
         context::{BudgetAction, SessionContext},
-        control::ExecutionMode,
+        control::TaskKind,
         models::{CapabilityRole, brain::history::AnchorKind},
     };
     for replacement in [
@@ -591,7 +589,7 @@ fn memory_reload_and_both_non_reset_flush_forms_keep_late_commits_once() {
         context.begin_flush();
         context.finish_flush(replacement);
         context.finish_flush(replacement);
-        let next = context.handover(CapabilityRole::Brain, ExecutionMode::Standard);
+        let next = context.handover(CapabilityRole::Brain, TaskKind::Run);
         assert_eq!(
             next.snapshot.summary,
             "user: earlier — assistant: ready\nuser: committed text — assistant: late answer"
@@ -609,7 +607,7 @@ fn memory_reload_and_both_non_reset_flush_forms_keep_late_commits_once() {
 async fn still_receipts_are_metadata_only_and_never_fold_into_memory_or_replay() {
     use deskdive::{
         config::AppConfig,
-        control::{CommandOrigin, CommandOutcome, ControlHandle, ControlRuntime, ExecutionMode},
+        control::{CommandOrigin, CommandOutcome, ControlHandle, ControlRuntime, TaskKind},
         models::{brain, routing::build_models},
         recording::{FakeRecordingBackend, RecordingController},
         telemetry::JsonlLedger,
@@ -706,7 +704,7 @@ async fn still_receipts_are_metadata_only_and_never_fold_into_memory_or_replay()
     assert!(std::path::Path::new(&movie.last_file.unwrap()).starts_with(&movies));
 
     // A mode change forces the next prompt to use folded Session Memory.
-    h.set_execution_mode(ExecutionMode::Guide).await.unwrap();
+    h.set_task_kind(TaskKind::Guide).await.unwrap();
     assert_eq!(
         h.command_with_origin(CommandOrigin::LocalText, "continue".into())
             .await
@@ -764,12 +762,21 @@ async fn still_receipts_are_metadata_only_and_never_fold_into_memory_or_replay()
         let items = request.body["messages"].as_array().unwrap();
         assert_eq!(serde_json::to_vec(&items[..end]).unwrap(), committed);
     }
-    let prefix = folded.body["messages"][0]["content"].as_str().unwrap();
-    assert_eq!(
-        prefix.lines().next().unwrap(),
-        r#"Session history: "user: first view — assistant: done\nuser: next view — assistant: done""#
+    let messages = folded.body["messages"].as_array().unwrap();
+    let instructions = messages[0]["content"].as_str().unwrap();
+    assert!(!instructions.contains("Session history:"), "{instructions}");
+    let prefix = messages[1..3]
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        prefix.contains(
+            r#"Session history: "user: first view — assistant: done\nuser: next view — assistant: done""#
+        ),
+        "{prefix}"
     );
-    assert!(prefix.contains("local reference"));
+    assert!(prefix.contains("local reference"), "{prefix}");
     assert_eq!(store.load().unwrap(), reference);
 
     // The owner publishes completed-turn telemetry on a blocking worker.

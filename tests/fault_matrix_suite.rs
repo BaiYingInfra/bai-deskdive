@@ -115,7 +115,7 @@ async fn attached_failures_preserve_resident_and_report_exactly_once() {
     home.configure(&http::config(&peer));
     let mut daemon = Resident::start(&home, &display).await;
     let mut expected = Vec::new();
-    for fault in http::matrix() {
+    for fault in http::matrix().chain([Fault::Status(503)]) {
         let client = process::run(daemon.command(process::RUN));
         // Attached clients receive typed failures, including when a provider
         // chooses an otherwise printable error label.
@@ -148,7 +148,7 @@ async fn attached_failures_preserve_resident_and_report_exactly_once() {
     failures.sort_by_key(|r| r["fields"]["turn"].as_u64().unwrap());
     for record in &failures {
         assert_eq!(record["fields"]["stage"], "Brain");
-        assert!(record["fields"]["pause"].is_number());
+        assert!(!record["fields"]["pause"].is_number(), "{record:?}");
     }
     assert_eq!(
         failures
@@ -297,7 +297,7 @@ async fn f15_missing_monitor_prevents_dispatch() {
     let mut daemon = Resident::start(&home, &display).await;
     let attached = process::run(daemon.command(process::RUN)).await;
     attached.failure("Command failed (Desktop, Failed)");
-    daemon.check(true).await;
+    daemon.check(false).await;
     daemon.resume().await;
     daemon.stop().await;
     no_requests(listener);
@@ -428,7 +428,7 @@ async fn f19_connect_preserves_bom_and_unmanaged_host_entries() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn pty_run_reports_before_eof() {
-    for fault in http::matrix() {
+    for fault in http::matrix().chain([Fault::Status(503)]) {
         let home = Home::new();
         let peer = fault::listen().await;
         home.configure(&http::config(&peer));

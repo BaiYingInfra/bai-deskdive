@@ -107,11 +107,7 @@ fn normalize_steps(steps: &mut [ActionBlockStep]) -> Result<(), HostError> {
 fn update(value: &mut Update) -> Result<(), HostError> {
     match value {
         Update::Ready(a) => action(a)?,
-        Update::Block(block) => {
-            let mut steps = block.steps().to_vec();
-            normalize_steps(&mut steps)?;
-            *block = steps.try_into()?;
-        }
+        Update::Block(block) => normalize_steps(block.steps_mut())?,
         Update::SceneDelta { changes, .. } => shapes(changes)?,
         Update::SemanticAction { intent, .. } => {
             intent.make_ascii_lowercase();

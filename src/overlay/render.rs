@@ -541,15 +541,16 @@ impl Renderer {
         presentation: &HudPresentation,
         top_offset: u32,
     ) -> Result<RenderedScene, OverlayError> {
-        let layout = PillLayout::live_with_fonts(
+        let layout = PillLayout::layout(
             scene,
             dock,
             HudOptions {
                 top_offset,
                 ..Default::default()
             },
-            presentation,
             &mut self.fonts,
+            true,
+            None,
         );
         let canvas = self.annotations(scene, workspace, presentation, layout.scale)?;
         let pill = self.pill(&scene.pill, &layout, "", None)?;
@@ -673,9 +674,8 @@ impl Renderer {
         &mut self,
         canvas: &mut Pixmap,
         workspace: Rect,
-        steps: &[ConfirmPreview],
+        steps: &[PlanPreview],
         scale: f32,
-        numbered: bool,
     ) {
         let local = |(x, y): (i32, i32)| {
             (
@@ -683,7 +683,7 @@ impl Renderer {
                 (y - workspace.y) as f32 + 0.5,
             )
         };
-        let ends = |step: &ConfirmPreview| match step.geometry {
+        let ends = |step: &PlanPreview| match step.geometry {
             PreviewGeometry::Target(t) => (t.point, t.point),
             PreviewGeometry::Drag { from, to } => (from, to),
         };
@@ -750,7 +750,7 @@ impl Renderer {
             let point = ends(step).1;
             let (x, y) = local(point);
             draw(PathBuilder::from_circle(x, y, 21. * scale), 2.5);
-            if numbered && let Some(index) = step.step_index {
+            if let Some(index) = step.step_index {
                 let label = match step.label.as_deref().filter(|t| !t.trim().is_empty()) {
                     Some(t) => format!("{index}  {t}"),
                     None => index.to_string(),
@@ -761,13 +761,8 @@ impl Renderer {
     }
     pub(super) fn has_annotations(scene: &Scene, presentation: &HudPresentation) -> bool {
         match presentation {
-            HudPresentation::Trusted(TrustedPresentation::DesktopReview { preview, .. }) => {
-                preview.is_some()
-            }
-            HudPresentation::DryRun(steps) => !steps.is_empty(),
-            HudPresentation::None => {
-                !matches!(scene.pill, PillState::Reviewing(_)) && !scene.shapes.is_empty()
-            }
+            HudPresentation::Plan(steps) => !steps.is_empty(),
+            HudPresentation::None => !scene.shapes.is_empty(),
         }
     }
 
@@ -782,25 +777,8 @@ impl Renderer {
         if !Self::has_annotations(scene, presentation) {
             return Ok(canvas);
         }
-        if let HudPresentation::Trusted(TrustedPresentation::DesktopReview {
-            preview: Some(preview),
-            ..
-        }) = presentation
-        {
-            self.previews(
-                &mut canvas,
-                workspace,
-                std::slice::from_ref(preview),
-                scale,
-                false,
-            );
-        }
-        if let HudPresentation::DryRun(steps) = presentation {
-            self.previews(&mut canvas, workspace, steps, scale, true);
-        }
-        if !matches!(presentation, HudPresentation::None)
-            || matches!(scene.pill, PillState::Reviewing(_))
-        {
+        if let HudPresentation::Plan(steps) = presentation {
+            self.previews(&mut canvas, workspace, steps, scale);
             self.clip_outputs(
                 &mut canvas,
                 workspace,
@@ -899,16 +877,7 @@ impl Renderer {
                 m
             }
         };
-        let (x, y) = if let Some(card) = &layout.card {
-            let summary = card.summary;
-            let bottom = summary.y as f32 + summary.height as f32 - card.overflow as f32;
-            (
-                summary.x as f32 + summary.width as f32 + 12. * s,
-                (summary.y as f32 + 10. * s).min(bottom - 8. * s),
-            )
-        } else {
-            (21. * s, layout.face_height() as f32 - 13. * s)
-        };
+        let (x, y) = (21. * s, layout.face_height() as f32 - 13. * s);
         if mark.paused {
             for dx in [-2., 2.] {
                 let x = x + dx * s;
@@ -923,27 +892,21 @@ impl Renderer {
             fill(p, &PathBuilder::from_circle(x, y, 4. * s).unwrap(), ACCENT);
         }
         let mut cell = Rect {
-            x: if layout.card.is_some() {
-                (x + 10. * s).round() as i32
-            } else {
-                layout.status.x
-            },
+            x: layout.status.x,
             y: (y - 8. * s).round() as i32,
             width: metrics.label_width,
             height: px(16.),
         };
         let mut left = cell.x as f32;
-        if layout.card.is_none() {
-            self.text(
-                p,
-                cell,
-                label,
-                INK,
-                (12. * s, Weight::SEMIBOLD, Align::Left),
-                false,
-            );
-            left += cell.width as f32 + 4. * s;
-        }
+        self.text(
+            p,
+            cell,
+            label,
+            INK,
+            (12. * s, Weight::SEMIBOLD, Align::Left),
+            false,
+        );
+        left += cell.width as f32 + 4. * s;
         for (i, byte) in mark.elapsed.bytes().enumerate() {
             let advance = if byte == b':' {
                 metrics.colon
@@ -990,325 +953,197 @@ impl Renderer {
         let c = I18nCatalog::new(layout.locale);
         let mut p = raster(layout.bounds)?;
         let radius = layout.radius();
-        face(
-            &mut p,
-            radius,
-            s,
-            if layout.card.is_some() { 250 } else { 240 },
-        );
-        if let Some(card) = &layout.card {
-            let b = Rect {
-                x: 0,
-                y: 0,
-                ..layout.bounds
-            };
-            let pad = px(2.) + px(0.75).max(1);
-            if let Some(path) = rounded(inset(b, pad, pad), radius.saturating_sub(pad) as f32) {
-                stroke(&mut p, &path, ACCENT, 2. * s);
+        face(&mut p, radius, s, 240);
+        let (x, y) = (21. * s, layout.status.height as f32 / 2.);
+        let center = layout.face_height() as f32 / 2.;
+        let segment = |p: &mut Pixmap, a, b, color, width| {
+            if let Some(path) = line_path(a, b) {
+                stroke(p, &path, color, width * s);
             }
-            let bottom =
-                (card.summary.y as u32 + card.summary.height).saturating_sub(card.overflow);
-            let line_h = line_height(s);
-            let pinned = card.summary.y as u32 + line_h <= bottom;
-            // A display change can carry over a scroll offset from another DPI.
-            let scroll_y = if pinned {
-                card.scroll / line_h * line_h
-            } else {
-                card.scroll
-            };
-            let vp = card.detail_viewport(s);
-            let mut write = |b: Rect, text: &str, color, weight, size| {
-                let mut y = b.y;
-                if !pinned || b == card.summary {
-                    y -= scroll_y as i32;
-                }
-                let viewport = if b == card.summary {
-                    vp
-                } else {
-                    let top = y.max(px(14.) as i32);
-                    let end = (y + b.height as i32).min(bottom as i32);
-                    Rect {
-                        y: top,
-                        height: (end - top).max(0) as u32,
-                        ..b
-                    }
-                };
-                if viewport.height == 0 {
-                    return;
-                }
-                let mut buffer = wrap_text(&mut self.fonts, text, Some(b.width), size, weight);
-                let mut scroll = buffer.scroll();
-                scroll.vertical = (viewport.y - y) as f32;
-                buffer.set_size(Some(b.width as f32), Some(viewport.height as f32));
-                buffer.set_scroll(scroll);
-                buffer.shape_until_scroll(&mut self.fonts, false);
-                draw_buffer(
-                    (&mut self.fonts, &mut self.cache),
-                    &mut p,
-                    viewport,
-                    color,
-                    &mut buffer,
-                );
-            };
-            write(
-                layout.status,
-                &card.title,
+        };
+        let pencil = |p: &mut Pixmap, x: f32, y: f32| {
+            segment(
+                p,
+                (x - 5. * s, y + 5. * s),
+                (x + 4. * s, y - 4. * s),
                 INK,
-                Weight::SEMIBOLD,
-                s * 16. / 14.,
+                3.,
             );
-            write(card.summary, &card.detail, MUTED, Weight::NORMAL, s);
-            if card.overflow > 0 && vp.height > 0 {
-                let top = vp.y as u32;
-                let height = vp.height;
-                let thumb = height as f32 * height as f32 / (height + card.overflow) as f32;
-                let y =
-                    top as f32 + (height as f32 - thumb) * scroll_y as f32 / card.overflow as f32;
-                if let Some(r) =
-                    tiny_skia::Rect::from_xywh((b.width - px(9.)) as f32, y, 2. * s, thumb)
-                {
-                    p.fill_rect(r, &paint(MUTED), Transform::identity(), None);
-                }
-            }
-            if let Some(timer) = card.timer
-                && let Some(secs) = state.review_seconds(Instant::now())
-            {
-                self.text(
-                    &mut p,
-                    timer,
-                    &c.format_auto_cancel(secs),
-                    AMBER,
-                    (13. * s, Weight::MEDIUM, Align::Left),
-                    false,
-                );
-            }
-            for (r, label, bg, fg) in [
-                (layout.cancel, card.decline, Color::rgb(53, 53, 57), INK),
-                (layout.confirm, card.accept, INK, COAL),
-            ] {
-                if let Some(r) = r
-                    && let Some(path) = rounded(r, 10. * s)
-                {
-                    fill(&mut p, &path, bg);
-                    self.text(
-                        &mut p,
-                        r,
-                        label,
-                        fg,
-                        (14. * s, Weight::SEMIBOLD, Align::Center),
-                        false,
-                    );
-                }
-            }
-        } else {
-            let (x, y) = (21. * s, layout.status.height as f32 / 2.);
-            let center = layout.face_height() as f32 / 2.;
-            let segment = |p: &mut Pixmap, a, b, color, width| {
-                if let Some(path) = line_path(a, b) {
-                    stroke(p, &path, color, width * s);
-                }
-            };
-            let pencil = |p: &mut Pixmap, x: f32, y: f32| {
-                segment(
-                    p,
-                    (x - 5. * s, y + 5. * s),
-                    (x + 4. * s, y - 4. * s),
-                    INK,
-                    3.,
-                );
-                segment(
-                    p,
-                    (x + 6. * s, y - 6. * s),
-                    (x + 6.2 * s, y - 6.2 * s),
-                    INK,
-                    3.,
-                );
-            };
-            if let Some(r) = layout.editor {
-                if *state == PillState::Editing {
-                    pencil(&mut p, x, y);
-                    self.editor(&mut p, r, editor, c.text(PlaceholderInput), s);
-                } else {
-                    pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
-                }
-            }
-            let key = match state {
-                PillState::Listening if layout.muted => {
-                    segment(&mut p, (x, y - 6. * s), (x, y + 1. * s), MUTED, 4.);
-                    segment(&mut p, (x, y + 4. * s), (x, y + 7. * s), INK, 1.6);
-                    segment(
-                        &mut p,
-                        (x - 6. * s, y - 6. * s),
-                        (x + 6. * s, y + 6. * s),
-                        COAL,
-                        4.,
-                    );
-                    segment(
-                        &mut p,
-                        (x - 6. * s, y - 6. * s),
-                        (x + 6. * s, y + 6. * s),
-                        INK,
-                        1.6,
-                    );
-                    StatusMicMuted
-                }
-                PillState::Listening => {
-                    for dx in [-5., 0., 5.] {
-                        let h = if dx == 0. { 6. } else { 3. };
-                        let color = if dx == 0. && voice.is_some() {
-                            ACCENT
-                        } else {
-                            INK
-                        };
-                        segment(
-                            &mut p,
-                            (x + dx * s, y - h * s),
-                            (x + dx * s, y + h * s),
-                            color,
-                            2.4,
-                        );
-                    }
-                    StatusListening
-                }
-                PillState::Paused => {
-                    for dx in [-3., 3.] {
-                        segment(
-                            &mut p,
-                            (x + dx * s, y - 5. * s),
-                            (x + dx * s, y + 5. * s),
-                            AMBER,
-                            3.,
-                        );
-                    }
-                    if let Some(r) = layout.resume {
-                        let cx = r.x as f32 + r.width as f32 / 2.;
-                        let y = center;
-                        let mut triangle = PathBuilder::new();
-                        triangle.move_to(cx - 4. * s, y - 6. * s);
-                        triangle.line_to(cx + 6. * s, y);
-                        triangle.line_to(cx - 4. * s, y + 6. * s);
-                        triangle.close();
-                        fill(&mut p, &triangle.finish().unwrap(), INK);
-                    }
-                    StatusPausedShort
-                }
-                PillState::Running => {
-                    fill(
-                        &mut p,
-                        &PathBuilder::from_circle(x, y, 6. * s).unwrap(),
-                        ACCENT,
-                    );
-                    stroke(
-                        &mut p,
-                        &line_path((x - 2. * s, y), (x + 2. * s, y)).unwrap(),
-                        INK,
-                        2. * s,
-                    );
-                    match phase {
-                        Some(HudPhase::Thinking) => PhaseThinking,
-                        Some(HudPhase::Locating) => PhaseLocating,
-                        Some(HudPhase::Moving) => PhaseMoving,
-                        Some(HudPhase::Clicking) => PhaseClicking,
-                        Some(HudPhase::Dragging) => PhaseDragging,
-                        Some(HudPhase::Scrolling) => PhaseScrolling,
-                        Some(HudPhase::Typing) => PhaseTyping,
-                        Some(HudPhase::Checking) => PhaseChecking,
-                        Some(HudPhase::Waiting) => PhaseWaiting,
-                        Some(HudPhase::BackgroundAction) => PhaseBackground,
-                        None => StatusRunning,
-                    }
-                }
-                PillState::Ready | PillState::Terminated => {
-                    let path = PathBuilder::from_circle(x, y, 5. * s).unwrap();
-                    if *state == PillState::Terminated {
-                        fill(&mut p, &path, MUTED);
-                        StatusStopped
-                    } else {
-                        stroke(&mut p, &path, INK, 1.8 * s);
-                        StatusReady
-                    }
-                }
-                PillState::Editing | PillState::Reviewing(_) => StatusEditing,
-            };
-            let mut status = layout.status;
-            if layout.review_unknown && *state != PillState::Editing {
-                let height = px(16.).min(status.height / 2);
-                status.height -= height;
-                let label = Rect {
-                    y: status.height as i32,
-                    height,
-                    ..status
-                };
-                self.text(
-                    &mut p,
-                    label,
-                    c.text(ReviewStatusUnknown),
-                    MUTED,
-                    (11. * s, Weight::MEDIUM, Align::Left),
-                    false,
-                );
-            }
-            if matches!(
-                state,
-                PillState::Listening | PillState::Running | PillState::Ready
-            ) && !layout.muted
-                && layout.notice.is_none()
-                && let Some(line) = voice.and_then(|line| line.label(layout.locale))
-            {
-                self.text(
-                    &mut p,
-                    status,
-                    line,
-                    INK,
-                    (14. * s, Weight::SEMIBOLD, Align::Right),
-                    true,
-                );
-            } else if matches!(state, PillState::Ready | PillState::Listening)
-                && !layout.muted
-                && layout.notice.is_none()
-                && let Some(view) = foreground
-            {
-                let target = c.text(foreground::target_key(view.target));
-                let detail = view
-                    .reply
-                    .as_ref()
-                    .map_or_else(|| c.text(view.notice), AssistantReply::preview);
-                let top = Rect {
-                    height: status.height / 2,
-                    ..status
-                };
-                let bottom = Rect {
-                    y: status.y + top.height as i32,
-                    ..top
-                };
-                self.text(
-                    &mut p,
-                    top,
-                    target,
-                    MUTED,
-                    (11. * s, Weight::MEDIUM, Align::Left),
-                    false,
-                );
-                self.text(
-                    &mut p,
-                    bottom,
-                    detail,
-                    INK,
-                    (13. * s, Weight::SEMIBOLD, Align::Left),
-                    false,
-                );
-            } else if *state != PillState::Editing {
-                self.wrapped(
-                    &mut p,
-                    status,
-                    c.text(layout.notice.unwrap_or(key)),
-                    s,
-                    Weight::SEMIBOLD,
-                    Align::Left,
-                );
+            segment(
+                p,
+                (x + 6. * s, y - 6. * s),
+                (x + 6.2 * s, y - 6.2 * s),
+                INK,
+                3.,
+            );
+        };
+        if let Some(r) = layout.editor {
+            if *state == PillState::Editing {
+                pencil(&mut p, x, y);
+                self.editor(&mut p, r, editor, c.text(PlaceholderInput), s);
+            } else {
+                pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
             }
         }
-        if let Some((area, text)) = &layout.review {
+        let key = match state {
+            PillState::Listening if layout.muted => {
+                segment(&mut p, (x, y - 6. * s), (x, y + 1. * s), MUTED, 4.);
+                segment(&mut p, (x, y + 4. * s), (x, y + 7. * s), INK, 1.6);
+                segment(
+                    &mut p,
+                    (x - 6. * s, y - 6. * s),
+                    (x + 6. * s, y + 6. * s),
+                    COAL,
+                    4.,
+                );
+                segment(
+                    &mut p,
+                    (x - 6. * s, y - 6. * s),
+                    (x + 6. * s, y + 6. * s),
+                    INK,
+                    1.6,
+                );
+                StatusMicMuted
+            }
+            PillState::Listening => {
+                for dx in [-5., 0., 5.] {
+                    let h = if dx == 0. { 6. } else { 3. };
+                    let color = if dx == 0. && voice.is_some() {
+                        ACCENT
+                    } else {
+                        INK
+                    };
+                    segment(
+                        &mut p,
+                        (x + dx * s, y - h * s),
+                        (x + dx * s, y + h * s),
+                        color,
+                        2.4,
+                    );
+                }
+                StatusListening
+            }
+            PillState::Paused => {
+                for dx in [-3., 3.] {
+                    segment(
+                        &mut p,
+                        (x + dx * s, y - 5. * s),
+                        (x + dx * s, y + 5. * s),
+                        AMBER,
+                        3.,
+                    );
+                }
+                if let Some(r) = layout.resume {
+                    let cx = r.x as f32 + r.width as f32 / 2.;
+                    let y = center;
+                    let mut triangle = PathBuilder::new();
+                    triangle.move_to(cx - 4. * s, y - 6. * s);
+                    triangle.line_to(cx + 6. * s, y);
+                    triangle.line_to(cx - 4. * s, y + 6. * s);
+                    triangle.close();
+                    fill(&mut p, &triangle.finish().unwrap(), INK);
+                }
+                StatusPausedShort
+            }
+            PillState::Running | PillState::Reviewing(_) => {
+                fill(
+                    &mut p,
+                    &PathBuilder::from_circle(x, y, 6. * s).unwrap(),
+                    ACCENT,
+                );
+                stroke(
+                    &mut p,
+                    &line_path((x - 2. * s, y), (x + 2. * s, y)).unwrap(),
+                    INK,
+                    2. * s,
+                );
+                match phase {
+                    Some(HudPhase::Thinking) => PhaseThinking,
+                    Some(HudPhase::Locating) => PhaseLocating,
+                    Some(HudPhase::Moving) => PhaseMoving,
+                    Some(HudPhase::Clicking) => PhaseClicking,
+                    Some(HudPhase::Dragging) => PhaseDragging,
+                    Some(HudPhase::Scrolling) => PhaseScrolling,
+                    Some(HudPhase::Typing) => PhaseTyping,
+                    Some(HudPhase::Checking) => PhaseChecking,
+                    Some(HudPhase::Waiting) => PhaseWaiting,
+                    Some(HudPhase::BackgroundAction) => PhaseBackground,
+                    None => StatusRunning,
+                }
+            }
+            PillState::Ready | PillState::Terminated => {
+                let path = PathBuilder::from_circle(x, y, 5. * s).unwrap();
+                if *state == PillState::Terminated {
+                    fill(&mut p, &path, MUTED);
+                    StatusStopped
+                } else {
+                    stroke(&mut p, &path, INK, 1.8 * s);
+                    StatusReady
+                }
+            }
+            PillState::Editing => StatusEditing,
+        };
+        let status = layout.status;
+        if matches!(
+            state,
+            PillState::Listening | PillState::Running | PillState::Ready
+        ) && !layout.muted
+            && layout.notice.is_none()
+            && let Some(line) = voice.and_then(|line| line.label(layout.locale))
+        {
+            self.text(
+                &mut p,
+                status,
+                line,
+                INK,
+                (14. * s, Weight::SEMIBOLD, Align::Right),
+                true,
+            );
+        } else if matches!(state, PillState::Ready | PillState::Listening)
+            && !layout.muted
+            && layout.notice.is_none()
+            && let Some(view) = foreground
+        {
+            let target = c.text(foreground::target_key(view.target));
+            let detail = view
+                .reply
+                .as_ref()
+                .map_or_else(|| c.text(view.notice), AssistantReply::preview);
+            let top = Rect {
+                height: status.height / 2,
+                ..status
+            };
+            let bottom = Rect {
+                y: status.y + top.height as i32,
+                ..top
+            };
+            self.text(
+                &mut p,
+                top,
+                target,
+                MUTED,
+                (11. * s, Weight::MEDIUM, Align::Left),
+                false,
+            );
+            self.text(
+                &mut p,
+                bottom,
+                detail,
+                INK,
+                (13. * s, Weight::SEMIBOLD, Align::Left),
+                false,
+            );
+        } else if *state != PillState::Editing {
+            self.wrapped(
+                &mut p,
+                status,
+                c.text(layout.notice.unwrap_or(key)),
+                s,
+                Weight::SEMIBOLD,
+                Align::Left,
+            );
+        }
+        if let Some((area, text)) = &layout.details {
             let mut buffer =
                 wrap_text(&mut self.fonts, text, Some(area.width), s, Weight::SEMIBOLD);
             draw_buffer(
@@ -1624,22 +1459,6 @@ impl Renderer {
 mod tests {
     use super::*;
 
-    fn cards(summary: &str) -> [(PillState, HudPresentation); 1] {
-        let prompt = ReviewPrompt {
-            review_id: 1,
-            presentation_id: 12,
-            details: ReviewDetails::from_summary(summary),
-            deadline: Instant::now() + std::time::Duration::from_secs(30),
-        };
-        [(
-            PillState::Reviewing(prompt.clone()),
-            HudPresentation::Trusted(TrustedPresentation::DesktopReview {
-                prompt,
-                preview: None,
-            }),
-        )]
-    }
-
     #[test]
     fn scrolled_preedit_keeps_the_mark_and_selection_in_the_editor() {
         let mut renderer = Renderer::new();
@@ -1701,15 +1520,16 @@ mod tests {
                 shapes: vec![],
                 pill: PillState::Listening,
             };
-            let mut layout = PillLayout::live_with_fonts(
+            let mut layout = PillLayout::layout(
                 &scene,
                 host,
                 HudOptions {
                     scale: Some(scale),
                     ..Default::default()
                 },
-                &HudPresentation::None,
                 &mut renderer.fonts,
+                true,
+                None,
             );
             let rest = layout.clone();
             let anchor = rest.bounds.x + rest.stop.unwrap().x;
@@ -1780,173 +1600,6 @@ mod tests {
                 glyphs.filter(|g| g.glyph_id != 0).count(),
                 text.chars().count()
             );
-        }
-    }
-
-    #[test]
-    fn trusted_cards_start_with_text_inside_a_perimeter_halo() {
-        let mut renderer = Renderer::new();
-        let host = Rect {
-            x: -800,
-            y: 40,
-            width: 800,
-            height: 600,
-        };
-        for (pill, presentation) in cards("Send report") {
-            let scene = Scene {
-                revision: 1,
-                bounds: host,
-                shapes: vec![],
-                pill,
-            };
-            let frame = renderer
-                .render(&scene, host, host, &presentation, 0)
-                .unwrap();
-            let color = |x, y| frame.pill.pixel(x, y).unwrap();
-            let vermilion = |x, y| {
-                let c = color(x, y);
-                (c.red(), c.green(), c.blue()) == (217, 78, 40)
-            };
-            assert!((0..12).any(|x| vermilion(x, 38)));
-            let (w, h) = (frame.pill.width(), frame.pill.height());
-            assert!((w - 8..w).any(|x| vermilion(x, 38)));
-            assert!((h - 8..h).any(|y| vermilion(40, y)));
-            assert!((14..46).any(|y| (18..60).any(|x| color(x, y).green() > 190)));
-            assert_eq!(frame.layout.status.x, 18);
-        }
-    }
-
-    #[test]
-    fn localized_card_controls_fit_and_stop_stays_put() {
-        use crate::{desktop::InputSource, i18n::Locale};
-        let mut renderer = Renderer::new();
-        for scale in [1., 1.5, 2.] {
-            for logical_width in [280, 640, 800] {
-                let host = Rect {
-                    x: -2048,
-                    y: 10,
-                    width: (logical_width as f32 * scale) as u32,
-                    height: 1080,
-                };
-
-                for locale in Locale::ALL {
-                    for (pill, presentation) in
-                        cards("Enviar informe | 送信前に内容を確認してください")
-                    {
-                        let scene = Scene {
-                            revision: 1,
-                            bounds: host,
-                            shapes: vec![],
-                            pill,
-                        };
-                        let layout = PillLayout::live_with_fonts(
-                            &scene,
-                            host,
-                            HudOptions {
-                                locale,
-                                scale: Some(scale),
-                                ..Default::default()
-                            },
-                            &presentation,
-                            &mut renderer.fonts,
-                        );
-                        let card = layout.card.as_ref().unwrap();
-
-                        let stop = layout.stop.unwrap();
-                        assert_eq!(
-                            stop.x as u32 + stop.width + (18. * scale).round() as u32,
-                            layout.bounds.width
-                        );
-                        let buttons = [
-                            (layout.confirm.unwrap(), card.accept),
-                            (layout.cancel.unwrap(), card.decline),
-                            (stop, I18nCatalog::new(locale).text(MsgKey::BtnStop)),
-                        ];
-                        for (r, label) in buttons {
-                            assert!(r.x >= 0 && r.x as u32 + r.width <= layout.bounds.width);
-                            assert!(r.y >= 0 && r.y as u32 + r.height <= layout.bounds.height);
-                            let mut sample =
-                                Buffer::new_empty(Metrics::new(14. * scale, 36. * scale));
-                            sample.set_text(
-                                label,
-                                &Attrs::new().weight(Weight::BOLD),
-                                Shaping::Advanced,
-                                None,
-                            );
-                            sample.shape_until_scroll(&mut renderer.fonts, false);
-                            assert!(
-                                sample.layout_runs().all(|run| run.line_w <= r.width as f32),
-                                "{label:?} {r:?}"
-                            );
-                            for b in [
-                                Some(layout.status),
-                                card.timer,
-                                Some(card.summary),
-                                layout.confirm,
-                                layout.cancel,
-                                layout.stop,
-                            ]
-                            .into_iter()
-                            .flatten()
-                            .filter(|b| *b != r)
-                            {
-                                assert!(
-                                    r.x + r.width as i32 <= b.x
-                                        || b.x + b.width as i32 <= r.x
-                                        || r.y + r.height as i32 <= b.y
-                                        || b.y + b.height as i32 <= r.y,
-                                    "{locale:?} {r:?} overlaps {b:?}"
-                                );
-                            }
-                        }
-                        assert_eq!(
-                            layout.hit_test(
-                                &scene.pill,
-                                stop.x + 5,
-                                stop.y + 5,
-                                Instant::now(),
-                                InputSource::Physical
-                            ),
-                            Some(OverlayEvent::StopClicked)
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn narrow_cards_display_the_end_of_a_wrapped_summary() {
-        let mut renderer = Renderer::new();
-        let host = Rect {
-            x: -280,
-            y: 50,
-            width: 280,
-            height: 600,
-        };
-        let a = cards("Enviar el informe del proyecto al equipo de revisión A");
-        let b = cards("Enviar el informe del proyecto al equipo de revisión B");
-        for (first, second) in a.into_iter().zip(b) {
-            let mut paint = |(pill, presentation)| {
-                let scene = Scene {
-                    revision: 1,
-                    bounds: host,
-                    shapes: vec![],
-                    pill,
-                };
-                let layout = PillLayout::live_with_fonts(
-                    &scene,
-                    host,
-                    HudOptions {
-                        locale: crate::i18n::Locale::Es,
-                        ..Default::default()
-                    },
-                    &presentation,
-                    &mut renderer.fonts,
-                );
-                renderer.pill(&scene.pill, &layout, "", None).unwrap()
-            };
-            assert!(paint(first).data() != paint(second).data());
         }
     }
 }

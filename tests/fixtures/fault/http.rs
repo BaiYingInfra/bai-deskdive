@@ -9,7 +9,7 @@ const CHAT: &str = "/C3_PRIVATE_route/v1/chat/completions";
 
 pub fn config(peer: &TcpListener) -> String {
     format!(
-        r#"version=1
+        r#"version=2
 [routing]
 brain="peer"
 speech="disabled"
@@ -200,7 +200,7 @@ impl Fault {
                         super::redacted(&result.to_string());
                         if mixed {
                             check(last - 1, "good", "skipped");
-                            let stop = json!({"choices":[{"delta":{"content":"corrected"},"finish_reason":"stop"}]});
+                            let stop = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"end","function":{"name":"finish","arguments":"{\"status\":\"completed\",\"summary\":\"corrected\"}"}}]},"finish_reason":"tool_calls"}]});
                             req.reply(200, "text/event-stream", &format!("data: {stop}\n\n"))
                                 .await;
                             continue;

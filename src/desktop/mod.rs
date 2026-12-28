@@ -36,6 +36,7 @@ pub use driver::FRAME_HISTORY_BYTES;
 use driver::{DesktopCore, Driver};
 pub use fake::FakeDesktop;
 pub use focus::{FocusCandidate, FocusMatch};
+pub(crate) use geometry::RegionMap;
 pub use geometry::{CoordinateMapper, LogicalPoint};
 pub use index::{ObservationIndex, ObservationRef, ObservationStamp};
 #[cfg(target_os = "macos")]
@@ -79,7 +80,7 @@ pub fn platform_desktop() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
 }
 
 pub fn platform_desktop_with_settings(
-    _settings: &crate::config::ControlSettings,
+    settings: &crate::config::ControlSettings,
 ) -> Result<Arc<dyn DesktopBackend>, DesktopError> {
     #[cfg(target_os = "linux")]
     {
@@ -96,11 +97,19 @@ pub fn platform_desktop_with_settings(
                     }
                     None => {}
                 }
-                #[cfg(feature = "wayland")]
-                if control.backend == crate::session::Session::Wayland {
-                    return Ok(Arc::new(wayland::WaylandDesktop::with_settings(_settings)?));
+                match control.backend {
+                    crate::session::Session::X11 => {
+                        Ok(Arc::new(X11Desktop::with_settings(settings)?))
+                    }
+                    #[cfg(feature = "wayland")]
+                    crate::session::Session::Wayland => {
+                        Ok(Arc::new(wayland::WaylandDesktop::with_settings(settings)?))
+                    }
+                    #[cfg(not(feature = "wayland"))]
+                    crate::session::Session::Wayland => Err(DesktopError::Unavailable(
+                        crate::session::NO_WAYLAND_BUILD.into(),
+                    )),
                 }
-                desktop_for(control.backend)
             }
             Outcome::Unsupported { reason, .. } => Err(DesktopError::Unavailable(reason)),
             Outcome::NeedsChoice { reason, .. } => Err(DesktopError::Unavailable(format!(
@@ -114,11 +123,11 @@ pub fn platform_desktop_with_settings(
     }
     #[cfg(target_os = "windows")]
     {
-        Ok(Arc::new(Win32Desktop::new()?))
+        Ok(Arc::new(Win32Desktop::with_settings(settings)?))
     }
     #[cfg(target_os = "macos")]
     {
-        Ok(Arc::new(MacDesktop::new()?))
+        Ok(Arc::new(MacDesktop::with_settings(settings)?))
     }
 }
 
@@ -147,6 +156,27 @@ pub enum TextEntryEvidence {
     Unavailable,
 }
 
+/// Explicit visibility outcome separating allowlist rules, exclusions, and coverage gaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisibilityOutcome {
+    Allowed,
+    Excluded,
+    NotAllowlisted,
+    UnverifiedIdentity,
+    IncompleteCoverage { platform: &'static str },
+}
+
+impl From<VisibilityOutcome> for AppCoverage {
+    fn from(outcome: VisibilityOutcome) -> Self {
+        match outcome {
+            VisibilityOutcome::Allowed => Self::Covered,
+            VisibilityOutcome::Excluded | VisibilityOutcome::NotAllowlisted => Self::Excluded,
+            VisibilityOutcome::UnverifiedIdentity
+            | VisibilityOutcome::IncompleteCoverage { .. } => Self::Uncertain,
+        }
+    }
+}
+
 /// Proof for the entire native capture source, before cropping. Missing window
 /// identity or incomplete enumeration cannot establish coverage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,7 +197,74 @@ impl From<AppCoverage> for CheckResult {
     }
 }
 
+/// Match native application IDs and executable names only. Window titles,
+/// web page text and browser extensions do not establish an app identity.
+pub fn is_password_manager(app: &str) -> bool {
+    let name = app.rsplit(['/', '\\']).next().unwrap_or(app);
+    let name = name
+        .rsplit_once('.')
+        .filter(|(_, ext)| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("desktop"))
+        .map_or(name, |(stem, _)| stem);
+    [
+        "1Password",
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "Bitwarden",
+        "com.bitwarden.desktop",
+        "com.bitwarden.desktop.mas",
+        "KeePass",
+        "KeePass2",
+        "KeePassXC",
+        "org.keepassxc.KeePassXC",
+        "KeePassX",
+        "org.keepassx.keepassx",
+        "com.apple.Passwords",
+        "Dashlane",
+        "com.dashlane.dashlanephonefinal",
+        "Proton Pass",
+        "ProtonPass",
+        "me.proton.pass",
+        "com.protonpass.www",
+    ]
+    .iter()
+    .any(|id| name.eq_ignore_ascii_case(id) || app.eq_ignore_ascii_case(id))
+}
+
+/// Native backends supply window state before any crop. No Z-order or
+/// full-occlusion proof is inferred from the foreground window.
+#[derive(Clone, Copy)]
+pub struct VisibleWindow<'a> {
+    pub app: &'a str,
+    pub bounds: Option<Rect>,
+    pub visible: bool,
+    pub minimized: bool,
+    pub cloaked: bool,
+}
+
+impl VisibleWindow<'_> {
+    pub fn protects(self, source: Rect) -> bool {
+        self.visible
+            && !self.minimized
+            && !self.cloaked
+            && is_password_manager(self.app)
+            && self.bounds.is_none_or(|bounds| {
+                bounds.width == 0 || bounds.height == 0 || bounds.overlap_area(source) > 0
+            })
+    }
+}
+
+pub type CaptureBoundsResult = Result<(Option<String>, Rect), DesktopError>;
+
 pub trait DesktopBackend: Send + Sync {
+    /// Bound independently of PrivacyConfig so the preset never opts a
+    /// compositor into a user-defined exclusion or allowlist.
+    fn configure_boundaries(&self, _settings: &crate::config::BoundariesConfig) {}
+
+    /// Include this revision in cached observation, crop and OCR identities.
+    fn visibility_revision(&self) -> u64 {
+        0
+    }
+
     fn source_revision(&self, _observation_id: u64) -> u64 {
         0
     }
@@ -241,6 +338,21 @@ pub trait DesktopBackend: Send + Sync {
         }
     }
 
+    /// Bind the full observation visibility policy (`#380`). Backends without
+    /// allowlist enforcement fail closed when any allowlist opt-in is configured.
+    fn configure_visibility(
+        &self,
+        privacy: &crate::config::PrivacyConfig,
+    ) -> Result<(), DesktopError> {
+        if privacy.has_allowlist() {
+            Err(DesktopError::Unavailable(
+                "Observation allowlist coverage unavailable".into(),
+            ))
+        } else {
+            self.configure_exclusions(&privacy.excluded_apps)
+        }
+    }
+
     /// Check the full native source before any ROI, scaling or publication.
     fn app_coverage(&self, _source: Rect, excluded_apps: &[String]) -> AppCoverage {
         if excluded_apps.is_empty() {
@@ -276,6 +388,14 @@ pub trait DesktopBackend: Send + Sync {
     }
 
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>>;
+
+    /// Resolve capture bounds for `request` without mutating observation history.
+    fn capture_bounds(
+        &self,
+        _request: &CaptureRequest,
+    ) -> BoxFuture<'_, Option<CaptureBoundsResult>> {
+        Box::pin(std::future::ready(None))
+    }
 
     /// Capture a HUD-excluded frame without mutating the 16-slot observation pool
     /// or incrementing the foreground observation sequence.
@@ -359,10 +479,13 @@ pub trait DesktopBackend: Send + Sync {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureRequest {
-    /// None selects the virtual desktop.
+    /// None selects the default capture source (foreground display unless full_desktop is set).
     pub monitor_id: Option<String>,
     /// Maximum output (width, height) in pixels, preserving aspect ratio.
     pub max_size: Option<(u32, u32)>,
+    /// Explicit full virtual-desktop override taking precedence over foreground-display default.
+    #[serde(default, skip_serializing_if = "crate::control::is_false")]
+    pub full_desktop: bool,
 }
 
 #[derive(Clone)]

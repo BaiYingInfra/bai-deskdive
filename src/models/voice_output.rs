@@ -12,7 +12,7 @@ use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
     InteractiveCapabilities, ModelError, Pcm, PlaybackKey, PlaybackPrecision, SessionMeter,
-    brain::transport::{Transport, parse_endpoint},
+    brain::transport::{self, Transport, parse_endpoint},
     catalog::is_local_host,
 };
 use crate::{
@@ -233,10 +233,7 @@ impl Http {
             .await
             .map_err(transport_error)?;
         if !response.status().is_success() {
-            return Err(ModelError::Transport(format!(
-                "HTTP {}",
-                response.status().as_u16()
-            )));
+            return Err(transport::http_error(response).await.error);
         }
         if !compatible_pcm(response.headers(), self.sample_rate)
             || response
@@ -304,7 +301,7 @@ fn transport_error(error: reqwest::Error) -> ModelError {
     if error.is_timeout() {
         ModelError::DeadlineExceeded
     } else {
-        ModelError::Transport("Voice synthesis request failed".into())
+        transport::transport_error("Voice synthesis request failed", &error)
     }
 }
 
@@ -1210,7 +1207,9 @@ mod tests {
             play_final(output.as_deref(), false, &text, &audio, KEY),
             respond(&listener, 400, "text/plain", error.as_bytes()),
         );
-        assert!(matches!(result, Err(ModelError::Transport(detail)) if detail == "HTTP 400"));
+        assert!(
+            matches!(result, Err(ModelError::Http { status: 400, message }) if message == "Voice synthesis: HTTP 400")
+        );
         assert_eq!(audio.playback_key(), None);
         assert_eq!(text, REPLY);
     }

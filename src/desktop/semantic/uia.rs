@@ -1,4 +1,4 @@
-//! One bounded UIA request per windowless, supervised copy of DeskDive.
+//! Supervised UIA probes. Only a typing operation can reuse an editor helper.
 //! The parent never creates a COM object or waits for an apartment to exit.
 
 #[cfg(windows)]
@@ -6,7 +6,7 @@ use crate::desktop::win32_plan::text::Element;
 #[cfg(windows)]
 use std::process::ExitCode;
 use std::{
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read, Write},
     path::PathBuf,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -28,12 +28,14 @@ use crate::{
         },
     },
     subprocess::{
-        HelperConfig, HelperError, HelperKind, OsSupervisor, STATELESS_TIMEOUT, Supervisor,
+        Helper, HelperConfig, HelperError, HelperKind, OsSupervisor, STATELESS_TIMEOUT, Supervisor,
     },
     surface::SurfaceBindingRef,
 };
 
 const HELPER_ARG: &str = "--deskdive-uia-helper";
+const EDITOR_ARG: &str = "--deskdive-uia-editor";
+const EDITOR_REPLY_LIMIT: usize = 8192;
 const MAX_REQUEST: usize = 64 * 1024;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
 // Includes starting the supervised process and enumerating its raw view.
@@ -159,6 +161,9 @@ enum Query {
     Snapshot {
         binding: SurfaceBindingRef,
         topology_revision: u64,
+        #[cfg(windows)]
+        #[serde(default)]
+        privacy: crate::config::PrivacyConfig,
         excluded_apps: Vec<String>,
         #[serde(with = "Limits")]
         limits: SnapshotLimits,
@@ -168,7 +173,11 @@ enum Query {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum ButtonRequest {
-    Discover(String),
+    Discover {
+        application: String,
+        #[cfg(windows)]
+        privacy: crate::config::PrivacyConfig,
+    },
     Resolve {
         application: String,
         label: String,
@@ -252,6 +261,13 @@ fn transport_error(error: HelperError) -> DesktopError {
 
 impl Client {
     #[cfg(windows)]
+    fn privacy() -> Result<crate::config::PrivacyConfig, DesktopError> {
+        crate::desktop::driver::semantic_privacy()
+            .map(|policy| (*policy).clone())
+            .ok_or_else(|| DesktopError::Unavailable("Ambiguous observation policy".into()))
+    }
+
+    #[cfg(windows)]
     async fn button(
         &self,
         request: ButtonRequest,
@@ -300,10 +316,110 @@ impl Client {
         let base_us = self.clock_origin.elapsed().as_micros() as u64;
         helper.send(request).await.map_err(transport_error)?;
         let bytes = helper.receive().await.map_err(transport_error)?;
+        #[cfg(windows)]
+        if let Query::Snapshot { privacy, .. }
+        | Query::Button {
+            request: ButtonRequest::Discover { privacy, .. },
+            ..
+        } = &query
+            && crate::desktop::driver::semantic_privacy().as_deref() != Some(privacy)
+        {
+            return Err(DesktopError::Cancelled);
+        }
         let (offset_us, reply): (u64, Reply) =
             serde_json::from_slice(&bytes).map_err(|_| transport_error(HelperError::Io))?;
         Ok((base_us.saturating_add(offset_us), reply))
     }
+}
+
+/// Own the transport only for one text action. An unsupported property is
+/// still a fresh reply. A broken transport cannot supply a later character.
+#[derive(Default)]
+pub(crate) struct EditorSession {
+    helper: Option<Box<dyn Helper>>,
+    serial: u64,
+}
+
+impl EditorSession {
+    /// Once a character query was sent, a lost or mismatched reply must
+    /// stop the remaining text. Never restart the helper mid-action.
+    pub(crate) fn interrupted(&self) -> bool {
+        self.serial != 0 && self.helper.is_none()
+    }
+
+    async fn sample(
+        &mut self,
+        supervisor: &dyn Supervisor,
+        executable: &std::path::Path,
+    ) -> Result<Reply, DesktopError> {
+        let started = Instant::now();
+        let helper = match self.helper.take() {
+            Some(helper) => helper,
+            None if self.serial == 0 => {
+                // The supervisor's framed transport keeps stdin open, bounds
+                // each record and monitors the process until this handle drops.
+                let mut config = HelperConfig::new(
+                    HelperKind::ExternalSurface,
+                    executable.into(),
+                    8,
+                    EDITOR_REPLY_LIMIT,
+                );
+                config.timeout = STATELESS_TIMEOUT;
+                config.args.push(EDITOR_ARG.into());
+                supervisor
+                    .spawn(config, CancellationToken::new())
+                    .await
+                    .map_err(transport_error)?
+            }
+            None => return Err(transport_error(HelperError::Exited)),
+        };
+        self.serial += 1;
+        helper
+            .send(self.serial.to_be_bytes().to_vec())
+            .await
+            .map_err(transport_error)?;
+        let bytes = helper.receive().await.map_err(transport_error)?;
+        let (serial, reply): (u64, Reply) =
+            serde_json::from_slice(&bytes).map_err(|_| transport_error(HelperError::Io))?;
+        if serial != self.serial || started.elapsed() >= STATELESS_TIMEOUT {
+            return Err(transport_error(HelperError::TimedOut));
+        }
+        if matches!(
+            reply,
+            Reply::Entry {
+                protected: false,
+                ..
+            } | Reply::Unavailable(_)
+        ) {
+            self.helper = Some(helper);
+        }
+        Ok(reply)
+    }
+}
+
+fn serve_editor(
+    mut input: impl Read,
+    mut output: impl Write,
+    mut sample: impl FnMut() -> Reply,
+) -> io::Result<()> {
+    for serial in 1u64.. {
+        let mut request = [0; 12];
+        if input.read(&mut request[..1])? == 0 {
+            return Ok(());
+        }
+        input.read_exact(&mut request[1..])?;
+        if request[..4] != 8u32.to_be_bytes() || request[4..] != serial.to_be_bytes() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let bytes = serde_json::to_vec(&(serial, sample()))?;
+        if bytes.len() > EDITOR_REPLY_LIMIT {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        output.write_all(&(bytes.len() as u32).to_be_bytes())?;
+        output.write_all(&bytes)?;
+        output.flush()?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -312,26 +428,35 @@ impl super::SemanticCoordinator {
     /// Name, Value, TextPattern data or the raw ARIA property string.
     pub(crate) async fn focused_editor(
         &self,
-        classify: bool,
-    ) -> Result<(WindowIdentity, bool, Option<Element>), DesktopError> {
-        let unavailable = || DesktopError::Unavailable("UIA focus unavailable".into());
+        session: Option<&mut EditorSession>,
+    ) -> Result<(WindowIdentity, bool, Option<Element>), EntryReason> {
         let client = Client {
-            executable: HELPER_EXE.get().ok_or_else(unavailable)?,
+            executable: HELPER_EXE.get().ok_or(EntryReason::Unsupported)?,
             clock_origin: Instant::now(),
         };
-        let (_, reply) = self
+        let reply = self
             .entry
             .run(STATELESS_TIMEOUT, || {
-                Box::pin(client.query(Query::Editor { classify }))
+                Box::pin(async move {
+                    match session {
+                        Some(session) => session.sample(&OsSupervisor, client.executable).await,
+                        None => client
+                            .query(Query::Editor { classify: true })
+                            .await
+                            .map(|(_, reply)| reply),
+                    }
+                })
             })
-            .await?;
+            .await
+            .map_err(|_| EntryReason::QueryFailed)?;
         match reply {
             Reply::Entry {
                 window,
                 protected,
                 element,
             } => Ok((window, protected, element)),
-            _ => Err(unavailable()),
+            Reply::Unavailable(reason) => Err(reason),
+            _ => Err(EntryReason::QueryFailed),
         }
     }
 }
@@ -363,10 +488,11 @@ impl SemanticProvider for Client {
         excluded: &'a [String],
     ) -> BoxFuture<'a, Result<BackgroundDiscovery, DesktopError>> {
         Box::pin(async move {
-            match self
-                .button(ButtonRequest::Discover(application.into()), excluded)
-                .await?
-            {
+            let request = ButtonRequest::Discover {
+                application: application.into(),
+                privacy: Self::privacy()?,
+            };
+            match self.button(request, excluded).await? {
                 Reply::Choices(labels) => Ok(labels),
                 _ => Err(transport_error(HelperError::Io)),
             }
@@ -457,6 +583,8 @@ impl SemanticProvider for Client {
                 .query(Query::Snapshot {
                     binding,
                     topology_revision,
+                    #[cfg(windows)]
+                    privacy: Self::privacy()?,
                     excluded_apps: excluded_apps.to_vec(),
                     limits,
                 })
@@ -486,6 +614,12 @@ impl SemanticProvider for Client {
 /// immediately for a helper, otherwise register this executable for the session.
 #[cfg(windows)]
 pub fn try_run_helper() -> Option<ExitCode> {
+    if std::env::args_os().skip(1).eq([EDITOR_ARG]) {
+        return Some(match native::editors() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        });
+    }
     if !std::env::args_os().skip(1).eq([HELPER_ARG]) {
         let _ = HELPER_EXE.set(std::env::current_exe().ok()?);
         return None;
@@ -587,7 +721,7 @@ mod native {
                 PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
             },
         },
-        UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible},
+        UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId},
     };
 
     fn reason(error: windows::core::Error) -> EntryReason {
@@ -728,7 +862,7 @@ mod native {
     fn windows() -> Result<Vec<HWND>, DesktopError> {
         unsafe extern "system" fn collect(raw: HANDLE, param: LPARAM) -> i32 {
             let out = unsafe { &mut *(param as *mut Vec<HWND>) };
-            if unsafe { IsWindowVisible(raw) } != 0 {
+            if win32::visible(raw) {
                 if out.len() >= buttons::MAX_NODES {
                     return 0;
                 }
@@ -849,6 +983,7 @@ mod native {
         application: &str,
         label: Option<&str>,
         excluded: &[String],
+        discovery: Option<&crate::config::PrivacyConfig>,
     ) -> Result<Buttons<(BackgroundTargetBinding, Candidate)>, DesktopError> {
         semantic::check_application(application, excluded)?;
         let walker = unsafe { uia.RawViewWalker() }.map_err(unreadable)?;
@@ -860,6 +995,17 @@ mod native {
             let Some(window) = WindowPin::read(hwnd, application, excluded)? else {
                 continue;
             };
+            // Discovery discloses labels. A grant for a specific press
+            // alone cannot make the application's controls observable.
+            if let Some(privacy) = discovery
+                && win32::visibility(
+                    &format!("{:p}", hwnd.0),
+                    Some(application),
+                    crate::control::policy::ObservationAllowlist(privacy),
+                ) != crate::desktop::VisibilityOutcome::Allowed
+            {
+                return Err(DesktopError::Unavailable("Application excluded".into()));
+            }
             if process
                 .replace(window.pid)
                 .is_some_and(|id| id != window.pid)
@@ -942,13 +1088,17 @@ mod native {
         excluded: &[String],
     ) -> Result<Reply, DesktopError> {
         let (expected, dispatch) = match request {
-            ButtonRequest::Discover(application) => {
-                return buttons(uia, &application, None, excluded)?
+            ButtonRequest::Discover {
+                application,
+                privacy,
+            } => {
+                return buttons(uia, &application, None, excluded, Some(&privacy))?
                     .discovery()
                     .map(Reply::Choices);
             }
             ButtonRequest::Resolve { application, label } => {
-                let (pin, _) = buttons(uia, &application, Some(&label), excluded)?.selected()?;
+                let (pin, _) =
+                    buttons(uia, &application, Some(&label), excluded, None)?.selected()?;
                 return Ok(Reply::Resolved(pin));
             }
             ButtonRequest::Recheck(pin) => (pin, None),
@@ -959,8 +1109,14 @@ mod native {
             } => (binding, Some((permit, deadline_ms))),
         };
         expected.check(excluded)?;
-        let (pin, candidate) =
-            buttons(uia, &expected.application, Some(&expected.label), excluded)?.selected()?;
+        let (pin, candidate) = buttons(
+            uia,
+            &expected.application,
+            Some(&expected.label),
+            excluded,
+            None,
+        )?
+        .selected()?;
         if pin != expected {
             return Err(semantic::stale_button());
         }
@@ -997,18 +1153,31 @@ mod native {
         }
     }
 
+    fn automation() -> Result<(IUIAutomation, Apartment), EntryReason> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .ok()
+            .map_err(reason)?;
+        let apartment = Apartment;
+        let uia = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+            .map_err(reason)?;
+        Ok((uia, apartment))
+    }
+
+    pub(super) fn editors() -> io::Result<()> {
+        let (uia, _apartment) = automation().map_err(|_| io::ErrorKind::Other)?;
+        let result = serve_editor(io::stdin().lock(), io::stdout().lock(), || {
+            focused_entry(&uia, Some(false)).unwrap_or_else(Reply::Unavailable)
+        });
+        drop(uia);
+        result
+    }
+
     pub(super) fn query(request: Query) -> (u64, Reply) {
         let started = Instant::now();
-        // All COM references die on this thread before CoUninitialize.
-        if let Err(error) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
-            return (0, Reply::Unavailable(reason(error)));
-        }
-        let _apartment = Apartment;
-        let uia: IUIAutomation =
-            match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
-                Ok(uia) => uia,
-                Err(error) => return (0, Reply::Unavailable(reason(error))),
-            };
+        let (uia, _apartment) = match automation() {
+            Ok(session) => session,
+            Err(reason) => return (0, Reply::Unavailable(reason)),
+        };
         let sampled = started.elapsed().as_micros() as u64;
         let reply = match request {
             Query::Button {
@@ -1025,6 +1194,7 @@ mod native {
             Query::Snapshot {
                 binding,
                 topology_revision,
+                privacy,
                 excluded_apps,
                 limits,
             } => snapshot(
@@ -1032,10 +1202,12 @@ mod native {
                 started,
                 binding,
                 topology_revision,
+                &privacy,
                 &excluded_apps,
                 limits,
             ),
         };
+        drop(uia);
         (sampled, reply.unwrap_or_else(Reply::Unavailable))
     }
 
@@ -1044,11 +1216,18 @@ mod native {
         started: Instant,
         binding: SurfaceBindingRef,
         revision: u64,
+        privacy: &crate::config::PrivacyConfig,
         excluded_apps: &[String],
         mut limits: SnapshotLimits,
     ) -> Result<Reply, EntryReason> {
         let (hwnd, window) = win32::foreground_identity().ok_or(EntryReason::NoValue)?;
-        if win32::excluded_class(hwnd, excluded_apps) {
+        if win32::excluded_class(hwnd, excluded_apps)
+            || win32::visibility(
+                &window.id,
+                window.app.as_deref(),
+                crate::control::policy::ObservationAllowlist(privacy),
+            ) != crate::desktop::VisibilityOutcome::Allowed
+        {
             return Err(EntryReason::Excluded);
         }
         // Bound the JSON record even with worst-case escaping.
@@ -1395,6 +1574,159 @@ mod tests {
             app: Some("editor.exe".into()),
             process_id: Some(7),
             lifetime: None,
+        }
+    }
+
+    fn editor_reply(protected: bool) -> Reply {
+        Reply::Entry {
+            window: window(),
+            protected,
+            #[cfg(windows)]
+            element: None,
+        }
+    }
+
+    #[test]
+    fn editor_wire_samples_each_request_and_rejects_replay_or_truncation() {
+        let record = |n: u64| [8u32.to_be_bytes().as_slice(), &n.to_be_bytes()].concat();
+        let mut samples = 0;
+        let mut output = Vec::new();
+        let requests = [record(1), record(2)].concat();
+        serve_editor(requests.as_slice(), &mut output, || {
+            samples += 1;
+            editor_reply(samples == 2)
+        })
+        .unwrap();
+        assert_eq!(samples, 2);
+        let mut input = output.as_slice();
+        for i in 1..=2 {
+            let mut size = [0; 4];
+            input.read_exact(&mut size).unwrap();
+            let (bytes, rest) = input.split_at(u32::from_be_bytes(size) as usize);
+            let (serial, reply): (u64, Reply) = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(serial, i);
+            assert!(matches!(reply, Reply::Entry { protected, .. } if protected == (i == 2)));
+            input = rest;
+        }
+        assert!(input.is_empty());
+        for request in [record(2), record(1)[..11].to_vec(), vec![0; 12]] {
+            assert!(serve_editor(request.as_slice(), io::sink(), || panic!()).is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn editor_transport_never_restarts_or_replays_a_failed_unit() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        #[derive(Clone, Copy)]
+        enum End {
+            Protected,
+            UnsupportedThenProtected,
+            Exit,
+            Timeout,
+            Replay,
+        }
+        struct Fixture {
+            end: End,
+            starts: AtomicUsize,
+            requests: Arc<AtomicUsize>,
+            stopped: CancellationToken,
+        }
+        struct Process(End, Arc<AtomicUsize>, CancellationToken);
+        impl Supervisor for Fixture {
+            fn spawn(
+                &self,
+                config: HelperConfig,
+                _: CancellationToken,
+            ) -> BoxFuture<'_, Result<Box<dyn Helper>, HelperError>> {
+                assert_eq!(config.kind, HelperKind::ExternalSurface);
+                assert_eq!(config.timeout, STATELESS_TIMEOUT);
+                self.starts.fetch_add(1, SeqCst);
+                let process = Process(self.end, self.requests.clone(), self.stopped.clone());
+                Box::pin(async move { Ok(Box::new(process) as Box<dyn Helper>) })
+            }
+        }
+        impl Drop for Process {
+            fn drop(&mut self) {
+                self.cancel();
+            }
+        }
+        impl Helper for Process {
+            fn cancel(&self) {
+                self.2.cancel();
+            }
+            fn send(&self, bytes: Vec<u8>) -> BoxFuture<'_, Result<(), HelperError>> {
+                let n = self.1.fetch_add(1, SeqCst) + 1;
+                assert_eq!(bytes, (n as u64).to_be_bytes());
+                Box::pin(async { Ok(()) })
+            }
+            fn receive(&self) -> BoxFuture<'_, Result<Vec<u8>, HelperError>> {
+                Box::pin(async move {
+                    let mut serial = self.1.load(SeqCst) as u64;
+                    if serial == 2 && matches!(self.0, End::UnsupportedThenProtected) {
+                        return Ok(serde_json::to_vec(&(
+                            serial,
+                            Reply::Unavailable(EntryReason::Unsupported),
+                        ))
+                        .unwrap());
+                    }
+                    if serial == 3 {
+                        match self.0 {
+                            End::Protected | End::UnsupportedThenProtected => (),
+                            End::Exit => return Err(HelperError::Exited),
+                            End::Timeout => return std::future::pending().await,
+                            End::Replay => serial -= 1,
+                        }
+                    }
+                    Ok(serde_json::to_vec(&(serial, editor_reply(serial == 3))).unwrap())
+                })
+            }
+        }
+        for end in [
+            End::Protected,
+            End::UnsupportedThenProtected,
+            End::Exit,
+            End::Timeout,
+            End::Replay,
+        ] {
+            let fixture = Fixture {
+                end,
+                starts: Default::default(),
+                requests: Default::default(),
+                stopped: Default::default(),
+            };
+            let mut session = EditorSession::default();
+            let exe = std::path::Path::new("test");
+            let mut prefix = String::new();
+            for ch in "😀abc".chars() {
+                let reply =
+                    tokio::time::timeout(STATELESS_TIMEOUT, session.sample(&fixture, exe)).await;
+                match reply {
+                    Ok(Ok(Reply::Entry {
+                        protected: false, ..
+                    })) => (),
+                    Ok(Ok(Reply::Unavailable(EntryReason::Unsupported))) => {
+                        assert!(matches!(end, End::UnsupportedThenProtected));
+                        assert!(!session.interrupted());
+                    }
+                    Ok(Ok(Reply::Entry {
+                        protected: true, ..
+                    })) => break,
+                    _ => {
+                        assert!(!matches!(
+                            end,
+                            End::Protected | End::UnsupportedThenProtected
+                        ));
+                        break;
+                    }
+                }
+                prefix.push(ch);
+            }
+            assert_eq!(prefix, "😀a");
+            assert!(session.interrupted());
+            assert!(fixture.stopped.is_cancelled());
+            assert!(session.sample(&fixture, exe).await.is_err());
+            assert_eq!(fixture.starts.load(SeqCst), 1);
+            assert_eq!(fixture.requests.load(SeqCst), 3);
         }
     }
 

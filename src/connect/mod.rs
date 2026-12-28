@@ -31,6 +31,7 @@ pub enum HostKind {
     #[value(alias = "claude")]
     ClaudeCode,
     Codex,
+    GeminiCli,
     #[value(name = "opencode", alias = "open-code")]
     OpenCode,
     Cursor,

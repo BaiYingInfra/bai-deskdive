@@ -1,8 +1,8 @@
-# DeskDive configuration schema v1.
+# DeskDive configuration schema v2.
 # Run with: deskdive run --config deskdive.example.toml
 # Keep credentials in your environment or ~/.config/deskdive/env.
 # The selected brain receives commands and screen captures.
-version = 1
+version = 2
 
 # Operational logs go to stderr by default, or run/daemon.log for the daemon.
 # Bare filenames follow the runtime directory, run/x11-N on local X11 server N. Set max_file_bytes = 0 to disable log files.
@@ -47,17 +47,16 @@ verify = { provider = "shared", model = "deepseek-reasoner" }
 # "clear my annotations" = { action = "clear" }
 
 [control]
-# execution_mode = "standard"  # standard, step_confirm, dry_run, guide
-# review_policy = "standard"   # reduced skips routine editing prompts
-# Unattended requires --review-policy unattended at local Owner startup
-# or an interactive local TUI startup choice. TOML alone fails startup.
+task_kind = "run"  # run, plan, or guide
 model_timeout_secs = 60
-# Gates Brain action_block and MCP update.block. Guarded workflows use host capabilities.
-action_block_enabled = false
-unknown_text_focus = "block"
-interrupt_on_external_input = false
-wayland_monitor = false
-wayland_restore_token = false
+# default_capture_source = "foreground_display"  # Or "full_desktop".
+# visual_history = "luma"  # Single memory-only ring: "luma", "i420", or "off" (<= 4 MiB, <= 5 s).
+# color_change_detection = false  # Advisory equal-luma tile color change detector.
+# visible_reply_bytes = 32768     # UTF-8 visible reply cap (2000..=262144); summary stays 2000 chars.
+# [control.audio_topology]
+# profile = "unknown"             # "unknown", "shared_acoustic", or verified "isolated".
+# verified_input_id = "<mic-id>"
+# verified_output_id = "<sink-id>"
 # Optional voice capture timing & wake words (wake_enabled = true requires a
 # loopback speech endpoint such as local Whisper on 127.0.0.1/localhost):
 # wake_enabled = false
@@ -66,19 +65,28 @@ wayland_restore_token = false
 # min_silence_ms = 600    # trailing silence before committing HTTP ASR
 # min_speech_ms = 100     # >= 1; filters brief isolated bursts
 
-# Optional app and action rules. Each list defaults to empty.
-# [policy]
-# allowed_apps = []
-# denied_apps = []       # Windows example ["cmd.exe", "WindowsTerminal.exe"]
-# allowed_url_hosts = []
-# denied_actions = []    # Use ["open_url"] to block explicit URL launches.
-# review_actions = []    # Example ["launch_app", "still_export"]
-# require_verified_non_protected_entry = false
+# Optional explicit boundaries. Each list defaults to empty, and
+# protect_password_managers defaults to true.
+# [boundaries]
+# private_apps = []       # Hide from capture and block actuation.
+# blocked_apps = []       # Windows example ["cmd.exe", "WindowsTerminal.exe"]
+# blocked_regions = []    # [{ display = "primary", x = 0, y = 0, width = 200, height = 120 }]
+# only_apps = []          # Restrict actuation to these exact app IDs.
+# open_url_hosts = []     # Restrict explicit open_url launches to exact hosts.
+# blocked_actions = []    # Use ["open_url"] to block explicit URL launches.
+# protect_password_managers = true
 #
-# App rules do not filter open_url or hide pixels. To exclude observations,
-# use the app IDs for your platform under [privacy] as well.
+# Observation visibility is configured independently under [privacy].
+# excluded_apps always overrides allowed_apps; desktop and primary taskbar
+# each default off.
 # [privacy]
 # excluded_apps = []
+# allowed_apps = []
+# allow_desktop = false
+# allow_primary_taskbar = false
+#
+# [background]
+# apps = []
 #
 # [frame_tap]
 # enabled = false
@@ -93,8 +101,7 @@ hud_scale = 1.0
 share_annotations = false
 
 # Still Export is off by default. Set dir to allow the Brain to request
-# save_screenshot in standard or step_confirm (one frame per turn).
-# Each save shows a local notice and needs approval in step_confirm.
+# save_screenshot (one frame per turn) in run tasks.
 [screenshots]
 macos_stream_idle_secs = 0  # Keep one-shot capture.
 # dir = "/path/to/saved-stills"

@@ -12,6 +12,7 @@ use std::path::Path;
 pub(super) struct Acp {
     kind: ShellKind,
     phase: ShellPhase,
+    end_turn: std::sync::Arc<std::sync::atomic::AtomicBool>,
     setup: Value,
     prompt: String,
     session: Option<String>,
@@ -38,6 +39,7 @@ impl Acp {
         Ok(Self {
             kind,
             phase: ShellPhase::Starting,
+            end_turn: run.end_turn.clone(),
             setup: json!({"cwd":cwd,"mcpServers":servers}),
             prompt: run.prompt.clone(),
             session: run.resume.as_ref().map(|h| h.0.clone()),
@@ -215,6 +217,9 @@ impl Acp {
                 }
                 match result["stopReason"].as_str() {
                     Some("end_turn") => {
+                        // The callback can close before the Owner polls progress.
+                        self.end_turn
+                            .store(true, std::sync::atomic::Ordering::Release);
                         self.phase = ShellPhase::Settling;
                         emit(ShellEffect::Status(self.phase));
                         emit(ShellEffect::CloseStdin);

@@ -1,5 +1,5 @@
 //! Editor events stay on the HUD queue. Wayland focus carries no attestation
-//! for takeover, keyboard confirmation or review gestures.
+//! for physical takeover.
 use super::{UiInput, display::State};
 use crate::desktop::wayland::xkb::Keymap;
 use crate::overlay::native::ImeEdit;

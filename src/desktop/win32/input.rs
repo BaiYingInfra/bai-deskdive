@@ -1,9 +1,6 @@
 #[cfg(not(windows))]
 use deskdive::desktop::PhysicalF8;
-use std::{
-    cell::{Cell, RefCell},
-    collections::VecDeque,
-};
+use std::cell::{Cell, RefCell};
 use tokio::time::Instant;
 #[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F8};
@@ -14,6 +11,7 @@ use super::*;
 pub(crate) use native::*;
 
 const MARKER: usize = 0x4444_5645;
+#[cfg(windows)]
 const EVENT_CAPACITY: usize = 512;
 pub(crate) const TEXT_BREAK_BATCH: &str = "\0text-break";
 
@@ -131,175 +129,18 @@ impl KeyEdges {
     }
 }
 
-/// Only the affirmative button participates in the release gesture. The HUD
-/// publishes its physical client rectangle after drawing and clears it on hide.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ConfirmationHit {
-    pub window: usize,
-    pub presentation_id: u64,
-    pub button: Rect,
-    pub presented_at: Instant,
-    pub deadline: Instant,
-}
-
-#[derive(Clone, Copy)]
-struct ButtonEdge {
-    source: InputSource,
-    pressed: bool,
-    window: usize,
-    client: (i32, i32),
-    time: u32,
-    at: Instant,
-}
-
-pub(crate) struct OverlayRelease {
-    pub presentation_id: u64,
-    pub pressed_at: Instant,
-    pub released_at: Instant,
-}
-
-#[derive(Default)]
-struct Confirmation {
-    hit: Option<ConfirmationHit>,
-    pressed_at: Option<Instant>,
-    release: Option<(ButtonEdge, OverlayRelease)>,
-}
-
-impl Confirmation {
-    fn display(&mut self, hit: Option<ConfirmationHit>) {
-        if self.hit != hit {
-            *self = Self {
-                hit,
-                ..Self::default()
-            };
-        }
-    }
-
-    // Return true for a down that must never reach the ordinary click queue.
-    fn record(&mut self, event: ButtonEdge) -> bool {
-        let press = self.pressed_at.take();
-        let Some(hit) = self.hit.filter(|hit| {
-            event.window != 0
-                && hit.window == event.window
-                && hit.button.contains(event.client.0, event.client.1)
-        }) else {
-            return false;
-        };
-        let eligible_at = hit.presented_at + std::time::Duration::from_millis(250);
-        if event.source == InputSource::Physical && (eligible_at..hit.deadline).contains(&event.at)
-        {
-            if event.pressed {
-                self.pressed_at = Some(event.at);
-            } else if let Some(pressed_at) = press.filter(|at| *at <= event.at) {
-                self.release = Some((
-                    event,
-                    OverlayRelease {
-                        presentation_id: hit.presentation_id,
-                        pressed_at,
-                        released_at: event.at,
-                    },
-                ));
-            }
-        }
-        event.pressed
-    }
-
-    fn take(
-        &mut self,
-        window: usize,
-        time: u32,
-        client: (i32, i32),
-        now: Instant,
-    ) -> Option<OverlayRelease> {
-        let (edge, _) = self.release.as_ref()?;
-        if (edge.window, edge.time, edge.client) != (window, time, client) {
-            return None;
-        }
-        let (_, release) = self.release.take()?;
-        (now < self.hit?.deadline).then_some(release)
-    }
-}
-
-/// The visible, scrollable detail viewport in the review HWND's physical client pixels.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ReviewScrollHit {
-    pub window: usize,
-    pub presentation_id: u64,
-    pub viewport: Rect,
-}
-
-// The owner and HUD independently consume the same physical wheel sample.
-#[derive(PartialEq, Eq)]
-struct ReviewWheel {
-    hit: ReviewScrollHit,
-    time: u32,
-    screen: (i32, i32),
-    delta: i16,
-}
-
-impl ReviewWheel {
-    fn take(self, queue: &mut VecDeque<Self>, window: usize, client: (i32, i32)) -> bool {
-        if self.hit.window != window || !self.hit.viewport.contains(client.0, client.1) {
-            return false;
-        }
-        let Some(index) = queue.iter().position(|wheel| *wheel == self) else {
-            return false;
-        };
-        queue.remove(index);
-        true
-    }
-}
-
-#[derive(Default)]
-pub(super) struct ScrollOwners(VecDeque<(InputEvent, ReviewScrollHit)>);
-
-impl ScrollOwners {
-    fn record(
-        &mut self,
-        event: &InputEvent,
-        hit: ReviewScrollHit,
-        window: usize,
-        (x, y): (i32, i32),
-    ) -> bool {
-        if event.source != InputSource::Physical
-            || !matches!(event.kind, InputKind::Scroll { delta } if delta != 0)
-            || window == 0
-            || hit.window != window
-            || !hit.viewport.contains(x, y)
-        {
-            return false;
-        }
-        // The owner may leave samples unread outside Reviewing or after stream loss.
-        if self.0.len() == EVENT_CAPACITY {
-            self.0.pop_front();
-        }
-        self.0.push_back((event.clone(), hit));
-        true
-    }
-
-    pub(super) fn take(
-        &mut self,
-        event: &InputEvent,
-        displayed: Option<ReviewScrollHit>,
-    ) -> Option<u64> {
-        let index = self.0.iter().position(|(sample, _)| sample == event)?;
-        let (_, hit) = self.0.remove(index)?;
-        (Some(hit) == displayed).then_some(hit.presentation_id)
-    }
-}
-
 #[cfg(windows)]
 mod native {
     use super::*;
 
     use std::cell::OnceCell;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
     use std::sync::mpsc;
 
     use tokio::sync::broadcast;
     use windows_sys::Win32::{
         Foundation::{LRESULT, POINT, WAIT_FAILED, WPARAM},
-        Graphics::Gdi::ScreenToClient,
         System::LibraryLoader::GetModuleHandleW,
         UI::Input::KeyboardAndMouse::*,
     };
@@ -310,66 +151,11 @@ mod native {
         physical_button, symbol_keys,
     };
 
-    // A later mouse-down must not overwrite an earlier Stop or Cancel
+    // A later mouse-down must not overwrite an earlier Stop
     // while the HUD thread is still waiting to dispatch its messages.
     static OVERLAY_PRESSES: Mutex<VecDeque<OverlayPress>> = Mutex::new(VecDeque::new());
 
-    static CONFIRMATION: std::sync::LazyLock<Mutex<Confirmation>> =
-        std::sync::LazyLock::new(Mutex::default);
-
-    pub(crate) fn set_confirmation_hit(hit: Option<ConfirmationHit>) {
-        CONFIRMATION.lock().unwrap().display(hit);
-    }
-
-    /// Called only for WM_LBUTTONUP. A posted message alone proves nothing.
-    pub(crate) fn take_overlay_release(hwnd: HWND, x: i32, y: i32) -> Option<OverlayRelease> {
-        if unsafe { InSendMessageEx(null()) } != ISMEX_NOSEND {
-            return None;
-        }
-        let time = unsafe { GetMessageTime() as u32 };
-        CONFIRMATION
-            .lock()
-            .unwrap()
-            .take(hwnd as usize, time, (x, y), Instant::now())
-    }
-
-    static REVIEW_WHEELS: Mutex<VecDeque<ReviewWheel>> = Mutex::new(VecDeque::new());
-
-    pub(crate) fn take_overlay_wheel(hwnd: HWND, x: i32, y: i32, delta: i16) -> bool {
-        let Some(hit) = *REVIEW_SCROLL_HIT.lock().unwrap() else {
-            return false;
-        };
-        // WM_MOUSEWHEEL supplies screen coordinates, unlike WM_LBUTTONDOWN.
-        let mut client = POINT { x, y };
-        unsafe {
-            if InSendMessageEx(null()) != ISMEX_NOSEND || ScreenToClient(hwnd, &mut client) == 0 {
-                return false;
-            }
-        }
-        ReviewWheel {
-            hit,
-            time: unsafe { GetMessageTime() as u32 },
-            screen: (x, y),
-            delta,
-        }
-        .take(
-            &mut REVIEW_WHEELS.lock().unwrap(),
-            hwnd as usize,
-            (client.x, client.y),
-        )
-    }
-
     pub(crate) fn take_overlay_press(hwnd: HWND, x: i32, y: i32) -> Option<Instant> {
-        // A queued down (or a failed hook coordinate conversion) must not
-        // bypass the up-only route on the currently presented button.
-        if CONFIRMATION
-            .lock()
-            .unwrap()
-            .hit
-            .is_some_and(|hit| hit.window == hwnd as usize && hit.button.contains(x, y))
-        {
-            return None;
-        }
         let mut point = POINT { x, y };
         unsafe {
             if InSendMessageEx(null()) != ISMEX_NOSEND
@@ -721,7 +507,6 @@ mod native {
         tx: broadcast::Sender<Result<InputEvent, String>>,
         cursor: Cell<(i32, i32)>,
         keys: KeyEdges,
-        scroll_owners: Arc<Mutex<ScrollOwners>>,
     }
 
     // Both low-level hooks execute on the thread which installed them. Keep
@@ -731,35 +516,6 @@ mod native {
     }
 
     impl Watch {
-        fn record_scroll(&self, sample: &InputEvent, event: &MSLLHOOKSTRUCT) {
-            let mut point = event.pt;
-            let Some(hit) = REVIEW_SCROLL_HIT.try_lock().ok().and_then(|hit| *hit) else {
-                return;
-            };
-            // Use the hook's screen point while the sample is current. A failed
-            // DPI switch, conversion or hit check leaves ordinary takeover intact.
-            let Ok(_pixels) = PhysicalPixels::enter() else {
-                return;
-            };
-            let window = unsafe { WindowFromPoint(point) };
-            if !window.is_null()
-                && unsafe { ScreenToClient(window, &mut point) } != 0
-                && let Ok(mut owners) = self.scroll_owners.try_lock()
-                && owners.record(sample, hit, window as usize, (point.x, point.y))
-                && let Ok(mut wheels) = REVIEW_WHEELS.try_lock()
-            {
-                if wheels.len() == EVENT_CAPACITY {
-                    wheels.pop_front();
-                }
-                wheels.push_back(ReviewWheel {
-                    hit,
-                    time: event.time,
-                    screen: (event.pt.x, event.pt.y),
-                    delta: (event.mouseData >> 16) as i16,
-                });
-            }
-        }
-
         fn on_mouse(&self, message: u32, event: &MSLLHOOKSTRUCT) {
             let at = Instant::now();
             let (origin, motion) = mouse_sample(
@@ -790,28 +546,7 @@ mod native {
                         .map(|_pixels| unsafe { WindowFromPoint(event.pt) })
                         .unwrap_or(null_mut());
                     let on_overlay = unsafe { !GetPropW(window, PILL_PROPERTY).is_null() };
-                    let affirmative = if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
-                        let mut client = event.pt;
-                        let valid = on_overlay
-                            && PhysicalPixels::enter().is_ok_and(|_pixels| unsafe {
-                                ScreenToClient(window, &mut client) != 0
-                            });
-                        CONFIRMATION.lock().unwrap().record(ButtonEdge {
-                            source: origin,
-                            pressed: message == WM_LBUTTONDOWN,
-                            window: if valid { window as usize } else { 0 },
-                            client: (client.x, client.y),
-                            time: event.time,
-                            at,
-                        })
-                    } else {
-                        false
-                    };
-                    if message == WM_LBUTTONDOWN
-                        && on_overlay
-                        && !affirmative
-                        && origin == InputSource::Physical
-                    {
+                    if message == WM_LBUTTONDOWN && on_overlay && origin == InputSource::Physical {
                         overlay_presses::record(
                             &mut OVERLAY_PRESSES.lock().unwrap(),
                             OverlayPress {
@@ -839,10 +574,6 @@ mod native {
                 server_time_ms: None,
                 kind,
             };
-            // CardScroll handles only vertical wheel messages.
-            if message == WM_MOUSEWHEEL && origin == InputSource::Physical {
-                self.record_scroll(&sample, event);
-            }
             let _ = self.tx.send(Ok(sample));
         }
 
@@ -911,7 +642,6 @@ mod native {
     fn watch(
         tx: &broadcast::Sender<Result<InputEvent, String>>,
         ready: mpsc::SyncSender<()>,
-        scroll_owners: Arc<Mutex<ScrollOwners>>,
     ) -> io::Result<()> {
         let pixels = PhysicalPixels::enter()?;
         let cursor = pixels.cursor()?;
@@ -920,7 +650,6 @@ mod native {
                 tx: tx.clone(),
                 cursor: Cell::new((cursor.x, cursor.y)),
                 keys: KeyEdges::default(),
-                scroll_owners,
             });
         });
         let _hooks = Hooks::install()?;
@@ -946,15 +675,13 @@ mod native {
         Ok(())
     }
 
-    pub(crate) fn events(
-        scroll_owners: Arc<Mutex<ScrollOwners>>,
-    ) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+    pub(crate) fn events() -> BoxStream<'static, Result<InputEvent, DesktopError>> {
         let (tx, rx) = broadcast::channel(EVENT_CAPACITY);
         let (ready, installed) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("deskdive-input".into())
             .spawn(move || {
-                if let Err(error) = watch(&tx, ready, scroll_owners) {
+                if let Err(error) = watch(&tx, ready) {
                     let _ = tx.send(Err(error.to_string()));
                 }
             });
@@ -1147,7 +874,6 @@ mod native {
                 tx,
                 cursor: Cell::default(),
                 keys: KeyEdges::default(),
-                scroll_owners: Arc::default(),
             };
             let mut event = KBDLLHOOKSTRUCT {
                 vkCode: u32::from(VK_ESCAPE),
@@ -1232,96 +958,6 @@ mod tests {
         assert_eq!(break_rollback(false, 0), &[]);
         assert_eq!(break_rollback(false, 1), &[Return]);
         assert_eq!(break_rollback(false, 2), &[]);
-    }
-
-    #[test]
-    fn only_an_eligible_physical_pair_on_one_live_button_can_confirm() {
-        use InputSource::{ExternalInjected, Physical, Synthetic};
-        use std::time::Duration;
-        let now = Instant::now();
-        let at = |ms| now + Duration::from_millis(ms);
-        let hit = ConfirmationHit {
-            window: 70,
-            presentation_id: 33,
-            button: Rect {
-                x: 10,
-                y: 20,
-                width: 30,
-                height: 40,
-            },
-            presented_at: now,
-            deadline: at(900),
-        };
-        let mut gesture = Confirmation::default();
-        gesture.display(Some(hit));
-        let edge = |source, pressed, ms| ButtonEdge {
-            source,
-            pressed,
-            window: 70,
-            client: (15, 25),
-            time: ms as u32,
-            at: at(ms),
-        };
-        let down = edge(Physical, true, 250);
-        let up = edge(Physical, false, 420);
-        assert!(
-            !gesture.record(ButtonEdge {
-                client: (5, 5),
-                ..down
-            }),
-            "Stop/Cancel stay on down"
-        );
-        assert!(gesture.record(down));
-        assert!(gesture.take(70, 250, (15, 25), at(251)).is_none());
-        gesture.record(up);
-        assert!(gesture.take(71, 420, (15, 25), at(421)).is_none());
-        assert!(gesture.take(70, 419, (15, 25), at(421)).is_none());
-        assert!(gesture.take(70, 420, (16, 25), at(421)).is_none());
-        let verified = gesture.take(70, 420, (15, 25), at(421)).unwrap();
-        assert_eq!(verified.presentation_id, 33);
-        assert_eq!(verified.pressed_at, at(250));
-        assert_eq!(verified.released_at, at(420));
-        assert!(gesture.take(70, 420, (15, 25), at(421)).is_none());
-        gesture.record(down);
-        gesture.record(up);
-        assert!(gesture.take(70, 420, (15, 25), at(900)).is_none());
-        for (press, release) in [
-            (edge(Physical, true, 249), up),
-            (edge(Synthetic, true, 300), up),
-            (down, edge(ExternalInjected, false, 420)),
-            (down, ButtonEdge { window: 71, ..up }),
-            (
-                down,
-                ButtonEdge {
-                    client: (5, 5),
-                    ..up
-                },
-            ),
-            (down, edge(Physical, false, 900)),
-        ] {
-            gesture.record(press);
-            gesture.record(release);
-            gesture.record(up);
-            assert!(gesture.take(70, 420, (15, 25), at(500)).is_none());
-        }
-        for replacement in [
-            None,
-            Some(ConfirmationHit {
-                presentation_id: 34,
-                ..hit
-            }),
-        ] {
-            gesture.display(Some(hit));
-            gesture.record(down);
-            gesture.display(replacement);
-            gesture.record(up);
-            assert!(gesture.take(70, 420, (15, 25), at(430)).is_none());
-            gesture.display(Some(hit));
-            gesture.record(down);
-            gesture.record(up);
-            gesture.display(replacement);
-            assert!(gesture.take(70, 420, (15, 25), at(430)).is_none());
-        }
     }
 
     #[test]
@@ -1447,100 +1083,5 @@ mod tests {
         assert!(f8(0, 0).is_none());
         assert_eq!(f8(0x80, 0).unwrap().f8_edge(true), Some(F8Edge::Up));
         assert_eq!(f8(0, 0).unwrap().f8_edge(true), Some(F8Edge::Down));
-    }
-
-    fn scrollable_card() -> ReviewScrollHit {
-        ReviewScrollHit {
-            window: 12,
-            presentation_id: 91,
-            // A 280 x 94 detail area at 150%, already in physical client pixels.
-            viewport: Rect {
-                x: 27,
-                y: 75,
-                width: 420,
-                height: 141,
-            },
-        }
-    }
-
-    #[test]
-    fn review_wheel_is_owned_once_by_the_displayed_desktop_card() {
-        let hit = scrollable_card();
-        let event = InputEvent {
-            source: InputSource::Physical,
-            at: Instant::now(),
-            server_time_ms: None,
-            kind: InputKind::Scroll { delta: -1 },
-        };
-        let mut owners = ScrollOwners::default();
-        let point = (28, 76);
-        assert!(owners.record(&event, hit, hit.window, point));
-        let wheel = || ReviewWheel {
-            hit,
-            time: 42,
-            screen: (100, 300),
-            delta: -120,
-        };
-        let mut queue = VecDeque::from([wheel()]);
-        assert!(wheel().take(&mut queue, hit.window, point));
-        assert_eq!(owners.take(&event, Some(hit)), Some(hit.presentation_id));
-        assert_eq!(owners.take(&event, Some(hit)), None);
-    }
-
-    #[test]
-    fn review_scroll_belongs_only_to_the_physical_sample_and_displayed_card() {
-        use tokio::time::Duration;
-        let card = scrollable_card();
-        let at = Instant::now();
-        let sample = |n| InputEvent {
-            source: InputSource::Physical,
-            at: at + Duration::from_micros(n),
-            server_time_ms: None,
-            kind: InputKind::Scroll { delta: -1 },
-        };
-        let mut owners = ScrollOwners::default();
-        owners.record(&sample(1), card, 12, (27, 75));
-        owners.record(&sample(2), card, 12, (446, 215));
-        // Same delta in the same millisecond, but only the two hits have a receipt.
-        assert_eq!(owners.take(&sample(3), Some(card)), None);
-        assert_eq!(owners.take(&sample(2), Some(card)), Some(91));
-        assert_eq!(owners.take(&sample(1), Some(card)), Some(91));
-        assert_eq!(owners.take(&sample(1), Some(card)), None);
-
-        let next = ReviewScrollHit {
-            presentation_id: 92,
-            ..card
-        };
-        owners.record(&sample(4), card, 12, (28, 76));
-        assert_eq!(owners.take(&sample(4), Some(next)), None);
-        owners.record(&sample(5), next, 12, (28, 76));
-        assert_eq!(owners.take(&sample(5), None), None);
-    }
-
-    #[test]
-    fn injected_wheels_other_windows_and_chrome_have_no_review_owner() {
-        use InputSource::*;
-        let card = scrollable_card();
-        let mut owners = ScrollOwners::default();
-        for (source, delta, window, point) in [
-            (Synthetic, 1, 12, (28, 76)),
-            (ExternalInjected, -1, 12, (28, 76)),
-            (Physical, 0, 12, (28, 76)),
-            (Physical, 1, 0, (28, 76)),
-            (Physical, 1, 13, (28, 76)),
-            (Physical, 1, 12, (26, 75)),
-            (Physical, 1, 12, (27, 74)),
-            (Physical, 1, 12, (447, 75)),
-            (Physical, 1, 12, (27, 216)),
-        ] {
-            let sample = InputEvent {
-                source,
-                at: Instant::now(),
-                server_time_ms: None,
-                kind: InputKind::Scroll { delta },
-            };
-            owners.record(&sample, card, window, point);
-            assert_eq!(owners.take(&sample, Some(card)), None);
-        }
     }
 }

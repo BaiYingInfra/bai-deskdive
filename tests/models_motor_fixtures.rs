@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 pub fn ctx() -> Ctx {
     Ctx {
         budget: None,
-        execution_mode: Default::default(),
+        task_kind: Default::default(),
         command_origin: None,
         memory: Default::default(),
         session_id: "lane-d".into(),

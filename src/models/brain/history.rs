@@ -13,7 +13,7 @@ use crate::{
 use serde_json::json;
 use std::sync::{Arc, OnceLock};
 
-use crate::control::ExecutionMode;
+use crate::control::TaskKind;
 use serde_json::Value;
 
 pub(in crate::models) fn guide_tool(name: &str) -> bool {
@@ -25,14 +25,17 @@ pub(in crate::models) fn guide_tool(name: &str) -> bool {
 
 pub(in crate::models) fn tool_allowed(
     name: &str,
-    mode: ExecutionMode,
+    mode: TaskKind,
     blocks: bool,
     still: bool,
 ) -> bool {
-    if name == "save_screenshot" {
-        return still && matches!(mode, ExecutionMode::Standard | ExecutionMode::StepConfirm);
+    if name == crate::models::FINISH_TOOL_NAME {
+        return mode == TaskKind::Run;
     }
-    (mode != ExecutionMode::Guide || guide_tool(name)) && (blocks || name != "action_block")
+    if name == "save_screenshot" {
+        return still && matches!(mode, TaskKind::Run);
+    }
+    (mode != TaskKind::Guide || guide_tool(name)) && (blocks || name != "action_block")
 }
 
 impl UsageMeter {
@@ -46,7 +49,7 @@ impl UsageMeter {
 
 pub(in crate::models) fn declarations_for_mode(
     motor: super::MotorMode,
-    mode: ExecutionMode,
+    mode: TaskKind,
     blocks: bool,
     still: bool,
 ) -> Vec<Value> {
@@ -70,6 +73,7 @@ pub enum EpochRotationReason {
     ModeChanged,
     MemoryReloaded,
     SessionReset,
+    ServerGoAway,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,20 +385,12 @@ impl StagedTurn {
         }
     }
 
-    pub(in crate::models) fn commit(
-        &mut self,
-        folded: &mut SessionMemory,
-    ) -> Option<EpochRotationReason> {
-        let mut rotation = None;
+    pub(in crate::models) fn commit(&mut self, folded: &mut SessionMemory) {
         for record in self.0.drain(..) {
-            if let Some(reason) = folded.push(record) {
-                rotation = Some(reason);
-                folded.events = SessionMemory::FOLD_EVENTS;
-            } else {
-                folded.events += 1;
-            }
+            folded.push(record);
+            // Eviction from the rolling summary cannot force a replay rebuild.
+            folded.events += 1;
         }
-        rotation
     }
 
     pub(in crate::models) fn abort(&mut self) {
@@ -409,27 +405,6 @@ pub enum CacheHint {
     GeminiPrefix,
     LocalSlot { id_slot: i32, cache_prompt: bool },
     OllamaKeepAlive { keep_alive: String },
-}
-
-/// The prefix is immutable for the lifetime of an epoch.
-#[derive(Default)]
-pub struct EpochHistory {
-    id: EpochId,
-    prefix: Vec<u8>,
-}
-
-impl EpochHistory {
-    pub fn new(id: EpochId, prefix: Vec<u8>) -> Self {
-        Self { id, prefix }
-    }
-
-    pub fn id(&self) -> EpochId {
-        self.id
-    }
-
-    pub fn prefix(&self) -> &[u8] {
-        &self.prefix
-    }
 }
 
 impl ProviderCacheConfig {
@@ -549,7 +524,7 @@ pub(in crate::models) async fn load_memory(
 #[derive(Default)]
 pub(in crate::models) struct HttpEpoch {
     number: u64,
-    observed_mode: Option<ExecutionMode>,
+    observed_mode: Option<TaskKind>,
     observed_memory: Option<(bool, MemoryProfileId)>,
     snapshot: Option<Arc<EpochSnapshot>>,
     replacement: Option<(EpochRotation, Arc<EpochSnapshot>, usize)>,
@@ -560,6 +535,10 @@ pub(in crate::models) struct HttpEpoch {
 }
 
 impl HttpEpoch {
+    pub(in crate::models) fn snapshot(&self) -> &Arc<EpochSnapshot> {
+        self.snapshot.as_ref().expect("installed HTTP epoch")
+    }
+
     /// Cached requests keep the reference in a separate, immutable user item.
     pub fn render_prefix(&mut self, cached: bool) -> Vec<String> {
         let snapshot = self.snapshot.as_ref().unwrap();
@@ -591,12 +570,8 @@ impl HttpEpoch {
         }
     }
 
-    pub fn mode(&self) -> ExecutionMode {
-        self.snapshot
-            .as_ref()
-            .unwrap()
-            .execution_mode
-            .max(self.observed_mode.unwrap_or_default())
+    pub fn mode(&self) -> TaskKind {
+        self.snapshot().task_kind
     }
 
     pub(in crate::models) async fn announce(
@@ -624,7 +599,7 @@ impl HttpEpoch {
         snapshot: Arc<EpochSnapshot>,
         mut folded: SessionMemory,
     ) -> bool {
-        self.observed_mode = Some(ctx.execution_mode);
+        self.observed_mode = Some(ctx.task_kind);
         // Flush and rotate may arrive on different streams. Identify the
         // installed reference so the next ordinary turn rechecks its profile.
         self.observed_memory = Some(match &snapshot.memory {
@@ -644,12 +619,13 @@ impl HttpEpoch {
         ctx: &Ctx,
         item: &BrainInput,
         idle: bool,
+        replay_full: bool,
         usage: &UsageMeter,
         events: &Events<BrainEvent>,
     ) -> Result<bool, ModelError> {
         // A failed or cancelled upload must never be credited to a later turn.
         self.delivery = None;
-        let mode_changed = self.observed_mode.is_some_and(|m| m != ctx.execution_mode);
+        let mode_changed = self.observed_mode.is_some_and(|m| m != ctx.task_kind);
         let memory_changed = self
             .observed_memory
             .as_ref()
@@ -689,7 +665,7 @@ impl HttpEpoch {
             self.install(ctx, replacement, folded);
         } else if self.snapshot.is_none() {
             let initial = Arc::new(EpochSnapshot {
-                execution_mode: ctx.execution_mode,
+                task_kind: ctx.task_kind,
                 anchors: Default::default(),
                 summary: String::new(),
                 memory: load_memory(ctx).await?,
@@ -699,15 +675,17 @@ impl HttpEpoch {
         } else if mode_changed
             || memory_changed
             || (idle
-                && self.folded.events >= SessionMemory::FOLD_EVENTS
-                && matches!(item, BrainInput::Text(_)))
+                && self.replacement.is_none()
+                && (replay_full
+                    || (self.folded.events >= SessionMemory::FOLD_EVENTS
+                        && matches!(item, BrainInput::Text(_) | BrainInput::Continue))))
         {
             if !idle {
                 return Err(ModelError::Cancelled);
             }
             let mut next = (**self.snapshot.as_ref().unwrap()).clone();
             if mode_changed {
-                next.execution_mode = ctx.execution_mode;
+                next.task_kind = ctx.task_kind;
             }
             if memory_changed {
                 next.memory = load_memory(ctx).await?;
@@ -736,23 +714,18 @@ impl HttpEpoch {
         self.staged.abort();
     }
 
-    pub async fn finished(&self, events: &Events<BrainEvent>) -> Result<(), ModelError> {
-        events.emit(BrainEvent::Finished).await?;
+    pub async fn finished(
+        &self,
+        events: &Events<BrainEvent>,
+        finish: Option<crate::control::TaskFinish>,
+    ) -> Result<(), ModelError> {
+        events
+            .emit(finish.map_or(BrainEvent::UtteranceComplete, BrainEvent::TaskFinish))
+            .await?;
         if let Some(rotation) = self.pending_rotation() {
             events.emit(BrainEvent::BarrierReady(rotation)).await?;
         }
         Ok(())
-    }
-
-    pub fn sending_image(&self) -> bool {
-        self.delivery.is_some()
-    }
-
-    /// Each retry carries pixels again. Only an accepted turn emits a receipt.
-    pub fn count_upload(&self, usage: &UsageMeter) {
-        if self.sending_image() {
-            usage.record_image();
-        }
     }
 
     /// Stateless requests prune prior images, so even unchanged pixels must travel again.
@@ -781,10 +754,9 @@ impl HttpEpoch {
         motor: super::MotorMode,
         calls: impl Iterator<Item = &'a Call> + Clone,
         enabled: bool,
-        chat: bool,
         blocks: bool,
         still: bool,
-    ) -> Result<(Vec<Update>, tools::FinishOnSuccess), tools::RejectedBatch> {
+    ) -> Result<Vec<Update>, tools::RejectedBatch> {
         if !enabled && calls.clone().next().is_some() {
             return Err(tools::RejectedBatch {
                 error: ModelError::Protocol("Structured tools are disabled".into()),
@@ -793,7 +765,7 @@ impl HttpEpoch {
         }
         let allowed = |call: &Call| tool_allowed(&call.name, self.mode(), blocks, still);
         if calls.clone().any(|c| !allowed(c)) {
-            let reason = if self.mode() == ExecutionMode::Guide {
+            let reason = if self.mode() == TaskKind::Guide {
                 "Guide permits inspection and annotations only"
             } else if calls
                 .clone()
@@ -818,13 +790,25 @@ impl HttpEpoch {
                 responses,
             });
         }
-        tools::batch(motor, calls, chat)
+        tools::batch(motor, calls)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_run_declares_finish() {
+        for mode in [TaskKind::Run, TaskKind::Guide, TaskKind::Plan] {
+            let declarations = declarations_for_mode(Default::default(), mode, true, true);
+            let count = declarations
+                .iter()
+                .filter(|tool| tool["name"] == crate::models::FINISH_TOOL_NAME)
+                .count();
+            assert_eq!(count, usize::from(mode == TaskKind::Run));
+        }
+    }
 
     #[test]
     fn disabled_tools_reject_whole_batches_without_argument_feedback() {
@@ -841,8 +825,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let Err(rejected) = epoch.batch(Default::default(), calls.iter(), false, true, true, true)
-        else {
+        let Err(rejected) = epoch.batch(Default::default(), calls.iter(), false, true, true) else {
             panic!("unexpected admission");
         };
         assert!(matches!(rejected.error, ModelError::Protocol(_)));

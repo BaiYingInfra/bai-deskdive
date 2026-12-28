@@ -63,7 +63,6 @@ fn shared_providers_keep_secrets_out_of_toml_and_debug() {
             model: "small".into(),
         }
     );
-    assert!(!config.control.action_block_enabled);
     assert!(toml::from_str::<ProviderConfig>("kind='openai'\napi_key='private'").is_err());
     assert_eq!(format!("{:?}", SecretValue::new("private")), "[REDACTED]");
 }
@@ -105,25 +104,8 @@ fn old_control_status_and_typed_pause_codes_round_trip() {
 }
 
 #[tokio::test]
-async fn unknown_focus_needs_explicit_confirmation_and_never_supplies_evidence() {
-    use deskdive::{
-        control::{ControlConfig, UnknownTextFocus},
-        desktop::{DesktopBackend, TextEntryEvidence},
-    };
-    assert_eq!(
-        ControlConfig::default().unknown_text_focus,
-        UnknownTextFocus::Block
-    );
-    let parse = |value| {
-        AppConfig::from_toml_str(&format!(
-            "[routing]\n[control]\nunknown_text_focus = '{value}'"
-        ))
-    };
-    assert_eq!(
-        ControlConfig::from(&parse("confirm").unwrap()).unknown_text_focus,
-        UnknownTextFocus::Confirm
-    );
-    assert!(parse("allow").is_err());
+async fn no_display_does_not_supply_entry_evidence() {
+    use deskdive::desktop::{DesktopBackend, TextEntryEvidence};
     assert_eq!(
         headless::NoDisplay.text_entry_evidence().await.unwrap(),
         TextEntryEvidence::Unavailable
@@ -419,7 +401,6 @@ fn legacy_config_and_plain_run_leave_optional_capabilities_off() {
     use clap::Parser;
     use deskdive::{
         cli::{Cli, Command},
-        control::UnknownTextFocus,
         host::{PostAction, SubmitOptions},
     };
     let app = AppConfig::from_toml_str(
@@ -429,8 +410,7 @@ fn legacy_config_and_plain_run_leave_optional_capabilities_off() {
     assert_eq!(app.screenshots.macos_stream_idle_secs, 0);
     assert!(!app.ui.voice_transcript && !app.ui.native_ocr);
     assert_eq!(app.routing.iter().count(), 5);
-    assert!(!app.control.conversational_pointing && !app.control.interrupt_on_external_input);
-    assert_eq!(app.control.unknown_text_focus, UnknownTextFocus::Block);
+    assert!(!app.control.conversational_pointing);
     assert!(
         !app.control.wayland_restore_token
             && !app.control.wayland_input
@@ -456,10 +436,10 @@ fn legacy_config_and_plain_run_leave_optional_capabilities_off() {
 #[test]
 fn v1_settings_default_safely_and_round_trip_named_routes() {
     use deskdive::config::QwenRegion;
-    use deskdive::control::{ActionPacing, ExecutionMode};
+    use deskdive::control::{ActionPacing, TaskKind};
 
     let base = AppConfig::from_toml_str("version = 1\n[routing]\n").unwrap();
-    assert_eq!(base.control.execution_mode, ExecutionMode::Standard);
+    assert_eq!(base.control.task_kind, TaskKind::Run);
     assert_eq!(base.control.pacing, ActionPacing::Standard);
     assert_eq!(
         (
@@ -497,7 +477,7 @@ fn v1_settings_default_safely_and_round_trip_named_routes() {
         enabled = true
         profile = "project-1"
         [control]
-        execution_mode = "dry_run"
+        task_kind = "plan"
         pacing = "calm"
         wake_enabled = true
         wake_words = ["DeskDive"]
@@ -521,13 +501,13 @@ fn v1_settings_default_safely_and_round_trip_named_routes() {
         resolved.endpoint.as_deref(),
         Some("wss://ws-test.ap-southeast-1.maas.aliyuncs.com")
     );
-    assert_eq!(config.control.execution_mode, ExecutionMode::DryRun);
+    assert_eq!(config.control.task_kind, TaskKind::Plan);
     assert_eq!(config.control.pacing, ActionPacing::Calm);
     assert_eq!(config.control.max_session_micro_usd, Some(10_000_000));
     assert_eq!(config.memory.profile.as_str(), "project-1");
     assert!(config.ui.motion_trail && config.ui.onboarding_completed);
     let runtime = deskdive::control::ControlConfig::from(&config.control);
-    assert_eq!(runtime.execution_mode, ExecutionMode::DryRun);
+    assert_eq!(runtime.task_kind, TaskKind::Plan);
     assert_eq!(runtime.pacing, ActionPacing::Calm);
     assert!(runtime.wake_enabled);
     assert_eq!(runtime.wake_words, ["DeskDive"]);
@@ -585,7 +565,7 @@ fn both_config_readers_recognize_unversioned_v1_sections() {
         let source = format!("[routing]\n{section}");
         let app = AppConfig::from_toml_str(&source).unwrap();
         let routes = RoutingConfig::from_toml_str(&source).unwrap();
-        assert_eq!(app.version, Some(1));
+        assert_eq!(app.version, Some(2));
         assert_eq!(routes.routing.brain, "disabled");
     }
 }
@@ -670,6 +650,7 @@ async fn mcp_repeats_count_distinct_actuations_per_client_and_epoch() {
                 roi: None,
                 max_size: None,
                 since_observation_id: None,
+                full_desktop: false,
             })
             .await
             .unwrap()
@@ -739,56 +720,9 @@ async fn mcp_repeats_count_distinct_actuations_per_client_and_epoch() {
 }
 
 #[tokio::test]
-async fn only_local_resume_can_unlock_a_disarmed_owner() {
-    use deskdive::control::{ReviewPolicy, SessionResetReason, SessionState};
-    use deskdive::overlay::OverlayEvent;
-    let io = Arc::new(Harness::default());
-    let mut cfg = support::config();
-    cfg.review_policy = ReviewPolicy::Unattended;
-    cfg.policy.allowed_apps.push("private app".into());
-    cfg.policy.denied_apps.push("private deny".into());
-    cfg.policy.require_verified_non_protected_entry = true;
-    let control = io.start_with_config(cfg).await;
-    let initial = control.status().await.unwrap();
-    let initial_review = initial.supervision.unwrap().review.unwrap();
-    let wire = serde_json::to_value(initial_review).unwrap();
-    assert_eq!(
-        wire,
-        json!({
-            "review_policy":"unattended", "app_scope":"allowlist_and_denylist",
-            "require_verified_non_protected_entry":true, "local_resume_required":false,
-            "handoff_ready":null
-        })
-    );
-    control.pause().await.unwrap();
-    control
-        .reset_session(SessionResetReason::UserRequested)
-        .await
-        .unwrap();
-    assert!(control.resume().await.is_err());
-    io.hud.push(OverlayEvent::ResumeClicked {
-        verified_origin: false,
-    });
-    let locked = control.status().await.unwrap();
-    assert_eq!(locked.state, SessionState::Paused);
-    let review = locked.supervision.unwrap().review.unwrap();
-    assert!(review.local_resume_required && review.handoff_ready.is_none());
-    assert_eq!(review.review_policy, ReviewPolicy::Standard);
-    io.hud.push(OverlayEvent::ResumeClicked {
-        verified_origin: true,
-    });
-    let ready = control.status().await.unwrap();
-    assert_eq!(ready.state, SessionState::Ready);
-    assert!(ready.observation_id.is_none());
-    let review = ready.supervision.unwrap().review.unwrap();
-    assert_eq!(review.review_policy, ReviewPolicy::Standard);
-    assert!(!review.local_resume_required);
-}
-
-#[tokio::test]
 async fn protected_handoff_waits_for_recording_and_stays_locked_on_stop_failure() {
     use deskdive::{
-        control::{ResultMsg, ReviewPolicy, SessionResetReason, SessionState},
+        control::{ResultMsg, SessionResetReason, SessionState},
         daemon::{DaemonServer, IpcResponse},
         desktop::TextEntryEvidence,
         overlay::{FakeOverlay, OverlayEvent},
@@ -802,7 +736,6 @@ async fn protected_handoff_waits_for_recording_and_stays_locked_on_stop_failure(
     for (operator_stop, fail) in [(false, false), (false, true), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let mut app = AppConfig::default();
-        app.control.review_policy = ReviewPolicy::Unattended;
         app.recording.output_dir = Some(dir.path().join("video").display().to_string());
         let io = Arc::new(Harness {
             entry: Some(TextEntryEvidence::Protected),
@@ -844,8 +777,7 @@ async fn protected_handoff_waits_for_recording_and_stays_locked_on_stop_failure(
             .unwrap();
         assert!(io.trace.lock().unwrap().contains(&"release"));
         assert_eq!(paused.state, SessionState::Paused);
-        let pending = paused.supervision.unwrap().review.unwrap();
-        assert_eq!(pending.review_policy, ReviewPolicy::Standard);
+        let pending = paused.supervision.unwrap().handoff.unwrap();
         assert_eq!(pending.handoff_ready, Some(false));
         assert!(pending.local_resume_required);
         assert!(control.resume_local().await.is_err());
@@ -865,7 +797,7 @@ async fn protected_handoff_waits_for_recording_and_stays_locked_on_stop_failure(
                     .unwrap()
                     .supervision
                     .unwrap()
-                    .review
+                    .handoff
                     .unwrap();
                 if control.handoff_stop_failed() || status.handoff_ready == Some(true) {
                     break;
@@ -887,7 +819,7 @@ async fn protected_handoff_waits_for_recording_and_stays_locked_on_stop_failure(
         let status = control.status().await.unwrap();
         assert_eq!(status.state, SessionState::Paused);
         assert_eq!(
-            status.supervision.unwrap().review.unwrap().handoff_ready,
+            status.supervision.unwrap().handoff.unwrap().handoff_ready,
             Some(!fail)
         );
         let captures = io.captures.load(Ordering::Relaxed);
@@ -899,7 +831,7 @@ async fn protected_handoff_waits_for_recording_and_stays_locked_on_stop_failure(
                 .unwrap()
                 .supervision
                 .unwrap()
-                .review
+                .handoff
                 .unwrap();
             assert!(!review.local_resume_required && review.handoff_ready.is_none());
             assert_eq!(recording.status().state, RecordingState::Idle);
@@ -912,15 +844,11 @@ async fn protected_handoff_waits_for_recording_and_stays_locked_on_stop_failure(
 }
 
 #[test]
-fn stricter_modes_never_relax_the_current_floor() {
-    use deskdive::control::ExecutionMode::*;
-    let modes = [Standard, StepConfirm, DryRun, Guide];
-    for (i, current) in modes.into_iter().enumerate() {
-        for (j, proposed) in modes.into_iter().enumerate() {
-            assert_eq!(proposed.is_stricter_than(current), j > i);
-            assert_eq!(current.max(proposed), modes[i.max(j)]);
-        }
-    }
+fn task_kinds_have_no_implicit_execution_floor() {
+    use deskdive::control::TaskKind;
+    assert_eq!(TaskKind::default(), TaskKind::Run);
+    assert!(TaskKind::Guide.requires_local_change(TaskKind::Run));
+    assert!(!TaskKind::Run.requires_local_change(TaskKind::Plan));
 }
 
 #[test]
@@ -1043,25 +971,11 @@ fn cached_tokens_are_a_subset_and_unknown_pricing_stays_unknown() {
 }
 
 #[test]
-fn review_admission_keeps_only_a_numeric_id() {
-    use deskdive::control::AdmissionDecision;
-    let decision = AdmissionDecision::Review {
-        review_id: u64::MAX,
-    };
-    assert!(matches!(
-        decision,
-        AdmissionDecision::Review {
-            review_id: u64::MAX
-        }
-    ));
-}
-
-#[test]
 fn a_plan_exposes_only_the_pinned_physical_preview() {
     use deskdive::{
         control::{AdmissionDecision, ResolvedAction, ResolvedStep, ResultMsg},
         desktop::{Receipt, Rect},
-        overlay::{ConfirmPreview, HudTarget},
+        overlay::{HudTarget, PlanPreview},
     };
     let from = (-500, 30);
     let to = (-320, 100);
@@ -1092,7 +1006,7 @@ fn a_plan_exposes_only_the_pinned_physical_preview() {
         pinned.planned(),
         ResultMsg::Planned {
             observation_id: 12,
-            preview: Some(ConfirmPreview::drag(from, to))
+            preview: Some(PlanPreview::drag(from, to))
         }
     );
     let target = HudTarget {
@@ -1104,7 +1018,7 @@ fn a_plan_exposes_only_the_pinned_physical_preview() {
         button: MouseButton::Left,
         count: 1,
     };
-    assert_eq!(action.preview(), Some(ConfirmPreview::target(target)));
+    assert_eq!(action.preview(), Some(PlanPreview::target(target)));
     action.step = ResolvedStep::Text("private".into());
     assert_eq!(
         action.planned(),
@@ -1161,17 +1075,6 @@ fn only_committed_local_origins_are_eligible_to_remember() {
 
 #[test]
 fn desktop_review_ids_and_ipc_requests_remain_distinct() {
-    use deskdive::overlay::{ReviewDetails, ReviewPrompt, TrustedPresentation};
-    let desktop = TrustedPresentation::DesktopReview {
-        prompt: ReviewPrompt {
-            review_id: 5,
-            presentation_id: 11,
-            details: ReviewDetails::from_summary("Click"),
-            deadline: tokio::time::Instant::now(),
-        },
-        preview: None,
-    };
-    assert_eq!(desktop.presentation_id(), 11);
     let meta = deskdive::daemon::InstanceMetadata {
         pid: 42,
         nonce: uuid::Uuid::new_v4(),
@@ -1345,18 +1248,11 @@ async fn the_console_orders_all_four_tabs_and_self_check_requires_no_key() {
 
 #[tokio::test]
 async fn runtime_modes_guard_instant_model_and_submitted_actions() {
-    use deskdive::control::{
-        CommandOrigin, CommandOutcome, ExecutionMode, ResultMsg, SessionResetOutcome,
-        SessionResetReason,
-    };
-    for mode in [
-        ExecutionMode::Guide,
-        ExecutionMode::DryRun,
-        ExecutionMode::StepConfirm,
-    ] {
+    use deskdive::control::{CommandOrigin, CommandOutcome, ResultMsg, TaskKind};
+    for mode in [TaskKind::Guide, TaskKind::Plan] {
         let io = Arc::new(Harness::default());
         let mut cfg = support::config();
-        cfg.execution_mode = mode;
+        cfg.task_kind = mode;
         let handle = io.start_with_config(cfg).await;
         let action = Update::Ready(Action::Text("draft".into()));
         let result = handle
@@ -1364,7 +1260,7 @@ async fn runtime_modes_guard_instant_model_and_submitted_actions() {
             .await
             .unwrap();
         match mode {
-            ExecutionMode::Guide => {
+            TaskKind::Guide => {
                 assert!(matches!(result, ResultMsg::Failed(_)));
                 assert!(
                     handle
@@ -1373,7 +1269,7 @@ async fn runtime_modes_guard_instant_model_and_submitted_actions() {
                         .is_err()
                 );
             }
-            ExecutionMode::DryRun => {
+            TaskKind::Plan => {
                 assert!(matches!(result, ResultMsg::Planned { .. }));
                 assert_eq!(
                     handle
@@ -1383,21 +1279,7 @@ async fn runtime_modes_guard_instant_model_and_submitted_actions() {
                     CommandOutcome::Planned
                 );
             }
-            ExecutionMode::StepConfirm => {
-                assert!(matches!(result, ResultMsg::Nack { .. }));
-                assert_eq!(
-                    handle
-                        .reset_session(SessionResetReason::UserRequested)
-                        .await
-                        .unwrap(),
-                    SessionResetOutcome::ReviewActive
-                );
-                handle
-                    .cancel_review(io.last_review().review_id)
-                    .await
-                    .unwrap();
-            }
-            ExecutionMode::Standard => unreachable!(),
+            TaskKind::Run => unreachable!(),
         }
         assert!(io.applied.lock().unwrap().is_empty());
         handle.stop().await.unwrap();
@@ -1407,13 +1289,13 @@ async fn runtime_modes_guard_instant_model_and_submitted_actions() {
 #[tokio::test]
 async fn typed_command_waits_for_the_turn_and_reset_retires_only_the_old_session() {
     use deskdive::control::{
-        CommandOrigin, CommandOutcome, ExecutionMode, SessionResetOutcome, SessionResetReason,
-        SessionState,
+        CommandOrigin, CommandOutcome, SessionResetOutcome, SessionResetReason, SessionState,
+        TaskKind,
     };
     use deskdive::models::BrainEvent;
     let io = Arc::new(Harness::default());
     let mut cfg = support::config();
-    cfg.execution_mode = ExecutionMode::DryRun;
+    cfg.task_kind = TaskKind::Plan;
     let control = io.start_with_config(cfg).await;
     let handle = control.clone();
     let terminal = tokio::spawn(async move {
@@ -1431,7 +1313,7 @@ async fn typed_command_waits_for_the_turn_and_reset_retires_only_the_old_session
     })
     .await
     .unwrap();
-    assert_eq!(ctx.execution_mode, ExecutionMode::DryRun);
+    assert_eq!(ctx.task_kind, TaskKind::Plan);
     assert_eq!(ctx.command_origin, Some(CommandOrigin::Tui));
     assert!(!terminal.is_finished());
     let old = envelope(&control.status().await.unwrap());
@@ -1441,7 +1323,7 @@ async fn typed_command_waits_for_the_turn_and_reset_retires_only_the_old_session
             update: Update::Ready(Action::Text("draft".into())),
         })
         .unwrap();
-    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    brain.unbounded_send(BrainEvent::UtteranceComplete).unwrap();
     assert_eq!(terminal.await.unwrap().unwrap(), CommandOutcome::Planned);
     assert!(io.applied.lock().unwrap().is_empty());
     assert!(io.retired.lock().unwrap().is_empty());
@@ -2204,6 +2086,7 @@ async fn client_observe_cannot_change_or_supply_the_dialogue_frame() {
         .observe(CaptureRequest {
             monitor_id: Some("remote".into()),
             max_size: Some((100, 100)),
+            full_desktop: false,
         })
         .await
         .unwrap();
@@ -2254,8 +2137,8 @@ async fn overlay_transports_numbered_vectors_and_one_exclusive_trusted_card() {
     use deskdive::{
         desktop::Rect,
         overlay::{
-            ConfirmPreview, FakeOverlay, HudContext, HudPresentation, HudTarget, Overlay,
-            PillState, ReviewPrompt, Scene, TrustedPresentation,
+            FakeOverlay, HudContext, HudPresentation, HudTarget, Overlay, PillState, PlanPreview,
+            Scene,
         },
     };
     let overlay = FakeOverlay::new();
@@ -2273,12 +2156,12 @@ async fn overlay_transports_numbered_vectors_and_one_exclusive_trusted_card() {
             text: "model".into(),
         }],
     };
-    let mut target = ConfirmPreview::target(HudTarget {
+    let mut target = PlanPreview::target(HudTarget {
         point: (5, 8),
         bounds: Some(scene.bounds),
     });
     target.label = Some("Save".into());
-    let drag = ConfirmPreview::drag((5, 8), (200, 300));
+    let drag = PlanPreview::drag((5, 8), (200, 300));
     overlay
         .present_dry_run(
             scene.clone(),
@@ -2287,49 +2170,12 @@ async fn overlay_transports_numbered_vectors_and_one_exclusive_trusted_card() {
         )
         .await
         .unwrap();
-    let HudPresentation::DryRun(steps) = overlay.presentation() else {
+    let HudPresentation::Plan(steps) = overlay.presentation() else {
         panic!()
     };
     assert_eq!(steps[0].step_index.unwrap().get(), 1);
     assert_eq!(steps[1].step_index.unwrap().get(), 2);
     assert_eq!(steps[1].geometry, drag.geometry);
-    let review = TrustedPresentation::DesktopReview {
-        prompt: ReviewPrompt {
-            review_id: 4,
-            presentation_id: 7,
-            details: deskdive::overlay::ReviewDetails::from_summary("click"),
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-        },
-        preview: Some(target),
-    };
-    overlay
-        .present_trusted(scene.clone(), HudContext::default(), review.clone())
-        .await
-        .unwrap();
-    assert!(overlay.scene().unwrap().shapes.is_empty());
-    assert_eq!(
-        overlay.presentation(),
-        HudPresentation::Trusted(review.clone())
-    );
-    let TrustedPresentation::DesktopReview {
-        mut prompt,
-        preview,
-    } = review;
-    prompt.presentation_id += 1;
-    let next = TrustedPresentation::DesktopReview { prompt, preview };
-    assert!(
-        overlay
-            .present_trusted(scene.clone(), HudContext::default(), next.clone())
-            .await
-            .is_err()
-    );
-    overlay.present(scene.clone()).await.unwrap();
-    overlay
-        .present_trusted(scene.clone(), HudContext::default(), next.clone())
-        .await
-        .unwrap();
-    overlay.clear_trusted(7).await.unwrap();
-    assert_eq!(overlay.active_trusted(), Some(next.clone()));
     let noop = deskdive::overlay::NoopOverlay::new();
     assert!(!noop.supports_confirmation());
     assert!(noop.active_trusted().is_none());
@@ -2411,7 +2257,7 @@ async fn terminal_command_retains_unverified_input_through_stream_finish() {
             ..
         }
     ));
-    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    brain.unbounded_send(BrainEvent::UtteranceComplete).unwrap();
     assert_eq!(
         outcome.await.unwrap().unwrap(),
         CommandOutcome::AppliedUnverified
@@ -2424,10 +2270,7 @@ async fn terminal_command_retains_unverified_input_through_stream_finish() {
 async fn presentation_slot_is_claimed_before_poll_and_released_on_drop() {
     use deskdive::{
         desktop::Rect,
-        overlay::{
-            ConfirmPreview, FakeOverlay, HudContext, Overlay, PillState, ReviewPrompt, Scene,
-            TrustedPresentation,
-        },
+        overlay::{FakeOverlay, HudContext, Overlay, PillState, PlanPreview, Scene},
     };
     let overlay = FakeOverlay::new();
     let other = overlay.clone();
@@ -2442,47 +2285,25 @@ async fn presentation_slot_is_claimed_before_poll_and_released_on_drop() {
         shapes: vec![],
         pill: PillState::Running,
     };
-    let review = |id| TrustedPresentation::DesktopReview {
-        prompt: ReviewPrompt {
-            review_id: id,
-            presentation_id: id,
-            details: deskdive::overlay::ReviewDetails::from_summary("Click"),
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-        },
-        preview: None,
-    };
     let dry = || {
         other.present_dry_run(
             scene.clone(),
             HudContext::default(),
-            vec![ConfirmPreview::drag((0, 0), (1, 1))],
+            vec![PlanPreview::drag((0, 0), (1, 1))],
         )
     };
-    let trusted = |id| overlay.present_trusted(scene.clone(), HudContext::default(), review(id));
-    let first = trusted(1);
-    let second = trusted(2);
-    let preview = dry();
-    first.await.unwrap();
-    assert!(second.await.is_err());
-    assert!(preview.await.is_err());
-    assert_eq!(overlay.active_trusted().unwrap().presentation_id(), 1);
-
-    overlay.present(scene.clone()).await.unwrap();
     let held = dry();
-    assert!(trusted(3).await.is_err());
     assert!(dry().await.is_err());
     drop(held);
-    let abandoned = trusted(4);
-    assert!(dry().await.is_err());
-    drop(abandoned);
     dry().await.unwrap();
+    overlay.present(scene).await.unwrap();
 }
 
 #[tokio::test]
 async fn brain_context_and_epoch_replacement_keep_the_selected_memory_profile() {
     use deskdive::{
         config::{EpochSnapshot, MemoryRevision, MemorySnapshot},
-        control::{ControlConfig, ExecutionMode},
+        control::{ControlConfig, TaskKind},
         models::{
             BrainInput, ConnectionId,
             brain::{
@@ -2506,7 +2327,7 @@ async fn brain_context_and_epoch_replacement_keep_the_selected_memory_profile() 
         let mut anchors = PinnedAnchors::default();
         anchors.pin(AnchorKind::Constraint, "local-only").unwrap();
         let snapshot = EpochSnapshot {
-            execution_mode: ExecutionMode::Guide,
+            task_kind: TaskKind::Guide,
             anchors,
             summary: "session-only".into(),
             memory: enabled.then(|| MemorySnapshot {
@@ -2820,18 +2641,13 @@ fn submission_outcome_round_trips_over_json_and_msgpack() {
 #[tokio::test]
 async fn still_feedback_is_correlated_and_never_attaches_the_last_observation() {
     use deskdive::{
-        control::{ExecutionMode, ResultMsg},
+        control::{ResultMsg, TaskKind},
         models::BrainInput,
     };
-    for mode in [
-        ExecutionMode::Standard,
-        ExecutionMode::StepConfirm,
-        ExecutionMode::Guide,
-        ExecutionMode::DryRun,
-    ] {
+    for mode in [TaskKind::Run, TaskKind::Guide, TaskKind::Plan] {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = support::config();
-        cfg.execution_mode = mode;
+        cfg.task_kind = mode;
         cfg.screenshots.dir = Some(dir.path().to_owned());
         let io = Arc::new(Harness::default());
         let control = io.start_with_config(cfg).await;
@@ -2851,30 +2667,22 @@ async fn still_feedback_is_correlated_and_never_attaches_the_last_observation() 
                     update: Update::StillExport,
                 })
                 .unwrap();
-            if mode == ExecutionMode::StepConfirm && attempt == 0 {
-                tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                    while !io
-                        .scenes
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|s| matches!(s.pill, deskdive::overlay::PillState::Reviewing(_)))
-                    {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
-                io.confirm(io.last_review().review_id);
-            }
-            wait_for_inputs(&io, 3 + attempt).await;
+            // PNG staging and publication run on the blocking pool. Wait for
+            // the actual tool reply within the configured action deadline.
+            tokio::time::timeout(support::config().model_timeout, async {
+                while io.brain_inputs.lock().unwrap().len() < 3 + attempt {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
             let inputs = io.brain_inputs.lock().unwrap();
             let BrainInput::ToolResult { command_id, result } = &inputs[2 + attempt] else {
                 panic!("Unexpected image")
             };
             assert_eq!(*command_id, id);
-            if attempt == 0 && mode <= ExecutionMode::StepConfirm {
-                // Capture 1 was the initial prompt. Capture 2 is the export or the original review pin.
+            if attempt == 0 && mode == TaskKind::Run {
+                // Capture 1 was the initial prompt. Capture 2 is the export.
                 assert_eq!(result, &ResultMsg::StillExported { observation_id: 2 });
                 assert_eq!(
                     result.wire_payload(),
@@ -2895,7 +2703,7 @@ async fn still_feedback_is_correlated_and_never_attaches_the_last_observation() 
             .unwrap()
             .map(|file| file.unwrap().path())
             .collect();
-        assert_eq!(paths.len(), usize::from(mode <= ExecutionMode::StepConfirm));
+        assert_eq!(paths.len(), usize::from(mode == TaskKind::Run));
         if let Some(file) = paths.first() {
             assert_eq!(file.extension().unwrap(), "png");
             image::open(file).unwrap();
@@ -2907,7 +2715,7 @@ async fn still_feedback_is_correlated_and_never_attaches_the_last_observation() 
 #[tokio::test]
 async fn physical_hold_sends_cues_only_during_a_live_conversation_and_retires_before_review() {
     use deskdive::{
-        control::{ExecutionMode, SessionState},
+        control::{SessionState, TaskKind},
         desktop::{DesktopBackend, InputKind, PointerState},
         frame::FrameDelivery,
         models::{BrainInput, ModelCapabilities},
@@ -2929,7 +2737,7 @@ async fn physical_hold_sends_cues_only_during_a_live_conversation_and_retires_be
     io.observations.lock().unwrap().push_back(original.clone());
     let mut cfg = support::config();
     cfg.conversational_pointing = true;
-    cfg.execution_mode = ExecutionMode::StepConfirm;
+    cfg.task_kind = TaskKind::Plan;
     let owner = io.start_with_config(cfg).await;
     let key = |pressed| InputKind::Key {
         key: "F8".into(),
@@ -2955,7 +2763,9 @@ async fn physical_hold_sends_cues_only_during_a_live_conversation_and_retires_be
         .unwrap();
     tokio::task::yield_now().await;
     io.physical(key(true));
+    wait_for_inputs(&io, 3).await;
     io.physical(InputKind::Motion { dx: 20., dy: 0. });
+    wait_for_inputs(&io, 4).await;
     io.physical(key(false));
     wait_for_inputs(&io, 5).await;
     {
@@ -2988,14 +2798,6 @@ async fn physical_hold_sends_cues_only_during_a_live_conversation_and_retires_be
     assert!(
         matches!(&io.brain_inputs.lock().unwrap()[6], BrainInput::Pointing {cue, ..} if cue.point.is_none())
     );
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while owner.status().await.unwrap().state != SessionState::Reviewing {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(io.applied.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -3012,6 +2814,8 @@ fn workflow_and_review_extensions_are_optional_on_the_original_wire() {
         outcome: SubmissionOutcome::Reviewing(ReviewId(3)),
         observation: None,
         review_progress: None,
+        observation_error: None,
+        review_metadata: None,
     };
     let data = serde_json::to_value(&reply).unwrap();
     assert!(data.get("review_progress").is_none());

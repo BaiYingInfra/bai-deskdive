@@ -36,7 +36,7 @@ def send(app, method, path, **kwargs):
 def url(fmt="PNG"):
     buf = BytesIO()
     Image.new("RGBA", (7, 5), (19, 29, 89, 255)).convert("RGB").save(buf, fmt)
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    return f"data:image/{fmt.lower()};base64," + base64.b64encode(buf.getvalue()).decode()
 
 
 def request(image):
@@ -54,7 +54,8 @@ def request(image):
 
 
 def test_openai_messages_and_memory():
-    def generate(messages):
+    def generate(messages, limit):
+        assert limit == 128
         assert messages[0] == {"role": "system", "content": [{"type": "text", "text": "Only JSON."}]}
         text, img = messages[1]["content"]
         assert text == {"type": "text", "text": "Locate Close"}
@@ -78,22 +79,24 @@ def test_openai_messages_and_memory():
 
 @pytest.mark.parametrize("image", [
     "https://example.invalid/remote", "data:image/png;base64,!", "data:image/png;base64,eA==",
-    url("JPEG"), "file:///tmp/example",
+    url("JPEG").replace("jpeg", "png"), url().replace("png", "jpeg"),
+    url("JPEG")[:-48], "file:///example",
 ])
-def test_accepts_only_inline_png(image):
-    app = create_app("test/model", lambda _: pytest.fail("called model"), dict)
+def test_rejects_invalid_or_mislabeled_images(image):
+    app = create_app("test/model", lambda *_: pytest.fail("called model"), dict)
     response = send(app, "POST", "/v1/chat/completions", json=request(image))
     assert response.status_code == 422
     assert image not in response.text
 
 
 @pytest.mark.parametrize("change", [
+    *({"max_tokens": value} for value in (None, True, 0, -1, 1.5, "8")),
     {"model": "wrong"}, {"stream": True}, {"messages": []},
     {"messages": [{"role": "user", "content": "No screenshot"}]},
     {"messages": [{"role": "user", "content": [{"type": "image_url"}]}]},
 ])
 def test_bad_requests_do_not_run_inference(change):
-    app = create_app("test/model", lambda _: pytest.fail("called model"), dict)
+    app = create_app("test/model", lambda *_: pytest.fail("called model"), dict)
     response = send(app, "POST", "/v1/chat/completions", json=request(url()) | change)
     assert response.status_code == 422
 
@@ -143,7 +146,7 @@ def test_normalize_bare_integer_point():
 
 
 def test_completions_tag_bare_grounding_point_without_rescaling():
-    app = create_app("test/model", lambda _: ' \n{"y":1.5,"x":1000}\n', dict)
+    app = create_app("test/model", lambda *_: ' \n{"y":1.5,"x":1000}\n', dict)
     body = request(url())
     body["messages"][-1]["content"][0]["text"] = GROUNDING_PROMPT
     response = send(app, "POST", "/v1/chat/completions", json=body)
@@ -177,7 +180,7 @@ def test_completions_tag_bare_grounding_candidates_without_rescaling(count):
         {"label": "Save", "x": 500, "y": 800},
         {"label": "Save as", "x": 250, "y": 100},
     ][:count]
-    app = create_app("test/model", lambda _: json.dumps({"candidates": candidates}), dict)
+    app = create_app("test/model", lambda *_: json.dumps({"candidates": candidates}), dict)
     body = request(url())
     body["messages"][-1]["content"][0]["text"] = GROUNDING_PROMPT + (
         " For multiple plausible matches return a candidates array of labeled points "
@@ -356,6 +359,7 @@ def test_load_forwards_selected_device_to_model_inputs_and_health(monkeypatch):
             return self
 
         def generate(self, **kwargs):
+            seen.setdefault("limits", []).append(kwargs["max_new_tokens"])
             class Batch:
                 def __getitem__(self, item):
                     row, cols = item
@@ -399,3 +403,11 @@ def test_load_forwards_selected_device_to_model_inputs_and_health(monkeypatch):
     assert resp.status_code == 200
     assert seen["inputs_to"] == ("cuda:1", "bf16")
     assert resp.json()["choices"][0]["message"]["content"] == '{"x":10,"y":20,"space":"norm1000"}'
+    for mime, limit in [("jpeg", 12), ("jpg", 128)]:
+        body = request(url("JPEG").replace("jpeg", mime))
+        body["max_tokens"] = limit
+        body["messages"][-1]["content"][0]["text"] = GROUNDING_PROMPT
+        resp = send(app, "POST", "/v1/chat/completions", json=body)
+        assert resp.status_code == 200
+        assert resp.json()["choices"][0]["message"]["content"] == '{"x":10,"y":20,"space":"norm1000"}'
+    assert seen["limits"] == [64, 12, 64]

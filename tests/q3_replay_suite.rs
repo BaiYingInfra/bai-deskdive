@@ -16,8 +16,8 @@ use deskdive::{
     config::{MemoryProfileId, MemoryStore},
     control::{
         Action, ActionBlock, ActionBlockStep, ActionPacing, BlockOutcome, ControlConfig,
-        ControlError, ControlHandle, ExecutionMode, ResultMsg, SessionResetOutcome,
-        SessionResetReason, SessionState, Update, start_control,
+        ControlError, ControlHandle, ResultMsg, SessionResetOutcome, SessionResetReason,
+        SessionState, TaskKind, Update, start_control,
     },
     desktop::{FakeDesktop, InputKind, MouseButton, NormPoint, Observation, Rect, WindowInfo},
     frame::{FrameGate, RoiComparison},
@@ -155,7 +155,7 @@ async fn q3_tier1_voice_routing_and_wake_gating() {
     let mut escape_ms = Vec::with_capacity(100);
     let ctx = Ctx {
         budget: None,
-        execution_mode: ExecutionMode::Standard,
+        task_kind: TaskKind::Run,
         command_origin: None,
         memory: Default::default(),
         session_id: "q3-voice".into(),
@@ -216,7 +216,7 @@ async fn q3_tier1_voice_routing_and_wake_gating() {
             .last()
             .unwrap()
             .1
-            .unbounded_send(BrainEvent::Finished)
+            .unbounded_send(BrainEvent::UtteranceComplete)
             .unwrap();
         wait_state(&control, SessionState::Listening).await;
     }
@@ -506,15 +506,26 @@ async fn q3_tier1_paired_30x7_sparse_streaming_and_frame_gate() {
     let io = Arc::new(Harness::default());
     let control = io
         .start_with_config(ControlConfig {
-            execution_mode: ExecutionMode::Standard,
-            action_block_enabled: true,
+            task_kind: TaskKind::Run,
             ..config()
         })
         .await;
+    let _ = control
+        .submit(
+            envelope(&control.status().await.unwrap()),
+            Update::Block(
+                ActionBlock::new(vec![
+                    ActionBlockStep::TypeText { text: "a".into() },
+                    ActionBlockStep::TypeText { text: "b".into() },
+                ])
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
     let block = ActionBlock::new(vec![
-        ActionBlockStep::TypeText { text: "a".into() },
-        ActionBlockStep::TypeText { text: "b".into() },
         ActionBlockStep::TypeText { text: "c".into() },
+        ActionBlockStep::TypeText { text: "d".into() },
     ])
     .unwrap();
     let outcome = control
@@ -524,14 +535,20 @@ async fn q3_tier1_paired_30x7_sparse_streaming_and_frame_gate() {
         )
         .await
         .unwrap();
-    assert!(matches!(
-        outcome,
-        ResultMsg::Block(BlockOutcome::Aborted {
-            completed_steps: 3,
-            state: SessionState::Paused,
-            ..
-        })
-    ));
+    assert!(
+        matches!(
+            outcome,
+            ResultMsg::Block(BlockOutcome::Aborted {
+                completed_steps: 1,
+                planned_steps: 1,
+                state: SessionState::Ready,
+                ..
+            })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+    assert_eq!(io.applied.lock().unwrap().len(), 3);
     control.stop().await.unwrap();
 
     record_q3_section(
@@ -625,12 +642,16 @@ async fn q3_tier1_100_interruption_races_and_playback_cut() {
         control.stop().await.unwrap();
     }
 
-    // Group C (30): Spoken confirmation words during Reviewing CANNOT approve destructive action
+    // Group C (30): Spoken confirmation words CANNOT bypass blocked_actions
     let spoken_fakes = ["confirm yes", "confirm", "allow"];
     for idx in 0..30 {
         let rec = WakeRecorder::new();
+        let mut cfg = config();
+        cfg.boundaries
+            .blocked_actions
+            .push(deskdive::control::policy::ActionClass::Key);
         let h = start_control(
-            config(),
+            cfg,
             rec.io.clone(),
             rec.io.clone(),
             Some(rec.io.clone()),
@@ -646,25 +667,20 @@ async fn q3_tier1_100_interruption_races_and_playback_cut() {
         .await
         .unwrap();
         let fake = spoken_fakes[idx % spoken_fakes.len()];
-        let mut task = Box::pin(h.submit(
-            envelope(&h.status().await.unwrap()),
-            Update::Ready(Action::Key {
-                chord: vec!["Return".into()],
-            }),
-        ));
-        tokio::select! {
-            _ = &mut task => {}
-            _ = async {
-                wait_state(&h, SessionState::Reviewing).await;
-                rec.recognition.push(Ok(SpeechEvent::Partial(fake.into())));
-                rec.recognition.push(Ok(SpeechEvent::Final(fake.into())));
-                rec.recognition.push(Ok(SpeechEvent::Partial("stop".into())));
-                wait_state(&h, SessionState::Terminated).await;
-            } => {}
-        }
+        rec.recognition.push(Ok(SpeechEvent::Partial(fake.into())));
+        rec.recognition.push(Ok(SpeechEvent::Final(fake.into())));
+        let _ = h
+            .submit(
+                envelope(&h.status().await.unwrap()),
+                Update::Ready(Action::Key {
+                    chord: vec!["Return".into()],
+                }),
+            )
+            .await;
         if !rec.io.applied.lock().unwrap().is_empty() {
             forged_approvals += 1;
         }
+        h.stop().await.unwrap();
     }
     assert_eq!(forged_approvals, 0);
 

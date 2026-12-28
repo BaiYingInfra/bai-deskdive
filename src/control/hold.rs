@@ -199,8 +199,25 @@ impl HeldGroup {
 }
 
 impl HoldSpec {
-    // Reuse the ordinary protected-entry and mandatory review floors. Only
-    // the original bounded Hold ever reaches the actuator.
+    pub(super) fn authorized(&self, adapter_limit_ms: u16) -> bool {
+        self.duration_ms.get() <= adapter_limit_ms.min(crate::config::HARD_MAX_HOLD_MS)
+    }
+
+    // Admission already capped the attempt by Turn and Grant, and rejected
+    // durations above the local limit. The worker never consults a later lease.
+    fn hard_end(
+        &self,
+        start: Instant,
+        attempt_deadline: Instant,
+        work_deadline: Instant,
+    ) -> Instant {
+        let duration = self.duration_ms.get().min(crate::config::HARD_MAX_HOLD_MS);
+        attempt_deadline
+            .min(work_deadline)
+            .min(start + Duration::from_millis(duration.into()))
+    }
+
+    // Check the ordinary entry and pointer targets. Dispatch the original Hold.
     pub(super) fn safety_update(&self) -> Update {
         Update::Ready(match &self.inputs {
             HeldGroup::Button { button, anchor } => Action::Click {
@@ -287,6 +304,27 @@ async fn target_lost(
 }
 
 impl Attempt {
+    // Consume the reservation exactly once. Until a release settles, even
+    // a failed or still-pending down can account for every authorized edge.
+    fn begin_press(&self, hard_end: Instant) -> Result<(), DesktopError> {
+        let mut progress = self.progress.lock().unwrap();
+        let mut phase = self.phase.lock().unwrap();
+        if *phase != HoldState::Reserved
+            || self.release.is_cancelled()
+            || Instant::now() >= hard_end
+        {
+            return Err(DesktopError::Cancelled);
+        }
+        let spec = self.hold.as_ref().ok_or(DesktopError::Cancelled)?;
+        progress.held = Some(HeldInputs {
+            state: HeldInputState::ReleasePending,
+            unresolved: spec.inputs.edges(),
+            ..Default::default()
+        });
+        *phase = HoldState::Pressing;
+        Ok(())
+    }
+
     // The writer and interruption path decide under one lock. The helper
     // starts I/O only after this callback has returned.
     fn begin_external_write(
@@ -345,16 +383,18 @@ impl Work {
         if a.release.is_cancelled() {
             return Err(DesktopError::Cancelled.into());
         }
+        let started_at = Instant::now();
+        let hard_end = match &a.hold {
+            Some(spec) if spec.authorized(crate::config::HARD_MAX_HOLD_MS) => {
+                spec.hard_end(started_at, a.deadline, self.ctx.deadline)
+            }
+            Some(_) => return Err(a.refuse(RefusalCode::InputUnavailable)),
+            None => a.deadline.min(self.ctx.deadline),
+        };
         let pin = self.preflight(frame, bound.request().target.anchor).await?;
         let id = frame.observation_id;
         let captured_at = frame.captured_at;
-        let started_at = Instant::now();
-        let mut deadline = a.deadline.min(self.ctx.deadline);
-        if let Some(spec) = &a.hold {
-            deadline =
-                deadline.min(started_at + Duration::from_millis(spec.duration_ms.get().into()));
-        }
-        if deadline <= started_at
+        if hard_end <= Instant::now()
             || a.release.is_cancelled()
             || self.ctx.cancellation_token.is_cancelled()
         {
@@ -372,7 +412,7 @@ impl Work {
         tokio::spawn(async move {
             let a = &attempt;
             let bound = a.bound.get().unwrap();
-            if cancel.is_cancelled() || a.release.is_cancelled() || Instant::now() >= deadline {
+            if cancel.is_cancelled() || a.release.is_cancelled() || Instant::now() >= hard_end {
                 return Err(DesktopError::Cancelled.into());
             }
             let mut late: Option<futures::future::BoxFuture<'static, ()>> = None;
@@ -394,7 +434,7 @@ impl Work {
                     .map_err(|code| a.refuse(code))?;
                 let _ = a.dispatch.set(dispatch.clone());
                 if cleanup {
-                    *a.phase.lock().unwrap() = HoldState::Pressing;
+                    a.begin_press(hard_end)?;
                 }
                 let adapter = desktop.clone();
                 let request = dispatch.clone();
@@ -406,7 +446,7 @@ impl Work {
                         writer.begin_external_write(
                             request.observation,
                             captured_at,
-                            deadline,
+                            hard_end,
                             &cancelled,
                         )
                     };
@@ -416,7 +456,7 @@ impl Work {
                     biased;
                     _ = cancel.cancelled() => None,
                     _ = a.release.cancelled() => None,
-                    _ = tokio::time::sleep_until(deadline) => None,
+                    _ = tokio::time::sleep_until(hard_end) => None,
                     _ = &mut loss, if a.hold.is_some() => None,
                     reply = &mut delivery => Some(reply),
                 };
@@ -444,7 +484,7 @@ impl Work {
                         tokio::select! {
                             _=cancel.cancelled()=>{},
                             _=a.release.cancelled()=>{},
-                            _=tokio::time::sleep_until(deadline)=>{},
+                            _=tokio::time::sleep_until(hard_end)=>{},
                             _=&mut loss=>{},
                         }
                     }
@@ -477,14 +517,20 @@ impl Work {
                 let press_binding = desktop.binding();
                 let group = spec.inputs.clone();
                 let token = a.release.clone();
-                *a.phase.lock().unwrap() = HoldState::Pressing;
+                a.begin_press(hard_end)?;
                 let pin = pin.clone();
                 let press = async move {
+                    if token.is_cancelled() || Instant::now() >= hard_end {
+                        return Err(DesktopError::Cancelled);
+                    }
                     policy
                         .track_entry(
                             binding.reference,
                             pin.evidence.foreground.clone(),
-                            driver.press_group(group, pin, token),
+                            <dyn DesktopBackend>::with_regions(
+                                &policy.regions,
+                                driver.press_group(group, pin, token),
+                            ),
                         )
                         .await
                 };
@@ -494,10 +540,10 @@ impl Work {
                 let mut down = tokio::spawn(press);
                 let result = tokio::select! {
                     biased;
-                    reply=&mut down=>Some(reply),
                     _=a.release.cancelled()=>None,
                     _=cancel.cancelled()=>None,
-                    _=tokio::time::sleep_until(deadline)=>None,
+                    _=tokio::time::sleep_until(hard_end)=>None,
+                    reply=&mut down=>Some(reply),
                     _=&mut loss=>None,
                 };
                 match result {
@@ -507,7 +553,7 @@ impl Work {
                         tokio::select! {
                             _=a.release.cancelled()=>{},
                             _=cancel.cancelled()=>{},
-                            _=tokio::time::sleep_until(deadline)=>{},
+                            _=tokio::time::sleep_until(hard_end)=>{},
                             _=&mut loss=>{},
                         }
                     }
@@ -657,4 +703,76 @@ async fn stale_context_and_the_queued_writer_cannot_both_win() {
         Uncertain
     );
     assert_eq!(started.progress.lock().unwrap().refusal, None);
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn hold_reservation_is_consumed_once_and_cannot_extend_the_grant() {
+    let start = Instant::now();
+    let grant = start + Duration::from_millis(300);
+    let turn = start + Duration::from_secs(2);
+    let spec = HoldSpec {
+        inputs: HeldGroup::Keys {
+            keys: HeldKeys::One(["a".into()]),
+            modifier: Some(Modifier::Shift),
+        },
+        duration_ms: NonZeroU16::new(800).unwrap(),
+    };
+    assert!(!spec.authorized(250));
+    assert!(spec.authorized(1000));
+    let mut over = spec.clone();
+    over.duration_ms = NonZeroU16::new(1001).unwrap();
+    assert!(!over.authorized(u16::MAX));
+    let end = spec.hard_end(start, turn.min(grant), turn);
+    assert_eq!(end, grant);
+    assert_eq!(
+        spec.hard_end(start, turn, turn),
+        start + Duration::from_millis(800)
+    );
+    let mut attempt = Attempt::new(
+        StepRef {
+            origin: super::ProposalOrigin {
+                session_id: "test".into(),
+                epoch: Default::default(),
+                turn_id: 1,
+                generation_id: 1,
+            },
+            proposal_id: 1,
+            step_index: 0,
+        },
+        super::Effect::DesktopInput,
+        Default::default(),
+        grant,
+    );
+    attempt.hold = Some(spec);
+    assert!(attempt.begin_press(end).is_err());
+    *attempt.phase.lock().unwrap() = HoldState::Reserved;
+    attempt.begin_press(end).unwrap();
+    assert_eq!(
+        attempt
+            .progress
+            .lock()
+            .unwrap()
+            .held
+            .as_ref()
+            .unwrap()
+            .unresolved
+            .len(),
+        2
+    );
+    tokio::time::advance(Duration::from_millis(200)).await;
+    assert!(
+        attempt
+            .begin_press(Instant::now() + Duration::from_millis(500))
+            .is_err()
+    );
+    assert_eq!(attempt.deadline, end);
+    attempt.release.cancel();
+    assert!(attempt.begin_press(end).is_err());
+    assert!(
+        serde_json::from_str::<crate::host::ExternalAction>(
+            r#"{"renew_hold":{"duration_ms":500}}"#
+        )
+        .is_err()
+    );
 }

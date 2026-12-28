@@ -271,29 +271,6 @@ def test_decider_addressability_uses_transcript_and_recent_lines(score, verdict)
 
 
 @pytest.mark.parametrize(
-    ("score", "pictured", "verdict"),
-    [(0.2, False, "allow"), (0.3, True, "review"), (0.9, False, "review")],
-)
-def test_decider_escalates_ambiguous_risk(score, pictured, verdict):
-    class Model:
-        def decide(self, record):
-            assert record["state"] == {"summary": "Send mail"}
-            if pictured:
-                assert record["images"][0].mode == "RGB"
-            else:
-                assert record["images"] == []
-            assert record["questions"]["review"]["type"] == "noul"
-            return {"review": {"type": "noul", "noul": score}}
-
-    check = {"mode": "risk_escalation", "summary": "Send mail"}
-    if pictured:
-        check["images"] = [image_url("blue")]
-    response = request(Model(), "POST", "/v1/decider", json=check)
-    assert response.status_code == 200
-    assert response.json() == {"verdict": verdict}
-
-
-@pytest.mark.parametrize(
     ("scores", "expected"),
     [
         ([0.1, 0.8], {"verdict": "selected", "index": 1}),
@@ -327,9 +304,6 @@ def test_decider_selects_only_a_unique_confident_candidate(scores, expected):
         {"mode": "addressability", "transcript": "Hi", "recent_lines": ["a"] * 9},
         {"mode": "addressability", "transcript": "Hi", "recent_lines": ["a" * 2001]},
         {"mode": "addressability", "transcript": "Hi", "images": [image_url("red")]},
-        {"mode": "risk_escalation", "summary": True},
-        {"mode": "risk_escalation", "summary": "Send", "images": [image_url("red")] * 2},
-        {"mode": "risk_escalation", "summary": "Send", "images": ["file:///sensitive-value"]},
         {"mode": "rerank", "query": "Find", "candidates": []},
         {"mode": "rerank", "query": "Find", "candidates": ["a"] * 65},
         {"mode": "rerank", "query": "Find", "candidates": ["a" * 513]},
@@ -402,7 +376,7 @@ def test_decider_hides_backend_errors():
         def assess(self, record):
             raise RuntimeError("sensitive-value")
 
-    check = {"mode": "risk_escalation", "summary": "Send mail"}
+    check = {"mode": "addressability", "transcript": "Open notes"}
     response = request(Assessor(), "POST", "/v1/decider", json=check)
     assert response.status_code == 503
     assert "sensitive-value" not in response.text

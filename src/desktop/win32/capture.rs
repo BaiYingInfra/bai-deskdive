@@ -109,12 +109,22 @@ impl Drop for Read<'_> {
 
 /// Every visible HUD must retain both its native affinity and the pixel
 /// proof for this topology. WGC also needs a positive result on this output.
-pub(crate) fn proven(
+pub(crate) fn check_proof(
     affinity: bool,
     revision: u64,
     stamp: usize,
     tested: usize,
     required: usize,
-) -> bool {
-    affinity && stamp != 0 && stamp == revision as usize && tested & required == required
+) -> Result<(), &'static str> {
+    if !affinity {
+        Err("HUD capture affinity unavailable")
+    } else if stamp == 0 {
+        Err("HUD pixel proof missing")
+    } else if stamp != revision as usize {
+        Err("HUD pixel proof belongs to an earlier display layout")
+    } else if tested & required != required {
+        Err("HUD exclusion unverified for this WGC display")
+    } else {
+        Ok(())
+    }
 }

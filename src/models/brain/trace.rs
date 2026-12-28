@@ -127,7 +127,8 @@ impl Trace {
                 ));
             }
             BrainEvent::TextDelta(_) => self.write(format_args!("event=text_delta")),
-            BrainEvent::Finished => self.write(format_args!("event=finished")),
+            BrainEvent::UtteranceComplete => self.write(format_args!("event=utterance_complete")),
+            BrainEvent::TaskFinish(_) => self.write(format_args!("event=task_finish")),
             BrainEvent::Interrupted => self.write(format_args!("event=interrupted")),
             _ => {}
         }
@@ -164,14 +165,13 @@ pub(super) fn http_status(status: u16) {
         ACTIVE.try_with(|trace| trace.write(format_args!("event=http_response status={status}")));
 }
 
-pub(super) fn tool(call: &Call, args: &Value, chat: bool) {
+pub(super) fn tool(call: &Call, args: &Value) {
     let _ = ACTIVE.try_with(|trace| {
         // Walk the declaration, never arbitrary keys or values from the model.
         let fields: Vec<_> = tools::schema(&call.name)
             .and_then(|tool| tool["parameters"]["properties"].as_object())
             .into_iter()
             .flat_map(|properties| properties.keys().map(String::as_str))
-            .chain(chat.then_some("finish_on_success"))
             .filter(|key| args.get(*key).is_some())
             .collect();
         let count = args.as_object().map_or(0, |object| object.len());

@@ -1,6 +1,5 @@
 use super::*;
 use core_graphics::event::{CGEventTap, CGEventTapOptions, CGEventTapPlacement, CallbackResult};
-use foreign_types::ForeignType;
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -28,11 +27,7 @@ fn button_on_overlay(
     let hit = if hud.panel.is_some_and(|rect| rect.contains(&point)) {
         Hit::Panel
     } else if hud.pill.is_some_and(|rect| rect.contains(&point)) {
-        if hud.trusted_pill {
-            Hit::TrustedPill
-        } else {
-            Hit::Pill
-        }
+        Hit::Pill
     } else {
         Hit::Outside
     };
@@ -82,18 +77,9 @@ fn classify(
                 Field::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE_THIS_EVENT,
             );
             let recipient = event.get_integer_value_field(Field::EVENT_TARGET_UNIX_PROCESS_ID);
-            let mut hud = HUD.lock().unwrap();
+            let hud = HUD.lock().unwrap();
             let on_overlay = button_on_overlay(&hud, source, target, recipient, event.location());
             let pressed = matches!(kind, LeftMouseDown | RightMouseDown | OtherMouseDown);
-            let wake = on_overlay
-                && matches!(button, MouseButton::Left)
-                && hud.visible.is_some_and(|h| h.trusted_pill)
-                && unsafe { review_edge(event.as_ptr(), pressed, source) }
-                    .is_some_and(|edge| hud.review.tap(edge, at));
-            drop(hud);
-            if wake {
-                crate::overlay::NativeOverlay::wake_hover();
-            }
             InputKind::Button {
                 button,
                 pressed,
@@ -216,7 +202,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trusted_hit_tracks_quartz_points_and_hud_visibility() {
+    fn pill_hit_tracks_quartz_points_and_hud_visibility() {
         use core_graphics::display::CGSize;
         let mut state = HudState::default();
         let area = CGRect::new(&CGPoint::new(-800., 60.), &CGSize::new(300., 100.));
@@ -226,14 +212,13 @@ mod tests {
             pill: Some(area),
             pill_surface: Some(area),
             pill_ignoring: false,
-            trusted_pill: true,
             panel: None,
         };
         let hit = |state: &HudState, x| {
             button_on_overlay(
                 state,
                 InputSource::Physical,
-                9,
+                0,
                 std::process::id().into(),
                 CGPoint::new(x, 120.),
             )

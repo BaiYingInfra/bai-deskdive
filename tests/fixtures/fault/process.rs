@@ -35,6 +35,10 @@ impl Home {
         cmd.env_clear()
             .env("HOME", self.root.path())
             .env("USERPROFILE", self.root.path())
+            .env("XDG_CONFIG_HOME", self.root.path().join(".config"))
+            .env("XDG_RUNTIME_DIR", self.root.path())
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
             .env("LANG", "C.UTF-8")
             .env("TERM", "xterm-256color")
             .env("TOKIO_WORKER_THREADS", "2")
@@ -136,7 +140,7 @@ impl Home {
             let fields = &record["fields"];
             assert_eq!(fields["stage"], stage);
             assert_eq!(fields["kind"], kind);
-            assert!(fields["pause"].is_number());
+            assert!(!fields["pause"].is_number(), "{fields:?}");
             assert_eq!(fields["http_status"], serde_json::json!(code));
         }
     }
@@ -178,7 +182,7 @@ impl Report {
             self.stderr
         );
         assert!(
-            self.stderr.contains("Paused after runtime error"),
+            !self.stderr.contains("Paused after runtime error"),
             "{}",
             self.stderr
         );
@@ -198,16 +202,36 @@ pub mod linux {
     // Only use a private, high-numbered server. Never inherit the operator's display.
     pub struct Display {
         server: std::process::Child,
-        name: String,
+        pub name: String,
+        authority: tempfile::NamedTempFile,
+        cookie: uuid::Uuid,
     }
 
     impl Display {
+        pub fn connect(&self) -> x11rb::rust_connection::RustConnection {
+            use x11rb::rust_connection::{DefaultStream, RustConnection};
+            let socket =
+                UnixStream::connect(format!("/tmp/.X11-unix/X{}", &self.name[1..])).unwrap();
+            let (stream, _) = DefaultStream::from_unix_stream(socket).unwrap();
+            RustConnection::connect_to_stream_with_auth_info(
+                stream,
+                0,
+                b"MIT-MAGIC-COOKIE-1".to_vec(),
+                self.cookie.as_bytes().to_vec(),
+            )
+            .unwrap()
+        }
+
         pub fn attach(&self, cmd: &mut Command) {
             cmd.env("DISPLAY", &self.name)
+                .env("XAUTHORITY", self.authority.path())
+                .env_remove("WAYLAND_DISPLAY")
                 .env("DESKDIVE_SESSION", "x11");
         }
 
         pub async fn start() -> Self {
+            static CLAIM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let _claim = CLAIM.lock().await;
             for n in (50..=98).rev() {
                 let socket = format!("/tmp/.X11-unix/X{n}");
                 let lock = format!("/tmp/.X{n}-lock");
@@ -215,7 +239,20 @@ pub mod linux {
                     continue;
                 }
                 let name = format!(":{n}");
+                let authority = tempfile::NamedTempFile::new().unwrap();
+                let cookie = uuid::Uuid::new_v4();
+                // Xauthority FamilyWild, empty address and display, one private cookie.
+                let header = b"\xff\xff\0\0\0\0\0\x12MIT-MAGIC-COOKIE-1\0\x10";
+                fs::write(
+                    authority.path(),
+                    [header.as_slice(), cookie.as_bytes()].concat(),
+                )
+                .unwrap();
                 let server = std::process::Command::new("Xvfb")
+                    .env_remove("DISPLAY")
+                    .env_remove("XAUTHORITY")
+                    .arg("-auth")
+                    .arg(authority.path())
                     .args([
                         &name,
                         "-nolisten",
@@ -228,8 +265,13 @@ pub mod linux {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .spawn()
-                    .expect("Xvfb");
-                let mut display = Self { server, name };
+                    .expect("private Xvfb is required for this test");
+                let mut display = Self {
+                    server,
+                    name,
+                    cookie,
+                    authority,
+                };
                 for _ in 0..200 {
                     if display.server.try_wait().unwrap().is_some() {
                         break;
@@ -238,6 +280,7 @@ pub mod linux {
                         .is_ok_and(|s| s.trim() == display.server.id().to_string())
                         && UnixStream::connect(&socket).is_ok()
                     {
+                        drop(display.connect());
                         return display;
                     }
                     tokio::time::sleep(Duration::from_millis(15)).await;
@@ -342,8 +385,7 @@ pub mod linux {
 
         pub async fn failure(&mut self, out: &Report, kind: &str) {
             out.failure(&format!("Command failed (Brain, {kind})"));
-            self.check(true).await;
-            self.resume().await;
+            self.check(false).await;
         }
 
         pub async fn stop(self) {

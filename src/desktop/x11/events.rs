@@ -15,7 +15,6 @@ pub(crate) const PILL_ATOM: &[u8] = b"_DESKDIVE_PILL";
 /// Raw events carry a master deviceid and, from XI 2.1, the actual sourceid.
 /// Only XTEST slave devices are synthetic. Unknown IDs count as human input.
 pub struct XInputSources {
-    hierarchy_generation: u64,
     synthetic: Vec<u16>,
     pointers: Vec<u16>,
     keyboards: Vec<u16>,
@@ -24,7 +23,6 @@ pub struct XInputSources {
 impl XInputSources {
     pub fn from_devices(devices: &[xinput::XIDeviceInfo]) -> Self {
         Self {
-            hierarchy_generation: 0,
             keyboards: devices
                 .iter()
                 .filter(|d| d.enabled && d.type_ == DeviceType::SLAVE_KEYBOARD)
@@ -55,7 +53,7 @@ impl XInputSources {
         }
     }
 
-    // Unknown sources still cause takeover, but cannot authorize a review.
+    // Unknown sources can interrupt control but cannot verify a local resume.
     pub fn physical_pointer(&self, sourceid: u16) -> bool {
         self.pointers.contains(&sourceid) && self.classify(sourceid) == InputSource::Physical
     }
@@ -76,9 +74,9 @@ impl XInputSources {
         Ok(())
     }
 
-    pub(crate) fn query(conn: &RustConnection) -> XResult<Self> {
-        Self::verify_version(conn)?;
-        Self::devices(conn)
+    fn can_monitor(&self) -> bool {
+        self.keyboards.iter().any(|id| !self.synthetic.contains(id))
+            && self.pointers.iter().any(|&id| self.physical_pointer(id))
     }
 
     pub(crate) fn watch(conn: &RustConnection, root: Window) -> XResult<Self> {
@@ -96,28 +94,8 @@ impl XInputSources {
     }
 
     pub(crate) fn hierarchy_changed(&mut self, conn: &RustConnection) -> XResult<()> {
-        let mut next = Self::devices(conn)?;
-        next.hierarchy_generation = self.hierarchy_generation.wrapping_add(1);
-        *self = next;
+        *self = Self::devices(conn)?;
         Ok(())
-    }
-
-    pub(crate) fn review_order(&self, source_id: u16, server_time_ms: u32) -> NativeEventOrder {
-        NativeEventOrder::X11 {
-            server_time_ms,
-            source_id,
-            hierarchy_generation: self.hierarchy_generation,
-        }
-    }
-
-    // Unproven edges must disarm a pending gesture. Unlike takeover, a
-    // positive physical identification is required for either review edge.
-    pub(crate) fn review_source(&self, source_id: u16) -> InputSource {
-        if self.physical_pointer(source_id) {
-            InputSource::Physical
-        } else {
-            InputSource::Synthetic
-        }
     }
 
     fn devices(conn: &RustConnection) -> XResult<Self> {
@@ -190,6 +168,9 @@ impl Subscription {
         let (conn, screen) = session::connect_x11()?;
         let root = conn.setup().roots[screen].root;
         let sources = XInputSources::watch(&conn, root)?;
+        if !sources.can_monitor() {
+            return Err("XI2 needs a keyboard and pointer independent of XTEST".into());
+        }
         let xkb = keyboard::enable_xkb(&conn);
         if xkb {
             let group = xkb::StatePart::GROUP_STATE;
@@ -265,6 +246,9 @@ impl Subscription {
         let (sourceid, server_ms, kind) = match event {
             Event::XinputHierarchy(_) => {
                 self.sources.hierarchy_changed(&self.conn)?;
+                if !self.sources.can_monitor() {
+                    return Err("XI2 input monitor lost its keyboard or pointer".into());
+                }
                 return Ok(None);
             }
             Event::XinputRawKeyPress(e) | Event::XinputRawKeyRelease(e) => {
@@ -357,6 +341,12 @@ fn displacement(mask: u32, values: &[xinput::Fp3232]) -> (f64, f64) {
         }
     };
     (axis(1), axis(2))
+}
+
+// Exercise the same raw-event registration and Escape mapping as events().
+// Extension presence by itself does not establish either capability.
+pub(super) fn probe() -> XResult<()> {
+    Subscription::open().map(drop)
 }
 
 pub(super) fn subscribe(
@@ -473,44 +463,6 @@ mod tests {
             assert_eq!(event.at, Instant::now());
             assert_eq!(event.server_time_ms, Some(time));
         }
-    }
-
-    #[test]
-    fn review_order_retains_wrapping_time_and_invalidates_reused_slave_ids() -> XResult<()> {
-        if session::x11_display().is_none() {
-            return Ok(());
-        }
-        let mut subscription = Subscription::open()?;
-        let id = 42;
-        subscription.sources.allow_source_for_test(id);
-        let before = subscription.sources.review_order(id, u32::MAX - 1);
-        assert_eq!(
-            before,
-            NativeEventOrder::X11 {
-                server_time_ms: u32::MAX - 1,
-                source_id: id,
-                hierarchy_generation: 0,
-            }
-        );
-        assert!(
-            subscription
-                .convert(Event::XinputHierarchy(Default::default()))?
-                .is_none()
-        );
-        subscription.sources.allow_source_for_test(id);
-        assert_eq!(
-            subscription.sources.review_order(id, 3),
-            NativeEventOrder::X11 {
-                server_time_ms: 3,
-                source_id: id,
-                hierarchy_generation: 1,
-            }
-        );
-        assert_eq!(
-            subscription.sources.review_source(u16::MAX),
-            InputSource::Synthetic
-        );
-        Ok(())
     }
 
     #[test]

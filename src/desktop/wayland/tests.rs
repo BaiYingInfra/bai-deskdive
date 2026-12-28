@@ -975,6 +975,28 @@ async fn only_capture_is_claimed() {
     ));
 }
 
+#[tokio::test]
+async fn allowlist_reports_incomplete_coverage_before_portal_startup() {
+    let portal = lazy_portal();
+    let policy = crate::config::PrivacyConfig {
+        allowed_apps: vec!["Editor".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        WaylandDesktop::INCOMPLETE,
+        VisibilityOutcome::IncompleteCoverage {
+            platform: "wayland"
+        }
+    );
+    assert!(matches!(portal.configure_visibility(&policy),
+        Err(DesktopError::Unavailable(message)) if message.contains("wayland")));
+    let source = desktop().monitors().unwrap()[0].bounds;
+    assert_eq!(portal.app_coverage(source, &[]), AppCoverage::Uncertain);
+    assert!(portal.observe(Default::default()).await.is_err());
+    assert!(portal.observe_passive(Default::default()).await.is_err());
+    assert!(portal.epoch().driver.get().is_none());
+}
+
 #[test]
 fn app_coverage_skips_empty_lists_and_never_opens_the_portal() {
     let portal = lazy_portal();
@@ -1001,7 +1023,7 @@ fn app_coverage_skips_empty_lists_and_never_opens_the_portal() {
 mod capture;
 
 #[test]
-fn stage_three_and_four_require_independent_compositor_proofs() {
+fn input_requires_independent_compositor_proofs() {
     let mut proof = WaylandEvidence {
         live_takeover: Some(InterventionCapability {
             source: InterventionSource::Evdev,
@@ -1017,19 +1039,6 @@ fn stage_three_and_four_require_independent_compositor_proofs() {
     assert!(proof.capabilities(true).input_injection);
     assert!(!proof.capabilities(true).capture_exclusion);
     assert!(!proof.supports_hold(true));
-    assert!(!proof.supports_confirmation(true));
-
-    proof.trusted_presentation = true;
-    proof.focus_and_hit_ownership = true;
-    proof.clean_exclusion = true;
-    assert!(!proof.supports_confirmation(true));
-    proof.physical_approval = true;
-    assert!(proof.supports_confirmation(true));
-    assert!(!proof.supports_confirmation(false));
-    proof.clean_exclusion = false;
-    assert!(!proof.supports_confirmation(true));
-    proof.clean_exclusion = true;
     proof.live_takeover = None;
     assert!(!proof.capabilities(true).input_injection);
-    assert!(!proof.supports_confirmation(true));
 }

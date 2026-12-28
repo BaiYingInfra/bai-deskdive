@@ -135,7 +135,7 @@ fn pixel_change(check: &Check, explicit: Option<Rect>) -> Verdict {
     let Some(roi) = explicit.or(check.target_roi) else {
         return unknown();
     };
-    let mut gate = FrameGate::default();
+    let gate = FrameGate::default();
     match gate.compare_roi(&check.before, &check.after, roi) {
         RoiComparison::MeaningfulChange => Verdict::Confirmed {
             reason: "Region changed".into(),
@@ -146,23 +146,10 @@ fn pixel_change(check: &Check, explicit: Option<Rect>) -> Verdict {
                 reason: "Region did not change".into(),
             }
         }
-        _ => {
-            // A target is a hint about where to look, not an assertion that
-            // the effect is visible there. Compare without advancing the live gate.
-            gate.observe(&check.before);
-            gate.mark_sent(check.before.observation_id);
-            let delta = gate.observe(&check.after);
-            let reason = if delta.dirty_rect.is_some() {
-                "Screen changed outside the target region"
-            } else if delta.send_frame {
-                "Window changed without a visible target change"
-            } else {
-                "No visible change at the target or elsewhere"
-            };
-            Verdict::Uncertain {
-                reason: reason.into(),
-            }
-        }
+        // A target hint does not require the effect to appear inside it.
+        RoiComparison::Unchanged | RoiComparison::CursorFlickerOnly => Verdict::Uncertain {
+            reason: "No clear target change. The effect may be outside the region".into(),
+        },
     }
 }
 
@@ -207,8 +194,11 @@ mod tests {
             stop_condition: None,
             predicate: None,
         };
-        assert!(
-            matches!(evaluate(&check,None),Verdict::Uncertain{reason} if reason.contains("outside"))
+        assert!(matches!(evaluate(&check, None), Verdict::Uncertain { .. }));
+        // Wider progress evidence remains independent of the verdict.
+        assert_eq!(
+            FrameGate::default().compare_roi(&check.before, &check.after, check.before.bounds),
+            RoiComparison::MeaningfulChange
         );
         assert!(matches!(
             evaluate(&check, Some(roi)),

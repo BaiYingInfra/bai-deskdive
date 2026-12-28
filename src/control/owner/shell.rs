@@ -19,6 +19,7 @@ type ResultRecord = Result<ShellReply, ShellFailure>;
 struct Invocation {
     request: Uuid,
     run: Uuid,
+    end_turn: Arc<AtomicBool>,
     deadline: Instant,
     origin: ProposalOrigin,
     cwd: PathBuf,
@@ -94,6 +95,7 @@ impl ShellSession {
         self.active.as_ref().is_none_or(|s| {
             s.client == Some(client)
                 && s.attachment == AttachmentState::Bound
+                && !s.end_turn.load(Ordering::Acquire)
                 && s.revoked.borrow().is_none()
                 && s.result.is_none()
                 && !s.task.is_finished()
@@ -351,7 +353,6 @@ impl Owner {
             || self.remote.active()
             || self.remote.inflight.is_some()
             || self.job.is_some()
-            || self.pending.is_some()
             || self.shortcut_check.is_some()
             || self.holding.is_some()
             || !self.held.clear()
@@ -415,7 +416,9 @@ impl Owner {
         self.shell.local = None;
         self.command_acted = false;
         let origin = self.proposal_origin();
+        let end_turn = Arc::new(AtomicBool::new(false));
         let run = ShellRun {
+            end_turn: end_turn.clone(),
             profile: ShellProfileId(name),
             origin: origin.clone(),
             surface: self.binding.reference,
@@ -448,6 +451,7 @@ impl Owner {
         self.shell.active = Some(Invocation {
             request,
             run: run_id,
+            end_turn,
             origin,
             cwd,
             client: None,
@@ -475,6 +479,7 @@ impl Owner {
         let refused = || HostError::Unavailable("shell_attach_failed".into());
         let active = self.shell.active.as_ref().ok_or_else(refused)?;
         if active.run != run_id
+            || active.end_turn.load(Ordering::Acquire)
             || active.attachment != AttachmentState::PendingAttach
             || active.revoked.borrow().is_some()
             || active.task.is_finished()
@@ -508,20 +513,37 @@ impl Owner {
         Ok(ExternalReply::Registered(caps))
     }
 
+    fn shell_work_pending(&self) -> bool {
+        self.remote.inflight.is_some()
+            || self.job.is_some()
+            || self.block.is_some()
+            || self.attempt.is_some()
+            || self.holding.is_some()
+            || !self.held.clear()
+            || self.active_automated_control(Instant::now())
+    }
+
     pub(super) async fn shell_disconnected(&mut self) {
-        if self
-            .remote
-            .registry
-            .turn()
-            .is_some_and(|t| t.state == crate::host::ExternalTurnState::Finished)
-        {
+        if self.shell_work_pending() {
+            self.cancel_shell(ShellFailure::ShellInterrupted).await;
             return;
         }
-        if self.pending.is_some() || self.active_automated_control(Instant::now()) {
-            let _ = self.pause_for(PauseCause::ExternalInput).await;
-        } else {
-            self.cancel_shell(ShellFailure::ShellInterrupted).await;
+        if let Some(active) = &self.shell.active
+            && active.client.is_some()
+            && active.revoked.borrow().is_none()
+            && !active.cancel.is_cancelled()
+            && self.permits(&active.origin)
+            && (active.end_turn.load(Ordering::Acquire)
+                || self.remote.registry.turn().is_some_and(|t| {
+                    Some(t.client) == active.client
+                        && t.state == crate::host::ExternalTurnState::Finished
+                }))
+        {
+            // The callback is gone. Only the supervised exit can settle the Turn.
+            self.shell.active.as_mut().unwrap().attachment = AttachmentState::Retired;
+            return;
         }
+        self.cancel_shell(ShellFailure::ShellInterrupted).await;
     }
 
     pub(super) async fn cancel_shell(&mut self, reason: ShellFailure) {
@@ -540,6 +562,7 @@ impl Owner {
     }
 
     pub(super) async fn shell_event(&mut self, event: Event) {
+        let outstanding = self.shell_work_pending();
         let active = self.shell.active.as_mut().unwrap();
         match event {
             Event::Phase(phase) => active.phase = phase,
@@ -550,10 +573,9 @@ impl Owner {
                         Err(ShellFailure::ShellMcpMissing)
                     }
                     Ok(_)
-                        if self.remote.inflight.is_some()
-                            || self.pending.is_some()
-                            || self.holding.is_some()
-                            || !self.held.clear() =>
+                        if outstanding
+                            || active.cancel.is_cancelled()
+                            || active.revoked.borrow().is_some() =>
                     {
                         Err(ShellFailure::ShellInterrupted)
                     }
@@ -590,6 +612,9 @@ impl Owner {
             .result
             .take()
             .unwrap_or(Err(ShellFailure::ShellInterrupted));
+        if result.is_ok() && self.report.outcome == CommandOutcome::Incomplete {
+            self.record_outcome(CommandOutcome::Completed);
+        }
         let attachment = match (active.attachment, &result) {
             (AttachmentState::NotRequired, _) => AttachmentState::NotRequired,
             (
@@ -616,6 +641,105 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bound_owner() -> (Owner, oneshot::Sender<ResultRecord>) {
+        use crate::models::routing::{RoutingConfig, build_models};
+        let mut owner = Owner::new(
+            ControlConfig::default(),
+            Arc::new(crate::desktop::FakeDesktop::new()),
+            Arc::new(crate::overlay::FakeOverlay::new()),
+            None,
+            build_models(&RoutingConfig::default()).unwrap(),
+            ControlRuntime::default(),
+        );
+        owner.status.state = Running;
+        owner.begin_turn();
+        let client = owner
+            .remote
+            .registry
+            .register_client(Instant::now())
+            .client_scope;
+        let (tx, exit) = oneshot::channel();
+        owner.shell.active = Some(Invocation {
+            request: Uuid::new_v4(),
+            run: Uuid::new_v4(),
+            end_turn: Default::default(),
+            deadline: Instant::now() + Duration::from_secs(5),
+            origin: owner.proposal_origin(),
+            cwd: PathBuf::new(),
+            client: Some(client),
+            attachment: AttachmentState::Bound,
+            bound: watch::channel(true).0,
+            revoked: watch::channel(None).1,
+            cancel: CancellationToken::new(),
+            phase: ShellPhase::Prompting,
+            progress: mpsc::channel(1).1,
+            task: tokio::spawn(async move { exit.await.unwrap_or(Err(ShellFailure::ShellExited)) }),
+            result: None,
+        });
+        (owner, tx)
+    }
+
+    #[tokio::test]
+    async fn callback_loss_uses_this_runs_marker_even_without_phase_delivery() {
+        for success in [true, false] {
+            let (mut owner, exit) = bound_owner();
+            let active = owner.shell.active.as_ref().unwrap();
+            let request = active.request;
+            let client = active.client.unwrap();
+            active.end_turn.store(true, Ordering::Release);
+            assert!(!owner.shell.allows(client));
+            owner.shell_disconnected().await;
+            assert!(owner.shell.awaiting_result());
+            assert!(owner.turn.is_some());
+            assert!(owner.shell.terminal.is_none());
+            let result = if success {
+                Ok(ShellReply {
+                    text: "answer".into(),
+                    resume: Some(ResumeHandle("next".into())),
+                })
+            } else {
+                Err(ShellFailure::ShellExited)
+            };
+            assert!(exit.send(result).is_ok());
+            let done = owner.shell.next().await;
+            owner.shell_event(done).await;
+            owner.settle_turn().await;
+            assert!(!owner.shell.running());
+            assert!(owner.turn.is_none());
+            assert!(!owner.finish_shell());
+            assert_eq!(owner.shell.resume.is_some(), success);
+            let IpcResponse::Shell {
+                outcome,
+                text,
+                error,
+            } = owner.shell.read(request)
+            else {
+                panic!()
+            };
+            assert_eq!(text.as_deref(), success.then_some("answer"));
+            assert_eq!(outcome == Some(CommandOutcome::Completed), success);
+            assert_eq!(error.is_some(), !success);
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_before_end_turn_or_with_unresolved_input_cancels() {
+        for unresolved in [false, true] {
+            let (mut owner, _exit) = bound_owner();
+            let active = owner.shell.active.as_ref().unwrap();
+            let cancel = active.cancel.clone();
+            if unresolved {
+                active.end_turn.store(true, Ordering::Release);
+                owner.held.state = HeldInputState::ReleasePending;
+            }
+            owner.shell_disconnected().await;
+            assert!(cancel.is_cancelled());
+            assert!(!owner.shell.running());
+            assert!(owner.held.clear());
+            assert!(owner.shell.terminal.as_ref().unwrap().result.is_err());
+        }
+    }
 
     #[test]
     fn hud_only_reads_its_own_successful_terminal_response() {

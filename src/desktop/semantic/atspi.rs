@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     control::EntryEvidenceRef,
-    desktop::x11,
+    desktop::{driver, x11},
     session::{self, Session},
 };
 
@@ -563,6 +563,10 @@ impl AtSpi {
         label: Option<&str>,
         excluded: &[String],
     ) -> Result<Buttons<Button>, DesktopError> {
+        let privacy = driver::semantic_privacy().ok_or_else(buttons::incomplete)?;
+        if driver::semantic_protected(application) || (!self.x11 && !privacy.is_default()) {
+            return Err(buttons::incomplete());
+        }
         let app = self.application(application, excluded).await?;
         let pid = app.owner_pid().await.map_err(unavailable)?;
         let mut result = Buttons::new(application, label);
@@ -576,7 +580,7 @@ impl AtSpi {
         let unidentified = || DesktopError::Unavailable("AT-SPI2 window unavailable".into());
         for index in windows {
             let window = app.child(index).await.map_err(unavailable)?;
-            if self.x11 && !excluded.is_empty() {
+            if self.x11 && (!excluded.is_empty() || !privacy.is_default()) {
                 x11_bounds.push(window.bounds().await.ok_or_else(unidentified)?);
             }
             let id = format!("{}{}", window.destination, window.path);
@@ -748,7 +752,14 @@ impl SemanticProvider for AtSpi {
             let deadline = expires - limits.timeout / 10;
             let unavailable = || DesktopError::Unavailable("AT-SPI2 snapshot unavailable".into());
             let identify = async {
-                let (root, mut window) = self.active_window(!excluded_apps.is_empty()).await?;
+                if !self.x11 && driver::semantic_privacy().is_none_or(|p| !p.is_default()) {
+                    return Err(zbus::Error::InvalidReply);
+                }
+                // X11 supplies WM_CLASS. Elsewhere the registered app name is
+                // the only identity available before reading window content.
+                let (root, mut window) = self
+                    .active_window(!self.x11 || !excluded_apps.is_empty())
+                    .await?;
                 if self.x11 {
                     if super::app_excluded(excluded_apps, || window.app.as_deref()) {
                         return Err(zbus::Error::InvalidReply);
@@ -1218,7 +1229,7 @@ mod tests {
             assert_eq!(sample.nodes[4].name.as_deref(), Some("Done"));
             assert!(!serde_json::to_string(&sample).unwrap().contains("secret"));
             assert_eq!(state.forbidden_reads.load(Relaxed), 0);
-            assert_eq!(state.app_reads.load(Relaxed), 0);
+            assert_eq!(state.app_reads.load(Relaxed), 1);
         }
 
         #[tokio::test]

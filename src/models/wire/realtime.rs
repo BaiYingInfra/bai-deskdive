@@ -1,7 +1,7 @@
 //! OpenAI Realtime and the event vocabulary shared with compatible WS peers.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use url::Url;
 
 use crate::{
@@ -215,7 +215,7 @@ pub(super) fn remove_tools(session: &mut Value) {
     {
         let mut base = crate::models::brain::base_instructions(
             MotorMode::Unspecified,
-            crate::control::ExecutionMode::Standard,
+            crate::control::TaskKind::Run,
             false,
         );
         if let Some((_, context)) = session["instructions"]
@@ -425,6 +425,7 @@ impl InteractiveWire for OpenAiRealtime {
 pub(in crate::models) struct ResponseCalls {
     response: Option<String>,
     items: Vec<CallItem>,
+    captions: HashMap<(u64, u64), String>,
     withdrawn: HashSet<String>,
     withdrawn_items: HashSet<String>,
 }
@@ -503,6 +504,28 @@ impl CallItem {
 }
 
 impl ResponseCalls {
+    fn caption(&mut self, part: (u64, u64), transcript: &str) -> Option<Event> {
+        let sent = self.captions.entry(part).or_default();
+        let suffix = transcript.strip_prefix(sent.as_str())?;
+        if suffix.is_empty() {
+            return None;
+        }
+        sent.push_str(suffix);
+        Some(Event::Text(suffix.to_owned()))
+    }
+
+    fn completed_captions(&mut self, output: u64, item: &Value) -> Vec<Event> {
+        item["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, part)| {
+                self.caption((output, index as u64), part["transcript"].as_str()?)
+            })
+            .collect()
+    }
+
     pub(super) fn withdraw(&mut self, id: &str) {
         self.withdrawn_items.extend(
             self.items
@@ -555,10 +578,35 @@ impl ResponseCalls {
         if stale(id) {
             return decode(value, stale);
         }
+        let output = value["output_index"].as_u64().unwrap_or(0);
+        let part = (output, value["content_index"].as_u64().unwrap_or(0));
         match kind {
+            "response.output_audio_transcript.delta"
+            | "response.audio_transcript.delta"
+            | "response.output_text.delta"
+            | "response.text.delta" => {
+                self.captions
+                    .entry(part)
+                    .or_default()
+                    .push_str(value["delta"].as_str().ok_or_else(invalid_response)?);
+            }
+            "response.output_audio_transcript.done"
+            | "response.audio_transcript.done"
+            | "response.output_audio_transcript.completed"
+            | "response.audio_transcript.completed"
+            | "conversation.item.output_audio_transcription.completed" => {
+                let transcript = value["transcript"].as_str().ok_or_else(invalid_response)?;
+                return Ok(self.caption(part, transcript).into_iter().collect());
+            }
+            "response.output_item.done"
+                if value["item"]["type"] == "message" && value["item"]["status"] == "completed" =>
+            {
+                return Ok(self.completed_captions(output, &value["item"]));
+            }
             "response.created" => {
                 if self.response.as_deref() != id {
                     self.items.clear();
+                    self.captions.clear();
                 }
                 self.response = id.map(str::to_owned);
             }
@@ -625,6 +673,15 @@ impl ResponseCalls {
                     batch.items.clear();
                 }
                 if value["response"]["status"] == "completed" {
+                    let mut events = Vec::new();
+                    for (index, item) in value["response"]["output"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                    {
+                        events.extend(batch.completed_captions(index as u64, item));
+                    }
                     let mut calls = Vec::new();
                     let mut listed = false;
                     for output in value["response"]["output"]
@@ -651,13 +708,25 @@ impl ResponseCalls {
                             calls.push(item.tool()?);
                         }
                     }
-                    if !calls.is_empty() || batch.items.iter().any(|item| item.admitted) {
-                        return Ok(vec![Event::Done {
-                            id: id.map(str::to_owned),
-                            usage: value["response"]["usage"].take(),
-                            status: Completion::Tools(calls),
-                        }]);
+                    if batch.items.len() > 1
+                        && calls
+                            .iter()
+                            .any(|call| call.name == crate::models::FINISH_TOOL_NAME)
+                    {
+                        return Err(invalid_response());
                     }
+                    let status =
+                        if !calls.is_empty() || batch.items.iter().any(|item| item.admitted) {
+                            Completion::Tools(calls)
+                        } else {
+                            Completion::Completed
+                        };
+                    events.push(Event::Done {
+                        id: id.map(str::to_owned),
+                        usage: value["response"]["usage"].take(),
+                        status,
+                    });
+                    return Ok(events);
                 }
             }
             _ => {}
@@ -802,7 +871,7 @@ pub(in crate::models) fn decode(
 mod tests {
     use super::*;
     use crate::{
-        control::ExecutionMode,
+        control::TaskKind,
         models::{
             brain::{MotorMode, base_instructions},
             exchange::interactive::tests::snapshot_with_memory,
@@ -816,11 +885,7 @@ mod tests {
             (MotorMode::Direct, "normalized coordinates"),
             (MotorMode::Grounded, "query only"),
         ] {
-            for mode in [
-                ExecutionMode::Standard,
-                ExecutionMode::DryRun,
-                ExecutionMode::Guide,
-            ] {
+            for mode in [TaskKind::Run, TaskKind::Plan, TaskKind::Guide] {
                 let base = base_instructions(motor, mode, true);
                 let session =
                     instructions(vec![json!({"name":"click"})], &prefix, true, Some(&base));
@@ -832,7 +897,7 @@ mod tests {
                 assert_eq!(session["tools"][0]["type"], "function");
             }
         }
-        let conversation = base_instructions(MotorMode::Direct, ExecutionMode::Standard, false);
+        let conversation = base_instructions(MotorMode::Direct, TaskKind::Run, false);
         let session = instructions(Vec::new(), &prefix, false, Some(&conversation));
         assert!(
             session["instructions"]

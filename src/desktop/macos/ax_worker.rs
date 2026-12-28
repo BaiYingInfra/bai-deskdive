@@ -33,15 +33,41 @@ pub(crate) async fn native<T: Send + 'static>(
 
 // A stale NSWorkspace sample may be overruled only by a timely positive
 // match. A hung application retains this slot, never the capture pool.
-pub(crate) async fn confirm_frontmost(
-    expected: i32,
-    query: impl FnOnce() -> Option<i32> + Send + 'static,
+pub(crate) async fn confirm_frontmost<T: Eq + Send + 'static>(
+    expected: T,
+    query: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> bool {
     static FOCUS: Mutex<()> = Mutex::const_new(());
     let deadline = Instant::now() + Duration::from_millis(150);
     let task = native(&FOCUS, HelperKind::SemanticSnapshot, move || Ok(query()));
-    matches!(timeout_at(deadline, task).await, Ok(Ok(Some(pid)))
-        if pid == expected && Instant::now() < deadline)
+    matches!(timeout_at(deadline, task).await, Ok(Ok(Some(sample)))
+        if sample == expected && Instant::now() < deadline)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Hit {
+    pub pid: i32,
+    pub window: u32,
+    pub point: (i32, i32),
+}
+
+/// Both probes share the original deadline and the same bounded worker.
+/// Quartz must sample again after AX, even if the first scan matched.
+pub(super) async fn confirm_hit(
+    expected: Hit,
+    ax: impl FnOnce() -> Option<Hit> + Send + 'static,
+    quartz: impl FnOnce() -> Option<Hit> + Send + 'static,
+) -> bool {
+    if expected.pid <= 0 || expected.window == 0 {
+        return false;
+    }
+    confirm_frontmost(expected, move || {
+        if ax()? != expected {
+            return None;
+        }
+        quartz()
+    })
+    .await
 }
 
 // Only root acquisition can return a retryable failure. Busy slots, worker
@@ -88,17 +114,39 @@ where
 
 #[tokio::test]
 async fn foreground_confirmation_is_bounded_and_does_not_replace_a_stalled_worker() {
+    let pin = Hit {
+        pid: 42,
+        window: 8,
+        point: (-20, 30),
+    };
+    assert!(confirm_hit(pin, move || Some(pin), move || Some(pin)).await);
+    for conflict in [
+        None,
+        Some(Hit { pid: 43, ..pin }),
+        Some(Hit { window: 9, ..pin }),
+        Some(Hit {
+            point: (-19, 30),
+            ..pin
+        }),
+    ] {
+        assert!(!confirm_hit(pin, move || conflict, || panic!("AX failed")).await);
+        assert!(!confirm_hit(pin, move || Some(pin), move || conflict).await);
+    }
     assert!(confirm_frontmost(42, || Some(42)).await);
     assert!(!confirm_frontmost(42, || Some(41)).await);
     assert!(!confirm_frontmost(42, || None).await);
     let (release, blocked) = std::sync::mpsc::channel();
     let (finished, done) = oneshot::channel();
     assert!(
-        !confirm_frontmost(42, move || {
-            let _ = blocked.recv_timeout(Duration::from_secs(2));
-            let _ = finished.send(());
-            Some(42)
-        })
+        !confirm_hit(
+            pin,
+            move || Some(pin),
+            move || {
+                let _ = blocked.recv_timeout(Duration::from_secs(2));
+                let _ = finished.send(());
+                Some(pin)
+            }
+        )
         .await
     );
     assert!(!confirm_frontmost(42, || Some(42)).await);

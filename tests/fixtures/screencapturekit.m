@@ -459,16 +459,17 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
 // Feed actual Quartz dictionary keys into window_in_list. Give the preview,
 // menu and dialog the same tiny alpha so opacity cannot distinguish them.
 CFDictionaryRef dd_test_anchor_window(uint32_t kind) {
-    NSString *name = @[@"Document", @"Cursor", @"Drag Preview", @"Menu", @"Dialog"][kind];
+    NSString *name = @[@"Document", @"Cursor", @"Drag Preview", @"Menu", @"Dialog", @"", @"", @""][kind];
     NSString *owner = kind == 1 ? @"Window Server" : @"WKWebView";
     int layer = kind == 0 ? 0 : (kind == 1 ? CGWindowLevelForKey(kCGCursorWindowLevelKey) : 25);
     NSDictionary *bounds = CFBridgingRelease(CGRectCreateDictionaryRepresentation(CGRectMake(0, 0, 40, 40)));
+    pid_t pid = NSProcessInfo.processInfo.processIdentifier;
     return (__bridge_retained CFDictionaryRef)@{
         (__bridge NSString *)kCGWindowName: name,
         (__bridge NSString *)kCGWindowOwnerName: owner,
-        (__bridge NSString *)kCGWindowOwnerPID: @(NSProcessInfo.processInfo.processIdentifier),
+        (__bridge NSString *)kCGWindowOwnerPID: @(kind == 6 ? pid : pid + 1),
         (__bridge NSString *)kCGWindowLayer: @(layer),
-        (__bridge NSString *)kCGWindowAlpha: @(kind == 0 ? 1.0 : 0.001),
+        (__bridge NSString *)kCGWindowAlpha: kind == 7 ? (id)@"0" : @(kind == 0 ? 1.0 : kind >= 5 ? 0.0 : 0.001),
         (__bridge NSString *)kCGWindowNumber: @(100 + kind),
         (__bridge NSString *)kCGWindowBounds: bounds
     };

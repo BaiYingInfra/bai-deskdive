@@ -125,17 +125,12 @@ impl Editor {
         if multiline && !matches!(target, NativeMultiline | WebMultiline | Terminal) {
             return Err(InputUnavailable);
         }
-        // A shared browser renderer HWND cannot distinguish two DOM editors.
-        let runtime_id = if child.is_none() || (host == Host::Browser && native == Unknown) {
-            Some(
-                element
-                    .filter(|e| !e.runtime_id.is_empty())
-                    .ok_or(PreflightUnavailable)?
-                    .runtime_id,
-            )
-        } else {
-            None
-        };
+        // A line break can submit a form or command. Require a distinct
+        // editor for it, even when ordinary text can use native focus.
+        let runtime_id = element.map(|e| e.runtime_id).filter(|id| !id.is_empty());
+        if multiline && runtime_id.is_none() && (child.is_none() || target == WebMultiline) {
+            return Err(PreflightUnavailable);
+        }
         Ok(Self {
             window,
             child,
@@ -145,7 +140,7 @@ impl Editor {
     }
 
     pub fn check(
-        &self,
+        &mut self,
         window: &WindowIdentity,
         child: Option<usize>,
         element: Option<&Element>,
@@ -158,9 +153,13 @@ impl Editor {
             if live.runtime_id != *id {
                 return Err(RefusalCode::StaleTarget);
             }
-            if live.read_only {
-                return Err(RefusalCode::InputUnavailable);
-            }
+        } else if let Some(live) = element.filter(|e| !e.runtime_id.is_empty()) {
+            // UIA may first become available after admission. Bind the
+            // remaining characters to that editor just as strictly.
+            self.runtime_id = Some(live.runtime_id.clone());
+        }
+        if element.is_some_and(|e| e.read_only) {
+            return Err(RefusalCode::InputUnavailable);
         }
         Ok(())
     }
@@ -289,22 +288,55 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_child_still_requires_the_admitted_runtime_id() {
+        let mut editor = Editor::admit(
+            window(),
+            Some(2),
+            NativeMultiline,
+            Host::Native,
+            Some(element(7)),
+            true,
+        )
+        .unwrap();
+        assert_eq!(editor.check(&window(), Some(2), Some(&element(7))), Ok(()));
+        assert_eq!(
+            editor.check(&window(), Some(2), Some(&element(8))),
+            Err(RefusalCode::StaleTarget)
+        );
+        assert_eq!(
+            editor.check(&window(), Some(2), None),
+            Err(RefusalCode::PreflightUnavailable)
+        );
+    }
+
+    #[test]
     fn native_and_shared_renderer_pins_reject_missing_or_changed_editors() {
         use RefusalCode::{PreflightUnavailable, StaleTarget};
-        let native =
+        let mut native =
             Editor::admit(window(), Some(2), NativeMultiline, Host::Native, None, true).unwrap();
         assert_eq!(native.check(&window(), Some(2), None), Ok(()));
         assert_eq!(native.check(&window(), Some(3), None), Err(StaleTarget));
         assert_eq!(native.check(&window(), None, None), Err(StaleTarget));
         assert_eq!(
-            Editor::admit(window(), None, Unknown, Host::Native, None, false).err(),
+            Editor::admit(window(), None, NativeMultiline, Host::Native, None, true).err(),
             Some(PreflightUnavailable)
         );
         assert_eq!(
-            Editor::admit(window(), Some(2), Unknown, Host::Browser, None, false).err(),
+            Editor::admit(
+                window(),
+                Some(2),
+                Unknown,
+                Host::Browser,
+                Some(Element {
+                    runtime_id: vec![],
+                    ..element(1)
+                }),
+                true
+            )
+            .err(),
             Some(PreflightUnavailable)
         );
-        let web = Editor::admit(
+        let mut web = Editor::admit(
             window(),
             Some(2),
             Unknown,
@@ -328,5 +360,37 @@ mod tests {
             web.check(&reused, Some(2), Some(&element(1))),
             Err(StaleTarget)
         );
+    }
+
+    #[test]
+    fn ordinary_text_keeps_native_focus_and_binds_any_later_uia_identity() {
+        use RefusalCode::{InputUnavailable, PreflightUnavailable, ProtectedEntry, StaleTarget};
+        for (host, child) in [(Host::Native, None), (Host::Browser, Some(2))] {
+            let admit = |window, target| Editor::admit(window, child, target, host, None, false);
+            assert_eq!(admit(window(), Protected).err(), Some(ProtectedEntry));
+            assert_eq!(admit(window(), ReadOnly).err(), Some(InputUnavailable));
+            let mut missing = window();
+            missing.lifetime = None;
+            assert_eq!(admit(missing, Unknown).err(), Some(PreflightUnavailable));
+            let mut editor = admit(window(), Unknown).unwrap();
+            assert_eq!(editor.check(&window(), child, None), Ok(()));
+            assert_eq!(editor.check(&window(), Some(8), None), Err(StaleTarget));
+            let mut live = element(3);
+            live.runtime_id.clear();
+            live.read_only = true;
+            assert_eq!(
+                editor.check(&window(), child, Some(&live)),
+                Err(InputUnavailable)
+            );
+            assert_eq!(editor.check(&window(), child, Some(&element(3))), Ok(()));
+            assert_eq!(
+                editor.check(&window(), child, Some(&element(4))),
+                Err(StaleTarget)
+            );
+            assert_eq!(
+                editor.check(&window(), child, None),
+                Err(PreflightUnavailable)
+            );
+        }
     }
 }

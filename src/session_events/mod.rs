@@ -4,9 +4,9 @@ use uuid::Uuid;
 
 use crate::{
     control::{
-        CommandOutcome, DispatchDisposition, Effect, EvidenceRefs, ExecutionEpoch, HeldInputState,
-        InterventionKind, PauseId, PolicyDecision, ProposalOrigin, RefusalCode, ReviewRejection,
-        StepRef, VerificationDisposition,
+        BoundaryDecision, CommandOutcome, DispatchDisposition, Effect, EvidenceRefs,
+        ExecutionEpoch, HeldInputState, InterventionKind, PauseId, ProposalOrigin, RefusalCode,
+        ReviewRejection, StepRef, VerificationDisposition,
     },
     decimal,
     desktop::{ObservationRef, ViewId},
@@ -91,7 +91,7 @@ pub enum SessionFact {
     },
     PolicyEvaluated {
         step: StepRef,
-        decision: PolicyDecision,
+        decision: BoundaryDecision,
         #[serde(with = "decimal")]
         policy_revision: u64,
     },

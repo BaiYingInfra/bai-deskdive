@@ -2,9 +2,7 @@ use std::time::Duration;
 
 use super::{ExternalRequest as R, ExternalTurnState::*, RequestState::*, *};
 use crate::{
-    control::{
-        Action, AppScope, Authority, ExecutionEpoch, HeldInputs, ReviewPolicy, ReviewStatus,
-    },
+    control::{Action, AppScope, Authority, ExecutionEpoch, HandoffStatus, HeldInputs},
     host::{Assessment, ExecutionReceipt, HostObservation, Plan, SubmissionOutcome},
     models::Target,
 };
@@ -41,15 +39,13 @@ fn caps() -> HostCapabilities {
         preflight: true,
         action_admission: true,
         text_entry: true,
-        review: None,
+        handoff: None,
     }
 }
 
-fn review() -> ReviewStatus {
-    ReviewStatus {
-        review_policy: ReviewPolicy::Reduced,
+fn review() -> HandoffStatus {
+    HandoffStatus {
         app_scope: AppScope::AllowlistAndDenylist,
-        require_verified_non_protected_entry: true,
         local_resume_required: true,
         handoff_ready: Some(false),
     }
@@ -61,11 +57,11 @@ fn client_negotiation_preserves_review_when_removing_control() {
     owner.surface.kind = SurfaceKind::ExternalCapture;
     let client = ClientId(uuid::Uuid::new_v4());
     for status in [None, Some(review())] {
-        owner.review = status;
+        owner.handoff = status;
         let negotiated = owner.for_client(client);
         assert_eq!(negotiated.client_scope, client);
         assert!(!negotiated.operations.act);
-        assert_eq!(negotiated.review, status);
+        assert_eq!(negotiated.handoff, status);
     }
 }
 
@@ -76,13 +72,13 @@ fn secondary_status_preserves_legacy_wire_and_reports_review_separately() {
         "recording":false, "microphone_active":false, "pending_review":false
     });
     let mut status: SecondaryStatus = serde_json::from_value(wire.clone()).unwrap();
-    assert_eq!(status.review, None);
+    assert_eq!(status.handoff, None);
     assert_eq!(serde_json::to_value(status).unwrap(), wire);
 
-    status.review = Some(review());
+    status.handoff = Some(review());
     wire["review"] = json!({
-        "review_policy":"reduced", "app_scope":"allowlist_and_denylist",
-        "require_verified_non_protected_entry":true, "local_resume_required":true,
+        "review_policy":"unattended", "app_scope":"allowlist_and_denylist",
+        "require_verified_non_protected_entry":false, "local_resume_required":true,
         "handoff_ready":false
     });
     assert_eq!(serde_json::to_value(status).unwrap(), wire);
@@ -659,6 +655,8 @@ fn a_review_can_only_transition_to_one_terminal_result() {
         outcome: SubmissionOutcome::Reviewing(ReviewId(7)),
         review_progress: None,
         observation: None,
+        observation_error: None,
+        review_metadata: None,
     }));
     reg.settle(client, id, review.clone());
     reg.settle(client, id, Pending);
@@ -713,6 +711,8 @@ fn exact_replay_reuses_defaults_and_typed_outcomes() {
             label: None,
         }),
         observation: None,
+        observation_error: None,
+        review_metadata: None,
     }));
     reg.settle(client, request_id, reply.clone());
     assert_eq!(
@@ -830,6 +830,8 @@ fn byte_cap_counts_chord_slots_and_settled_replies() {
             label: Some("x".repeat(MAX_REQUEST_BYTES)),
         }),
         observation: None,
+        observation_error: None,
+        review_metadata: None,
     };
     reg.settle(client, RequestId(2), Submitted(Box::new(reply)));
     assert_eq!(
@@ -865,6 +867,8 @@ fn applied(image_bytes: usize) -> RequestState {
             active_window: None,
             pointer: None,
         }),
+        observation_error: None,
+        review_metadata: None,
     }))
 }
 
@@ -901,6 +905,43 @@ fn image_pressure_preserves_receipts_without_redispatching() {
 }
 
 #[test]
+fn unavailable_observation_preserves_the_receipt_and_forbids_retry() {
+    let Submitted(mut reply) = applied(0) else {
+        unreachable!()
+    };
+    let receipt = reply.outcome.clone();
+    reply.check_post_image(false);
+    assert!(reply.observation_error.is_none());
+    reply.check_post_image(true);
+    let error = reply.observation_error.unwrap();
+    assert!(!error.retryable);
+    assert!(error.message.contains("desktop_observe"));
+    assert_eq!(reply.outcome, receipt);
+}
+
+#[test]
+fn earlier_checkpoint_cannot_become_an_aborted_workflows_final_image() {
+    let Submitted(mut reply) = applied(100) else {
+        unreachable!()
+    };
+    reply.outcome = SubmissionOutcome::Block(crate::control::BlockOutcome::Aborted {
+        completed_steps: 1,
+        planned_steps: 1,
+        state: crate::control::SessionState::Running,
+        reason: "stale_target".into(),
+    });
+    let checkpoints = vec![(1, reply.observation.clone().unwrap())];
+    let mut packet = ExternalReply::Workflow { reply, checkpoints };
+    packet.check_workflow_images();
+    let ExternalReply::Workflow { reply, checkpoints } = packet else {
+        unreachable!()
+    };
+    assert!(checkpoints.is_empty());
+    assert!(reply.observation.is_none());
+    assert!(!reply.observation_error.unwrap().retryable);
+}
+
+#[test]
 fn workflow_image_limits_preserve_the_receipt() {
     use crate::control::{
         BlockOutcome,
@@ -912,7 +953,11 @@ fn workflow_image_limits_preserve_the_receipt() {
         };
         reply.outcome = SubmissionOutcome::Block(BlockOutcome::Completed { completed_steps: 6 });
         let checkpoints = (1..count)
-            .map(|i| (i as u8, reply.observation.clone().unwrap()))
+            .map(|i| {
+                let mut frame = reply.observation.clone().unwrap();
+                frame.observation_id += i as u64;
+                (i as u8, frame)
+            })
             .collect();
         if count == 0 {
             reply.observation = None;

@@ -49,7 +49,7 @@ async fn reset_drains_the_stream_rotates_authority_and_keeps_memory_and_mode() {
     let io = Arc::new(Harness::default());
     let mut cfg = config();
     cfg.memory.enabled = true;
-    cfg.execution_mode = ExecutionMode::Guide;
+    cfg.task_kind = TaskKind::Guide;
     let handle = io.start_with_config(cfg.clone()).await;
     handle.command("inspect".into()).await.unwrap();
     let before = handle.status().await.unwrap();
@@ -79,7 +79,7 @@ async fn reset_drains_the_stream_rotates_authority_and_keeps_memory_and_mode() {
     let ctx = io.brains.lock().unwrap()[1].0.clone();
     assert_eq!(ctx.memory, cfg.memory);
     assert_eq!(ctx.session_id, after.session_id);
-    assert_eq!(ctx.execution_mode, ExecutionMode::Guide);
+    assert_eq!(ctx.task_kind, TaskKind::Guide);
     assert!(io.applied.lock().unwrap().is_empty());
 }
 
@@ -180,7 +180,7 @@ async fn priced_usage_blocks_actions_and_new_streams_at_the_ceiling_across_reset
     })
     .unwrap();
     timeout(Duration::from_secs(2), async {
-        while handle.status().await.unwrap().state != SessionState::Paused {
+        while handle.status().await.unwrap().state != SessionState::Ready {
             tokio::task::yield_now().await;
         }
     })
@@ -192,7 +192,7 @@ async fn priced_usage_blocks_actions_and_new_streams_at_the_ceiling_across_reset
         .await
         .unwrap();
     brain.tokens.store(0, Ordering::Relaxed);
-    handle.resume().await.unwrap();
+    assert_eq!(handle.status().await.unwrap().pause_cause, None);
     assert!(
         matches!(handle.command("inspect again".into()).await, Err(ControlError::InvalidRequest(reason)) if reason.contains("spending"))
     );

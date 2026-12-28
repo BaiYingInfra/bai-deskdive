@@ -1,22 +1,43 @@
 use crate::{control::policy::ActionClass, models::ModelError};
 use serde::{Deserialize, Deserializer, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct PolicySettings {
-    pub require_verified_non_protected_entry: bool,
-    #[serde(deserialize_with = "app_ids", skip_serializing_if = "Vec::is_empty")]
-    pub allowed_apps: Vec<String>,
-    #[serde(deserialize_with = "app_ids", skip_serializing_if = "Vec::is_empty")]
-    pub denied_apps: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub denied_actions: Vec<ActionClass>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub review_actions: Vec<ActionClass>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub allowed_url_hosts: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub external: Option<ExternalPolicy>,
+pub struct BoundariesConfig {
+    #[serde(deserialize_with = "app_ids")]
+    pub private_apps: Vec<String>,
+    #[serde(deserialize_with = "app_ids")]
+    pub blocked_apps: Vec<String>,
+    pub blocked_regions: Vec<BlockedRegion>,
+    #[serde(deserialize_with = "app_ids")]
+    pub only_apps: Vec<String>,
+    pub open_url_hosts: Vec<String>,
+    pub blocked_actions: Vec<ActionClass>,
+    pub protect_password_managers: bool,
+}
+
+impl Default for BoundariesConfig {
+    fn default() -> Self {
+        Self {
+            private_apps: Vec::new(),
+            blocked_apps: Vec::new(),
+            blocked_regions: Vec::new(),
+            only_apps: Vec::new(),
+            open_url_hosts: Vec::new(),
+            blocked_actions: Vec::new(),
+            protect_password_managers: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockedRegion {
+    pub display: String,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 pub(crate) fn prohibited_identity_char(c: char) -> bool {
@@ -24,27 +45,56 @@ pub(crate) fn prohibited_identity_char(c: char) -> bool {
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-impl PolicySettings {
+impl BoundariesConfig {
     pub(super) fn validate(&self) -> Result<(), ModelError> {
-        for id in self.allowed_apps.iter().chain(&self.denied_apps) {
-            if id.is_empty()
-                || id.trim() != id
-                || id.contains(['*', '?'])
-                || id.starts_with('^')
-                || id.ends_with('$')
-                || id.contains(prohibited_identity_char)
-                || super::looks_secret(id)
-            {
-                return Err(super::invalid("Expected an exact application identifier"));
-            }
+        for id in self
+            .only_apps
+            .iter()
+            .chain(&self.blocked_apps)
+            .chain(&self.private_apps)
+        {
+            validate_app_id(id)?;
         }
         if self
-            .denied_actions
+            .blocked_actions
             .iter()
-            .chain(&self.review_actions)
             .any(|action| !action.is_public_rule())
         {
             return Err(super::invalid("Invalid policy action"));
+        }
+        for region in &self.blocked_regions {
+            region.validate()?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn validate_app_id(id: &str) -> Result<(), ModelError> {
+    if id.is_empty()
+        || id.trim() != id
+        || id.contains(['*', '?'])
+        || id.starts_with('^')
+        || id.ends_with('$')
+        || id.contains(prohibited_identity_char)
+        || super::looks_secret(id)
+    {
+        return Err(super::invalid("Expected an exact application identifier"));
+    }
+    Ok(())
+}
+
+impl BlockedRegion {
+    pub(super) fn validate(&self) -> Result<(), ModelError> {
+        if self.display.trim().is_empty()
+            || self.display.trim() != self.display
+            || self.display.contains(prohibited_identity_char)
+            || super::looks_secret(&self.display)
+            || self.width == 0
+            || self.height == 0
+            || self.x.checked_add(self.width).is_none()
+            || self.y.checked_add(self.height).is_none()
+        {
+            return Err(super::invalid("Invalid blocked region"));
         }
         Ok(())
     }
@@ -60,20 +110,4 @@ fn app_ids<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D:
         }
     }
     Ok(ids)
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExternalPolicy {
-    pub program: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-}
-
-impl std::fmt::Debug for ExternalPolicy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExternalPolicy")
-            .field("args", &self.args.len())
-            .finish_non_exhaustive()
-    }
 }

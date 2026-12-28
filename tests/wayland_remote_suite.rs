@@ -10,6 +10,12 @@ use deskdive::desktop::{
 use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "wayland")]
+use deskdive::desktop;
+#[cfg(feature = "wayland")]
+#[path = "../src/desktop/wayland/physical.rs"]
+mod physical;
+
+#[cfg(feature = "wayland")]
 #[path = "fixtures/wayland_remote/portal.rs"]
 mod portal;
 

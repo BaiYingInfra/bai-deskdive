@@ -408,7 +408,7 @@ mod tests {
     use super::*;
 
     use crate::{
-        config::PrivacySettings,
+        config::PrivacyConfig,
         desktop::{CheckResult, EntryState, Rect},
         models::FrameView,
         surface::{
@@ -462,7 +462,7 @@ mod tests {
             SOURCE,
             CheckResult::Matched,
             EntryState::Clear,
-            &PrivacySettings::default(),
+            &PrivacyConfig::default(),
             |_, _| unreachable!(),
         )
     }

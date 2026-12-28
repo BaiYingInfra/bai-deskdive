@@ -113,9 +113,9 @@ async fn replay_keeps_thinking_and_attaches_images_only_to_the_tail() {
     .await;
     assert_eq!(body["keep_alive"], "5m");
     let messages = &body["messages"];
-    assert!(messages[0].get("images").is_none());
-    assert_eq!(messages[1]["thinking"], "reason");
-    assert_eq!(messages[2]["images"].as_array().unwrap().len(), 1);
+    assert!(messages[1].get("images").is_none());
+    assert_eq!(messages[2]["thinking"], "reason");
+    assert_eq!(messages[3]["images"].as_array().unwrap().len(), 1);
 }
 
 #[cfg(test)]
@@ -132,7 +132,7 @@ mod tests {
                     "tool_calls": [
                         {"id": "", "function": {"name": "inspect"}},
                         {"function": {"name": "clear", "arguments": null}},
-                        {"id": "call-3", "function": {"name": "clear", "arguments": "{\"finish_on_success\":true}"}}
+                        {"id": "call-3", "function": {"name": "wait", "arguments": "{\"ms\":1}"}}
                     ]
                 },
                 "done": true
@@ -146,10 +146,7 @@ mod tests {
         assert!(!reply.calls[&1].id.is_empty());
         assert_eq!(reply.calls[&1].args().unwrap(), json!({}));
         assert_eq!(reply.calls[&2].id, "call-3");
-        assert_eq!(
-            reply.calls[&2].args().unwrap(),
-            json!({"finish_on_success": true})
-        );
+        assert_eq!(reply.calls[&2].args().unwrap(), json!({"ms": 1}));
 
         let replayed = assistant(&reply).unwrap();
         assert_eq!(
@@ -162,7 +159,7 @@ mod tests {
         );
         assert_eq!(
             replayed["tool_calls"][2]["function"]["arguments"],
-            json!({"finish_on_success": true})
+            json!({"ms": 1})
         );
     }
 

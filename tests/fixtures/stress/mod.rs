@@ -13,8 +13,8 @@ use crate::{
 use deskdive::{
     config::{AppConfig, ExternalSurfaceSettings, SurfaceSource},
     control::{
-        DispatchDisposition, ExecutionMode, HeldGroup, HeldInputState, HeldInputs, HeldKeys,
-        HoldSpec, HoldState, PauseCause, RefusalCode, SessionState, StepRef,
+        DispatchDisposition, HeldGroup, HeldInputState, HeldInputs, HeldKeys, HoldSpec, HoldState,
+        PauseCause, RefusalCode, SessionState, StepRef, TaskKind,
     },
     desktop::{
         Capabilities, CaptureRequest, CheckResult, DesktopBackend, DesktopError, FakeDesktop,
@@ -344,14 +344,14 @@ async fn wait_hold(rig: &Rig, phase: HoldState) {
     .unwrap_or_else(|_| panic!("waiting for {phase:?}"));
 }
 
-async fn wait_paused(rig: &Rig) {
+async fn wait_state(rig: &Rig, state: SessionState) {
     timeout(WAIT, async {
-        while rig.owner.status().await.unwrap().state != SessionState::Paused {
+        while rig.owner.status().await.unwrap().state != state {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("expected revocation");
+    .expect("session transition timed out");
 }
 
 async fn stream_drop(
@@ -387,9 +387,9 @@ async fn stream_drop(
     burst.through(750).await;
     tokio::join!(biased; burst.midpoint(), async {
         drop(ws);
-        wait_paused(rig).await;
+        wait_state(rig, SessionState::Ready).await;
     });
-    assert!(rig.owner.status().await.unwrap().error_pause);
+    assert!(!rig.owner.status().await.unwrap().error_pause);
 }
 
 async fn exercise(
@@ -430,6 +430,11 @@ async fn exercise(
         FocusSteal => ExternalAction::Update(click(1)),
         _ => hold(fault == DestroyWindow),
     };
+    if fault == FocusSteal {
+        desktop
+            .driver
+            .set_active_window(Some(Desktop::window("thief", view.source_bounds)));
+    }
     let request = act(client, 2, view.source, action);
     let host = rig.host.clone();
     let mut task = tokio::spawn(async move { host.external().unwrap().request(request).await });
@@ -489,37 +494,12 @@ async fn exercise(
         }
         FocusSteal => {
             let result = task.await.unwrap().unwrap();
-            let ExternalReply::Result(RequestState::Submitted(s)) = result else {
-                panic!("{result:?}")
-            };
-            let SubmissionOutcome::Reviewing(id) = s.outcome else {
-                panic!("{s:?}")
-            };
-            let mut results = rig.owner.review_outcomes();
-            desktop
-                .pause_at
-                .store(desktop.captures.load(SeqCst) + 2, SeqCst);
-            rig.io.confirm(id.0);
-            timeout(WAIT, desktop.entered.notified())
-                .await
-                .expect("accepted review did not reach final capture");
-            burst.through(750).await;
-            tokio::join!(biased; burst.midpoint(), async {
-                desktop
-                    .driver
-                    .set_active_window(Some(Desktop::window("thief", view.source_bounds)));
-                desktop.resume.notify_one();
-            });
-            let (review_id, reply) = results.recv().await.unwrap();
-            assert_eq!(review_id, id.0);
             assert!(
-                matches!(reply, Ok(deskdive::control::ResultMsg::Failed(_))),
-                "{reply:?}"
+                matches!(result, ExternalReply::Result(RequestState::Refused(_)))
+                    || matches!(&result, ExternalReply::Result(RequestState::Submitted(s))
+                    if matches!(s.outcome, SubmissionOutcome::Rejected(_))),
+                "{result:?}"
             );
-            assert!(matches!(
-                rig.owner.status().await.unwrap().pause_cause,
-                Some(PauseCause::Review(_))
-            ));
             assert_eq!(desktop.effects(), (0, 0));
         }
         _ => {
@@ -568,9 +548,12 @@ async fn exercise(
                             tracing::warn!(name:"backpressure",target:"deskdive::logging",position,index=i);
                         }
                         desktop.takeover();
-                        timeout(Duration::from_millis(250), wait_paused(rig))
-                            .await
-                            .expect("revocation blocked by logging");
+                        timeout(
+                            Duration::from_millis(250),
+                            wait_state(rig, SessionState::Paused),
+                        )
+                        .await
+                        .expect("revocation blocked by logging");
                         let status = rig.owner.status().await.unwrap();
                         assert_eq!(status.pause_cause, Some(PauseCause::PhysicalTakeover));
                         assert!(
@@ -579,7 +562,7 @@ async fn exercise(
                     }
                     ControllerDrop => {
                         drop(controller.take().unwrap());
-                        wait_paused(rig).await;
+                        wait_state(rig, SessionState::Paused).await;
                         assert_eq!(
                             rig.owner.status().await.unwrap().pause_cause,
                             Some(PauseCause::ExternalInput)
@@ -651,11 +634,7 @@ fn receipt(reader: &deskdive::session_events::EventReader, fault: Fault) {
 
 async fn cycle(fault: Fault, position: usize, log: &Path) -> Duration {
     let io = Arc::new(Harness::default());
-    let mut app = fixtures::app(if fault == FocusSteal {
-        ExecutionMode::StepConfirm
-    } else {
-        ExecutionMode::Standard
-    });
+    let mut app = fixtures::app(TaskKind::Run);
     let mut models = fixtures::models(&io);
     let mut listener = None;
     let mut realtime = None;
@@ -678,7 +657,6 @@ async fn cycle(fault: Fault, position: usize, log: &Path) -> Duration {
         models.brain = tap.clone();
         realtime = Some((peer, tap));
     }
-    app.control.max_hold_ms = 1000;
     let desktop = Arc::new(Desktop::new(&mut app, fault, position));
     let mut rig = Rig::start(HostPath::Ipc, app, desktop.clone(), io.clone(), io, models).await;
     let reader = rig.owner.session_events().await.unwrap();

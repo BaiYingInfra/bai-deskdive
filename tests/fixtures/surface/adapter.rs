@@ -397,6 +397,25 @@ pub fn frame(
 /// filtered out by the same validator on the sending side.
 pub fn frame_record(frame: &LocalFrame) -> Vec<u8> {
     let metadata = rmp_serde::to_vec_named(&frame.metadata).unwrap();
+    encode_record(metadata, frame)
+}
+
+pub fn timed_frame_record(frame: &LocalFrame) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct TimedMetadata<'a> {
+        #[serde(flatten)]
+        metadata: &'a FrameMetadata,
+        capture_age_us: u64,
+    }
+    let metadata = rmp_serde::to_vec_named(&TimedMetadata {
+        metadata: &frame.metadata,
+        capture_age_us: 0,
+    })
+    .unwrap();
+    encode_record(metadata, frame)
+}
+
+fn encode_record(metadata: Vec<u8>, frame: &LocalFrame) -> Vec<u8> {
     let tag = match frame.format {
         FrameFormat::Rgb3 => b"RGB3",
         FrameFormat::I420 => b"I420",
@@ -688,7 +707,7 @@ impl Worker {
                     let f = frame(binding, self.sequence, self.source_revision, &capture);
                     self.note("capture", plan.now_ms, None);
                     send(out, AdapterMessage::Frame);
-                    out.write_all(&frame_record(&f)).unwrap();
+                    out.write_all(&timed_frame_record(&f)).unwrap();
                     out.flush().unwrap();
                 }
                 RuntimeMessage::FrameAck(ack) => {

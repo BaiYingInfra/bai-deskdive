@@ -1278,7 +1278,7 @@ impl RoutePlan {
     /// Deterministic offline resolution from AppConfig and Catalog without
     /// invoking `AppConfig::validate()` (avoids any validation cycle).
     pub fn resolve(app: &AppConfig, catalog: &Catalog) -> Result<Self, ModelError> {
-        if app.version.is_some_and(|v| v != 1) {
+        if app.version.is_some_and(|v| !matches!(v, 1 | 2)) {
             return Err(ModelError::Config(
                 "Unsupported configuration version".into(),
             ));

@@ -5,10 +5,8 @@ use companion::{CompanionSurface, Helmet, Motion, SkinCatalog, SkinLoadOutcome, 
 impl HudContext {
     pub(in crate::overlay) fn allows_sharing(&self, state: &PillState) -> bool {
         self.presentation == HudPresentation::None
-            && !matches!(
-                state,
-                PillState::Paused | PillState::Terminated | PillState::Reviewing(_)
-            )
+            && !self.handoff.is_some_and(|h| h.local_resume_required)
+            && !matches!(state, PillState::Paused | PillState::Terminated)
     }
 }
 
@@ -226,20 +224,22 @@ impl Chrome {
     }
 
     pub fn place_pill(&self, layout: &mut PillLayout, options: &HudOptions) {
-        if layout.card.is_none() {
-            layout.place_pill(
-                options.top_offset,
-                self.pill_docked.then_some(options.anchor),
-                self.drag_position(),
-            );
-        }
+        layout.place_pill(
+            options.top_offset,
+            self.pill_docked.then_some(options.anchor),
+            self.drag_position(),
+        );
     }
 
-    pub fn allows_panel(state: &PillState, presentation: &HudPresentation) -> bool {
-        !matches!(
-            state,
-            PillState::Reviewing(_) | PillState::Editing | PillState::Terminated
-        ) && !matches!(presentation, HudPresentation::Trusted(_))
+    pub fn allows_panel(state: &PillState) -> bool {
+        !matches!(state, PillState::Editing | PillState::Terminated)
+    }
+
+    pub fn private_handoff(&self, context: &HudContext) -> bool {
+        context
+            .handoff
+            .or(self.model.handoff)
+            .is_some_and(|h| h.local_resume_required)
     }
 
     pub fn resolved_style(&self, style: HudStyle) -> HudStyle {
@@ -248,17 +248,6 @@ impl Chrome {
             return HudStyle::Pill;
         }
         self.tray.resolved_style(style, self.panel.last_visible)
-    }
-
-    pub fn uses_companion(
-        &self,
-        state: &PillState,
-        presentation: &HudPresentation,
-        live: bool,
-        options: &HudOptions,
-    ) -> bool {
-        live && self.resolved_style(options.style) != HudStyle::Pill
-            && Self::allows_panel(state, presentation)
     }
 
     pub fn remember_style(&mut self, style: HudStyle) {
@@ -270,10 +259,11 @@ impl Chrome {
     pub fn configure(
         &mut self,
         state: &PillState,
-        presentation: &HudPresentation,
+        context: &HudContext,
         live: bool,
         options: &HudOptions,
         layout: &mut PillLayout,
+        fonts: &mut cosmic_text::FontSystem,
     ) {
         self.remember_style(options.style);
         layout.sharing = self.sharing;
@@ -281,14 +271,18 @@ impl Chrome {
         if self.sharing || layout.recording.is_some() {
             layout.reserve_recording(state);
         }
-        let compact = self.uses_companion(state, presentation, live, options);
+        let private = self.private_handoff(context);
+        let compact = live
+            && !private
+            && self.resolved_style(options.style) != HudStyle::Pill
+            && Self::allows_panel(state);
         let visible = compact && self.resolved_style(options.style) == HudStyle::Companion;
         if self.compact != compact || self.visible != visible {
             self.cancel_drag();
         }
         self.compact = compact;
         self.visible = visible;
-        if !Self::allows_panel(state, presentation) {
+        if !Self::allows_panel(state) || private {
             self.cancel_drag();
             self.close();
         }
@@ -300,6 +294,9 @@ impl Chrome {
             layout.resume = None;
             layout.editor = None;
         } else {
+            if live {
+                layout.reserve_status(&self.model, context, fonts);
+            }
             self.place_pill(layout, options);
         }
     }
@@ -408,9 +405,8 @@ impl Chrome {
         model.session_state = Some(match pill {
             PillState::Ready => SessionState::Ready,
             PillState::Listening => SessionState::Listening,
-            PillState::Running => SessionState::Running,
+            PillState::Running | PillState::Reviewing(_) => SessionState::Running,
             PillState::Paused => SessionState::Paused,
-            PillState::Reviewing(_) => SessionState::Reviewing,
             PillState::Editing => SessionState::Editing,
             PillState::Terminated => SessionState::Terminated,
         });

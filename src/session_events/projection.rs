@@ -86,7 +86,7 @@ impl SessionFact {
             Gap(_) => false,
             _ if protected => false,
             PolicyEvaluated {
-                decision: PolicyDecision::Deny(PolicyReason::ProtectedEntry),
+                decision: BoundaryDecision::Deny(PolicyReason::ProtectedEntry),
                 ..
             }
             | ActuationSettled {

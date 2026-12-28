@@ -36,6 +36,11 @@ pub(crate) static HOST_DESCRIPTORS: &[HostDescriptor] = &[
         relative_path: ".codex/config.toml",
     },
     HostDescriptor {
+        host: HostKind::GeminiCli,
+        format: HostFormat::StandardJson,
+        relative_path: ".gemini/settings.json",
+    },
+    HostDescriptor {
         host: HostKind::OpenCode,
         format: HostFormat::OpenCodeJson,
         relative_path: ".config/opencode/opencode.json",
@@ -91,12 +96,31 @@ impl HostKind {
                 home.as_deref(),
             );
         }
-        match host_config {
-            Some(path) => Ok(path.to_owned()),
-            None => Ok(home
-                .ok_or_else(|| io::Error::other("home directory unavailable"))?
-                .join(host_descriptor(self).relative_path)),
+        if let Some(path) = host_config {
+            return Ok(path.to_owned());
         }
+        let descriptor = host_descriptor(self);
+        let variable = match self {
+            HostKind::Codex => Some("CODEX_HOME"),
+            HostKind::ClaudeCode => Some("CLAUDE_CONFIG_DIR"),
+            _ => None,
+        };
+        if let Some(dir) = variable
+            .and_then(std::env::var_os)
+            .filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()))
+        {
+            let dir = PathBuf::from(dir);
+            if !dir.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Expected an absolute host configuration directory",
+                ));
+            }
+            return Ok(dir.join(Path::new(descriptor.relative_path).file_name().unwrap()));
+        }
+        Ok(home
+            .ok_or_else(|| io::Error::other("home directory unavailable"))?
+            .join(descriptor.relative_path))
     }
 
     pub fn default_path(self) -> io::Result<PathBuf> {
@@ -134,6 +158,7 @@ fn every_cli_host_has_one_descriptor_with_its_original_format_and_path() {
         let expected = match host {
             HostKind::ClaudeCode => (StandardJson, ".claude.json"),
             HostKind::Codex => (CodexToml, ".codex/config.toml"),
+            HostKind::GeminiCli => (StandardJson, ".gemini/settings.json"),
             HostKind::OpenCode => (OpenCodeJson, ".config/opencode/opencode.json"),
             HostKind::Cursor => (StandardJson, ".cursor/mcp.json"),
             HostKind::Antigravity => (StandardJson, ".gemini/config/mcp_config.json"),

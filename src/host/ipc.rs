@@ -22,11 +22,18 @@ pub struct IpcHost {
     ipc: Arc<dyn DaemonIpc>,
     submit_peer: Arc<Mutex<SubmitPeer>>,
     // Pin the initial negotiation even if a later read sees a replacement.
-    prompt_peer: Arc<std::sync::OnceLock<(uuid::Uuid, bool)>>,
+    prompt_protocol: Arc<std::sync::OnceLock<(uuid::Uuid, PromptProtocol)>>,
     // Status probes may discover a replacement daemon. Never rebind an
     // existing external client or its mutation IDs to that replacement.
     external_nonce: Arc<tokio::sync::OnceCell<uuid::Uuid>>,
     controller: Option<(uuid::Uuid, Option<ClientId>)>,
+}
+
+#[derive(Clone, Copy)]
+enum PromptProtocol {
+    Legacy,
+    Report,
+    Poll,
 }
 
 #[derive(Default)]
@@ -43,7 +50,7 @@ impl IpcHost {
         Self {
             ipc,
             submit_peer: Default::default(),
-            prompt_peer: Default::default(),
+            prompt_protocol: Default::default(),
             external_nonce: Default::default(),
             controller: None,
         }
@@ -102,6 +109,7 @@ impl IpcHost {
         let submitting = matches!(
             request,
             IpcRequest::PromptWithReport { .. }
+                | IpcRequest::StartPrompt { .. }
                 | IpcRequest::Shell(crate::daemon::ShellRequest::Start { .. })
                 | IpcRequest::Prompt { .. }
                 | IpcRequest::Submit { .. }
@@ -210,7 +218,8 @@ impl IpcHost {
     }
 
     pub async fn daemon_status(&self) -> Result<crate::daemon::DaemonStatus, HostError> {
-        match self.ipc_request(IpcRequest::StatusCurrent).await? {
+        let (reply, poll) = self.ipc.attachment_status().await?;
+        match self.check_reply(Ok(reply)).await? {
             IpcResponse::Status(status) => {
                 let Some(instance) = status
                     .instance
@@ -221,11 +230,17 @@ impl IpcHost {
                         "Upgrade daemon to IPC v{IPC_PROTOCOL_VERSION}"
                     )));
                 };
-                self.prompt_peer
-                    .get_or_init(|| (instance.nonce, status.prompt_report));
+                self.prompt_protocol.get_or_init(|| {
+                    let protocol = match (status.prompt_report, poll) {
+                        (true, true) => PromptProtocol::Poll,
+                        (true, false) => PromptProtocol::Report,
+                        (false, _) => PromptProtocol::Legacy,
+                    };
+                    (instance.nonce, protocol)
+                });
                 if self
                     .controller
-                    .is_some_and(|(nonce, _)| nonce != instance.nonce || !status.controller_v1)
+                    .is_some_and(|(nonce, ..)| nonce != instance.nonce || !status.controller_v1)
                 {
                     return Err(HostError::ProtocolMismatch(
                         "daemon instance changed".into(),
@@ -256,7 +271,7 @@ impl IpcHost {
     ) -> Result<IpcResponse, HostError> {
         let status = self.daemon_status().await?;
         if !status.shell_v1
-            || !self.prompt_peer.get().is_some_and(|(nonce, _)| {
+            || !self.prompt_protocol.get().is_some_and(|(nonce, ..)| {
                 status
                     .instance
                     .as_ref()
@@ -283,22 +298,26 @@ impl IpcHost {
         ),
         HostError,
     > {
-        if self.prompt_peer.get().is_none() {
+        if self.prompt_protocol.get().is_none() {
             self.daemon_status().await?;
         }
-        let &(nonce, supported) = self.prompt_peer.get().expect("negotiated status");
+        let &(nonce, protocol) = self.prompt_protocol.get().expect("negotiated status");
         if self.submit_peer.lock().unwrap().nonce != Some(nonce) {
             return Err(HostError::ProtocolMismatch(
                 "daemon instance changed".into(),
             ));
         }
-        if !supported {
-            return Ok((self.command(IpcRequest::Prompt { text }).await?, None, None));
-        }
-        match self
-            .ipc_request(IpcRequest::PromptWithReport { text, nonce })
-            .await?
-        {
+        let response = match protocol {
+            PromptProtocol::Legacy => {
+                return Ok((self.command(IpcRequest::Prompt { text }).await?, None, None));
+            }
+            PromptProtocol::Report => {
+                self.ipc_request(IpcRequest::PromptWithReport { text, nonce })
+                    .await?
+            }
+            PromptProtocol::Poll => self.poll_prompt(nonce, text).await?,
+        };
+        match response {
             IpcResponse::PromptReport {
                 outcome,
                 failure,
@@ -307,6 +326,54 @@ impl IpcHost {
             _ => Err(HostError::ProtocolMismatch(
                 "Unexpected IPC prompt response".into(),
             )),
+        }
+    }
+
+    async fn poll_prompt(&self, nonce: uuid::Uuid, text: String) -> Result<IpcResponse, HostError> {
+        let request_id = uuid::Uuid::new_v4();
+        let deadline = crate::control::TaskDeadlines::default().task_end
+            + crate::daemon::ipc::IPC_CLIENT_TIMEOUT;
+        // Do not send the text again, even if the acknowledgement was lost.
+        match self
+            .send(IpcRequest::StartPrompt {
+                nonce,
+                request_id,
+                text,
+            })
+            .await
+        {
+            Ok(IpcResponse::Accepted) => (),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::InvalidData
+                ) => {}
+            other => {
+                self.check_reply(other).await?;
+                return Err(HostError::ProtocolMismatch(
+                    "Unexpected IPC prompt acknowledgement".into(),
+                ));
+            }
+        }
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(HostError::Unavailable(
+                    "Prompt outcome unknown. Check status before retrying.".into(),
+                ));
+            }
+            match self
+                .ipc_request(IpcRequest::ReadPrompt { nonce, request_id })
+                .await?
+            {
+                IpcResponse::Accepted => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await
+                }
+                reply => return Ok(reply),
+            }
         }
     }
 
@@ -473,6 +540,11 @@ impl Host for IpcHost {
             if matches!(&reply, Ok(IpcResponse::Error { code, .. }) if matches!(code.as_str(), "protocol_mismatch" | "unavailable"))
                 || matches!(&reply, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof)
             {
+                let reason = match &reply {
+                    Ok(IpcResponse::Error { code, .. }) => code.as_str(),
+                    _ => "unexpected_eof",
+                };
+                tracing::warn!(target: "deskdive::host", reason, "legacy_observation_fallback");
                 return self.legacy_observation(request, roi).await;
             }
             match self.check_reply(reply).await? {
@@ -532,6 +604,8 @@ impl Host for IpcHost {
                     review_progress: None,
                     outcome: self.submit(owner, envelope, update).await?,
                     observation: None,
+                    review_metadata: None,
+                    observation_error: None,
                 });
             }
             options.validate(owner, &update)?;
@@ -580,7 +654,10 @@ impl Host for IpcHost {
                 })
                 .await?
             {
-                IpcResponse::SubmittedWithOptions(reply) => Ok(reply),
+                IpcResponse::SubmittedWithOptions(mut reply) => {
+                    reply.check_post_image(options.return_observation);
+                    Ok(reply)
+                }
                 _ => Err(HostError::ProtocolMismatch(
                     "Expected IPC v2 submission with options".into(),
                 )),
@@ -747,6 +824,7 @@ mod tests {
             roi: None,
             max_size: None,
             since_observation_id: None,
+            full_desktop: false,
         };
         assert!(matches!(
             host.request(invalid).await,

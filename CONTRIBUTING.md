@@ -22,7 +22,7 @@ For any of the following, please open a concise Issue, concrete hardware reprodu
 
 - New display, input, or audio backends
 - Changes to core traits ([`DesktopBackend`](src/desktop/mod.rs), [`Overlay`](src/overlay/mod.rs), [`AudioBackend`](src/audio/mod.rs), [`Brain` / `Motor` / `Verify`](src/models/mod.rs))
-- Changes touching safety gates (physical takeover, `Confirm`, or fail-closed defaults)
+- Changes touching safety boundaries (physical takeover, `deskdive stop` / `SIGUSR1`, explicit `[boundaries]`/`[privacy]` gates, or protected-entry isolation)
 - Changes to the core control state machine (`src/control/`), `src/session.rs`, `src/mcp.rs`, or IPC protocol compatibility
 - Cross-platform refactors or large new features (`size/L`, over 400 non-lockfile lines)
 - Work overlapping multiple open proposals in the same module
@@ -48,7 +48,7 @@ We typically do not merge:
 - Untested non-trivial changes
 - Sweeping style-only or "readability" rewrites that do not fix behavior or performance
 - Unaligned giant refactors or multi-topic PR bundles
-- Changes that conflict with the `<= 25 MiB` single-binary footprint ceiling or fail-closed safety invariants
+- Changes that conflict with the `<= 25 MiB` single-binary footprint ceiling or fail-closed boundary invariants
 - Code or claims the submitter cannot explain or verify
 - Unsolicited badge-only edits or drive-by repo-wide formatting sweeps
 

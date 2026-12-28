@@ -67,6 +67,7 @@ mod launch {
 
     #[derive(Clone, Copy, PartialEq)]
     enum Case {
+        Linux,
         Cold,
         Background,
         Focus,
@@ -107,7 +108,12 @@ mod launch {
                 active.app = Some("Chrome_WidgetWin_1".into());
                 frame.active_window = Some(active);
                 if self.case == Case::Takeover && self.enumerations.load(Ordering::SeqCst) > 0 {
-                    self.io.physical(InputKind::Motion { dx: 50., dy: 0. });
+                    // Pure mouse motion during non-actuating capture does not interrupt;
+                    // physical Escape still cancels before window activation.
+                    self.io.physical(InputKind::Key {
+                        key: "Escape".into(),
+                        pressed: true,
+                    });
                 }
                 Ok(frame)
             })
@@ -187,7 +193,9 @@ mod launch {
 
         fn capabilities(&self) -> Capabilities {
             let mut caps = DesktopBackend::capabilities(&*self.io);
-            caps.intervention.as_mut().unwrap().source = InterventionSource::Win32LowLevelHook;
+            if self.case != Case::Linux {
+                caps.intervention.as_mut().unwrap().source = InterventionSource::Win32LowLevelHook;
+            }
             caps
         }
     }
@@ -257,41 +265,52 @@ mod launch {
     }
 
     #[tokio::test]
-    async fn denied_desktop_id_blocks_launch_by_display_name() {
-        use deskdive::control::ReviewPolicy::{Reduced, Standard, Unattended};
+    async fn linux_launch_dispatches_once_without_focus_polling_or_activation() {
+        if !in_launch_subprocess(&[CALCULATOR]).await {
+            return;
+        }
+        desktop_entry(CALCULATOR, "Calculator");
+        let io = Arc::new(Harness::default());
+        let desktop = Arc::new(Browser {
+            io: io.clone(),
+            case: Case::Linux,
+            enumerations: AtomicU64::new(0),
+            activations: AtomicU64::new(0),
+        });
+        let control = start_control(config(), desktop.clone(), io.clone(), None, offline())
+            .await
+            .unwrap();
+        let result = control
+            .submit(
+                envelope(&control.status().await.unwrap()),
+                launch_app("Calculator"),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, ResultMsg::Executed { .. }), "{result:?}");
+        assert_eq!(desktop.enumerations.load(Ordering::SeqCst), 0);
+        assert_eq!(desktop.activations.load(Ordering::SeqCst), 0);
+        assert!(io.checks.lock().unwrap().is_empty());
+        control.stop().await.unwrap();
+    }
 
+    #[tokio::test]
+    async fn denied_desktop_id_blocks_launch_by_display_name() {
         if !in_launch_subprocess(&[]).await {
             return;
         }
-        let request = desktop_entry(CALCULATOR, "Calculator").with_file_name("request.json");
-        for tier in [Standard, Reduced, Unattended] {
-            let mut cfg = config();
-            cfg.review_policy = tier;
-            cfg.policy.allowed_apps.push(CALCULATOR.into());
-            cfg.policy.denied_apps.push(CALCULATOR.into());
-            cfg.policy.external = Some(deskdive::config::ExternalPolicy {
-                program: "/bin/sh".into(),
-                args: vec![
-                    "-c".into(),
-                    r#"read -r request && printf '%s' "$request" > "$0" && echo '{"verdict":"pass"}'"#
-                        .into(),
-                    request.to_str().unwrap().into(),
-                ],
-            });
-            let control = Arc::new(Harness::default()).start_with_config(cfg).await;
-            let header = envelope(&control.status().await.unwrap());
-            let result = control
-                .submit(header, launch_app("Calculator"))
-                .await
-                .unwrap();
-            assert_eq!(
-                result,
-                ResultMsg::Failed("policy_denied".into()),
-                "{tier:?}"
-            );
-            assert!(!request.exists(), "local denial invoked the evaluator");
-            control.stop().await.unwrap();
-        }
+        desktop_entry(CALCULATOR, "Calculator");
+        let mut cfg = config();
+        cfg.boundaries.only_apps.push(CALCULATOR.into());
+        cfg.boundaries.blocked_apps.push(CALCULATOR.into());
+        let control = Arc::new(Harness::default()).start_with_config(cfg).await;
+        let header = envelope(&control.status().await.unwrap());
+        let result = control
+            .submit(header, launch_app("Calculator"))
+            .await
+            .unwrap();
+        assert_eq!(result, ResultMsg::Failed("policy_denied".into()),);
+        control.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -306,7 +325,7 @@ mod launch {
                 activations: AtomicU64::new(0),
             });
             let mut cfg = config();
-            cfg.policy.denied_apps.push(denied.into());
+            cfg.boundaries.blocked_apps.push(denied.into());
             let control = start_control(cfg, desktop.clone(), io, None, offline())
                 .await
                 .unwrap();
@@ -328,83 +347,6 @@ mod launch {
             );
             control.stop().await.unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn policy_and_confirmation_use_the_dispatched_desktop_id() {
-        use deskdive::control::ExecutionMode::{Standard, StepConfirm};
-
-        if !in_launch_subprocess(&[CALCULATOR, CALCULATOR]).await {
-            return;
-        }
-        let entry = desktop_entry(CALCULATOR, "Calculator");
-        for (allowed, target, mode) in [
-            ("calc", "calc", Standard),
-            (CALCULATOR, "Calculator", Standard),
-            (CALCULATOR, "Calculator", StepConfirm),
-        ] {
-            let io = Arc::new(Harness::default());
-            let mut cfg = config();
-            cfg.execution_mode = mode;
-            cfg.policy.allowed_apps = vec![allowed.into()];
-            let control = io.start_with_config(cfg).await;
-            let header = envelope(&control.status().await.unwrap());
-            let result = control.submit(header, launch_app(target)).await.unwrap();
-            if allowed == "calc" {
-                assert_eq!(result, ResultMsg::Failed("policy_denied".into()));
-            } else if mode == StepConfirm {
-                assert!(matches!(result, ResultMsg::Nack { .. }));
-                let id = control.status().await.unwrap().review_id.unwrap();
-                // The visible name now points elsewhere. Approval must keep the original id.
-                fs::rename(&entry, entry.with_file_name("other.desktop")).unwrap();
-                let mut outcomes = control.review_outcomes();
-                io.confirm(id);
-                let (review, result) =
-                    tokio::time::timeout(Duration::from_secs(3), outcomes.recv())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                assert_eq!(review, id);
-                assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
-            } else {
-                assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
-            }
-            control.stop().await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn resolved_terminal_id_requires_confirmation_in_standard_mode() {
-        use deskdive::{control::ExecutionMode, overlay::ReviewAction};
-
-        const TERMINAL: &str = "org.gnome.Terminal";
-        if !in_launch_subprocess(&[TERMINAL]).await {
-            return;
-        }
-        desktop_entry(TERMINAL, "Term");
-        let io = Arc::new(Harness::default());
-        let mut cfg = config();
-        cfg.execution_mode = ExecutionMode::Standard;
-        let control = io.start_with_config(cfg).await;
-        let header = envelope(&control.status().await.unwrap());
-        let result = control.submit(header, launch_app("Term")).await.unwrap();
-        assert!(matches!(result, ResultMsg::Nack { .. }), "{result:?}");
-        let status = control.status().await.unwrap();
-        assert_eq!(status.state, SessionState::Reviewing);
-        let prompt = io.last_review();
-        assert_eq!(prompt.details.action, ReviewAction::LaunchApp);
-        assert_eq!(prompt.details.application.as_deref(), Some(TERMINAL));
-        assert_eq!(fs::read_to_string(env::var_os(LOG).unwrap()).unwrap(), "");
-
-        let mut outcomes = control.review_outcomes();
-        io.confirm(prompt.review_id);
-        let (review, result) = tokio::time::timeout(Duration::from_secs(3), outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(review, prompt.review_id);
-        assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
-        control.stop().await.unwrap();
     }
 
     async fn exercise(case: Case) {
@@ -1562,6 +1504,7 @@ async fn explicit_max_size_preserves_one_observation_native_geometry_and_pointer
                 max_size,
                 roi,
                 since_observation_id: None,
+                full_desktop: false,
             })
             .await
             .unwrap()
@@ -1589,13 +1532,8 @@ async fn explicit_max_size_preserves_one_observation_native_geometry_and_pointer
 }
 
 #[tokio::test]
-async fn decider_backends_bound_history_validate_indices_and_fail_closed_on_risk() {
-    use deskdive::{
-        control::{Action, Update},
-        models::{
-            AddressabilityVerdict, RerankInput, RerankVerdict, RiskEscalation, RiskInput, decider,
-        },
-    };
+async fn decider_backends_bound_history_and_validate_indices() {
+    use deskdive::models::{AddressabilityVerdict, RerankInput, RerankVerdict, decider};
     for (adapter, path) in [
         ("sglang-omni", "/v1/chat/completions"),
         ("ollama", "/api/chat"),
@@ -1604,7 +1542,6 @@ async fn decider_backends_bound_history_validate_indices_and_fail_closed_on_risk
         let replies = [
             json!({"verdict":"command"}),
             json!({"verdict":"selected","index":2}),
-            json!({"verdict":"uncertain"}),
         ];
         let (url, requests) = fixture::http(
             replies
@@ -1637,19 +1574,6 @@ async fn decider_backends_bound_history_validate_indices_and_fail_closed_on_risk
         assert_eq!(
             remote.rerank_candidates(ctx(), input).await.unwrap(),
             RerankVerdict::Uncertain
-        );
-        assert_eq!(
-            remote
-                .risk_escalation(
-                    ctx(),
-                    RiskInput {
-                        update: Update::Ready(Action::Stop),
-                        frame: None
-                    }
-                )
-                .await
-                .unwrap(),
-            RiskEscalation::Review
         );
         let req = requests.await.unwrap();
         assert!(req[0].headers.starts_with(&format!("POST {path} HTTP")));
@@ -1693,29 +1617,15 @@ async fn injected_decider_receives_frames_only_after_local_evidence_runs_out() {
 }
 
 #[tokio::test]
-async fn composite_decider_only_sends_ambiguous_evidence_and_never_relaxes_review() {
-    use deskdive::{
-        control::{Action, Update},
-        models::{
-            RerankInput, RerankVerdict, RiskEscalation, RiskInput, VerifyFramesInput, decider,
-        },
-    };
+async fn composite_decider_only_sends_ambiguous_evidence() {
+    use deskdive::models::{RerankInput, RerankVerdict, VerifyFramesInput, decider};
     let (url, requests) = fixture::http(vec![
         json!({"verdict":"selected","index":1}),
         systemone(0.8, 0.1),
-        json!({"verdict":"allow"}),
     ])
     .await;
     let cfg = profile("systemone", Some(format!("{url}/v1/systemone")));
     let d = decider::composite::build(&cfg, None, vec![]).unwrap();
-    let risk = |text: &str| RiskInput {
-        update: Update::Ready(Action::Text(text.into())),
-        frame: None,
-    };
-    assert_eq!(
-        d.risk_escalation(ctx(), risk("delete all")).await.unwrap(),
-        RiskEscalation::Review
-    );
     let mut list = RerankInput {
         query: "Open".into(),
         candidates: vec!["Open".into(), "Open file".into()],
@@ -1745,18 +1655,9 @@ async fn composite_decider_only_sends_ambiguous_evidence_and_never_relaxes_revie
         d.verify_frames(ctx(), pair).await.unwrap(),
         Verdict::Confirmed { .. }
     ));
-    assert_eq!(
-        d.risk_escalation(ctx(), risk("hello")).await.unwrap(),
-        RiskEscalation::Allow
-    );
     let requests = requests.await.unwrap();
     assert_eq!(requests[0].body["mode"], "rerank");
     assert!(requests[1].headers.starts_with("POST /v1/systemone "));
-    assert_eq!(requests[2].body["mode"], "risk_escalation");
-    assert_eq!(
-        d.risk_escalation(ctx(), risk("hello")).await.unwrap(),
-        RiskEscalation::Review
-    );
 }
 
 #[tokio::test]
@@ -2098,292 +1999,6 @@ mod w34_native_settlement {
         }
     }
 
-    #[tokio::test]
-    async fn semantic_node_is_pinned_for_review_and_rejects_stale_or_protected_evidence() {
-        exercise_node_review(None).await;
-    }
-
-    #[tokio::test]
-    async fn destructive_semantic_node_uses_the_high_impact_review_band() {
-        use deskdive::control::ReviewPolicy::*;
-        for policy in [Standard, Reduced, Unattended] {
-            exercise_node_review(Some(policy)).await;
-        }
-    }
-
-    async fn exercise_node_review(policy: Option<deskdive::control::ReviewPolicy>) {
-        use deskdive::{
-            control::{Action, ExecutionMode},
-            desktop::{
-                EntryEvidence, Rect, SemanticSnapshot, WindowIdentity,
-                semantic::{SemanticNode, SemanticProvider, SnapshotLimits},
-            },
-            host::{ExternalHost, ExternalReply, ExternalRequest, LocalHost},
-            surface::SurfaceBindingRef,
-        };
-
-        struct Tree {
-            change: AtomicU64,
-            origin: std::sync::OnceLock<tokio::time::Instant>,
-        }
-        impl SemanticProvider for Tree {
-            fn snapshot<'a>(
-                &'a self,
-                binding: SurfaceBindingRef,
-                topology_revision: u64,
-                _: &'a [String],
-                _: SnapshotLimits,
-            ) -> BoxFuture<'a, Result<SemanticSnapshot, DesktopError>> {
-                let change = self.change.load(Ordering::SeqCst);
-                if change == 6 {
-                    // The first approval sample agrees. Only the last refresh drifts.
-                    self.change.store(3, Ordering::SeqCst);
-                }
-                let timestamp = self.origin.get().unwrap().elapsed().as_micros() as u64;
-                Box::pin(async move {
-                    Ok(SemanticSnapshot {
-                        binding,
-                        topology_revision,
-                        sampled_mono_us: if change == 4 { 0 } else { timestamp },
-                        window: WindowIdentity {
-                            id: "0".into(),
-                            app: Some("Editor".into()),
-                            process_id: None,
-                            lifetime: None,
-                        },
-                        nodes: vec![
-                            SemanticNode {
-                                id: 1,
-                                parent: None,
-                                role: "pane".into(),
-                                protected: false,
-                                name: Some(if change == 3 { "Archive" } else { "Draft" }.into()),
-                                bounds: None,
-                            },
-                            SemanticNode {
-                                id: 7,
-                                parent: Some(1),
-                                role: "button".into(),
-                                protected: change == 2,
-                                name: Some(if change == 7 { "Delete" } else { "Save" }.into()),
-                                bounds: Some(Rect {
-                                    x: if change == 1 { 200 } else { 100 },
-                                    y: 50,
-                                    width: 21,
-                                    height: 11,
-                                }),
-                            },
-                        ],
-                        truncated: false,
-                    })
-                })
-            }
-
-            fn focused_entry(&self) -> BoxFuture<'_, Result<EntryEvidence, DesktopError>> {
-                unreachable!()
-            }
-        }
-
-        struct Native(Arc<support::Harness>, Arc<Tree>);
-        impl DesktopBackend for Native {
-            fn hit_window(&self, _: (i32, i32), window: &WindowIdentity) -> Option<WindowIdentity> {
-                (self.1.change.load(Ordering::SeqCst) != 5).then(|| window.clone())
-            }
-            fn preflight<'a>(
-                &'a self,
-                target: &'a deskdive::desktop::TargetBinding,
-            ) -> BoxFuture<'a, deskdive::desktop::CheckResult> {
-                self.0.preflight(target)
-            }
-            fn observe(
-                &self,
-                request: CaptureRequest,
-            ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
-                self.0.observe(request)
-            }
-            fn apply(
-                &self,
-                id: u64,
-                p: Primitive,
-                token: CancellationToken,
-            ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
-                self.0.apply(id, p, token)
-            }
-            fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-                self.0.events()
-            }
-            fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
-                self.0.release_all_inputs()
-            }
-            fn capabilities(&self) -> Capabilities {
-                self.0.capabilities()
-            }
-        }
-        let io = Arc::new(support::Harness::default());
-        let mut config = support::config();
-        if let Some(policy) = policy {
-            config.review_policy = policy;
-        } else {
-            config.execution_mode = ExecutionMode::StepConfirm;
-        }
-        let tree = Arc::new(Tree {
-            change: AtomicU64::new(if policy.is_some() { 7 } else { 0 }),
-            origin: Default::default(),
-        });
-        let mut models = offline();
-        models.motor = io.clone();
-        models.verify = io.clone();
-        let desktop = Arc::new(Native(io.clone(), tree.clone()));
-        let control = start_control(config, desktop, io.clone(), None, models)
-            .await
-            .unwrap();
-        let host = LocalHost::new(control.clone()).with_semantic_provider(tree.clone());
-        let ExternalReply::Registered(caps) =
-            host.request(ExternalRequest::RegisterClient).await.unwrap()
-        else {
-            panic!("registration")
-        };
-        tree.origin
-            .set(
-                control
-                    .observation_access(caps.client_scope)
-                    .await
-                    .unwrap()
-                    .clock_origin,
-            )
-            .unwrap();
-        let before = control.observe(Default::default()).await.unwrap();
-        let snapshot = || {
-            host.request(ExternalRequest::Observe {
-                client: caps.client_scope,
-                include_image: false,
-                monitor_id: None,
-                roi: None,
-                max_size: None,
-                since_observation_id: None,
-            })
-        };
-        let click = || async {
-            control
-                .submit(
-                    support::envelope(&control.status().await.unwrap()),
-                    Update::Ready(Action::Click {
-                        target: serde_json::from_value(json!({"node":7})).unwrap(),
-                        button: MouseButton::Left,
-                        count: 1,
-                    }),
-                )
-                .await
-                .unwrap()
-        };
-        assert!(matches!(
-            snapshot().await.unwrap(),
-            ExternalReply::Semantic(_)
-        ));
-        assert_eq!(io.captures.load(Ordering::SeqCst), 1);
-        if let Some(policy) = policy {
-            if policy == deskdive::control::ReviewPolicy::Unattended {
-                assert!(matches!(click().await, ResultMsg::Verified(_)));
-                snapshot().await.unwrap();
-                tree.change.store(2, Ordering::SeqCst);
-                assert_eq!(click().await, ResultMsg::Failed("protected_entry".into()));
-                assert_eq!(io.applied.lock().unwrap().len(), 1);
-            } else {
-                assert!(matches!(click().await, ResultMsg::Nack { .. }));
-                assert!(control.status().await.unwrap().review_id.is_some());
-                assert!(io.applied.lock().unwrap().is_empty());
-            }
-            control.stop().await.unwrap();
-            return;
-        }
-        assert!(matches!(click().await, ResultMsg::Nack { .. }));
-        assert!(io.applied.lock().unwrap().is_empty());
-        let mut outcomes = control.review_outcomes();
-        io.confirm(control.status().await.unwrap().review_id.unwrap());
-        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(3), outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
-        let expected = NormPoint::from_pixel(before.bounds, 110, 55).unwrap();
-        assert_eq!(
-            io.applied.lock().unwrap()[0].1,
-            Primitive::Click {
-                point: expected,
-                button: MouseButton::Left,
-                count: 1
-            }
-        );
-        assert!(io.probes.lock().unwrap().contains(&Some((110, 55))));
-
-        control
-            .set_execution_mode(ExecutionMode::Standard)
-            .await
-            .unwrap();
-        snapshot().await.unwrap();
-        assert!(matches!(click().await, ResultMsg::Verified(_)));
-        assert_eq!(io.applied.lock().unwrap().len(), 2);
-
-        snapshot().await.unwrap();
-        for change in [1, 3, 4, 5] {
-            tree.change.store(change, Ordering::SeqCst);
-            assert_eq!(
-                click().await,
-                ResultMsg::Failed("stale_target".into()),
-                "change {change}"
-            );
-        }
-        tree.change.store(2, Ordering::SeqCst);
-        snapshot().await.unwrap();
-        assert_eq!(click().await, ResultMsg::Failed("protected_entry".into()));
-        let paused = control.status().await.unwrap();
-        assert_eq!(paused.state, deskdive::control::SessionState::Paused);
-        assert!(
-            paused
-                .supervision
-                .unwrap()
-                .review
-                .unwrap()
-                .local_resume_required
-        );
-        assert!(control.resume().await.is_err());
-        control.resume_local().await.unwrap();
-        tree.change.store(0, Ordering::SeqCst);
-        snapshot().await.unwrap();
-        let mut moved = before.clone();
-        moved
-            .active_window
-            .as_mut()
-            .unwrap()
-            .bounds
-            .as_mut()
-            .unwrap()
-            .x += 1;
-        io.observations.lock().unwrap().push_back(moved);
-        assert_eq!(click().await, ResultMsg::Failed("stale_target".into()));
-        io.window.store(1, Ordering::SeqCst);
-        assert_eq!(click().await, ResultMsg::Failed("stale_target".into()));
-
-        io.window.store(0, Ordering::SeqCst);
-        control.observe(Default::default()).await.unwrap();
-        control
-            .set_execution_mode(ExecutionMode::StepConfirm)
-            .await
-            .unwrap();
-        snapshot().await.unwrap();
-        assert!(matches!(click().await, ResultMsg::Nack { .. }));
-        tree.change.store(6, Ordering::SeqCst);
-        io.confirm(control.status().await.unwrap().review_id.unwrap());
-        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(3), outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(result.unwrap(), ResultMsg::Failed("stale_target".into()));
-        assert_eq!(io.applied.lock().unwrap().len(), 2);
-        assert!(io.goals.lock().unwrap().is_empty());
-        control.stop().await.unwrap();
-    }
-
     impl Verify for FixedVerification {
         fn assess(&self, _: Ctx, check: Check) -> BoxFuture<'static, Result<Verdict, ModelError>> {
             assert_ne!(check.before.observation_id, check.after.observation_id);
@@ -2393,9 +2008,9 @@ mod w34_native_settlement {
     }
 
     #[tokio::test]
-    async fn drag_binds_the_drop_window_at_admission_review_and_dispatch() {
+    async fn drag_binds_the_drop_window_at_admission_and_dispatch() {
         use deskdive::{
-            control::{Action, policy::ActionClass},
+            control::Action,
             desktop::{CheckResult, TargetBinding, WindowIdentity},
         };
 
@@ -2451,13 +2066,7 @@ mod w34_native_settlement {
             }
         }
 
-        for (drop_app, drift, review) in [
-            ("Blocked", false, false),
-            ("Files", false, false),
-            ("Files", true, false),
-            ("Files", false, true),
-            ("Files", true, true),
-        ] {
+        for (drop_app, drift) in [("Blocked", false), ("Files", false), ("Files", true)] {
             let io = Arc::new(support::Harness::default());
             let desktop = Arc::new(Desktop {
                 io: io.clone(),
@@ -2466,10 +2075,7 @@ mod w34_native_settlement {
                 drop_hits: AtomicU64::new(0),
             });
             let mut cfg = support::config();
-            cfg.policy.denied_apps.push("Blocked".into());
-            if review {
-                cfg.policy.review_actions.push(ActionClass::Drag);
-            }
+            cfg.boundaries.blocked_apps.push("Blocked".into());
             let mut models = offline();
             models.verify = io.clone();
             let c = start_control(cfg, desktop.clone(), io.clone(), None, models)
@@ -2480,30 +2086,15 @@ mod w34_native_settlement {
                 from: Target::Point(NormPoint { x: 0.25, y: 0.5 }),
                 to: Target::Point(NormPoint { x: 0.75, y: 0.5 }),
             });
-            let mut result = c
+            let result = c
                 .submit(support::envelope(&c.status().await.unwrap()), drag)
                 .await
                 .unwrap();
-            if review {
-                assert!(matches!(result, ResultMsg::Nack { .. }), "{result:?}");
-                assert!(io.applied.lock().unwrap().is_empty());
-                let mut outcomes = c.review_outcomes();
-                io.confirm(c.status().await.unwrap().review_id.unwrap());
-                let (_, outcome) =
-                    tokio::time::timeout(std::time::Duration::from_secs(3), outcomes.recv())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                result = outcome.unwrap();
-            }
             if drop_app == "Blocked" {
                 assert_eq!(result, ResultMsg::Failed("policy_denied".into()));
             } else if drift {
                 assert!(matches!(result, ResultMsg::Failed(_)), "{result:?}");
                 assert!(desktop.drop_hits.load(Ordering::SeqCst) >= 2);
-                if review {
-                    assert!(io.probes.lock().unwrap().is_empty());
-                }
             } else {
                 assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
             }
@@ -2522,7 +2113,7 @@ mod w34_native_settlement {
         for (target, class) in [("", ActionClass::Key), ("contents", ActionClass::Text)] {
             let io = Arc::new(support::Harness::default());
             let mut config = support::config();
-            config.policy.denied_actions.push(class);
+            config.boundaries.blocked_actions.push(class);
             let control = io.start_with_config(config).await;
             let update = Update::SemanticAction {
                 intent: "clipboard_paste".into(),
@@ -2677,58 +2268,6 @@ mod w34_native_settlement {
                     verification.1.observed_after.unwrap().observation_id.get() > dispatched_id
                 );
             }
-            c.stop().await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn semantic_click_rechecks_foreground_after_trusted_review() {
-        use deskdive::control::{ExecutionMode, SessionState};
-        for moved in [false, true] {
-            let io = Arc::new(support::Harness::default());
-            let mut config = support::config();
-            config.execution_mode = ExecutionMode::StepConfirm;
-            config.session_events.enabled = true;
-            let c = io.start_with_config(config).await;
-            let result = c
-                .submit(
-                    support::envelope(&c.status().await.unwrap()),
-                    Update::SemanticAction {
-                        intent: "click".into(),
-                        target: "Save".into(),
-                        expected_effect: "Selection changes".into(),
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(matches!(result, ResultMsg::Nack { .. }));
-            let status = c.status().await.unwrap();
-            assert_eq!(status.state, SessionState::Reviewing);
-            assert!(io.applied.lock().unwrap().is_empty());
-            assert_eq!(io.goals.lock().unwrap().len(), 1);
-            let id = status.review_id.unwrap();
-            let mut outcomes = c.review_outcomes();
-            if moved {
-                io.window.store(2, Ordering::SeqCst);
-            }
-            io.confirm(id);
-            let (settled, outcome) =
-                tokio::time::timeout(std::time::Duration::from_secs(3), outcomes.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(settled, id);
-            if moved {
-                assert!(matches!(outcome.unwrap(), ResultMsg::Failed(_)));
-                assert!(io.applied.lock().unwrap().is_empty());
-                assert!(io.checks.lock().unwrap().is_empty());
-            } else {
-                assert!(matches!(outcome.unwrap(), ResultMsg::Verified(_)));
-                assert_eq!(io.applied.lock().unwrap().len(), 1);
-                assert_eq!(io.checks.lock().unwrap().len(), 1);
-            }
-            // The reviewed pixel is pinned. Confirmation never reruns the Motor.
-            assert_eq!(io.goals.lock().unwrap().len(), 1);
             c.stop().await.unwrap();
         }
     }
@@ -2928,6 +2467,7 @@ mod w34_adapter_settlement {
                     roi: None,
                     max_size: None,
                     since_observation_id: None,
+                    full_desktop: false,
                 })
                 .await
                 .unwrap()

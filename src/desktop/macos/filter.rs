@@ -1,4 +1,62 @@
-use super::InputSource;
+use super::{DesktopError, InputSource, MouseButton, RefusalCode};
+use tokio::time::Instant;
+
+// The first click can be consumed by window activation or passed through
+// to a control. Neither case proves that the control performed its action.
+#[derive(Default)]
+pub(super) struct Clicks {
+    pub count: u8,
+    next: Option<((i32, i32), bool)>,
+    activation: Option<MouseButton>,
+    activated_at: Option<Instant>,
+}
+
+impl Clicks {
+    pub fn bind(&mut self, anchor: (i32, i32), background: bool) {
+        self.next = Some((anchor, background));
+    }
+
+    pub fn begin(&mut self, point: (i32, i32), button: MouseButton) -> Result<bool, DesktopError> {
+        let Some((anchor, background)) = self.next.take() else {
+            return Ok(false);
+        };
+        if point != anchor || (background && self.count > 1) {
+            return Err(DesktopError::Preflight(RefusalCode::StaleTarget));
+        }
+        if background {
+            self.activation = Some(button);
+        }
+        Ok(true)
+    }
+
+    pub fn clear_target(&mut self) {
+        self.next = None;
+    }
+
+    pub fn reset(&mut self) {
+        self.count = 0;
+        self.clear_target();
+        self.activation = None;
+    }
+
+    pub fn needs_observation(&self, captured_at: Instant) -> bool {
+        self.activated_at.is_some_and(|at| captured_at <= at)
+    }
+
+    pub fn released(&mut self, button: MouseButton) -> Result<(), DesktopError> {
+        if self.activation != Some(button) {
+            return Ok(());
+        }
+        self.activated_at = Some(Instant::now());
+        self.reset();
+        // A backend uncertainty preserves the dispatch receipt and aborts
+        // any remaining click count. Only a new observation can be targeted.
+        let reason =
+            "First click may only have activated the window. Re-observe before clicking again.";
+        tracing::info!(reason = "reobserve_after_activation", "{reason}");
+        Err(DesktopError::Backend(reason.into()))
+    }
+}
 
 // Hit testing only. The exclusion pass must see even the real cursor.
 pub fn is_cursor(layer: i32, cursor_level: i32, owner: Option<&str>, title: Option<&str>) -> bool {
@@ -8,6 +66,12 @@ pub fn is_cursor(layer: i32, cursor_level: i32, owner: Option<&str>, title: Opti
 // Only the registered Canvas is permanently transparent to mouse input.
 pub fn is_canvas(id: u32, pid: i32, canvas: u32) -> bool {
     id != 0 && id == canvas && pid as u32 == std::process::id()
+}
+
+// Only a candidate for an independent AX hit check. Any positive alpha,
+// including a nearly invisible menu, still owns the hit.
+pub fn transparent_auxiliary(layer: i32, pid: i32, id: u32, alpha: Option<f64>) -> bool {
+    layer != 0 && pid > 0 && pid as u32 != std::process::id() && id != 0 && alpha == Some(0.)
 }
 
 // The Dock itself, menus and other partial surfaces can take a click.
@@ -55,7 +119,8 @@ pub fn select_window(
     if pending_pid.is_some_and(|pending| pending != pid) {
         return Stop;
     }
-    if !titled && (!hit || alpha.is_some_and(|a| a < 1.0)) {
+    // A translucent sibling over the anchor may still intercept a press.
+    if !hit && !titled {
         return Defer;
     }
     Take
@@ -140,10 +205,9 @@ pub enum Hit {
     Outside,
     Panel,
     Pill,
-    TrustedPill,
 }
 
-// This only exempts a click from takeover. AppKit authenticates the decision.
+// This only exempts a click from takeover. AppKit handles the control.
 pub fn button_on_overlay(
     source: InputSource,
     ids: [u32; 3],
@@ -156,13 +220,11 @@ pub fn button_on_overlay(
         return false;
     }
     let inside = match hit {
-        Hit::Pill | Hit::TrustedPill => ids[1] != 0,
+        Hit::Pill => ids[1] != 0,
         Hit::Panel => ids[2] != 0,
         Hit::Outside => false,
     };
-    // The annotated window can disagree with the recipient on a trusted click.
     on_overlay(ids, target, inside)
-        || (recipient == own && inside && matches!(hit, Hit::TrustedPill))
 }
 
 #[cfg(test)]
@@ -222,13 +284,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_fading_untitled_sibling_can_yield_an_anchor_to_its_document() {
+    fn every_nonzero_alpha_sibling_owns_the_hit_even_without_a_title() {
         use Selection::*;
-        for alpha in [None, Some(1.0)] {
+        for alpha in [None, Some(1.0), Some(0.5), Some(f64::MIN_POSITIVE)] {
             assert_eq!(select_window(None, 1, None, false, alpha, true), Take);
         }
         assert_eq!(select_window(None, 1, None, true, Some(0.5), true), Take);
-        assert_eq!(select_window(None, 1, None, false, Some(0.5), true), Defer);
         assert_eq!(select_window(Some(1), 2, None, true, None, true), Stop);
     }
 }

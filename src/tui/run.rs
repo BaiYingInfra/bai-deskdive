@@ -57,7 +57,7 @@ impl Console {
             display: Display::detect(),
             settings: RuntimeSettings {
                 locale: hud.locale,
-                mode: cfg.control.execution_mode,
+                mode: cfg.control.task_kind,
                 pacing: cfg.control.pacing,
                 motion_trail: cfg.ui.motion_trail,
                 skin: hud.skin.clone(),
@@ -78,8 +78,8 @@ impl Console {
         app.models.set_config(cfg);
         app
     }
-    fn live_review(&self) -> Option<crate::control::ReviewStatus> {
-        self.status.as_ref()?.session.supervision.as_ref()?.review
+    fn live_handoff(&self) -> Option<crate::control::HandoffStatus> {
+        self.status.as_ref()?.session.supervision.as_ref()?.handoff
     }
 
     fn preferences(&self) -> Vec<Hint> {
@@ -106,10 +106,7 @@ impl Console {
                     .into(),
                 index(&STYLES, &s.hud_style),
             ),
-            K::PanelMode => (
-                MODES.map(|v| t(mode_keys(v).0)).into(),
-                index(&MODES, &s.mode),
-            ),
+            K::PanelMode => (MODES.map(|v| t(v.label())).into(), index(&MODES, &s.mode)),
             K::PanelPacing => (
                 PACING.map(|v| t(pacing_key(v))).into(),
                 index(&PACING, &s.pacing),
@@ -155,9 +152,13 @@ impl Console {
         page.body = Rows::new(page.width);
         page.menu(key, options, i);
         if key == K::PanelMode {
-            page.body.blank();
-            page.body.push(page.ui.text(mode_keys(MODES[i]).1));
-            if self.connection == Connection::Connected && MODES[i] < self.settings.mode {
+            if let Some(key) = MODES[i].description() {
+                page.body.blank();
+                page.body.push(page.ui.text(key));
+            }
+            if self.connection == Connection::Connected
+                && self.settings.mode.requires_local_change(MODES[i])
+            {
                 page.notice = page.ui.text(K::TuiModeLocalOnly).into()
             }
         }
@@ -206,12 +207,15 @@ impl Console {
                     }
                 }
                 b.blank();
-                let review = if self.connection == Connection::Connected {
-                    self.live_review()
-                } else {
-                    Some(setup::configured_review(&self.models.cfg))
-                };
-                setup::posture(b, ui, review);
+                if let Some(handoff) = self.live_handoff() {
+                    b.push(t(handoff.app_scope.label()));
+                }
+                for key in crate::control::HandoffStatus::notices(
+                    self.live_handoff(),
+                    self.handoff_stop_failed,
+                ) {
+                    b.push(ui.text(key));
+                }
                 let cfg_label = if self.connection == Connection::Connected {
                     t(K::TuiClientConfigPath)
                 } else {
@@ -356,7 +360,7 @@ impl Console {
                     K::PanelLanguage => patch.locale = Some(Locale::ALL[i]),
                     K::PanelMode
                         if self.connection == Connection::Connected
-                            && MODES[i] < self.settings.mode =>
+                            && self.settings.mode.requires_local_change(MODES[i]) =>
                     {
                         self.notice = Some(K::TuiModeLocalOnly);
                         return Action::None;
@@ -414,7 +418,7 @@ impl Console {
                         Char('p') if !resumable => return Action::Request(IpcRequest::Pause),
                         Char('r')
                             if resumable
-                                && self.live_review().is_some_and(|r| r.local_resume_required) =>
+                                && self.live_handoff().is_some_and(|r| r.local_resume_required) =>
                         {
                             self.notice = Some(K::ReviewLocalResumeRequired);
                         }
@@ -750,8 +754,7 @@ impl Console {
             {
                 return;
             }
-            // A still notice belongs to one snapshot. Never carry a previous
-            // review or save result into the next status or a disconnected view.
+            // A still notice belongs to one snapshot.
             if self.notice.is_some_and(|k| STILL_NOTICES.contains(&k)) {
                 self.notice = None;
             }
@@ -784,7 +787,10 @@ impl Console {
                 {
                     self.notice = None;
                 }
-                if let Some(notice) = data.still_export {
+                if let Some(notice) = data
+                    .still_export
+                    .filter(|notice| STILL_NOTICES.contains(&notice.message_key()))
+                {
                     self.notice = Some(notice.message_key());
                 }
                 self.handoff_stop_failed = handoff_stop_failed == Some(true);
@@ -1388,7 +1394,6 @@ async fn run_console(
                         WizardAction::Save=>match wizard.save(path,&EnvFileStore::new(root.join("env"))){
                             Ok(cfg)=>{hud.locale=wizard.locale;break cfg}
                             Err(error)=>{
-                                wizard.step=Step::Model;
                                 wizard.notice=Some(if error.downcast_ref::<io::Error>().is_some_and(|e|e.kind()==io::ErrorKind::AlreadyExists){K::SetupConflict}else{K::TuiSaveFailed});
                             }
                         }
@@ -1466,15 +1471,7 @@ async fn run_console(
                         let starting = action == Action::StartDaemon;
                         // A redirected default must still be a default in the child.
                         let config = if starting { explicit } else { Some(path) };
-                        let mut cmd=command(config,&hud,session.as_deref())?;
-                        if starting && app.models.cfg.control.review_policy == crate::control::ReviewPolicy::Unattended {
-                            terminal.draw(|frame| setup::confirm_unattended(frame, app.ui(), &app.models.cfg))?;
-                            match clipboard.next(&mut events, false, false, |_| {}).await? {
-                                Ok(Some(Char('U'))) => { cmd.args(["--review-policy", "unattended"]); }
-                                Err(code) => return Ok(code),
-                                _ => { app.connection = Connection::Stopped; continue; }
-                            }
-                        }
+                        let cmd=command(config,&hud,session.as_deref())?;
                         jobs.push(async move{let result=process(cmd,&action).await;Reply::Process(action,result)}.boxed())
                     }
                 }

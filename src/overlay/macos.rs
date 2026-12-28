@@ -7,7 +7,7 @@ use {
     super::{native::Surfaces, *},
     crate::desktop::{
         CoordinateMapper,
-        macos::{HUD, Screen, objc::Pool, review, screens},
+        macos::{HUD, Screen, objc::Pool, screens},
     },
     appkit::{Application, Windows},
     std::{
@@ -120,7 +120,6 @@ struct Frame {
     dock: appkit::Display,
     pill_input: Option<InputShape>,
     panel_input: Option<InputShape>,
-    face: FaceKind,
     workspace: Rect,
     rebuild: bool,
     clear_canvas: bool,
@@ -230,20 +229,6 @@ impl Surfaces for Panels {
     fn supports_partial_canvas_updates(&self) -> bool {
         true
     }
-    fn confirms_on_release(&self) -> bool {
-        true
-    }
-    fn confirmation_hit(&mut self, hit: Option<(&ReviewPrompt, Rect, Instant)>) {
-        HUD.lock()
-            .unwrap()
-            .review
-            .present(hit.map(|(prompt, button, presented_at)| review::Target {
-                presentation_id: prompt.presentation_id,
-                button,
-                presented_at,
-                deadline: prompt.deadline,
-            }));
-    }
     fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>> {
         if self.displays.borrow().is_empty() {
             self.workspace()?;
@@ -304,7 +289,6 @@ impl Surfaces for Panels {
             dock,
             pill_input: u.pill_input,
             panel_input: u.panel_input,
-            face: u.face,
             workspace: u.workspace,
             rebuild,
             clear_canvas,

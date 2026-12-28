@@ -693,6 +693,7 @@ mod tests {
                         cue: PointingCue {
                             observation_id: 1,
                             point: Some(NormPoint { x: 0.5, y: 0.5 }),
+                            region: None,
                         },
                     })
                     .unwrap();

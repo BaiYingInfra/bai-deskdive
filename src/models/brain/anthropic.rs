@@ -312,6 +312,7 @@ async fn replay_preserves_signed_thinking_and_the_tool_breakpoint() {
         "anthropic",
         &[
             json!({"type":"content_block_start","index":0,"content_block":thinking}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"ok"}}),
             json!({"type":"message_stop"}),
         ],
     )

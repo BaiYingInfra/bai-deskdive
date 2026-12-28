@@ -12,6 +12,10 @@ tokio::task_local! {
 }
 
 impl ExchangeContext {
+    pub(in crate::models) fn demand_frame(exchange: ExchangeRef) {
+        let _ = CAPTURE.try_with(|request| request.set(Some(exchange)));
+    }
+
     /// Poll ordinary work first. Only an active, authorized visual exchange
     /// may ask Owner for a fresh observation when that work is pending.
     pub async fn with_frame_demand<T>(
@@ -58,6 +62,10 @@ pub(super) struct Delivery {
 impl Delivery {
     pub(super) fn idle(&self) -> bool {
         matches!(self.stage, Stage::Idle | Stage::Delivered)
+    }
+
+    pub(super) fn pointing(&self) -> bool {
+        matches!(&self.stage, Stage::Encoded(frame) if matches!(frame.view, Ok(View::Mark(_) | View::Clear(_))))
     }
 
     pub(super) fn encoding(&self) -> bool {
@@ -134,10 +142,12 @@ impl Delivery {
 impl Session {
     pub(super) fn demand_at(&mut self) -> Option<Instant> {
         let active = self.active.as_ref()?;
-        if (self.capabilities.max_fps.is_none() && !self.capabilities.combined_av_frames)
+        if (self.capabilities.max_fps.is_none()
+            && !self.capabilities.combined_av_frames
+            && self.visual.is_none())
+            || self.retiring()
             || !self.can_upload()
-            || !self.delivery.idle()
-            || self.latest.is_some()
+            || (self.visual.is_some() && (self.latest.is_some() || !self.delivery.idle()))
             || self.marked_source.is_some()
             || !self.pointing.is_empty()
             || CAPTURE.try_with(|_| ()).is_err()
@@ -145,33 +155,28 @@ impl Session {
             return None;
         }
         let current = self.snapshot()?;
-        if current.response != *active || Some(current.surface) != self.surface {
+        if current.response != *active
+            || Some(current.surface) != self.surface
+            || current.deadline? <= Instant::now()
+        {
             return None;
         }
-        self.pacer.request(if self.visual.is_some() {
-            CapturePriority::VerificationOrContinuation
-        } else {
-            CapturePriority::Inference
-        });
-        let due = self.pacer.due_at(Instant::now())?;
-        let due = self.next_request.map_or(due, |next| next.max(due));
+        // A slow upload can own one frame and one replaceable successor.
+        // Neither changes the local sampling clock.
+        if self.visual.is_none() {
+            self.capture.request(CapturePriority::Inference);
+        }
+        let due = self.capture.due_at(Instant::now())?;
         (due < current.deadline?).then_some(due)
     }
 
     pub(super) fn request_frame(&mut self) {
-        let Some(active) = &self.active else { return };
-        if !self.eligible()
-            || self
-                .snapshot()
-                .and_then(|s| s.deadline)
-                .is_none_or(|d| d <= Instant::now())
+        if self.demand_at().is_none()
+            || FramePacer::next_recipient([((), &mut self.capture)], Instant::now()).is_none()
         {
             return;
         }
-        let fps = self.capabilities.max_fps.unwrap_or(15).clamp(1, 15);
-        self.next_request =
-            Some(Instant::now() + Duration::from_nanos(1_000_000_000u64.div_ceil(fps.into())));
-        let _ = CAPTURE.try_with(|request| request.set(Some(active.exchange)));
+        ExchangeContext::demand_frame(self.exchange());
     }
 
     pub(super) fn offer_frame(&mut self, encode: BoxFuture<'static, EncodedFrame>) {

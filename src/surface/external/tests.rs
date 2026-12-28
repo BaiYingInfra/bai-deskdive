@@ -301,14 +301,26 @@ fn transport() -> (
 #[tokio::test(start_paused = true)]
 async fn queued_hold_expires_or_is_cancelled_before_adapter_write() {
     for expire in [true, false] {
-        let (adapter, mut output, _input) = transport();
-        let hold = dispatch(SurfaceGesture::Hold(HoldSpec {
+        let (adapter, mut output, input) = transport();
+        let (obs, ()) = tokio::join!(adapter.observe(Default::default()), async {
+            assert_eq!(
+                next_record(&mut output, &input).await,
+                Some(RuntimeMessage::Capture(BINDING))
+            );
+            frame(&input, 1, None);
+            assert!(matches!(
+                next_record(&mut output, &input).await,
+                Some(RuntimeMessage::FrameAck(FrameAck::Delivered(_)))
+            ));
+        });
+        let mut hold = dispatch(SurfaceGesture::Hold(HoldSpec {
             inputs: HeldGroup::Keys {
                 keys: HeldKeys::One(["a".into()]),
                 modifier: None,
             },
             duration_ms: 10.try_into().unwrap(),
         }));
+        hold.observation.observation_id = obs.unwrap().observation_id.try_into().unwrap();
         let step = hold.step.clone();
         // Block the writer behind two records on the one-slot wire.
         let mut prior = step.clone();
@@ -364,20 +376,29 @@ pub(super) fn frame_record(sequence: u64, base: Option<u64>) -> Vec<u8> {
         stream_generation: 1,
         sequence,
     };
-    let metadata = rmp_serde::to_vec_named(&FrameMetadata {
-        binding: BINDING,
-        frame: seq(sequence),
-        bounds: Rect {
-            x: 0,
-            y: 0,
+    #[derive(serde::Serialize)]
+    struct TimedMetadata {
+        #[serde(flatten)]
+        metadata: FrameMetadata,
+        capture_session_ns: u64,
+    }
+    let metadata = rmp_serde::to_vec_named(&TimedMetadata {
+        capture_session_ns: 0,
+        metadata: FrameMetadata {
+            binding: BINDING,
+            frame: seq(sequence),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
             width: 2,
             height: 2,
+            source_revision: 1,
+            layout_revision: 1,
+            repeat_base: base.map(seq),
         },
-        width: 2,
-        height: 2,
-        source_revision: 1,
-        layout_revision: 1,
-        repeat_base: base.map(seq),
     })
     .unwrap();
     let mut bytes = (metadata.len() as u16).to_be_bytes().to_vec();

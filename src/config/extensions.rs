@@ -1,9 +1,91 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioTopologyProfile {
+    #[default]
+    Unknown,
+    SharedAcoustic,
+    Isolated,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct PrivacySettings {
+pub struct AudioTopologyConfig {
+    pub profile: AudioTopologyProfile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_input_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_output_id: Option<String>,
+}
+
+impl AudioTopologyConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn verified_isolation(
+        &self,
+        active_input: Option<&str>,
+        active_output: Option<&str>,
+    ) -> bool {
+        self.profile == AudioTopologyProfile::Isolated
+            && active_input.is_some()
+            && active_output.is_some()
+            && self.verified_input_id.as_deref() == active_input
+            && self.verified_output_id.as_deref() == active_output
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultCaptureSource {
+    #[default]
+    ForegroundDisplay,
+    FullDesktop,
+}
+
+impl DefaultCaptureSource {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualHistoryFormat {
+    Off,
+    #[default]
+    Luma,
+    I420,
+}
+
+impl VisualHistoryFormat {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PrivacyConfig {
     pub excluded_apps: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_apps: Vec<String>,
+    #[serde(skip_serializing_if = "crate::control::is_false")]
+    pub allow_desktop: bool,
+    #[serde(skip_serializing_if = "crate::control::is_false")]
+    pub allow_primary_taskbar: bool,
+}
+
+impl PrivacyConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn has_allowlist(&self) -> bool {
+        !self.allowed_apps.is_empty() || self.allow_desktop || self.allow_primary_taskbar
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,34 +173,10 @@ pub struct VoiceOutputSettings {
     pub credential_name: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BackgroundConfirmMode {
-    #[default]
-    Destructive,
-    Always,
-}
-
-impl BackgroundConfirmMode {
-    pub fn is_default(&self) -> bool {
-        *self == Self::Destructive
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct BackgroundActionsConfig {
-    pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_apps: Vec<String>,
-    #[serde(default, skip_serializing_if = "BackgroundConfirmMode::is_default")]
-    pub confirm: BackgroundConfirmMode,
-}
-
-impl BackgroundActionsConfig {
-    pub fn is_default(&self) -> bool {
-        !self.enabled && self.allowed_apps.is_empty() && self.confirm.is_default()
-    }
+pub struct BackgroundConfig {
+    pub apps: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,14 +210,15 @@ pub enum GroundingRefineMode {
 mod tests {
     use crate::{
         config::{AppConfig, ConfigOriginTrust, SurfaceSource, load_default},
-        control::ReviewPolicy,
+        control::TaskKind,
     };
     use std::fs;
 
-    const SECTIONS: [&str; 8] = [
+    const SECTIONS: [&str; 9] = [
         "logging",
         "privacy",
-        "policy",
+        "boundaries",
+        "background",
         "session_events",
         "companion",
         "surface",
@@ -170,7 +229,10 @@ mod tests {
     #[test]
     fn account_default_requires_a_valid_source_when_present() {
         let home = tempfile::tempdir().unwrap();
-        let load = || load_default(Some(home.path()), home.path());
+        let load = || {
+            load_default(Some(home.path()), home.path())
+                .map(|(loaded, origin)| (loaded.app, origin))
+        };
         assert_eq!(
             load().unwrap(),
             (AppConfig::default(), ConfigOriginTrust::AccountDefault)
@@ -179,11 +241,11 @@ mod tests {
         let dir = home.path().join(".config/deskdive");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("deskdive.toml");
-        fs::write(&path, "[control]\nreview_policy = 'reduced'").unwrap();
+        fs::write(&path, "[control]\ntask_kind = 'plan'").unwrap();
         let (app, trust) = load().unwrap();
         assert_eq!(trust, ConfigOriginTrust::AccountDefault);
-        assert_eq!(app.control.review_policy, ReviewPolicy::Reduced);
-        fs::write(&path, "version = 2").unwrap();
+        assert_eq!(app.control.task_kind, TaskKind::Plan);
+        fs::write(&path, "version = 3").unwrap();
         assert!(load().is_err());
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
@@ -195,7 +257,10 @@ mod tests {
     fn account_default_rejects_links_including_dangling_links() {
         use std::os::unix::fs::symlink;
         let home = tempfile::tempdir().unwrap();
-        let load = || load_default(Some(home.path()), home.path());
+        let load = || {
+            load_default(Some(home.path()), home.path())
+                .map(|(loaded, origin)| (loaded.app, origin))
+        };
         let dir = home.path().join(".config/deskdive");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("deskdive.toml");
@@ -212,14 +277,13 @@ mod tests {
 
     #[test]
     fn optional_sections_preserve_legacy_defaults_and_v1_detection() {
-        let app = AppConfig::from_toml_str("version = 1").unwrap();
+        let app = AppConfig::from_toml_str("version = 2").unwrap();
         let saved = toml::to_string(&app).unwrap();
-        assert_eq!(app.control.max_hold_ms, 250);
         assert_eq!(app.surface.source, SurfaceSource::Native);
         assert_eq!(app.frame_tap.max_fps, 15);
         assert!(!app.frame_tap.enabled && !app.session_events.enabled && !app.voice_output.enabled);
         assert!(!app.companion.enabled && !app.companion.voice_gate);
-        assert!(!app.policy.require_verified_non_protected_entry);
+        assert!(app.boundaries.protect_password_managers);
         assert!(app.privacy.excluded_apps.is_empty());
         assert!(!saved.contains("max_hold_ms") && !saved.contains("hud_monitor"));
         for section in SECTIONS {
@@ -238,10 +302,10 @@ mod tests {
             r#"
             [privacy]
             excluded_apps = ["private"]
-            [policy]
-            require_verified_non_protected_entry = true
-            [policy.external]
-            program = "evaluator"
+            [boundaries]
+            only_apps = ["editor"]
+            [background]
+            apps = ["player"]
             [logging]
             level = "control=debug"
             format = "jsonl"
@@ -264,7 +328,6 @@ mod tests {
             [ui]
             hud_monitor = "secondary"
             [control]
-            max_hold_ms = 1000
         "#,
         )
         .unwrap();

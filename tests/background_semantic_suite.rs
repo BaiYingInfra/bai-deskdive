@@ -3,11 +3,11 @@ pub mod support;
 
 use deskdive::session_events::{SessionEventStream, SessionFact};
 use deskdive::{
-    config::{BackgroundActionsConfig, BackgroundConfirmMode},
+    config::BackgroundConfig,
     control::*,
     desktop::{DesktopError, EntryEvidence, SemanticSnapshot, semantic::*},
     models::{BrainEvent, BrainInput, ModelBundle, NoopDecider},
-    overlay::{HudCueKind, HudPhase, NoopOverlay, Overlay, OverlayEvent, ReviewActivation},
+    overlay::{HudCueKind, HudPhase, NoopOverlay, Overlay},
 };
 use futures::future::BoxFuture;
 use std::sync::{
@@ -23,11 +23,8 @@ use tokio::{
 
 fn settings() -> ControlConfig {
     ControlConfig {
-        review_policy: ReviewPolicy::Unattended,
-        background_actions: BackgroundActionsConfig {
-            enabled: true,
-            allowed_apps: vec!["Player".into()],
-            confirm: BackgroundConfirmMode::Destructive,
+        background: BackgroundConfig {
+            apps: vec!["Player".into()],
         },
         ..support::config()
     }
@@ -249,33 +246,29 @@ async fn preliminary_checks_reject_malformed_changed_and_protected_buttons() {
 }
 
 #[tokio::test]
-async fn background_press_honors_guide_dry_run_step_confirmation_and_local_action_rules() {
-    for mode in [
-        ExecutionMode::Guide,
-        ExecutionMode::DryRun,
-        ExecutionMode::StepConfirm,
-        ExecutionMode::Standard,
-    ] {
+async fn background_press_honors_task_kind_and_action_boundaries() {
+    for mode in [TaskKind::Guide, TaskKind::Plan, TaskKind::Run] {
         let io = Arc::new(Harness::default());
         let buttons = Arc::new(Buttons::default());
         let mut cfg = settings();
-        cfg.execution_mode = mode;
-        if mode == ExecutionMode::Standard {
-            cfg.policy.review_actions.push(policy::ActionClass::Click);
+        cfg.task_kind = mode;
+        if mode == TaskKind::Run {
+            cfg.boundaries
+                .blocked_actions
+                .push(policy::ActionClass::Click);
         }
         let owner = start(cfg, &io, io.clone(), buttons.clone()).await;
         let result = submit(&owner, "Player/Pause").await.unwrap();
         match mode {
-            ExecutionMode::Guide => {
+            TaskKind::Guide => {
                 assert!(matches!(result, ResultMsg::Failed(_)));
                 assert_eq!(buttons.lookups.load(SeqCst), 0);
             }
-            ExecutionMode::DryRun => {
+            TaskKind::Plan => {
                 assert!(matches!(result, ResultMsg::Planned { preview: None, .. }))
             }
             _ => {
-                assert!(matches!(result, ResultMsg::Nack { .. }));
-                assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
+                assert!(matches!(result, ResultMsg::Failed(_)));
             }
         }
         assert!(io.applied.lock().unwrap().is_empty());
@@ -285,11 +278,58 @@ async fn background_press_honors_guide_dry_run_step_confirmation_and_local_actio
 }
 
 #[tokio::test]
-async fn benign_press_preserves_foreground_and_reports_only_native_acknowledgement() {
+async fn private_app_blocks_button_lookup_in_both_run_and_plan() {
+    for mode in [TaskKind::Run, TaskKind::Plan] {
+        let io = Arc::new(Harness::default());
+        let buttons = Arc::new(Buttons::default());
+        let mut cfg = settings();
+        cfg.task_kind = mode;
+        cfg.boundaries.private_apps.push("Player".into());
+        let owner = start(cfg, &io, io.clone(), buttons.clone()).await;
+        let result = submit(&owner, "Player/Pause").await;
+        assert!(matches!(
+            result,
+            Ok(ResultMsg::Failed(_))
+                | Err(ControlError::Desktop(DesktopError::Preflight(
+                    RefusalCode::PolicyDenied
+                )))
+        ));
+        assert_eq!(buttons.lookups.load(SeqCst), 0);
+        assert_eq!(buttons.presses.load(SeqCst), 0);
+        owner.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn button_without_proven_physical_bounds_never_dispatches_with_blocked_regions() {
+    let io = Arc::new(Harness::default());
+    let buttons = Arc::new(Buttons::default());
+    let mut cfg = settings();
+    cfg.boundaries
+        .blocked_regions
+        .push(deskdive::config::BlockedRegion {
+            display: "primary".into(),
+            x: 0,
+            y: 0,
+            width: 5,
+            height: 5,
+        });
+    let owner = start(cfg, &io, io.clone(), buttons.clone()).await;
+    assert_eq!(
+        submit(&owner, "Player/Pause").await.unwrap(),
+        ResultMsg::Failed("boundary_unresolved".into())
+    );
+    assert_eq!(buttons.presses.load(SeqCst), 0);
+    assert!(io.applied.lock().unwrap().is_empty());
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn background_press_preserves_foreground_and_reports_only_native_acknowledgement() {
     let hud = Arc::new(Recorder::default());
     let buttons = Arc::new(Buttons::default());
     let mut cfg = settings();
-    cfg.policy.allowed_apps.push("Player".into());
+    cfg.boundaries.only_apps.push("Player".into());
     cfg.session_events.enabled = true;
     let owner = start(cfg, &hud.io, hud.clone(), buttons.clone()).await;
     let events = owner.session_events().await.unwrap();
@@ -325,12 +365,11 @@ async fn benign_press_preserves_foreground_and_reports_only_native_acknowledgeme
 
 #[tokio::test]
 async fn disabled_empty_and_unlisted_apps_never_reach_the_provider() {
-    for mode in 0..3 {
+    for mode in 1..3 {
         let mut cfg = settings();
         match mode {
-            0 => cfg.background_actions.enabled = false,
-            1 => cfg.background_actions.allowed_apps.clear(),
-            _ => cfg.background_actions.allowed_apps = vec!["Player Pro".into()],
+            1 => cfg.background.apps.clear(),
+            _ => cfg.background.apps = vec!["Player Pro".into()],
         }
         let io = Arc::new(Harness::default());
         let buttons = Arc::new(Buttons::default());
@@ -343,78 +382,6 @@ async fn disabled_empty_and_unlisted_apps_never_reach_the_provider() {
         }
         assert_eq!(buttons.lookups.load(SeqCst), 0);
         assert_eq!(io.captures.load(SeqCst), 0);
-        assert!(io.applied.lock().unwrap().is_empty());
-        owner.stop().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn unattended_cannot_waive_destructive_ambiguous_or_always_confirmation() {
-    for (label, mode) in [
-        ("Delete", BackgroundConfirmMode::Destructive),
-        ("Continue", BackgroundConfirmMode::Destructive),
-        ("Cancel", BackgroundConfirmMode::Destructive),
-        ("取消", BackgroundConfirmMode::Destructive),
-        ("Mute", BackgroundConfirmMode::Destructive),
-        ("Pause", BackgroundConfirmMode::Always),
-    ] {
-        let mut cfg = settings();
-        cfg.background_actions.confirm = mode;
-        let io = Arc::new(Harness::default());
-        let buttons = Arc::new(Buttons::default());
-        let owner = start(cfg, &io, Arc::new(NoopOverlay::new()), buttons.clone()).await;
-        let result = submit(&owner, &format!("Player/{label}"))
-            .await
-            .unwrap()
-            .wire_payload();
-        assert_eq!(result["code"], "confirmation_unavailable", "{label}");
-        assert_eq!(result["executed"], false);
-        assert_eq!(buttons.presses.load(SeqCst), 0);
-        assert!(io.applied.lock().unwrap().is_empty());
-        owner.stop().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn local_confirmation_keeps_the_reviewed_button_and_refuses_stale_identity() {
-    for stale in [true, false] {
-        let io = Arc::new(Harness::default());
-        let buttons = Arc::new(Buttons::default());
-        let owner = start(settings(), &io, io.clone(), buttons.clone()).await;
-        let mut outcomes = owner.review_outcomes();
-        assert!(matches!(
-            submit(&owner, "Player/Delete").await.unwrap(),
-            ResultMsg::Nack { .. }
-        ));
-        let prompt = io.last_review();
-        assert!(prompt.details.application.is_none());
-        assert_eq!(
-            prompt.details.target.as_deref(),
-            Some("Background action  Player/Delete")
-        );
-        io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
-            released_at: Instant::now(),
-            review_id: prompt.review_id,
-            presentation_id: prompt.presentation_id,
-            verified_origin: false,
-        }));
-        tokio::task::yield_now().await;
-        assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
-        assert_eq!(buttons.presses.load(SeqCst), 0);
-        buttons.stale.store(stale, SeqCst);
-        io.confirm(prompt.review_id);
-        let (id, result) = tokio::time::timeout(std::time::Duration::from_secs(2), outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(id, prompt.review_id);
-        if stale {
-            assert!(matches!(result, Ok(ResultMsg::Failed(_))));
-        } else {
-            assert!(matches!(result, Ok(ResultMsg::AppliedUnverified { .. })));
-        }
-        assert_eq!(buttons.lookups.load(SeqCst), 1);
-        assert_eq!(buttons.presses.load(SeqCst), usize::from(!stale));
         assert!(io.applied.lock().unwrap().is_empty());
         owner.stop().await.unwrap();
     }
@@ -504,7 +471,9 @@ async fn discovery_returns_only_bounded_choices_without_traces_or_session_labels
 
 #[tokio::test]
 async fn discovery_is_a_read_only_tool_result_and_does_not_fail_the_turn() {
-    let io = Arc::new(Harness::default());
+    let mut harness = Harness::default();
+    harness.capabilities.declared.structured_tools = deskdive::models::StructuredTools::Declared;
+    let io = Arc::new(harness);
     let buttons = Arc::new(Buttons::default());
     let owner = start(settings(), &io, io.clone(), buttons.clone()).await;
     let caller = owner.clone();
@@ -526,8 +495,10 @@ async fn discovery_is_a_read_only_tool_result_and_does_not_fail_the_turn() {
         }) {
             tokio::task::yield_now().await;
         }
-        brain.unbounded_send(BrainEvent::TextDelta("Controls listed".into())).unwrap();
-        brain.unbounded_send(BrainEvent::Finished).unwrap();
+        brain.unbounded_send(BrainEvent::TaskFinish(TaskFinish {
+            status: FinishDisposition::Completed,
+            summary: "Controls listed".into(),
+        })).unwrap();
         assert_eq!(turn.await.unwrap().unwrap(), CommandOutcome::Completed);
     }).await.unwrap();
     assert_eq!(buttons.presses.load(SeqCst), 0);
@@ -626,7 +597,9 @@ async fn page_content_and_denied_clicks_never_fall_back_to_input() {
         let buttons = Arc::new(Buttons::default());
         let mut cfg = settings();
         if !page {
-            cfg.policy.denied_actions.push(policy::ActionClass::Click);
+            cfg.boundaries
+                .blocked_actions
+                .push(policy::ActionClass::Click);
         }
         let owner = start(cfg, &io, io.clone(), buttons.clone()).await;
         if page {

@@ -1,7 +1,7 @@
-//! The local panel and tray may reveal a pending card, never authorize it.
+//! Shared controls and status for the local panel and tray.
 use crate::{
     config::{HudAnchor, HudStyle, PromptTarget, SkinId},
-    control::{ActionPacing, ExecutionMode, SessionState},
+    control::{ActionPacing, SessionState, TaskKind},
     daemon::RuntimeSettings,
     desktop::Rect,
     i18n::{I18nCatalog, Locale, MsgKey},
@@ -23,7 +23,7 @@ pub enum PanelAction {
     SetLocale(Locale),
     SetHudStyle(HudStyle),
     SetHudAnchor(HudAnchor),
-    SetMode(ExecutionMode),
+    SetMode(TaskKind),
     SetPacing(ActionPacing),
     StartRecording,
     StopRecording,
@@ -42,10 +42,34 @@ pub struct QuickPanel {
     pub available_skins: Vec<SkinId>,
     pub last_trace: Option<(uuid::Uuid, u64)>,
     pub session_state: Option<SessionState>,
-    pub review: Option<crate::control::ReviewStatus>,
+    pub handoff: Option<crate::control::HandoffStatus>,
     pub handoff_stop_failed: bool,
     pub recording: crate::recording::RecordingStatus,
     pub watch: crate::daemon::WatchStatus,
+}
+
+impl SessionState {
+    pub(crate) fn status_key(self) -> MsgKey {
+        use MsgKey::*;
+        match self {
+            Self::Ready => StatusReady,
+            Self::Listening => StatusListening,
+            Self::Running | Self::Reviewing => StatusRunning,
+            Self::Paused => StatusPausedShort,
+            Self::Editing => StatusEditing,
+            Self::Terminated => StatusStopped,
+        }
+    }
+}
+
+impl TaskKind {
+    pub(crate) fn description(self) -> Option<MsgKey> {
+        match self {
+            Self::Run => None,
+            Self::Guide => Some(MsgKey::ModeGuideDesc),
+            Self::Plan => Some(MsgKey::ModeDryRunDesc),
+        }
+    }
 }
 
 impl QuickPanel {
@@ -54,16 +78,7 @@ impl QuickPanel {
     }
 
     pub fn status_label(&self) -> &'static str {
-        use MsgKey::*;
-        I18nCatalog::new(self.settings.locale).text(match self.state() {
-            SessionState::Ready => StatusReady,
-            SessionState::Listening => StatusListening,
-            SessionState::Running => StatusRunning,
-            SessionState::Paused => StatusPausedShort,
-            SessionState::Editing => StatusEditing,
-            SessionState::Reviewing => StatusReviewing,
-            SessionState::Terminated => StatusStopped,
-        })
+        I18nCatalog::new(self.settings.locale).text(self.state().status_key())
     }
 
     fn route(&self) -> &str {
@@ -73,11 +88,31 @@ impl QuickPanel {
             .unwrap_or_else(|| I18nCatalog::new(self.settings.locale).text(MsgKey::PanelRouteNone))
     }
 
+    pub(super) fn task_summary(
+        &self,
+        catalog: I18nCatalog,
+        handoff: Option<crate::control::HandoffStatus>,
+    ) -> String {
+        let task = self
+            .session_state
+            .map(|_| catalog.text(self.settings.mode.label()));
+        let scope = handoff.map(|h| catalog.text(h.app_scope.label()));
+        match (task, scope) {
+            (Some(task), Some(scope)) => format!("{task} · {scope}"),
+            (Some(label), None) | (None, Some(label)) => label.to_owned(),
+            _ => String::new(),
+        }
+    }
+
     pub fn tray_tooltip(&self) -> String {
         let catalog = I18nCatalog::new(self.settings.locale);
+        let summary = self.task_summary(catalog, self.handoff);
         let mut parts = vec![self.status_label(), self.route()];
+        if !summary.is_empty() {
+            parts.push(&summary);
+        }
         parts.extend(
-            crate::control::ReviewStatus::messages(self.review, self.handoff_stop_failed)
+            crate::control::HandoffStatus::notices(self.handoff, self.handoff_stop_failed)
                 .map(|key| catalog.text(key)),
         );
         let rec;
@@ -346,8 +381,6 @@ mod tests {
         }
 
         model.session_state = Some(SessionState::Running);
-        assert!(model.replay_action().is_none());
-        model.session_state = Some(SessionState::Reviewing);
         let view = render(&model, Locale::En, PILL, SCREEN, 1., &mut fonts).unwrap();
         assert!(model.replay_action().is_none());
         assert!(view.targets().all(|(_, t)| t != &Action(replay.clone())));
@@ -383,10 +416,9 @@ mod tests {
             (
                 Mode,
                 vec![
-                    SetMode(ExecutionMode::Guide),
-                    SetMode(ExecutionMode::DryRun),
-                    SetMode(ExecutionMode::StepConfirm),
-                    SetMode(ExecutionMode::Standard),
+                    SetMode(TaskKind::Guide),
+                    SetMode(TaskKind::Plan),
+                    SetMode(TaskKind::Run),
                 ],
             ),
             (
@@ -437,10 +469,8 @@ mod tests {
         for local_resume_required in [true, false] {
             let model = QuickPanel {
                 session_state: Some(SessionState::Paused),
-                review: Some(crate::control::ReviewStatus {
-                    review_policy: crate::control::ReviewPolicy::Standard,
+                handoff: Some(crate::control::HandoffStatus {
                     app_scope: crate::control::AppScope::Unrestricted,
-                    require_verified_non_protected_entry: false,
                     local_resume_required,
                     handoff_ready: local_resume_required.then_some(true),
                 }),
@@ -458,58 +488,8 @@ mod tests {
     }
 
     #[test]
-    fn posture_stays_above_the_scrolling_controls() {
-        use crate::control::{AppScope, ReviewPolicy, ReviewStatus};
-        let mut fonts = font_system();
-        let host = Rect {
-            height: 360,
-            ..SCREEN
-        };
-        let mut draw = |review, offset| {
-            let mut panel = Popover {
-                offset,
-                ..Default::default()
-            };
-            let model = QuickPanel {
-                review: Some(review),
-                ..Default::default()
-            };
-            let view = panel
-                .render(&model, HudStyle::Pill, PILL, host, 1., &mut fonts)
-                .unwrap();
-            let rows = view.scroll.unwrap().track.y as usize;
-            view.pixels.data()[..rows * view.bounds.width as usize * 4].to_vec()
-        };
-        let standard = ReviewStatus {
-            review_policy: ReviewPolicy::Standard,
-            app_scope: AppScope::Unrestricted,
-            require_verified_non_protected_entry: false,
-            local_resume_required: false,
-            handoff_ready: None,
-        };
-        let baseline = draw(standard, 0);
-        assert!(baseline == draw(standard, u32::MAX));
-        for changed in [
-            ReviewStatus {
-                review_policy: ReviewPolicy::Reduced,
-                ..standard
-            },
-            ReviewStatus {
-                app_scope: AppScope::Allowlist,
-                ..standard
-            },
-            ReviewStatus {
-                require_verified_non_protected_entry: true,
-                ..standard
-            },
-        ] {
-            assert!(baseline != draw(changed, 0));
-        }
-    }
-
-    #[test]
     fn centered_pill_at_double_scale_keeps_panel_rows_actionable() {
-        use crate::control::{AppScope, ReviewPolicy, ReviewStatus};
+        use crate::control::{AppScope, HandoffStatus};
         let host = Rect {
             x: 0,
             y: 0,
@@ -523,10 +503,8 @@ mod tests {
             height: 88,
         };
         let mut model = QuickPanel {
-            review: Some(ReviewStatus {
-                review_policy: ReviewPolicy::Standard,
+            handoff: Some(HandoffStatus {
                 app_scope: AppScope::Unrestricted,
-                require_verified_non_protected_entry: false,
                 local_resume_required: false,
                 handoff_ready: None,
             }),
@@ -545,7 +523,7 @@ mod tests {
         assert!(target(&main, Mode).height >= 72);
         assert!(activate(&mut panel, &main, Mode).is_none());
         let picker = draw(&mut panel);
-        assert!(target(&picker, Action(SetMode(ExecutionMode::Guide))).height >= 72);
+        assert!(target(&picker, Action(SetMode(TaskKind::Guide))).height >= 72);
         assert!(activate(&mut panel, &picker, Back).is_none());
         assert!(panel.scroll(&main, 100));
         let end = draw(&mut panel);

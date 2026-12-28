@@ -60,6 +60,13 @@ const EXPIRE_TOLERANCE: Duration = Duration::from_millis(120);
 // Keep the burst's window and capture identity without retaining 16 rasters.
 type FrameTimes = Mutex<VecDeque<Observation>>;
 
+// Charge the slot when capacity becomes available, before starting capture.
+// If capture overruns this next beat, one sample is immediately eligible.
+fn next_beat(origin: Instant, now: Instant, period: Duration) -> Instant {
+    let phase = now.duration_since(origin).as_nanos() % period.as_nanos();
+    now + (period - Duration::from_nanos(phase as u64))
+}
+
 fn sample_metadata(frame: &Observation) -> Observation {
     Observation {
         frame: Default::default(),
@@ -376,6 +383,9 @@ impl Work {
             }
             targets.push((point, bounds));
         }
+        if matches!(goal, MotorGoal::Drag { .. }) && self.desktop.binding() != self.binding {
+            return Err(DesktopError::Preflight(RefusalCode::SurfaceRevoked).into());
+        }
         Ok(targets)
     }
 
@@ -568,6 +578,7 @@ impl Work {
                     Err(_) => return Ok(()),
                 },
             };
+            next = next_beat(before.captured_at, Instant::now(), FRAME_PERIOD);
             let frame = match self
                 .capture_raw(self.capture_request.clone(), Some(stop))
                 .await
@@ -582,10 +593,15 @@ impl Work {
             if frame.bounds != before.bounds || frame.monitors != before.monitors {
                 return Err(DesktopError::StaleObservation(before.observation_id).into());
             }
-            next = frame.captured_at + FRAME_PERIOD;
-            let now = Instant::now();
-            if next < now {
-                next = now + FRAME_PERIOD;
+            if stop.is_cancelled() {
+                return Ok(());
+            }
+            if self.ctx.cancellation_token.is_cancelled() {
+                return Err(ModelError::Cancelled.into());
+            }
+            if Instant::now() >= self.ctx.deadline {
+                self.ctx.cancellation_token.cancel();
+                return Err(ModelError::DeadlineExceeded.into());
             }
             {
                 let mut times = times.lock().unwrap();
@@ -695,6 +711,35 @@ impl Work {
                             .apply_drag(self, goal, &mut approach, burst)
                             .await?
                     } else {
+                        if let MotorGoal::Click { button, count, .. } = goal
+                            && trajectory.press_anchor.is_none()
+                        {
+                            // Bind the click itself before emitting approach rows.
+                            // A move alone cannot authorize a later button down.
+                            let Some(press) = timed_pointer_states
+                                .iter()
+                                .find(|row| row.state.left || row.state.right)
+                            else {
+                                approach.push((frame, timed_pointer_states));
+                                continue;
+                            };
+                            let target = ResolvedTarget {
+                                point: press.state.point.to_pixel(frame.bounds)?,
+                                bounds: None,
+                            };
+                            self.evaluate_at_dispatch(
+                                &frame,
+                                ResolvedStep::Click {
+                                    target,
+                                    button: *button,
+                                    count: *count,
+                                },
+                            )
+                            .await?;
+                            for (earlier, rows) in approach.drain(..) {
+                                trajectory.apply(self, goal, &earlier, &rows).await?;
+                            }
+                        }
                         trajectory
                             .apply(self, goal, &frame, &timed_pointer_states)
                             .await?
@@ -923,7 +968,8 @@ impl Trajectory {
                     drop.destination
                         .check_drag_destination(work.desktop.as_ref(), deadlines),
                 );
-                let mut scroll = work.probe_wheel(&drop, to, release.state.scroll, checkpoints[2]);
+                let mut scroll =
+                    work.probe_wheel(&frame, &drop, to, release.state.scroll, checkpoints[2]);
                 work.wait(async {
                     while Instant::now() < arrival {
                         tokio::select! {
@@ -1000,7 +1046,10 @@ impl Trajectory {
                         lookahead(work, due, async move {
                             let sample = work.probe_drag(frame, to, false).await?;
                             let wheel = if row.state.scroll != 0 && sample.permitted() {
-                                Some(work.probe_wheel(&sample, to, row.state.scroll, now).await)
+                                Some(
+                                    work.probe_wheel(frame, &sample, to, row.state.scroll, now)
+                                        .await,
+                                )
                             } else {
                                 None
                             };
@@ -1063,6 +1112,23 @@ impl Trajectory {
                     if let Some(wheel) = wheel {
                         a.stage_wheel(wheel);
                     }
+                }
+                // Test the segment actually emitted, including any skipped rows.
+                // No platform probes belong on the playback clock.
+                if !work.policy.regions.is_empty() {
+                    let attempt = work.attempt.as_ref().expect("admitted motion");
+                    let start = self
+                        .last_point
+                        .or_else(|| frame.pointer.map(|p| p.point))
+                        .ok_or_else(|| attempt.deny(PolicyReason::BoundaryUnresolved))?;
+                    work.policy
+                        .regions
+                        .check(
+                            &frame.monitors,
+                            start.to_pixel(frame.bounds)?,
+                            point.to_pixel(frame.bounds)?,
+                        )
+                        .map_err(|reason| attempt.deny(reason))?;
                 }
                 let mut receipt =
                     Box::pin(work.apply_now(frame, Primitive::Move { point })).await?;
@@ -1168,6 +1234,17 @@ impl Trajectory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_capture_and_backpressure_skip_old_beats_without_drift() {
+        let origin = Instant::now();
+        let at = |ms| origin + Duration::from_millis(ms);
+        let next = |ms| next_beat(origin, at(ms), Duration::from_millis(33));
+        assert!(next(0) <= at(40));
+        assert_eq!(next(40), at(66));
+        assert_eq!(next(110), at(132));
+        assert_eq!(next(132), at(165));
+    }
 
     #[test]
     fn target_misses_never_quote_private_targets_or_guess_a_drag_endpoint() {

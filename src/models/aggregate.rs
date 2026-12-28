@@ -49,7 +49,7 @@ use super::{
 };
 use crate::{
     config::EpochSnapshot,
-    control::{Action, Envelope, ExecutionMode, PointingCue, ResultMsg, Update},
+    control::{Action, Envelope, PointingCue, ResultMsg, TaskKind, Update},
     desktop::{Observation, Rect},
     surface::{SurfaceBindingRef, frame::FrameSequence},
 };
@@ -95,7 +95,7 @@ struct Lifecycle {
     epoch: Option<PromptEpoch>,
     pending: Option<LifecycleAck>,
     replacement: Option<(EpochRotation, Arc<EpochSnapshot>)>,
-    mode: ExecutionMode,
+    mode: TaskKind,
     sequence: u64,
     offered: Option<FrameOffer>,
     clean: Option<FrameOffer>,
@@ -176,7 +176,7 @@ impl Lifecycle {
             None => match handover {
                 Some(h) => h.snapshot.clone(),
                 None => EpochSnapshot {
-                    execution_mode: ctx.execution_mode,
+                    task_kind: ctx.task_kind,
                     anchors: Default::default(),
                     summary: String::new(),
                     memory: ctx.memory.snapshot.clone(),
@@ -184,7 +184,7 @@ impl Lifecycle {
             },
         };
         check_memory(ctx, &snapshot)?;
-        self.mode = ctx.execution_mode.max(snapshot.execution_mode);
+        self.mode = snapshot.task_kind;
         if !snapshot.anchors.entries().is_empty() {
             live.pins = std::mem::take(&mut snapshot.anchors);
         }
@@ -211,7 +211,7 @@ impl Lifecycle {
         Ok(json!({
             "type":"install_snapshot", "epoch":epoch_id(epoch),
             "context_revision":context_revision.to_string(),
-            "execution_mode":self.mode, "reference_prefix":snapshot.reference_prefix(),
+            "task_kind":self.mode, "reference_prefix":snapshot.reference_prefix(),
             "live":{"objective":live.objective, "pins":pins, "tasks":tasks}
         }))
     }
@@ -282,7 +282,10 @@ impl Lifecycle {
             Outbound::Message(message) => {
                 // Pin proposals to the input that opened this response. A
                 // later Owner projection cannot authorize an earlier reply.
-                if matches!(message["type"].as_str(), Some("text" | "audio")) {
+                if matches!(
+                    message["type"].as_str(),
+                    Some("text" | "audio" | "continue")
+                ) {
                     let next = self.latest(ctx)?.map(|s| s.response);
                     if message["type"] == "text" || self.response != next {
                         self.batches = ToolBatches::default();
@@ -524,6 +527,7 @@ impl<T: Clone> GatewayStream<T> {
 pub(super) struct Gateway {
     motor: MotorMode,
     blocks: bool,
+    tools: bool,
     still: bool,
     billing: Billing,
     timeout_secs: Option<u64>,
@@ -563,7 +567,8 @@ pub fn build_with_lifecycle(
             brain_video: true,
             continuous_motor: true,
             visual_verification: true,
-            declared: super::CapabilityDeclaration::default(),
+            declared: super::WireProtocol::Aggregate
+                .brain_declaration(profile.tools, profile.duplex),
         },
     })
 }
@@ -587,6 +592,7 @@ impl Gateway {
         Ok(Arc::new(Gateway {
             motor: MotorMode::Unspecified,
             blocks: false,
+            tools: profile.tools != Some(false),
             still: false,
             timeout_secs: profile.timeout_secs,
             vision_max_edge: billing
@@ -648,7 +654,7 @@ impl Gateway {
                 owner: (role == CapabilityRole::Brain)
                     .then(ExchangeContext::current)
                     .flatten(),
-                mode: ctx.execution_mode,
+                mode: ctx.task_kind,
                 ..Default::default()
             },
             barrier: None,
@@ -659,6 +665,9 @@ impl Gateway {
         };
         output(ctx.clone(), move |events| async move {
             let tools = |mode| {
+                if !client.tools {
+                    return Value::Array(Vec::new());
+                }
                 Value::Array(declarations_for_mode(
                     client.motor,
                     mode,
@@ -666,8 +675,7 @@ impl Gateway {
                     client.still,
                 ))
             };
-            let mut declarations =
-                (role == CapabilityRole::Brain).then(|| tools(ctx.execution_mode));
+            let mut declarations = (role == CapabilityRole::Brain).then(|| tools(ctx.task_kind));
             let mut request = |input: Value, lifecycle: &Lifecycle| {
                 if input["type"] == "install_snapshot" {
                     declarations = Some(tools(lifecycle.mode));
@@ -909,6 +917,7 @@ async fn brain_input(
             replacement,
         } => return Ok(Outbound::Flush(rotation, replacement)),
         BrainInput::RotateEpoch(grant) => return Ok(Outbound::Rotate(grant)),
+        BrainInput::Continue => return Ok(json!({"type":"continue"}).into()),
         BrainInput::Text(text) => return Ok(json!({"type":"text","text":text}).into()),
         BrainInput::Audio(pcm) => return Ok(json!({"type":"audio","pcm":pcm}).into()),
         BrainInput::ToolResult { command_id, result } => {
@@ -1084,7 +1093,7 @@ impl GatewayStream<BrainEvent> {
             self.lifecycle.pending = None;
             self.lifecycle.replacement = None;
             batch.retain(|event| {
-                brain_control(event) || (already && matches!(event, BrainEvent::Finished))
+                brain_control(event) || (already && matches!(event, BrainEvent::UtteranceComplete))
             });
             if gateway.transport.websocket() || self.lifecycle.owner.is_some() {
                 self.pending.clear();
@@ -1138,6 +1147,7 @@ fn brain_batch(
         Value::Array(events) => events,
         event => vec![event],
     };
+    let standalone = batch.iter().filter(|item| item["type"] == "update").count() == 1;
     let mut commands = HashSet::new();
     let mut staged = Vec::with_capacity(batch.len());
     let mut calls = Vec::new();
@@ -1159,7 +1169,7 @@ fn brain_batch(
                 command_id: read(value["command_id"].take())?,
                 turn_id: read(value["turn_id"].take())?,
             },
-            Some("finished") => BrainEvent::Finished,
+            Some("finished") => BrainEvent::UtteranceComplete,
             Some("update") => {
                 let envelope: Envelope = read(value["envelope"].take())?;
                 let lifecycle = &corrections.lifecycle;
@@ -1176,7 +1186,24 @@ fn brain_batch(
                 }
                 let update = value["update"].take();
                 let mode = corrections.lifecycle.mode;
-                let guide = mode == ExecutionMode::Guide && !guide_allows(&update);
+                if let Some(args) = update.get(super::FINISH_TOOL_NAME) {
+                    if envelope.command_id.trim().is_empty()
+                        || !update.as_object().is_some_and(|obj| obj.len() == 1)
+                    {
+                        return Err(invalid_response());
+                    }
+                    let finish = super::brain::tools::finish(
+                        args.clone(),
+                        standalone
+                            && gateway.tools
+                            && mode == TaskKind::Run
+                            && lifecycle.batches.idle(),
+                    )?;
+                    corrections.suppress_next_finished = true;
+                    staged.push(BrainEvent::TaskFinish(finish));
+                    continue;
+                }
+                let guide = mode == TaskKind::Guide && !guide_allows(&update);
                 let restricted = guide || (!blocks && update.get("block").is_some());
                 let result = if let Some(args) = update.get("save_screenshot") {
                     if update.as_object().is_some_and(|obj| obj.len() == 1)
@@ -1187,8 +1214,7 @@ fn brain_batch(
                             still,
                         )
                     {
-                        super::brain::tools::checked(motor, "save_screenshot", args.clone(), false)
-                            .map(|(u, _)| u)
+                        super::brain::tools::checked(motor, "save_screenshot", args.clone())
                     } else {
                         Err(
                             ModelError::Protocol(crate::control::STILL_EXPORT_UNAVAILABLE.into())
@@ -1205,6 +1231,14 @@ fn brain_batch(
                 } else {
                     gateway_update(motor, update)
                 };
+                if !gateway.tools
+                    && !matches!(
+                        result,
+                        Ok(Update::Ready(Action::Stop) | Update::Cancelled(_))
+                    )
+                {
+                    return Err(ModelError::Protocol("Structured tools are disabled".into()));
+                }
                 if !matches!(
                     result,
                     Ok(Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_))
@@ -1255,9 +1289,12 @@ fn brain_batch(
     }
     // A corrected turn can end with a text answer instead of a tool call.
     if !calls.is_empty()
-        || staged
-            .iter()
-            .any(|event| matches!(event, BrainEvent::Finished | BrainEvent::Interrupted))
+        || staged.iter().any(|event| {
+            matches!(
+                event,
+                BrainEvent::UtteranceComplete | BrainEvent::Interrupted
+            )
+        })
     {
         corrections.recovery = Recovery::default();
     }
@@ -1392,10 +1429,10 @@ mod tests {
     use tokio::{net::TcpListener, time::Instant};
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-    fn context(mode: ExecutionMode) -> Ctx {
+    fn context(mode: TaskKind) -> Ctx {
         Ctx {
             budget: None,
-            execution_mode: mode,
+            task_kind: mode,
             command_origin: None,
             memory: Default::default(),
             session_id: "test".into(),
@@ -1405,7 +1442,7 @@ mod tests {
         }
     }
 
-    async fn grounded_gateway(mode: ExecutionMode) -> (TcpListener, Ctx, Arc<dyn Brain>) {
+    async fn grounded_gateway(mode: TaskKind) -> (TcpListener, Ctx, Arc<dyn Brain>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut profile: ProfileConfig = toml::from_str("adapter='aggregate'").unwrap();
         profile.endpoint = Some(format!("ws://{}", listener.local_addr().unwrap()));
@@ -1434,7 +1471,7 @@ mod tests {
 
     fn projection(context: &SessionContext) -> ExchangeSnapshot {
         ExchangeSnapshot {
-            handover: Arc::new(context.handover(CapabilityRole::Brain, ExecutionMode::Standard)),
+            handover: Arc::new(context.handover(CapabilityRole::Brain, TaskKind::Run)),
             response: ResponseBinding {
                 exchange: ExchangeRef {
                     connection_id: ROTATION.connection_id,
@@ -1506,7 +1543,7 @@ mod tests {
         ExchangeContext::open(
             projection(state),
             || None,
-            || brain.open(context(ExecutionMode::Standard), inputs),
+            || brain.open(context(TaskKind::Run), inputs),
         )
     }
 
@@ -1532,7 +1569,7 @@ mod tests {
             // A busy Owner misses the first offer. No second paid drain.
             assert_eq!(event().await, Some(BrainEvent::BarrierReady(ROTATION)));
             tx.send(BrainInput::Text("new work".into())).unwrap();
-            assert_eq!(event().await, Some(BrainEvent::Finished));
+            assert_eq!(event().await, Some(BrainEvent::UtteranceComplete));
             assert_eq!(event().await, Some(BrainEvent::BarrierReady(ROTATION)));
             let stale = EpochRotation {
                 connection_id: ConnectionId(4),
@@ -1584,7 +1621,7 @@ mod tests {
 
     #[test]
     fn wrong_revision_and_foreign_drain_cannot_advance_the_epoch() {
-        let ctx = context(ExecutionMode::Standard);
+        let ctx = context(TaskKind::Run);
         let usage = UsageMeter::default();
         let mut state = Lifecycle {
             capabilities: CAPABLE,
@@ -1642,6 +1679,7 @@ mod tests {
             cue: PointingCue {
                 observation_id: 17,
                 point,
+                region: None,
             },
         }
     }
@@ -1725,7 +1763,7 @@ mod tests {
             epoch: Some(ROTATION.epoch()),
             ..Default::default()
         };
-        let ctx = context(ExecutionMode::Standard);
+        let ctx = context(TaskKind::Run);
         let source = screen();
         let current = state.latest(&ctx).unwrap();
         let offer = |state: &mut Lifecycle, observation: &Observation, cue| {
@@ -1750,6 +1788,7 @@ mod tests {
                 PointingCue {
                     observation_id: 17,
                     point,
+                    region: None,
                 },
             ))
         };
@@ -1777,7 +1816,7 @@ mod tests {
             capabilities: CAPABLE,
             ..Default::default()
         };
-        let ctx = context(ExecutionMode::Standard);
+        let ctx = context(TaskKind::Run);
         let frame = state
             .frame(
                 state.latest(&ctx).unwrap(),
@@ -1797,7 +1836,7 @@ mod tests {
 
     #[tokio::test]
     async fn routed_gateway_declaration_does_not_count_as_an_install_ack() {
-        let (listener, events, brain) = grounded_stream(ExecutionMode::Standard).await;
+        let (listener, events, brain) = grounded_stream(TaskKind::Run).await;
         let server = async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
@@ -1833,10 +1872,7 @@ mod tests {
             (BrainInput::RotateEpoch(ROTATION), LifecycleOperation::Drain),
             (pointing(screen(), None), LifecycleOperation::Pointing),
         ] {
-            let mut events = brain.open(
-                context(ExecutionMode::Standard),
-                stream::iter([input]).boxed(),
-            );
+            let mut events = brain.open(context(TaskKind::Run), stream::iter([input]).boxed());
             assert!(
                 matches!(events.try_next().await, Err(ModelError::Unsupported(missing)) if missing == op)
             );
@@ -1850,9 +1886,7 @@ mod tests {
         ));
     }
 
-    async fn grounded_stream(
-        mode: ExecutionMode,
-    ) -> (TcpListener, Output<BrainEvent>, Arc<dyn Brain>) {
+    async fn grounded_stream(mode: TaskKind) -> (TcpListener, Output<BrainEvent>, Arc<dyn Brain>) {
         let (listener, ctx, brain) = grounded_gateway(mode).await;
         let input = stream::iter([BrainInput::Text("find save".into())])
             .chain(stream::pending())
@@ -1863,7 +1897,7 @@ mod tests {
     #[tokio::test]
     async fn websocket_budget_blocks_new_brain_input_but_allows_end() {
         for end in [false, true] {
-            let (listener, mut ctx, brain) = grounded_gateway(ExecutionMode::Standard).await;
+            let (listener, mut ctx, brain) = grounded_gateway(TaskKind::Run).await;
             ctx.budget = Some(crate::models::BudgetGuard::new(|| true));
             let input = (!end).then(|| BrainInput::Text("paid".into()));
             let events = brain.open(ctx, stream::iter(input).boxed());
@@ -1893,7 +1927,7 @@ mod tests {
 
     #[tokio::test]
     async fn grounded_gateway_declares_only_inspection_and_canvas_in_guide() {
-        for mode in [ExecutionMode::Guide, ExecutionMode::Standard] {
+        for mode in [TaskKind::Guide, TaskKind::Run] {
             let (listener, events, _) = grounded_stream(mode).await;
             let server = async {
                 let mut ws = accept_async(listener.accept().await.unwrap().0)
@@ -1913,7 +1947,7 @@ mod tests {
                 .iter()
                 .map(|tool| tool["name"].as_str().unwrap())
                 .collect();
-            if mode == ExecutionMode::Guide {
+            if mode == TaskKind::Guide {
                 assert_eq!(
                     names,
                     HashSet::from([
@@ -1941,8 +1975,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_seam_gateway_continuation_rebinds_and_finish_consumes_trailing_marker() {
+        let (listener, _, brain) = grounded_gateway(TaskKind::Run).await;
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let (owner, mut events) = open_projected(&*brain, &SessionContext::default(), rx.boxed());
+        tx.unbounded_send(BrainInput::Text("work".into())).unwrap();
+        let server = async {
+            let mut ws = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert_eq!(request(&mut ws).await["type"], "text");
+            reply(&mut ws, json!({"type":"finished"})).await;
+            assert_eq!(request(&mut ws).await["type"], "continue");
+            reply(
+                &mut ws,
+                update(1, json!({"finish":{"status":"completed","summary":"done"}})),
+            )
+            .await;
+            reply(&mut ws, json!({"type":"finished"})).await;
+            reply(&mut ws, json!({"type":"end"})).await;
+        };
+        let client = async {
+            assert_eq!(
+                events.try_next().await.unwrap(),
+                Some(BrainEvent::UtteranceComplete)
+            );
+            owner.send_modify(|s| s.response.exchange.stream_turn += 1);
+            tx.unbounded_send(BrainInput::Continue).unwrap();
+            assert!(
+                matches!(events.try_next().await.unwrap(),Some(BrainEvent::TaskFinish(f)) if f.summary=="done")
+            );
+            assert!(events.try_next().await.unwrap().is_none());
+        };
+        tokio::join!(server, client);
+    }
+
+    #[tokio::test]
     async fn guide_rejects_mutating_batches_and_accepts_a_corrected_annotation() {
-        let (listener, mut events, _) = grounded_stream(ExecutionMode::Guide).await;
+        let (listener, mut events, _) = grounded_stream(TaskKind::Guide).await;
         let server = async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
@@ -1991,7 +2061,7 @@ mod tests {
 
     #[tokio::test]
     async fn warm_gateway_matches_tools_to_the_response_that_requested_them() {
-        let (listener, _, brain) = grounded_gateway(ExecutionMode::Standard).await;
+        let (listener, _, brain) = grounded_gateway(TaskKind::Run).await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let inputs = stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed();
         let (owner, mut events) = open_projected(&*brain, &SessionContext::default(), inputs);
@@ -2006,7 +2076,10 @@ mod tests {
             ));
             owner.send_modify(|s| s.response.exchange.stream_turn += 1);
             advanced.send(()).unwrap();
-            assert_eq!(events.try_next().await.unwrap(), Some(BrainEvent::Finished));
+            assert_eq!(
+                events.try_next().await.unwrap(),
+                Some(BrainEvent::UtteranceComplete)
+            );
             owner.send_modify(|s| {
                 s.response.origin.turn_id += 1;
                 s.response.origin.generation_id = 8;
@@ -2045,7 +2118,7 @@ mod tests {
 
     #[tokio::test]
     async fn interruption_retires_an_atomic_batch_and_late_proposals_on_that_stream() {
-        let (listener, events, _) = grounded_stream(ExecutionMode::Standard).await;
+        let (listener, events, _) = grounded_stream(TaskKind::Run).await;
         let server = async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
@@ -2063,7 +2136,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_interrupted_websocket_batch_keeps_controls_without_feedback() {
-        let (listener, events, brain) = grounded_stream(ExecutionMode::Standard).await;
+        let (listener, events, brain) = grounded_stream(TaskKind::Run).await;
         let server = async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
@@ -2092,6 +2165,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gateway_profile_controls_declaration_and_inbound_tools() {
+        use crate::models::StructuredTools;
+        let mut profile: ProfileConfig =
+            toml::from_str("adapter='aggregate'\nendpoint='http://127.0.0.1:1'").unwrap();
+        for (tools, expected) in [
+            (None, StructuredTools::Declared),
+            (Some(false), StructuredTools::None),
+        ] {
+            profile.tools = tools;
+            let bundle = build(&profile, Some("test")).unwrap();
+            assert_eq!(bundle.capabilities.declared.structured_tools, expected);
+        }
+        let gateway =
+            Gateway::build_with_lifecycle(&profile, Some("test"), Billing::default(), CAPABLE)
+                .unwrap();
+        let mut state = GatewayStream {
+            lifecycle: Lifecycle::default(),
+            barrier: None,
+            pending: VecDeque::new(),
+            recovery: Recovery::default(),
+            pending_retry: None,
+            suppress_next_finished: false,
+        };
+        let ctx = context(TaskKind::Run);
+        let call = update(1, json!({"ready":{"inspect":{}}}));
+        assert!(
+            matches!(brain_batch(&ctx, &gateway, call, &mut state), Err(ModelError::Protocol(message)) if message == "Structured tools are disabled")
+        );
+        assert!(
+            brain_batch(
+                &ctx,
+                &gateway,
+                update(2, json!({"ready":"stop"})),
+                &mut state
+            )
+            .is_ok()
+        );
+    }
+
     #[tokio::test]
     async fn interrupted_http_stream_ignores_trailing_calls_before_correction() {
         let profile = toml::from_str("adapter='aggregate'\nendpoint='http://127.0.0.1:1'").unwrap();
@@ -2103,10 +2216,10 @@ mod tests {
         )
         .unwrap();
         Arc::get_mut(&mut gateway).unwrap().motor = MotorMode::Grounded;
-        let ctx = context(ExecutionMode::Standard);
+        let ctx = context(TaskKind::Run);
         let mut state = GatewayStream {
             lifecycle: Lifecycle {
-                mode: ctx.execution_mode,
+                mode: ctx.task_kind,
                 ..Default::default()
             },
             barrier: None,
@@ -2137,14 +2250,14 @@ mod tests {
                     update: Update::Ready(Action::Stop),
                     ..
                 },
-                BrainEvent::Finished
+                BrainEvent::UtteranceComplete
             ]
         ));
     }
 
     #[tokio::test]
     async fn grounded_rejection_does_not_swallow_a_prior_turn_withdrawal() {
-        let (listener, events, _) = grounded_stream(ExecutionMode::Standard).await;
+        let (listener, events, _) = grounded_stream(TaskKind::Run).await;
         let server = async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
@@ -2178,7 +2291,7 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_counts_usage_and_one_retry_per_rejected_batch() {
-        let (listener, events, brain) = grounded_stream(ExecutionMode::Standard).await;
+        let (listener, events, brain) = grounded_stream(TaskKind::Run).await;
         let server = async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
@@ -2215,7 +2328,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_text_only_correction_renews_grounded_retries_for_the_next_turn() {
-        let (listener, events, _) = grounded_stream(ExecutionMode::Standard).await;
+        let (listener, events, _) = grounded_stream(TaskKind::Run).await;
         let server = async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
@@ -2243,7 +2356,7 @@ mod tests {
         let (events, _socket) = tokio::join!(events.try_collect::<Vec<_>>(), server);
         assert!(matches!(events.unwrap().as_slice(), [
             BrainEvent::TextDelta(_),
-            BrainEvent::Finished,
+            BrainEvent::UtteranceComplete,
             BrainEvent::Update {envelope, ..}
         ] if envelope.command_id == "tool-4"));
     }

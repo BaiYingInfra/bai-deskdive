@@ -75,26 +75,3 @@ pub(super) fn install<S: Surfaces>(
     }
     Ok(())
 }
-
-/// Both the card and its local detail viewport must belong to the acknowledged bitmap.
-pub(super) fn card_scroll_hit(
-    presentation: &HudPresentation,
-    pill: &PillState,
-    layout: &PillLayout,
-) -> Option<(u64, Rect)> {
-    let HudPresentation::Trusted(trusted) = presentation else {
-        return None;
-    };
-    let card = layout.card.as_ref()?;
-    let current = match trusted {
-        TrustedPresentation::DesktopReview { prompt, .. } => {
-            matches!(pill, PillState::Reviewing(shown) if shown == prompt)
-                && prompt.deadline > Instant::now()
-        }
-    };
-    if !current || card.overflow == 0 {
-        return None;
-    }
-    let viewport = card.detail_viewport(layout.scale);
-    (viewport.width > 0 && viewport.height > 0).then_some((trusted.presentation_id(), viewport))
-}

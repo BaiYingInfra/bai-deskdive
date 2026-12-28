@@ -561,3 +561,18 @@ fn ollama_modality_only_totals_and_real_savings_survive_ledger_round_trip() {
         (21, 5, 840, 2)
     );
 }
+
+#[test]
+fn rtx4090_example_configs_parse_cleanly() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "examples/rtx4090/omni/deskdive.toml",
+        "examples/rtx4090/http/deskdive.toml",
+    ] {
+        let path = root.join(rel);
+        let source =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        deskdive::config::AppConfig::from_toml_str(&source)
+            .unwrap_or_else(|e| panic!("failed to parse {rel}: {e}"));
+    }
+}

@@ -2,6 +2,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <Vision/Vision.h>
+#include <math.h>
 #include <stdbool.h>
 #include <string.h>
 
@@ -26,16 +27,27 @@ size_t dd_vision_ocr(const uint8_t *jpeg, size_t length, uint8_t *output, size_t
         BOOL truncated = NO;
         for (VNRecognizedTextObservation *observation in request.results) {
             NSString *text = [observation topCandidates:1].firstObject.string;
-            if (!text.length) continue;
+            if (![text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length ||
+                [text rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) continue;
+            CGRect box = observation.boundingBox;
+            double x = box.origin.x, y = box.origin.y;
+            double right = x + box.size.width, top = y + box.size.height;
+            // Vision can round an edge just outside the normalized image.
+            // Keep the tolerance in sync with Ocr::decode.
+            const double tolerance = 1e-6;
+            if (!isfinite(x) || !isfinite(y) || !isfinite(right) || !isfinite(top) ||
+                x < -tolerance || y < -tolerance || right > 1 + tolerance || top > 1 + tolerance) continue;
+            x = fmax(x, 0);
+            y = fmax(y, 0);
+            right = fmin(right, 1);
+            top = fmin(top, 1);
+            if (right <= x || top <= y) continue;
             if (rows.count == 60) {
                 truncated = YES;
                 break;
             }
-            CGRect box = CGRectIntersection(observation.boundingBox, CGRectMake(0, 0, 1, 1));
-            if (CGRectIsEmpty(box)) continue;
             [rows addObject:@{@"text": text,
-                              @"bounds": @[@(box.origin.x), @(box.origin.y),
-                                           @(box.size.width), @(box.size.height)]}];
+                              @"bounds": @[@(x), @(y), @(right - x), @(top - y)]}];
         }
         NSDictionary *result = @{@"width": @(width), @"height": @(height),
                                  @"rows": rows, @"truncated": @(truncated)};

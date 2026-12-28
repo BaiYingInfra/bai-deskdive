@@ -16,50 +16,6 @@ pub(super) fn detect_settings(path: &Path, explicit: bool) -> io::Result<Option<
     }
 }
 
-pub(super) fn posture(body: &mut Rows, ui: Ui, review: Option<crate::control::ReviewStatus>) {
-    let Some(review) = review else {
-        body.push(ui.text(K::ReviewStatusUnknown));
-        return;
-    };
-    let [policy, scope, entry, state] = review.posture_labels().map(|key| ui.text(key));
-    body.push(format!("{policy}    {scope}"));
-    body.push(format!("{entry}    {state}"));
-}
-
-pub(super) fn confirm_unattended(frame: &mut Frame<'_>, ui: Ui, cfg: &AppConfig) {
-    let mut page = Page::new(ui, frame.area().width);
-    let review = configured_review(cfg);
-    page.body.heading(ui.text(
-        if review.app_scope == crate::control::AppScope::Unrestricted {
-            K::ReviewBadgeUnattendedUnrestricted
-        } else {
-            K::ReviewBadgeUnattendedScoped
-        },
-    ));
-    page.body.push(ui.text(K::ReviewUnattendedStartupNotice));
-    page.body.blank();
-    posture(&mut page.body, ui, Some(review));
-    page.hints.extend([("U", K::LiveStart), BACK]);
-    page.draw(
-        frame,
-        Line::from(ui.text(K::ReviewPolicyUnattended)),
-        &Scroll::default(),
-    );
-}
-
-pub(super) fn configured_review(cfg: &AppConfig) -> crate::control::ReviewStatus {
-    crate::control::ReviewStatus {
-        review_policy: cfg.control.review_policy,
-        app_scope: crate::control::AppScope::from_lists(
-            &cfg.policy.allowed_apps,
-            &cfg.policy.denied_apps,
-        ),
-        require_verified_non_protected_entry: cfg.policy.require_verified_non_protected_entry,
-        local_resume_required: false,
-        handoff_ready: None,
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Preset {
     SglangOmni,
@@ -114,15 +70,12 @@ pub enum Step {
     #[default]
     Language,
     Model,
-    Mode,
 }
 pub struct Wizard {
     pub step: Step,
     pub locale: Locale,
     pub presets: Vec<Preset>,
     pub selected: usize,
-    pub mode: ExecutionMode,
-    pub pacing: ActionPacing,
     pub display: Display,
     pub notice: Option<K>,
     pub(super) checks: Checks,
@@ -150,8 +103,6 @@ impl Wizard {
             locale: Locale::detect_system(),
             presets: Preset::choices(),
             selected: 0,
-            mode: ExecutionMode::Standard,
-            pacing: ActionPacing::Standard,
             display: Display::detect(),
             form: None,
             custom: None,
@@ -213,7 +164,7 @@ impl Wizard {
                         &self.store,
                         page,
                     ) {
-                        Ok(FormEvent::Save) => self.step = Step::Mode,
+                        Ok(FormEvent::Save) => return Save,
                         Ok(FormEvent::Close) => self.form = None,
                         Err(k) => self.notice = Some(k),
                         _ => {}
@@ -233,24 +184,11 @@ impl Wizard {
                 } else if key == Enter {
                     match &self.presets[self.selected] {
                         Preset::Custom => self.custom = Some(0),
-                        Preset::Skip => self.step = Step::Mode,
+                        Preset::Skip => return Save,
                         p => self.begin_form(p.kind()),
                     }
                 } else {
                     navigate(key, &mut self.selected, self.presets.len(), page);
-                }
-            }
-            Step::Mode => {
-                if key == Esc {
-                    self.step = Step::Model
-                } else if key == Char('c') {
-                    self.pacing = PACING[(index(&PACING, &self.pacing) + 1) % PACING.len()]
-                } else if key == Enter {
-                    return Save;
-                } else {
-                    let mut i = index(&MODES, &self.mode);
-                    navigate(key, &mut i, MODES.len(), page);
-                    self.mode = MODES[i]
                 }
             }
         }
@@ -260,8 +198,6 @@ impl Wizard {
         let mut cfg = AppConfig::default();
         cfg.ui.locale = Some(self.locale.tag().into());
         cfg.ui.onboarding_completed = true;
-        cfg.control.execution_mode = self.mode;
-        cfg.control.pacing = self.pacing;
         let mut pending = None;
         if let Some(form) = &self.form {
             let p = form.prepared();
@@ -341,27 +277,6 @@ impl Wizard {
                     )
                 }
             }
-            Step::Mode => {
-                page.body.heading(t(K::SetupStep3));
-                page.body.blank();
-                page.body.push(self.form.as_ref().map_or_else(
-                    || self.presets[self.selected].label(ui),
-                    |f| ui.safe(&f.name),
-                ));
-                page.body.blank();
-                for mode in MODES {
-                    page.body.item(mode == self.mode, t(mode_keys(mode).0))
-                }
-                page.body.blank();
-                page.body.push(t(mode_keys(self.mode).1));
-                page.body.blank();
-                page.body.push(format!(
-                    "[c] {}   {}",
-                    t(K::PanelPacing),
-                    t(pacing_key(self.pacing))
-                ));
-                page.hints.extend([("Enter", K::SetupFinish), BACK]);
-            }
         }
         if !self.form.as_ref().is_some_and(ProviderForm::writing) {
             page.hints.push(("h", K::SelfCheckBtn))
@@ -374,9 +289,30 @@ impl Wizard {
             self.checks.lines(ui).join("   /   ")
         };
         let header = Line::styled(
-            format!("{}    {}/3", t(K::SetupTitle), self.step as usize + 1),
+            format!("{}    {}/2", t(K::SetupTitle), self.step as usize + 1),
             Style::default().bold(),
         );
         page.draw(frame, header, &self.scroll)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ollama_save_keeps_the_draft_and_moves_to_model_id() {
+    let home = tempfile::tempdir().unwrap();
+    let mut wizard = Wizard::new(home.path());
+    wizard.presets = vec![Preset::Ollama];
+    for key in [Enter, Enter, End, Enter] {
+        wizard.handle(key);
+    }
+    assert_eq!(wizard.step, Step::Model);
+    assert_eq!(wizard.notice, Some(K::ModelsRequired));
+    for key in [Enter, Char('a'), Enter, End] {
+        wizard.handle(key);
+    }
+    assert_eq!(wizard.handle(Enter), WizardAction::Save);
+    let form = wizard.form.unwrap();
+    assert_eq!(form.name, "ollama");
+    assert_eq!(form.provider.model.as_deref(), Some("a"));
+    assert!(home.path().read_dir().unwrap().next().is_none());
 }

@@ -23,11 +23,12 @@ pub(in crate::desktop) fn check_trust() -> Result<(), ProtectedEntryReason> {
     protected::check_trust(unsafe { IsSecureEventInputEnabled() != 0 }, trusted())
 }
 
-pub(super) fn focused_pid() -> Option<i32> {
-    let _pool = objc::Pool::new();
-    check_trust().ok()?;
-    let app = OwnedCF::system().ok()?.focused_application().ok()?;
-    app.pid().ok()
+pub(in crate::desktop) fn visible_application(app: Option<&str>) -> bool {
+    !app.is_some_and(driver::semantic_protected)
+        && driver::semantic_privacy().is_some_and(|policy| {
+            ObservationAllowlist(&policy).check(app, None, WindowSurface::Application)
+                == VisibilityOutcome::Allowed
+        })
 }
 
 pub(in crate::desktop) fn entry()
@@ -36,14 +37,22 @@ pub(in crate::desktop) fn entry()
     let _pool = objc::Pool::new();
     let system = OwnedCF::system()?;
     let (app, before) = system.foreground()?;
-    let system_focus = system.focused_control(&before);
-    let app_focus = app.focused_control(&before);
-    let (_, after) = system.foreground()?;
-    check_trust()?;
     let window = window_identity(before.pid, before.window_id);
+    // A missing second sample must not downgrade a positive field probe.
+    let system_focus = system.focused_control(&before);
+    if matches!(system_focus, Err(ProtectedEntryReason::SecureField)) {
+        return Ok((TextEntryEvidence::Protected, window));
+    }
+    let app_focus = app.focused_control(&before);
+    if matches!(app_focus, Err(ProtectedEntryReason::SecureField)) {
+        return Ok((TextEntryEvidence::Protected, window));
+    }
+    let after = system.foreground();
+    check_trust()?;
+    let (_, after) = after?;
     let mut evidence = protected::merge_focus(before, system_focus, app_focus, after);
     if let TextEntryEvidence::UnknownFocus { application, .. } = &mut evidence {
-        // Review must bind to the captured bundle, even for a named AX window.
+        // Bind to the captured bundle, even for a named AX window.
         let Some(bundle) = &window.app else {
             return Ok((TextEntryEvidence::Unavailable, window));
         };
@@ -59,6 +68,9 @@ pub(in crate::desktop) fn root(
     let _pool = objc::Pool::new();
     let (_, focus) = OwnedCF::system()?.foreground()?;
     let window = window_identity(focus.pid, focus.window_id);
+    if !visible_application(window.app.as_deref()) {
+        return Err(QueryFailed);
+    }
     Ok((
         window,
         Node {

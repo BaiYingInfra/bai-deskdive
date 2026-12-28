@@ -73,6 +73,7 @@ impl Image<'_> {
             && !self.access.session_id.trim().is_empty()
             && !self.instance_id.is_nil()
             && caps.instance_id == self.instance_id
+            && caps.operations.visibility_revision == Some(current.visibility_revision)
             && self.access.binding.kind == SurfaceKind::Native
             && self.access.excluded_apps.is_empty()
             && caps.operations.observe
@@ -173,18 +174,24 @@ impl Ocr {
             return None;
         }
         let mut rows = Vec::with_capacity(reply.rows.len().min(MAX_ROWS));
-        let truncated = reply.truncated || reply.rows.len() > MAX_ROWS;
-        for row in reply.rows.into_iter().take(MAX_ROWS) {
-            let [left, bottom, w, h] = row.bounds;
-            let (right, top) = (left + w, bottom + h);
+        let mut truncated = reply.truncated;
+        for row in reply.rows {
+            // Match Vision's edge tolerance, including JSON roundoff. Check
+            // every row, even when only the first MAX_ROWS will be returned.
+            const TOLERANCE: f64 = 1e-6;
+            let [x, y, w, h] = row.bounds;
+            let edges = [x, y, x + w, y + h];
+            if !edges
+                .iter()
+                .all(|edge| (-TOLERANCE..=1. + TOLERANCE).contains(edge))
+            {
+                return None;
+            }
+            let [left, bottom, right, top] = edges.map(|edge| edge.clamp(0., 1.));
             if row.text.trim().is_empty()
                 || row.text.chars().any(char::is_control)
-                || !(0. <= left
-                    && left < right
-                    && right <= 1.
-                    && 0. <= bottom
-                    && bottom < top
-                    && top <= 1.)
+                || left >= right
+                || bottom >= top
             {
                 return None;
             }
@@ -200,16 +207,50 @@ impl Ocr {
             if bounds.width == 0 || bounds.height == 0 {
                 return None;
             }
-            rows.push(Row {
-                text: row.text,
-                bounds,
-            });
+            if rows.len() < MAX_ROWS {
+                rows.push(Row {
+                    text: row.text,
+                    bounds,
+                });
+            } else {
+                truncated = true;
+            }
+        }
+        if truncated && rows.len() < MAX_ROWS {
+            return None;
         }
         Some(Self {
             source: Source::Ocr,
             rows,
             truncated,
         })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn strict_reply_checks_include_rows_past_the_display_limit() {
+    use serde_json::json;
+    let row = json!({"text":"A","bounds":[0.,0.,1.,1.]});
+    let mut rows = vec![row.clone(); MAX_ROWS];
+    let decode = |rows: &[serde_json::Value]| {
+        Ocr::decode(
+            &serde_json::to_vec(&json!({"width":2,"height":2,"rows":rows,"truncated":false}))
+                .unwrap(),
+            (2, 2),
+        )
+    };
+    assert!(!decode(&rows).unwrap().truncated);
+    rows.push(row);
+    assert!(decode(&rows).unwrap().truncated);
+    for invalid in [
+        json!({"text":"  ","bounds":[0.,0.,1.,1.]}),
+        json!({"text":"a\n","bounds":[0.,0.,1.,1.]}),
+        json!({"text":"A","bounds":[0.,0.,0.,1.]}),
+        json!({"text":"A","bounds":[0.,0.,1.,1.],"extra":true}),
+    ] {
+        rows[MAX_ROWS] = invalid;
+        assert!(decode(&rows).is_none());
     }
 }
 

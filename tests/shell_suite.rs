@@ -1015,12 +1015,9 @@ async fn deadline_is_independent_of_brain_and_ipc() {
 
 #[tokio::test]
 async fn finish_keeps_the_shell_turn_open_and_a_dry_run_stays_planned() {
-    use deskdive::control::ExecutionMode;
+    use deskdive::control::TaskKind;
     let f = Fixture::new("required", 10).await;
-    f.owner()
-        .set_execution_mode(ExecutionMode::DryRun)
-        .await
-        .unwrap();
+    f.owner().set_task_kind(TaskKind::Plan).await.unwrap();
     let id = f.start("wait").await;
     f.wait_file("finished").await;
     let status = f.owner().status().await.unwrap();
@@ -1036,10 +1033,7 @@ async fn finish_keeps_the_shell_turn_open_and_a_dry_run_stays_planned() {
     f.close().await;
 
     let f = Fixture::new("required", 10).await;
-    f.owner()
-        .set_execution_mode(ExecutionMode::DryRun)
-        .await
-        .unwrap();
+    f.owner().set_task_kind(TaskKind::Plan).await.unwrap();
     let id = f.start("ok").await;
     assert_eq!(f.read(id).await.0, CommandOutcome::Planned);
     assert!(f.io.applied.lock().unwrap().is_empty());

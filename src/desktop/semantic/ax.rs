@@ -34,6 +34,11 @@ static ACTION: Mutex<()> = Mutex::const_new(());
 fn checked_entry() -> Result<(TextEntryEvidence, WindowIdentity), ProtectedEntryReason> {
     let result = accessibility::entry();
     match &result {
+        // Positive protection must still reach the private handoff path.
+        Ok((TextEntryEvidence::Protected, _)) => {}
+        Ok((_, window)) if !accessibility::visible_application(window.app.as_deref()) => {
+            return Err(ProtectedEntryReason::QueryFailed);
+        }
         Err(reason) => {
             let stage = match reason {
                 ProtectedEntryReason::SecureInput => "secure_input",
@@ -56,6 +61,10 @@ pub(in crate::desktop) async fn text_entry(
     apps: &[String],
 ) -> (TextEntryEvidence, Option<WindowIdentity>) {
     static DRIVER: LazyLock<Capacity> = LazyLock::new(Capacity::default);
+    // Secure Input remains observable even while a previous AX worker is busy.
+    if let Err(reason) = accessibility::check_trust() {
+        return (reason.evidence(), None);
+    }
     let sample = DRIVER
         .run(STATELESS_TIMEOUT, || {
             Box::pin(native(&ENTRY, HelperKind::SemanticEntry, || {
@@ -64,8 +73,9 @@ pub(in crate::desktop) async fn text_entry(
         })
         .await;
     match sample {
-        Ok(Ok((TextEntryEvidence::UnknownFocus { .. }, window)))
-            if app_excluded(apps, || window.app.as_deref()) =>
+        Ok(Ok((evidence, window)))
+            if evidence != TextEntryEvidence::Protected
+                && app_excluded(apps, || window.app.as_deref()) =>
         {
             (TextEntryEvidence::Unavailable, None)
         }
@@ -233,6 +243,9 @@ impl SemanticProvider for Ax {
                 let snapshot = traverse(builder, root);
                 accessibility::check_trust()
                     .map_err(|_| DesktopError::Unavailable("AX protection changed".into()))?;
+                if !accessibility::visible_application(snapshot.window.app.as_deref()) {
+                    return Err(DesktopError::Unavailable("AX visibility changed".into()));
+                }
                 Ok(Ok(snapshot))
             })
         }))
@@ -566,6 +579,13 @@ mod press {
         excluded: &[String],
     ) -> Result<(buttons::Buttons<Candidate>, i32, u64), DesktopError> {
         check_application(app, excluded)?;
+        // Discovery returns labels. A fixed press with an exact supplied
+        // label is governed separately by the background action policy.
+        if label.is_none() && !accessibility::visible_application(Some(app)) {
+            return Err(DesktopError::Unavailable(
+                "AX application is outside observation scope".into(),
+            ));
+        }
         trust()?;
         let (pid, started) = application(app)?;
         let raw = unsafe { AXUIElementCreateApplication(pid) };

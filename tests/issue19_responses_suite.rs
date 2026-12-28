@@ -22,7 +22,7 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 fn context() -> Ctx {
     Ctx {
         budget: None,
-        execution_mode: Default::default(),
+        task_kind: Default::default(),
         command_origin: None,
         memory: Default::default(),
         session_id: "desk".into(),
@@ -576,7 +576,10 @@ async fn websocket_errors_include_only_the_sanitized_provider_code() {
     let ModelError::Protocol(message) = error.unwrap_err() else {
         panic!()
     };
-    assert_eq!(message, "Provider rejected the request (429)");
+    assert_eq!(
+        message,
+        "Gemini Live setup with contextWindowCompression failed: Provider rate limit exceeded (429)"
+    );
 }
 
 #[tokio::test]
@@ -634,7 +637,7 @@ async fn takeover_keeps_completed_history_and_discards_unanswered_calls() {
     for ctx in [other, next] {
         assert_eq!(
             model.open(ctx, prompt("resume")).try_next().await.unwrap(),
-            Some(BrainEvent::Finished)
+            Some(BrainEvent::UtteranceComplete)
         );
     }
     let mut stale = model.open(context(), stream::iter([result("old")]).boxed());
@@ -685,7 +688,7 @@ async fn cancellation_and_deadline_drop_the_request_without_saving_it() {
             .try_next()
             .await
             .unwrap(),
-        Some(BrainEvent::Finished)
+        Some(BrainEvent::UtteranceComplete)
     );
     server.await.unwrap();
 }
@@ -789,7 +792,7 @@ async fn tool_calls_are_ordered_reconciled_once_and_followed_by_the_latest_scree
         next,
         [
             action("c", 3, 43, Action::Wait(Duration::from_millis(10))),
-            BrainEvent::Finished,
+            BrainEvent::UtteranceComplete,
         ]
     );
     server.await.unwrap();
@@ -834,10 +837,10 @@ async fn refusals_are_emitted_and_replayed_once_with_or_without_deltas() {
         [
             BrainEvent::TextDelta("I can".into()),
             BrainEvent::TextDelta("not.".into()),
-            BrainEvent::Finished,
+            BrainEvent::UtteranceComplete,
             BrainEvent::TextDelta("No.".into()),
-            BrainEvent::Finished,
-            BrainEvent::Finished,
+            BrainEvent::UtteranceComplete,
+            BrainEvent::UtteranceComplete,
         ]
     );
     assert_eq!(second["input"][1]["content"], "I cannot.");
@@ -945,7 +948,7 @@ data: {"type":"response.completed"}
                 },
                 delivery: deskdive::frame::FrameDelivery::Sent(4)
             },
-            BrainEvent::Finished
+            BrainEvent::UtteranceComplete
         ]
     );
     let next = brain.open(
@@ -954,7 +957,7 @@ data: {"type":"response.completed"}
     );
     assert_eq!(
         next.try_collect::<Vec<_>>().await.unwrap(),
-        [BrainEvent::Finished]
+        [BrainEvent::UtteranceComplete]
     );
     server.await.unwrap();
 }
@@ -1076,7 +1079,7 @@ async fn interleaved_reasoning_messages_and_calls_replay_in_output_index_order()
     );
     assert_eq!(
         run(&*model, vec![result("a"), result("b")]).await,
-        [BrainEvent::Finished]
+        [BrainEvent::UtteranceComplete]
     );
     server.await.unwrap();
 }
@@ -1110,7 +1113,7 @@ async fn delta_only_text_after_call_keeps_explicit_output_index_order() {
     );
     assert_eq!(
         run(&*model, vec![result("a")]).await,
-        [BrainEvent::Finished]
+        [BrainEvent::UtteranceComplete]
     );
     server.await.unwrap();
 }
@@ -1217,6 +1220,28 @@ async fn responses_recovers_grounded_mismatch_and_stream_rate_limit_with_trailin
 }
 
 #[tokio::test]
+async fn quota_exhaustion_never_retries_or_discloses_provider_details() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener), None).unwrap();
+    let server = async {
+        let (socket, _) = responses_request(&listener).await;
+        respond(
+            socket,
+            "429 Too Many Requests",
+            "application/json",
+            r#"{"error":{"code":"insufficient_quota","message":"private"}}"#,
+        )
+        .await;
+    };
+    let mut events = model.open(context(), prompt("check"));
+    let ((), result) = tokio::join!(server, events.try_next());
+    assert!(
+        matches!(result, Err(ModelError::Transport(message)) if message == "HTTP 429 (quota exhausted)")
+    );
+    assert_eq!(model.usage().retries, 0);
+}
+
+#[tokio::test]
 async fn responses_rate_limit_stops_after_three_attempts() {
     let listener = bind().await;
     let model = brain::build(&profile(&listener), None).unwrap();
@@ -1234,7 +1259,9 @@ async fn responses_rate_limit_stops_after_three_attempts() {
     };
     let mut events = model.open(context(), prompt("check"));
     let ((), result) = tokio::join!(server, events.try_next());
-    assert!(matches!(result,Err(ModelError::Transport(message)) if message=="HTTP 429"));
+    assert!(
+        matches!(result,Err(ModelError::Transport(message)) if message=="HTTP 429 (rate limit)")
+    );
 }
 
 #[tokio::test]
@@ -1260,7 +1287,7 @@ async fn responses_replaces_the_live_frame_and_retires_the_session() {
             brain.retire_session("desk").await;
         }
         let mut ctx = context();
-        ctx.execution_mode = deskdive::control::ExecutionMode::Guide;
+        ctx.task_kind = deskdive::control::TaskKind::Guide;
         let items = [
             frame(id, id as u32 + 4, 4),
             BrainInput::Text(format!("request {id}")),

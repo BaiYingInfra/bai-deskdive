@@ -20,7 +20,7 @@ use deskdive::{
         brain::{PromptEpoch, history::EpochId},
         *,
     },
-    overlay::{OverlayEvent, ReviewActivation},
+    overlay::OverlayEvent,
     telemetry::{
         TelemetryEvent, TelemetrySink,
         history::{HistoryAction, HistoryDescriptor, HistoryDisposition},
@@ -277,7 +277,7 @@ async fn epoch_12_physical_takeover_permanently_rejects_delayed_proposal_in_epoc
         owner.command("describe this window".into()).await.unwrap();
         io.brains.lock().unwrap()[turn]
             .1
-            .unbounded_send(BrainEvent::Finished)
+            .unbounded_send(BrainEvent::UtteranceComplete)
             .unwrap();
         let idle = wait_for(SessionState::Ready, &owner).await;
         assert_eq!(idle.execution_epoch, ExecutionEpoch(12));
@@ -286,6 +286,19 @@ async fn epoch_12_physical_takeover_permanently_rejects_delayed_proposal_in_epoc
     owner.command("look for the file".into()).await.unwrap();
     let old = envelope(&owner.status().await.unwrap());
     let (ctx, stream) = io.brains.lock().unwrap().last().unwrap().clone();
+    stream
+        .unbounded_send(BrainEvent::Update {
+            envelope: old.clone(),
+            update: text("slow"),
+        })
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while !io.trace.lock().unwrap().contains(&"holding") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     io.physical(InputKind::Motion { dx: 40., dy: 0. });
     let paused = wait_for(SessionState::Paused, &owner).await;
     assert!(ctx.cancellation_token.is_cancelled());
@@ -361,115 +374,6 @@ fn epoch_is_independent_of_conversation_and_grant_expiry() {
         ..proposal
     }));
     assert!(auth.release(next.id));
-}
-
-#[tokio::test]
-async fn old_confirmation_cannot_spend_the_new_review_grant() {
-    let io = Arc::new(Harness::default());
-    let owner = io.start().await;
-    let open_review = || async {
-        let status = owner.status().await.unwrap();
-        let delete = Update::Ready(Action::Key {
-            chord: vec!["Delete".into()],
-        });
-        assert!(matches!(
-            owner
-                .submit_with_owner(GrantOwner::Mcp, envelope(&status), delete)
-                .await
-                .unwrap(),
-            ResultMsg::Nack { .. }
-        ));
-        assert_eq!(
-            owner.status().await.unwrap().grant_owner,
-            Some(GrantOwner::Mcp)
-        );
-        io.last_review()
-    };
-    let old = open_review().await;
-    io.physical(InputKind::Key {
-        key: "Escape".into(),
-        pressed: true,
-    });
-    wait_for(SessionState::Paused, &owner).await;
-    owner.resume().await.unwrap();
-    let fresh = open_review().await;
-    assert_ne!(old.presentation_id, fresh.presentation_id);
-    io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
-        released_at: tokio::time::Instant::now(),
-        review_id: fresh.review_id,
-        presentation_id: old.presentation_id,
-        verified_origin: true,
-    }));
-    let waiting = owner.status().await.unwrap();
-    assert_eq!(waiting.review_id, Some(fresh.review_id));
-    assert!(io.applied.lock().unwrap().is_empty());
-    let mut outcomes = owner.review_outcomes();
-    io.confirm(fresh.review_id);
-    assert!(outcomes.recv().await.unwrap().1.is_ok());
-    assert_eq!(
-        wait_for(SessionState::Ready, &owner).await.grant_owner,
-        None
-    );
-    assert_eq!(io.applied.lock().unwrap().len(), 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn client_managed_review_keeps_its_pin_and_deadline_after_the_caller_leaves() {
-    use deskdive::host::{Host, LocalHost, PostAction, SubmissionOutcome, SubmitOptions};
-    for reason in [ReviewRejection::TargetChanged, ReviewRejection::Expired] {
-        let io = Arc::new(Harness::default());
-        let owner = io
-            .start_with_config(ControlConfig {
-                execution_mode: ExecutionMode::StepConfirm,
-                ..config()
-            })
-            .await;
-        let reply = LocalHost::new(owner.clone())
-            .submit_with_options(
-                Some(GrantOwner::Mcp),
-                envelope(&owner.status().await.unwrap()),
-                Update::Ready(Action::Click {
-                    target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
-                    button: MouseButton::Left,
-                    count: 1,
-                }),
-                SubmitOptions {
-                    post_action: PostAction::ClientManaged,
-                    return_observation: true,
-                },
-            )
-            .await
-            .unwrap();
-        let prompt = io.last_review();
-        assert!(
-            matches!(reply.outcome, SubmissionOutcome::Reviewing(id) if id.0 == prompt.review_id)
-        );
-        assert!(reply.observation.is_none());
-        io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
-            released_at: tokio::time::Instant::now(),
-            review_id: prompt.review_id,
-            presentation_id: prompt.presentation_id,
-            verified_origin: false,
-        }));
-        tokio::time::advance(config().review_timeout - Duration::from_millis(1)).await;
-        let pending = owner.status().await.unwrap();
-        assert_eq!(pending.review_id, Some(prompt.review_id));
-        assert_eq!(pending.grant_owner, Some(GrantOwner::Mcp));
-        assert_eq!(io.last_review(), prompt);
-        assert!(io.applied.lock().unwrap().is_empty());
-
-        if reason == ReviewRejection::Expired {
-            tokio::time::advance(Duration::from_millis(1)).await;
-        } else {
-            io.pixel.store(255, Ordering::Relaxed);
-            io.confirm(prompt.review_id);
-        }
-        let paused = wait_for(SessionState::Paused, &owner).await;
-        assert_eq!(paused.pause_cause, Some(PauseCause::Review(reason)));
-        assert_eq!(paused.grant_owner, None);
-        assert_eq!(paused.review_id, None);
-        assert!(io.applied.lock().unwrap().is_empty());
-    }
 }
 
 #[tokio::test]
@@ -557,12 +461,7 @@ async fn only_eligible_sources_can_pause_or_stop_and_only_physical_f8_has_edges(
         (ExternalInjected, true, true, false),
     ] {
         let io = Arc::new(Harness::default());
-        let owner = io
-            .start_with_config(ControlConfig {
-                interrupt_on_external_input: opt_in,
-                ..config()
-            })
-            .await;
+        let owner = io.start_with_config(config()).await;
         let key = |key: &str, pressed| InputEvent {
             source,
             at: tokio::time::Instant::now(),
@@ -593,10 +492,10 @@ async fn only_eligible_sources_can_pause_or_stop_and_only_physical_f8_has_edges(
             let status = owner.status().await.unwrap();
             assert_eq!(
                 status.state,
-                if interrupts {
-                    expected
-                } else {
-                    SessionState::Ready
+                match source {
+                    Physical => expected,
+                    ExternalInjected if expected == SessionState::Terminated => expected,
+                    _ => SessionState::Ready,
                 }
             );
             let cause = match (source, status.state) {
@@ -606,93 +505,6 @@ async fn only_eligible_sources_can_pause_or_stop_and_only_physical_f8_has_edges(
             };
             assert_eq!(status.pause_cause, cause);
         }
-    }
-}
-
-#[tokio::test]
-async fn only_physical_shortcuts_can_confirm_a_trusted_review() {
-    use InputSource::*;
-    for (source, opt_in) in [
-        (Synthetic, true),
-        (ExternalInjected, false),
-        (ExternalInjected, true),
-        (Physical, true),
-    ] {
-        let io = Arc::new(Harness::default());
-        let desktop = FakeDesktop::new();
-        let backend = Arc::new(Monitored {
-            caps: Capabilities {
-                keyboard_confirmation: true,
-                ..desktop.capabilities()
-            },
-            desktop: desktop.clone(),
-            eof: false.into(),
-        });
-        let owner = start_control(
-            ControlConfig {
-                interrupt_on_external_input: opt_in,
-                ..config()
-            },
-            backend,
-            io.clone(),
-            None,
-            models(&io),
-        )
-        .await
-        .unwrap();
-        owner
-            .submit(
-                envelope(&owner.status().await.unwrap()),
-                Update::Ready(Action::Key {
-                    chord: vec!["Delete".into()],
-                }),
-            )
-            .await
-            .unwrap();
-        let mut outcomes = owner.review_outcomes();
-        desktop.inject(
-            source,
-            InputKind::Key {
-                key: "Ctrl+Enter".into(),
-                pressed: true,
-            },
-        );
-        match source {
-            Physical => assert!(
-                timeout(Duration::from_secs(3), outcomes.recv())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .1
-                    .is_ok()
-            ),
-            ExternalInjected if opt_in => {
-                assert_eq!(
-                    owner.status().await.unwrap().pause_cause,
-                    Some(PauseCause::ExternalInput)
-                );
-            }
-            Synthetic | ExternalInjected => {
-                assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
-                desktop.inject(
-                    source,
-                    InputKind::Key {
-                        key: "Ctrl".into(),
-                        pressed: true,
-                    },
-                );
-                assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
-                desktop.inject_physical(InputKind::Key {
-                    key: "Enter".into(),
-                    pressed: true,
-                });
-                assert_eq!(
-                    owner.status().await.unwrap().pause_cause,
-                    Some(PauseCause::PhysicalTakeover)
-                );
-            }
-        }
-        assert_eq!(desktop.recorded().is_empty(), source != Physical);
     }
 }
 
@@ -737,7 +549,7 @@ async fn capture_only_monitor_eof_preserves_observation_without_authorizing_inpu
 }
 
 #[tokio::test]
-async fn monitor_eof_needs_reconnection_physical_proof_then_resume() {
+async fn task_seam_monitor_reconnect_needs_no_physical_input() {
     let io = Arc::new(Harness::default());
     let desktop = FakeDesktop::new();
     let backend = Arc::new(Monitored {
@@ -747,7 +559,6 @@ async fn monitor_eof_needs_reconnection_physical_proof_then_resume() {
     });
     let owner = start_control(
         ControlConfig {
-            interrupt_on_external_input: true,
             conversational_pointing: true,
             ..config()
         },
@@ -762,20 +573,6 @@ async fn monitor_eof_needs_reconnection_physical_proof_then_resume() {
     assert_eq!(paused.pause_cause, Some(PauseCause::MonitorLost));
     assert!(owner.resume().await.is_err());
     owner.reconnect_monitor().await.unwrap();
-    let motion = InputKind::Motion { dx: 1., dy: 0. };
-    desktop.inject_synthetic(motion.clone());
-    assert!(owner.resume().await.is_err());
-    desktop.inject(InputSource::ExternalInjected, motion.clone());
-    assert!(owner.resume().await.is_err());
-    desktop.inject(
-        InputSource::ExternalInjected,
-        InputKind::Key {
-            key: "F8".into(),
-            pressed: true,
-        },
-    );
-    assert!(owner.resume().await.is_err());
-    desktop.inject_physical(motion);
     assert_eq!(owner.status().await.unwrap().state, SessionState::Paused);
     owner.resume().await.unwrap();
     assert_eq!(
@@ -813,10 +610,7 @@ async fn intervention_capability_and_live_input_monitor_are_independent_prerequi
         }
         assert!(io.goals.lock().unwrap().is_empty());
         assert!(desktop.recorded().is_empty());
-        owner
-            .set_execution_mode(ExecutionMode::DryRun)
-            .await
-            .unwrap();
+        owner.set_task_kind(TaskKind::Plan).await.unwrap();
         let status = owner.status().await.unwrap();
         assert!(matches!(
             owner
@@ -1253,7 +1047,7 @@ async fn disabled_brain_preserves_browser_shortcuts_only_with_live_browser_focus
 }
 
 #[tokio::test]
-async fn disabled_brain_browser_focus_check_yields_to_physical_takeover() {
+async fn disabled_brain_browser_focus_check_does_not_occupy_the_pointer() {
     let io = Arc::new(Harness {
         stall_capture: true.into(),
         ..Default::default()
@@ -1269,8 +1063,8 @@ async fn disabled_brain_browser_focus_check_yields_to_physical_takeover() {
     .await
     .unwrap();
     io.physical(InputKind::Motion { dx: 40., dy: 0. });
-    let paused = wait_for(SessionState::Paused, &owner).await;
-    assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
+    assert_eq!(owner.status().await.unwrap().state, SessionState::Ready);
+    owner.stop().await.unwrap();
     assert!(pending.await.unwrap().is_err());
     assert!(io.applied.lock().unwrap().is_empty());
 }
@@ -1320,32 +1114,6 @@ async fn disabled_brain_preserves_running_mcp_work_until_physical_takeover() {
     }
     assert_eq!(owner.status().await.unwrap(), paused);
     assert!(io.applied.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn disabled_brain_preserves_pending_mcp_review() {
-    let io = Arc::new(Harness::default());
-    let owner = without_brain(&io, config(), ControlRuntime::default()).await;
-    let proposal = envelope(&owner.status().await.unwrap());
-    let delete = Update::Ready(Action::Key {
-        chord: vec!["Delete".into()],
-    });
-    owner
-        .submit_with_owner(GrantOwner::Mcp, proposal, delete)
-        .await
-        .unwrap();
-    let review = owner.status().await.unwrap();
-    assert_eq!(review.grant_owner, Some(GrantOwner::Mcp));
-    assert!(matches!(
-        owner.command("describe the screen".into()).await,
-        Err(ControlError::Blocked(SessionState::Reviewing))
-    ));
-    assert_eq!(owner.status().await.unwrap(), review);
-    owner
-        .cancel_review(review.review_id.unwrap())
-        .await
-        .unwrap();
-    assert_eq!(owner.status().await.unwrap().grant_owner, None);
 }
 
 #[tokio::test]
@@ -1414,6 +1182,7 @@ async fn external_turn_settles_ready_or_listening_and_records_monitor_local_geom
                 .observe(CaptureRequest {
                     monitor_id: Some("main".into()),
                     max_size: Some((32, 32)),
+                    full_desktop: false,
                 })
                 .await
                 .unwrap();
@@ -1611,146 +1380,6 @@ mod pointer_hints {
     }
 
     #[tokio::test]
-    async fn companion_signals_and_unverified_clicks_cannot_approve_a_required_review() {
-        struct VoiceGate;
-        impl Speech for VoiceGate {
-            fn voice_gate_hint(&self, _: VoiceGateHint) -> bool {
-                true
-            }
-            fn open(&self, _: Ctx, _: Input<Pcm>) -> Output<SpeechEvent> {
-                unreachable!()
-            }
-        }
-
-        let io = Arc::new(Harness::default());
-        let mut cfg = ControlConfig {
-            execution_mode: ExecutionMode::StepConfirm,
-            review_policy: ReviewPolicy::Unattended,
-            conversational_pointing: true,
-            ..config()
-        };
-        cfg.companion.enabled = true;
-        cfg.companion.allow_prompts = true;
-        cfg.companion.allow_pointer_hint = true;
-        cfg.companion.voice_gate = true;
-        cfg.session_events.enabled = true;
-        let mut bundle = models(&io);
-        bundle.speech = Arc::new(VoiceGate);
-        let owner = start_control(cfg, io.clone(), io.clone(), None, bundle)
-            .await
-            .unwrap();
-        let ExternalReply::Registered(caps) = owner
-            .request(ExternalRequest::RegisterClient)
-            .await
-            .unwrap()
-        else {
-            panic!("missing registration")
-        };
-        let request = |sequence, signal| ExternalRequest::Companion {
-            client: caps.client_scope,
-            sequence,
-            signal,
-        };
-        let voice = CompanionSignal::VoiceGateHint { open: true };
-        let initial = owner.status().await.unwrap();
-        assert_eq!(
-            owner.request(request(1, voice.clone())).await.unwrap(),
-            ExternalReply::Acknowledged
-        );
-        assert!(
-            owner
-                .request(request(1, CompanionSignal::Pause))
-                .await
-                .is_err()
-        );
-        let ready = owner.status().await.unwrap();
-        assert_eq!(ready.state, SessionState::Ready);
-        assert_eq!(ready.grant_owner, None);
-        assert_eq!(ready.execution_epoch, initial.execution_epoch);
-
-        let frame = owner.observe(Default::default()).await.unwrap();
-        let hint = PointerHint {
-            source: ObservationRef {
-                surface_id: io.binding().reference.surface_id,
-                observation_id: frame.observation_id.try_into().unwrap(),
-            },
-            bounds: frame.bounds,
-            display_id: "main".into(),
-            topology_revision: 1,
-            point: NormPoint { x: 0.5, y: 0.5 },
-            ttl_ms: 500,
-        };
-        let result = owner
-            .submit_with_owner(
-                GrantOwner::Mcp,
-                envelope(&owner.status().await.unwrap()),
-                text("draft"),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(result, ResultMsg::Nack { .. }));
-        let prompt = io.last_review();
-        let mut outcomes = owner.review_outcomes();
-        for (sequence, signal) in [
-            (2, CompanionSignal::PointerHint(hint)),
-            (3, voice),
-            (
-                4,
-                CompanionSignal::SubmitPrompt {
-                    text: format!("confirm {}", prompt.review_id),
-                },
-            ),
-        ] {
-            assert!(owner.request(request(sequence, signal)).await.is_err());
-        }
-        owner
-            .request(ExternalRequest::RetireClient {
-                client: caps.client_scope,
-            })
-            .await
-            .unwrap();
-        assert!(
-            owner
-                .request(request(5, CompanionSignal::Pause))
-                .await
-                .is_err()
-        );
-        assert!(serde_json::from_value::<CompanionSignal>(serde_json::json!({
-            "confirm": { "review_id": prompt.review_id, "presentation_id": prompt.presentation_id, "verified_origin": true }
-        })).is_err());
-        io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
-            released_at: tokio::time::Instant::now(),
-            review_id: prompt.review_id,
-            presentation_id: prompt.presentation_id,
-            verified_origin: false,
-        }));
-        let pending = owner.status().await.unwrap();
-        assert_eq!(pending.state, SessionState::Reviewing);
-        assert_eq!(pending.review_id, Some(prompt.review_id));
-        assert_eq!(pending.grant_owner, Some(GrantOwner::Mcp));
-        assert_eq!(pending.execution_epoch, initial.execution_epoch);
-        assert!(outcomes.is_empty());
-        assert!(io.applied.lock().unwrap().is_empty());
-        assert!(
-            !owner
-                .session_events()
-                .await
-                .unwrap()
-                .read_after(0)
-                .iter()
-                .any(|e| matches!(e.fact, SessionFact::ReviewSettled { .. }))
-        );
-        io.confirm(prompt.review_id);
-        let (id, result) = timeout(Duration::from_secs(2), outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(id, prompt.review_id);
-        assert!(result.is_ok());
-        assert_eq!(io.applied.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
     async fn physical_f8_without_pointer_clears_hint_and_recovers_clean_frame() {
         let c = Conversation::with_pointer(false).await;
         assert!(c.desktop.observations().last().unwrap().pointer.is_none());
@@ -1918,6 +1547,7 @@ mod pointer_hints {
             .observe(CaptureRequest {
                 monitor_id: Some(hint.display_id.clone()),
                 max_size: None,
+                full_desktop: false,
             })
             .await
             .unwrap();
@@ -2076,6 +1706,7 @@ mod bounded_hold {
                 roi: None,
                 max_size: None,
                 since_observation_id: None,
+                full_desktop: false,
             })
             .await
             .unwrap()
@@ -2127,43 +1758,6 @@ mod bounded_hold {
                 }),
             },
         }
-    }
-
-    #[tokio::test]
-    async fn reduced_still_reviews_a_held_edit_key_before_any_down_edge() {
-        let desktop = Arc::new(HoldDesktop::default());
-        let owner = start(
-            &desktop,
-            ControlConfig {
-                review_policy: ReviewPolicy::Reduced,
-                ..config()
-            },
-        )
-        .await;
-        let (client, observation) = client(&owner).await;
-        let mut request = hold(client, 2, observation, 20);
-        let ExternalRequest::Act {
-            action:
-                ActRequest {
-                    action: ExternalAction::Hold(spec),
-                    ..
-                },
-            ..
-        } = &mut request
-        else {
-            unreachable!()
-        };
-        spec.inputs = HeldGroup::Keys {
-            keys: HeldKeys::One(["Enter".into()]),
-            modifier: None,
-        };
-        let response = owner.request(request).await.unwrap();
-        assert!(
-            matches!(response, ExternalReply::Result(RequestState::Submitted(reply))
-            if matches!(reply.outcome, SubmissionOutcome::Reviewing(_)))
-        );
-        assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
-        assert_eq!(desktop.downs.load(Ordering::SeqCst), 0);
     }
 
     async fn wait_phase(owner: &ControlHandle, phase: HoldState) -> ControlStatus {
@@ -2292,7 +1886,7 @@ mod bounded_hold {
         let reader = owner.session_events().await.unwrap();
         let (client, source) = client(&owner).await;
         assert!(matches!(
-            owner.request(hold(client, 2, source, 251)).await.unwrap(),
+            owner.request(hold(client, 2, source, 1001)).await.unwrap(),
             ExternalReply::Result(RequestState::Refused(RefusalCode::InputUnavailable))
         ));
         assert_eq!(desktop.downs.load(Ordering::SeqCst), 0);
@@ -2476,7 +2070,7 @@ mod bounded_hold {
         let owner = start(&desktop, config()).await;
         let (client, _) = client(&owner).await;
         tokio::time::advance(Duration::from_secs(15 * 60 + 1)).await;
-        let status = wait_for(SessionState::Paused, &owner).await;
+        let status = wait_for(SessionState::Ready, &owner).await;
         assert!(!status.supervision.unwrap().external_working);
         assert_eq!(
             owner
@@ -2544,7 +2138,7 @@ mod bounded_hold {
         let (client, source) = client(&owner).await;
         let refused = ExternalReply::Result(RequestState::Refused(RefusalCode::InputUnavailable));
         assert_eq!(
-            owner.request(hold(client, 2, source, 251)).await.unwrap(),
+            owner.request(hold(client, 2, source, 1001)).await.unwrap(),
             refused
         );
         let active = owner.clone();
@@ -2554,13 +2148,13 @@ mod bounded_hold {
             );
         wait_phase(&owner, HoldState::Held).await;
         assert_eq!(
-            owner.request(hold(client, 2, source, 251)).await.unwrap(),
+            owner.request(hold(client, 2, source, 1001)).await.unwrap(),
             refused
         );
         sleep(Duration::from_millis(10)).await;
         assert!(desktop.pressed.load(Ordering::SeqCst));
         assert_eq!(
-            owner.request(hold(client, 4, source, 251)).await.unwrap(),
+            owner.request(hold(client, 4, source, 1001)).await.unwrap(),
             refused
         );
         timeout(Duration::from_millis(60), task)
@@ -2574,7 +2168,7 @@ mod bounded_hold {
 
     #[tokio::test(start_paused = true)]
     async fn invalid_button_anchor_releases_only_on_a_fresh_hold() {
-        for ms in [250, 251] {
+        for ms in [250, 1001] {
             let desktop = Arc::new(HoldDesktop::default());
             let owner = start(&desktop, config()).await;
             let (client, source) = client(&owner).await;
@@ -2622,7 +2216,7 @@ mod bounded_hold {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn three_ineffective_holds_pause_the_session() {
+    async fn task_seam_three_ineffective_holds_retire_only_the_task() {
         let desktop = Arc::new(HoldDesktop::default());
         let owner = start(&desktop, config()).await;
         let (client, mut source) = client(&owner).await;
@@ -2648,10 +2242,9 @@ mod bounded_hold {
             );
         }
         assert_eq!(desktop.downs.load(Ordering::SeqCst), 3);
-        assert_eq!(
-            owner.status().await.unwrap().pause_cause,
-            Some(PauseCause::NoProgress)
-        );
+        let status = owner.status().await.unwrap();
+        assert_eq!(status.state, SessionState::Ready);
+        assert_eq!(status.pause_cause, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2728,88 +2321,6 @@ mod bounded_hold {
         assert_eq!(*desktop.io.probes.lock().unwrap(), probes);
         assert_eq!(owner.status().await.unwrap().grant_owner, None);
     }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn physical_takeover_relinquishes_within_bound_during_a_stalled_policy_evaluator() {
-        use deskdive::config::ExternalPolicy;
-
-        let directory = tempfile::tempdir().unwrap();
-        let request_file = directory.path().join("policy-request");
-        let desktop = Arc::new(HoldDesktop::default());
-        let mut cfg = config();
-        // Signal only after reading the actual evaluation request, then leave
-        // the supervised evaluator blocked well past the relinquishment bound.
-        cfg.policy.external = Some(ExternalPolicy {
-            program: "/bin/sh".into(),
-            args: vec!["-c".into(),
-                "IFS= read -r request || exit 1; printf '%s\\n' \"$request\" > \"$1\"; exec /bin/sleep 30".into(),
-                "policy-stall".into(), request_file.to_str().unwrap().into()],
-        });
-        let owner = start(&desktop, cfg).await;
-        let before = owner.status().await.unwrap();
-        let active = owner.clone();
-        let task = tokio::spawn(async move {
-            active
-                .submit_with_owner(
-                    GrantOwner::Mcp,
-                    envelope(&before),
-                    Update::Ready(Action::Key {
-                        chord: vec!["Tab".into()],
-                    }),
-                )
-                .await
-        });
-        let request = timeout(Duration::from_secs(2), async {
-            loop {
-                assert!(
-                    !task.is_finished(),
-                    "policy evaluation settled before takeover"
-                );
-                if let Ok(bytes) = std::fs::read(&request_file)
-                    && let Ok(request) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                {
-                    break request;
-                }
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(request["action"], "key");
-        assert_eq!(request["effect"], "desktop_input");
-        let in_flight = owner.status().await.unwrap();
-        assert_eq!(in_flight.grant_owner, Some(GrantOwner::Mcp));
-        assert!(desktop.io.applied.lock().unwrap().is_empty());
-        assert!(desktop.released_at.lock().unwrap().is_empty());
-
-        let t0 = takeover(&desktop);
-        let bound = desktop
-            .capabilities()
-            .intervention
-            .unwrap()
-            .relinquishment_bound;
-        assert!(matches!(
-            timeout(bound, task).await.unwrap().unwrap(),
-            Err(ControlError::Blocked(SessionState::Paused))
-        ));
-        // Admission was still awaiting policy, so there were no down edges.
-        // t2 is the driver's completed unconditional release of the empty group.
-        let t2 = *desktop.released_at.lock().unwrap().last().unwrap();
-        eprintln!("stalled policy release t2 - t0 = {:?}", t2 - t0);
-        assert!(t2 - t0 <= bound, "relinquishment {:?} > {bound:?}", t2 - t0);
-        let paused = owner.status().await.unwrap();
-        assert_eq!(paused.state, SessionState::Paused);
-        assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
-        assert!(paused.execution_epoch > in_flight.execution_epoch);
-        assert_eq!(paused.grant_owner, None);
-        assert!(desktop.held_inputs().unwrap().clear());
-        assert!(desktop.io.applied.lock().unwrap().is_empty());
-        assert!(owner.session_events().await.unwrap().read_after(0).iter().any(|event| matches!(
-            event.fact, SessionFact::ActuationSettled { dispatch: DispatchDisposition::NotDispatched, held_inputs, .. }
-            if held_inputs == (&HeldInputs::default()).into()
-        )));
-    }
 }
 
 struct OfflineVerifier;
@@ -2847,12 +2358,9 @@ async fn lost_verification_preserves_the_receipt_and_caps_repeated_failures_per_
 
     owner.command("open the file".into()).await.unwrap();
     let brain = io.brains.lock().unwrap()[0].1.clone();
-    for i in 0..4 {
+    for i in 0..3 {
         io.pixel.store(40 + i * 40, Ordering::Relaxed);
         let status = owner.status().await.unwrap();
-        if status.state == SessionState::Paused {
-            break;
-        }
         brain
             .unbounded_send(BrainEvent::Update {
                 envelope: envelope(&status),
@@ -2867,125 +2375,6 @@ async fn lost_verification_preserves_the_receipt_and_caps_repeated_failures_per_
         .await
         .unwrap();
     }
-    wait_for(SessionState::Paused, &owner).await;
+    wait_for(SessionState::Ready, &owner).await;
     assert_eq!(io.applied.lock().unwrap().len(), 4);
-}
-
-#[tokio::test]
-async fn telemetry_counts_only_acknowledged_skips_and_bypassed_risk_calls() {
-    let io = Arc::new(Harness::default());
-    let (runtime, mut records) = telemetry();
-    let owner = ControlHandle::start_with_runtime(
-        config(),
-        io.clone(),
-        io.clone(),
-        None,
-        models(&io),
-        runtime,
-    )
-    .await
-    .unwrap();
-    owner.command("review a change".into()).await.unwrap();
-    let brain = io.brains.lock().unwrap()[0].1.clone();
-    let epoch = PromptEpoch {
-        connection_id: ConnectionId(2),
-        prompt_epoch: EpochId(1),
-    };
-    let first = owner.status().await.unwrap();
-    brain
-        .unbounded_send(BrainEvent::EpochStarted {
-            connection_id: epoch.connection_id,
-            prompt_epoch: epoch.prompt_epoch,
-        })
-        .unwrap();
-    let sent = first.observation_id.unwrap();
-    brain
-        .unbounded_send(BrainEvent::FrameDelivery {
-            epoch,
-            delivery: FrameDelivery::Sent(sent),
-        })
-        .unwrap();
-    brain
-        .unbounded_send(BrainEvent::Update {
-            envelope: envelope(&first),
-            update: Update::Ready(Action::Key {
-                chord: vec!["Enter".into()],
-            }),
-        })
-        .unwrap();
-    let review = wait_for(SessionState::Reviewing, &owner).await;
-    let mut results = owner.review_outcomes();
-    io.confirm(review.review_id.unwrap());
-    assert!(results.recv().await.unwrap().1.is_ok());
-    let id = owner.status().await.unwrap().observation_id.unwrap();
-    assert_ne!(id, sent);
-    for last_sent_observation_id in [sent + 100, sent, sent] {
-        brain
-            .unbounded_send(BrainEvent::FrameDelivery {
-                epoch,
-                delivery: FrameDelivery::Unchanged {
-                    observation_id: id,
-                    last_sent_observation_id,
-                },
-            })
-            .unwrap();
-    }
-    brain.unbounded_send(BrainEvent::Finished).unwrap();
-    let TelemetryEvent::Usage(usage) = timeout(Duration::from_secs(2), records.recv())
-        .await
-        .unwrap()
-        .unwrap()
-    else {
-        panic!("missing usage")
-    };
-    assert_eq!(usage.bytes_avoided, 64 * 48 * 4);
-    assert_eq!(usage.decider_calls_saved, 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_motion_keeps_only_post_release_samples_before_hud_activation() {
-    use tokio::time::Instant;
-    for (dx, takeover) in [(3.0, false), (3.1, true)] {
-        let io = Arc::new(Harness::default());
-        let owner = io.start().await;
-        let result = owner
-            .submit(
-                envelope(&owner.status().await.unwrap()),
-                Update::Ready(Action::Key {
-                    chord: vec!["Enter".into()],
-                }),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(result, ResultMsg::Nack { .. }));
-        let prompt = io.last_review();
-        let released_at = Instant::now();
-        for (ms, x) in [(0, 50.0), (1, 3.0), (2, dx)] {
-            io.input.push(InputEvent {
-                at: released_at + Duration::from_millis(ms),
-                source: InputSource::Physical,
-                server_time_ms: None,
-                kind: InputKind::Motion { dx: x, dy: 0.0 },
-            });
-        }
-        tokio::time::advance(Duration::from_millis(3)).await;
-        assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
-        let mut outcomes = owner.review_outcomes();
-        io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
-            review_id: prompt.review_id,
-            presentation_id: prompt.presentation_id,
-            verified_origin: true,
-            released_at,
-        }));
-        if takeover {
-            assert_eq!(
-                wait_for(SessionState::Paused, &owner).await.pause_cause,
-                Some(PauseCause::PhysicalTakeover)
-            );
-        } else {
-            outcomes.recv().await.unwrap().1.unwrap();
-        }
-        assert_eq!(io.applied.lock().unwrap().len(), usize::from(!takeover));
-        owner.stop().await.unwrap();
-    }
 }

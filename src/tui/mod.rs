@@ -10,7 +10,7 @@ use crate::{
         AppConfig, CredentialsStore, EnvFileStore, HudAnchor, HudStyle, MemoryProfileId,
         QwenRegion, SecretSource, SkinId,
     },
-    control::{ActionPacing, ExecutionMode, PauseCause, SessionState},
+    control::{ActionPacing, PauseCause, SessionState, TaskKind},
     daemon::{
         DaemonIpc, DaemonStatus, IpcRequest, IpcResponse, RuntimeSettings, RuntimeSettingsPatch,
     },
@@ -47,32 +47,18 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
-const MODES: [ExecutionMode; 4] = [
-    ExecutionMode::Standard,
-    ExecutionMode::StepConfirm,
-    ExecutionMode::DryRun,
-    ExecutionMode::Guide,
-];
+const MODES: [TaskKind; 3] = [TaskKind::Run, TaskKind::Plan, TaskKind::Guide];
 const PACING: [ActionPacing; 3] = [
     ActionPacing::Calm,
     ActionPacing::Standard,
     ActionPacing::Fast,
 ];
-const STILL_NOTICES: [K; 5] = [
-    K::ReviewStillExport,
+const STILL_NOTICES: [K; 4] = [
     K::StillExportSaving,
     K::StillExportSaved,
     K::StillExportFailed,
     K::StillExportUnavailable,
 ];
-fn mode_keys(m: ExecutionMode) -> (K, K) {
-    match m {
-        ExecutionMode::Standard => (K::ModeStandard, K::ModeStdDesc),
-        ExecutionMode::Guide => (K::ModeGuide, K::ModeGuideDesc),
-        ExecutionMode::DryRun => (K::ModeDryRun, K::ModeDryRunDesc),
-        ExecutionMode::StepConfirm => (K::ModeStepConfirm, K::ModeStepDesc),
-    }
-}
 fn pacing_key(p: ActionPacing) -> K {
     match p {
         ActionPacing::Calm => K::PacingCalm,
@@ -84,17 +70,6 @@ fn region_key(r: QwenRegion) -> K {
     match r {
         QwenRegion::Beijing => K::SetupRegionBeijing,
         QwenRegion::Singapore => K::SetupRegionSg,
-    }
-}
-fn state_key(state: SessionState) -> K {
-    match state {
-        SessionState::Ready => K::StatusReady,
-        SessionState::Paused => K::StatusPausedShort,
-        SessionState::Listening => K::StatusListening,
-        SessionState::Running => K::StatusRunning,
-        SessionState::Editing => K::StatusEditing,
-        SessionState::Reviewing => K::StatusReviewing,
-        SessionState::Terminated => K::StatusStopped,
     }
 }
 /// Stop ends the session, not the daemon, so Resume must stay reachable.
@@ -624,7 +599,7 @@ fn history_line(record: &HistoryRecord, ui: Ui, detail: bool) -> String {
     let steps = record.steps.steps();
     let result = steps
         .last()
-        .map_or_else(|| state_key(record.state), |s| outcome(s.disposition));
+        .map_or_else(|| record.state.status_key(), |s| outcome(s.disposition));
     let secs = record.timestamp_ms / 1000;
     let mut time = format!(
         "{:02}:{:02}:{:02}",
@@ -874,19 +849,23 @@ impl Console {
                     body.push(ui.one_line(t(cause.message_key()), body.width));
                 }
             } else {
-                body.heading(t(state_key(status.session.state)));
+                body.heading(t(status.session.state.status_key()));
             }
             if let Some(details) = &status.session.supervision {
+                if let Some(handoff) = details.handoff {
+                    body.push(t(handoff.app_scope.label()));
+                }
                 for key in details.messages() {
                     if self.handoff_stop_failed && key == K::HandoffPendingNotice {
                         if self.notice != Some(K::HandoffStopFailedNotice) {
                             body.push(t(K::HandoffStopFailedNotice));
                         }
-                    } else if key == K::ReviewUnknownFocus {
-                        // Only the trusted review card receives the application name.
-                        let app = format!("[{}]", t(K::DoctorDetailUnavailable));
-                        body.push(t(key).replace("{application}", &app));
-                    } else {
+                    } else if !matches!(
+                        key,
+                        K::ReviewUnknownFocus
+                            | K::PolicyReviewActionRestricted
+                            | K::PolicyReviewEvaluatorRequested
+                    ) {
                         body.push(t(key));
                     }
                 }
@@ -960,7 +939,7 @@ impl Console {
                 ("c", K::PanelPacing),
             ] {
                 let value = match k {
-                    "m" => t(mode_keys(s.mode).0),
+                    "m" => t(s.mode.label()),
                     "c" => t(pacing_key(s.pacing)),
                     _ => "",
                 };
@@ -997,7 +976,7 @@ impl Console {
             } else {
                 K::LiveStartingSettings
             }));
-            body.push(format!("{}    {}", t(K::PanelMode), t(mode_keys(s.mode).0)));
+            body.push(format!("{}    {}", t(K::PanelMode), t(s.mode.label())));
             body.push(format!(
                 "{}    {}",
                 t(K::PanelPacing),
@@ -1131,14 +1110,9 @@ impl Console {
                             .replace("{number}", &(u64::from(step.display_ref) + 1).to_string())
                     ))
                 }
-                for (flag, k) in [
-                    (step.confirmed, K::ActivityConfirmed),
-                    (step.dry_run, K::ModeDryRun),
-                ] {
-                    if flag {
-                        label.push_str("   ");
-                        label.push_str(t(k));
-                    }
+                if step.dry_run {
+                    label.push_str("   ");
+                    label.push_str(t(TaskKind::Plan.label()));
                 }
                 body.push(label)
             }

@@ -56,7 +56,6 @@ pub(in crate::models) fn generation_config(
         .reasoning_effort
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
         .map(str::to_ascii_uppercase);
     if profile.thinking_budget.is_some() && level.is_some() {
         return Err(ModelError::Config(
@@ -64,7 +63,11 @@ pub(in crate::models) fn generation_config(
         ));
     }
     if let Some(level) = level {
-        if profile.thinking == Some(false)
+        if level == "NONE" && profile.thinking != Some(true) {
+            config["thinkingConfig"] = json!({"thinkingBudget":0});
+            return Ok(config);
+        }
+        if (profile.thinking == Some(false) && level != "MINIMAL")
             || !matches!(
                 level.as_str(),
                 "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH"
@@ -145,6 +148,9 @@ impl Codec for Gemini {
     fn user(&self, text: &str) -> Value {
         json!({"role":"user","parts":[{"text":text}]})
     }
+    fn assistant_text(&self, text: &str) -> Value {
+        json!({"role":"model","parts":[{"text":text}]})
+    }
     fn attach_image(&self, turn: &mut Vec<Value>, data: &str, _: &str) -> Result<(), ModelError> {
         let last = turn.last_mut().ok_or_else(invalid_response)?;
         last["parts"]
@@ -183,12 +189,13 @@ impl Codec for Gemini {
             body["tools"] = json!([{"functionDeclarations":tools}]);
         }
         body["contents"] = Value::Array(messages);
-        if cfg.cached_prefix {
-            let base =
-                super::base_instructions(cfg.motor, epoch.mode(), body.get("tools").is_some());
-            body["systemInstruction"] = json!({"parts":[{"text":base}]});
-        } else if !epoch.prefix.is_empty() {
-            body["systemInstruction"] = json!({"parts":[{"text":epoch.prefix}]});
+        let base = super::base_instructions(cfg.motor, epoch.mode(), body.get("tools").is_some());
+        body["systemInstruction"] = json!({"parts":[{"text":base}]});
+        if !epoch.prefix.is_empty() {
+            body["contents"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, self.user(&epoch.prefix));
         }
         Ok(cfg.transport.post("").json(&body))
     }
@@ -201,6 +208,9 @@ impl Codec for Gemini {
             && reason != "STOP"
         {
             return Err(ModelError::Protocol("Incomplete Gemini response".into()).into());
+        }
+        if candidate["finishReason"] == "STOP" && candidate["content"]["parts"].is_null() {
+            return Ok(true);
         }
         let parts = candidate["content"]["parts"]
             .as_array_mut()
@@ -235,7 +245,7 @@ impl Codec for Gemini {
         &reply.text
     }
     fn finish(&self, reply: Reply, completed: bool, _: bool) -> Result<Assistant, ModelError> {
-        if !completed || (reply.text.is_empty() && reply.calls.is_empty()) {
+        if !completed {
             return Err(invalid_response());
         }
         Ok(Assistant {
@@ -285,4 +295,72 @@ fn generation_defaults_and_live_only_voice_are_validated_before_transport() {
     profile.thinking_budget = None;
     profile.temperature = Some(f32::NAN);
     assert!(generation_config(&profile, None).is_err());
+}
+
+#[test]
+fn conflicting_thinking_and_http_voice_fail_before_any_request() {
+    let mut profile = ProfileConfig {
+        endpoint: Some("http://127.0.0.1:1".into()),
+        model: Some("test".into()),
+        thinking_budget: Some(512),
+        reasoning_effort: Some("minimal".into()),
+        ..Default::default()
+    };
+    assert!(
+        matches!(GeminiHttp::wire(&profile, None), Err(ModelError::Config(message))
+        if message.contains("thinking_budget") && message.contains("reasoning_effort"))
+    );
+    assert!(
+        matches!(generation_config(&profile, Some(Vision::default())),
+        Err(ModelError::Config(message)) if message.contains("thinking_budget"))
+    );
+    profile.thinking_budget = None;
+    profile.voice = Some("Puck".into());
+    assert!(
+        matches!(GeminiHttp::wire(&profile, None), Err(ModelError::Config(message))
+        if message.contains("voice"))
+    );
+    assert_eq!(
+        generation_config(&profile, Some(Vision::default())).unwrap()["speechConfig"]["voiceConfig"]
+            ["prebuiltVoiceConfig"]["voiceName"],
+        "Puck"
+    );
+}
+
+#[tokio::test]
+async fn rejected_thinking_is_reported_without_a_default_retry() {
+    use crate::models::{
+        Brain, BrainInput,
+        exchange::{http_reply, interactive::tests::ctx},
+    };
+    use futures::{StreamExt, TryStreamExt, stream};
+    use tokio::{
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = ProfileConfig {
+        endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
+        model: Some("test".into()),
+        thinking_budget: Some(512),
+        ..Default::default()
+    };
+    let model = GeminiHttp::new(&profile, None, MotorMode::Direct, Vision::default()).unwrap();
+    let input = stream::iter([BrainInput::Text("test".into())]).boxed();
+    let rejection = [json!({"error":{"code":400,"message":"thinking rejected"}})];
+    let (result, request) = tokio::join!(
+        model.open(ctx(), input).try_collect::<Vec<_>>(),
+        http_reply(&listener, &rejection)
+    );
+    assert_eq!(
+        request["generationConfig"]["thinkingConfig"],
+        json!({"thinkingBudget":512})
+    );
+    assert!(result.is_err());
+    assert!(
+        timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err()
+    );
 }

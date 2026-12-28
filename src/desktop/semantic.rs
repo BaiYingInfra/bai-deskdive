@@ -1,5 +1,9 @@
 //! Independent capacity for traversal, focused entry checks and background buttons.
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -112,6 +116,108 @@ impl std::fmt::Debug for SemanticSnapshot {
             .field("nodes", &self.nodes.len())
             .field("truncated", &self.truncated)
             .finish_non_exhaustive()
+    }
+}
+
+/// A read-only projection. IDs and the sampling time belong to one traversal.
+#[derive(Serialize)]
+pub struct SemanticCandidateView<'a> {
+    pub view_correlation: Option<uuid::Uuid>,
+    #[serde(with = "decimal")]
+    pub sampled_mono_us: u64,
+    pub truncated: bool,
+    pub ambiguous: bool,
+    pub candidates: Vec<SemanticCandidate<'a>>,
+}
+
+#[derive(Serialize)]
+pub struct SemanticCandidate<'a> {
+    pub id: u32,
+    pub role: &'a str,
+    pub name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Rect>,
+}
+
+impl SemanticSnapshot {
+    /// Recheck parent-first ancestry at the disclosure boundary, including
+    /// replies from a separate host. A missing or duplicate ID breaks the path.
+    pub(crate) fn unprotected_ids(&self) -> HashSet<u32> {
+        let mut seen = HashSet::new();
+        let mut blocked = HashSet::new();
+        for node in &self.nodes {
+            if !seen.insert(node.id) || node.protected {
+                blocked.insert(node.id);
+            }
+        }
+        seen.clear();
+        for node in &self.nodes {
+            if !blocked.contains(&node.id) && node.parent.is_none_or(|id| seen.contains(&id)) {
+                seen.insert(node.id);
+            }
+        }
+        seen
+    }
+
+    pub fn candidate_view(
+        &self,
+        task_reference: &str,
+        view_correlation: Option<uuid::Uuid>,
+    ) -> SemanticCandidateView<'_> {
+        self.candidate_view_reserving(task_reference, view_correlation, 0)
+    }
+
+    pub(crate) fn candidate_view_reserving(
+        &self,
+        task_reference: &str,
+        view_correlation: Option<uuid::Uuid>,
+        extra_bytes: usize,
+    ) -> SemanticCandidateView<'_> {
+        const MAX_ENTRIES: usize = 12;
+        const MAX_BYTES: usize = 2048;
+        let visible = self.unprotected_ids();
+        let reference = task_reference.trim().to_lowercase();
+        let matches = self.nodes.iter().filter_map(|node| {
+            if !visible.contains(&node.id) || reference.is_empty() {
+                return None;
+            }
+            let name = node.name.as_deref()?;
+            name.to_lowercase()
+                .contains(&reference)
+                .then_some(SemanticCandidate {
+                    id: node.id,
+                    role: &node.role,
+                    name,
+                    bounds: node.bounds,
+                })
+        });
+        // Resolve ambiguity before either limit can hide the second match.
+        let ambiguous = matches.clone().nth(1).is_some();
+        let mut view = SemanticCandidateView {
+            view_correlation,
+            sampled_mono_us: self.sampled_mono_us,
+            truncated: self.truncated,
+            ambiguous,
+            candidates: Vec::new(),
+        };
+        // Count the envelope, escaped JSON strings and separators in UTF-8.
+        // Changing truncated from false to true can only shrink the envelope.
+        let mut bytes = extra_bytes + serde_json::to_vec(&view).expect("candidate header").len();
+        for candidate in matches {
+            if view.candidates.len() == MAX_ENTRIES {
+                view.truncated = true;
+                break;
+            }
+            let size = serde_json::to_vec(&candidate).expect("candidate").len()
+                + usize::from(!view.candidates.is_empty());
+            if bytes + size > MAX_BYTES {
+                view.truncated = true;
+                continue;
+            }
+            bytes += size;
+            view.candidates.push(candidate);
+        }
+        view
     }
 }
 
@@ -511,7 +617,13 @@ impl SnapshotBuilder {
         limits: SnapshotLimits,
         started: Instant,
     ) -> Result<Self, DesktopError> {
-        if app_excluded(excluded_apps, || snapshot.window.app.as_deref()) {
+        if snapshot
+            .window
+            .app
+            .as_deref()
+            .is_some_and(super::driver::semantic_protected)
+            || app_excluded(excluded_apps, || snapshot.window.app.as_deref())
+        {
             return Err(DesktopError::Unavailable("Application excluded".into()));
         }
         Ok(Self {
@@ -944,6 +1056,73 @@ mod tests {
             name: Some(name.into()),
             bounds: None,
         }
+    }
+
+    #[test]
+    fn candidate_view_filters_before_matching_and_preserves_traversal_ids() {
+        let mut sample = builder(LIMITS).finish();
+        sample.nodes = vec![
+            SemanticNode {
+                protected: true,
+                ..node(2, None, "save password")
+            },
+            node(3, Some(2), "save value"),
+            node(4, Some(3), "save child"),
+            node(5, Some(77), "save orphan"),
+            node(9, None, "Tasks"),
+            node(15, Some(9), "Save as"),
+            node(16, Some(9), "Cancel"),
+        ];
+        let hint = uuid::Uuid::new_v4();
+        let view = sample.candidate_view(" SAVE ", Some(hint));
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            serde_json::json!({
+                "view_correlation": hint, "sampled_mono_us": sample.sampled_mono_us.to_string(),
+                "truncated": false, "ambiguous": false,
+                "candidates":[{"id":15,"role":"text","name":"Save as"}]
+            })
+        );
+        sample.truncated = true;
+        let empty = sample.candidate_view("missing", None);
+        assert!(empty.truncated && !empty.ambiguous && empty.candidates.is_empty());
+    }
+
+    #[test]
+    fn candidate_view_counts_the_envelope_escaped_bytes_and_hidden_matches() {
+        let mut sample = builder(LIMITS).finish();
+        let hint = Some(uuid::Uuid::new_v4());
+        let label = "保存\"\\\n".repeat(100);
+        sample.nodes = vec![node(33, None, &label), node(47, None, &label)];
+        let view = sample.candidate_view("保存", hint);
+        assert!(view.truncated && view.ambiguous);
+        assert_eq!(view.candidates.len(), 1);
+        assert_eq!(view.candidates[0].name, label);
+        assert!(serde_json::to_vec(&view).unwrap().len() <= 2048);
+
+        sample.nodes = (10..23).map(|id| node(id, None, "保存")).collect();
+        let view = sample.candidate_view("保存", hint);
+        assert!(view.truncated && view.ambiguous);
+        assert_eq!(view.candidates.len(), 12);
+        assert_eq!(view.candidates[11].id, 21);
+        sample.nodes.truncate(1);
+        let size = serde_json::to_vec(&sample.candidate_view("保存", hint))
+            .unwrap()
+            .len();
+        sample.nodes[0]
+            .name
+            .as_mut()
+            .unwrap()
+            .push_str(&"x".repeat(2048 - size));
+        assert_eq!(
+            serde_json::to_vec(&sample.candidate_view("保存", hint))
+                .unwrap()
+                .len(),
+            2048
+        );
+        sample.nodes[0].name.as_mut().unwrap().push('x');
+        let view = sample.candidate_view("保存", hint);
+        assert!(view.truncated && view.candidates.is_empty());
     }
 
     #[test]

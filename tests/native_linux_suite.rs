@@ -353,6 +353,44 @@ mod x11 {
     }
 
     #[test]
+    fn doctor_reports_missing_display_without_claiming_input_or_preflight() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("offline.toml");
+        std::fs::write(
+            &config,
+            "[routing]\nspeech='disabled'\nbrain='disabled'\nmotor='direct'\nverify='os'\n",
+        )?;
+        let output = Command::new(env!("CARGO_BIN_EXE_deskdive"))
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("TMPDIR", std::env::temp_dir())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .args(["doctor", "--json", "--config"])
+            .arg(config)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        for name in [
+            "X11 capture",
+            "X11 focus",
+            "XI2 physical input monitoring",
+            "X11 preflight",
+            "Input injection",
+            "Supervised actions",
+        ] {
+            assert!(
+                report["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["name"] == name && c["ok"] == false),
+                "{name}: {report}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn doctor_pins_x11_and_reports_raw_and_supervised_input() -> TestResult {
         let test = "x11::doctor_pins_x11_and_reports_raw_and_supervised_input";
         if std::env::var(XVFB_CHILD).as_deref() != Ok(test) {
@@ -377,7 +415,13 @@ mod x11 {
             human.contains("[ok] Input injection available (raw capability)"),
             "{human}"
         );
-        assert!(human.contains("[ok] Supervised actions ready"), "{human}");
+        assert!(
+            human.contains("Supervised actions focus preflight unavailable"),
+            "{human}"
+        );
+        let display = Display::new()?;
+        let editor = display.window(display.root, 0, Some(b"editor\0Editor\0"))?;
+        display.focus(editor)?;
         cmd.arg("--json");
         for ready in [true, false] {
             if !ready {
@@ -400,6 +444,9 @@ mod x11 {
             };
             assert_eq!(check("DISPLAY")["detail"], format!("unix/:{number}.0"));
             assert_eq!(check("Input injection")["ok"], true);
+            assert_eq!(check("X11 capture")["ok"], ready);
+            assert_eq!(check("X11 focus")["ok"], ready);
+            assert_eq!(check("X11 preflight")["ok"], ready);
             assert_eq!(check("Supervised actions")["ok"], ready);
         }
         Ok(())
@@ -624,7 +671,18 @@ mod x11 {
             display.focus(focus)?;
             assert_eq!(c.get_input_focus()?.reply()?.focus, focus);
             let metadata = display.desktop.observe(Default::default()).await?;
-            assert_eq!(metadata.active_window.unwrap().id, client.to_string());
+            assert_eq!(
+                metadata.active_window.as_ref().unwrap().id,
+                client.to_string()
+            );
+            assert_eq!(
+                display.desktop.preflight_focus(&metadata).await,
+                CheckResult::Changed
+            );
+            assert_eq!(
+                display.desktop.preflight(&target).await,
+                CheckResult::Changed
+            );
             assert!(matches!(
                 type_text().await,
                 Err(DesktopError::Preflight(
@@ -763,6 +821,7 @@ mod x11 {
         let request = CaptureRequest {
             monitor_id: None,
             max_size: Some((320, 240)),
+            full_desktop: false,
         };
         let scaled = desktop.observe(request.clone()).await?;
         assert_eq!(scaled.bounds, full.bounds);
@@ -916,7 +975,22 @@ mod x11 {
             assert!((51..250).contains(&span));
             let io = std::sync::Arc::new(crate::support::Harness::default());
             let owner = io.start().await;
-            owner.command("watch".into()).await?;
+            // A passive task leaves the pointer free. Deliver the samples
+            // while the actuator owns an input instead.
+            let active = owner.clone();
+            let envelope = crate::support::envelope(&owner.status().await?);
+            let pending = tokio::spawn(async move {
+                use deskdive::control::{Action, Update};
+                active
+                    .submit(envelope, Update::Ready(Action::Text("slow".into())))
+                    .await
+            });
+            timeout(Duration::from_secs(2), async {
+                while !io.trace.lock().unwrap().contains(&"holding") {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
             let at = Instant::now();
             let sample = |ms, dx| {
                 io.input.push(InputEvent {
@@ -937,6 +1011,7 @@ mod x11 {
                 }
             }
             owner.stop().await?;
+            let _ = pending.await?;
         }
         Ok(())
     }
@@ -997,6 +1072,123 @@ mod x11 {
     }
 
     #[tokio::test]
+    async fn foreground_overlap_and_password_managers_follow_the_selected_display() -> TestResult {
+        use deskdive::config::{BoundariesConfig, ControlSettings, DefaultCaptureSource};
+        let test = "x11::foreground_overlap_and_password_managers_follow_the_selected_display";
+        if std::env::var(XVFB_CHILD).as_deref() != Ok(test) {
+            run_xvfb(test, &[]);
+            return Ok(());
+        }
+        let display = Display::new()?;
+        display.split_monitors()?;
+        let d = &display.desktop;
+        let c = &display.conn;
+        let editor = display.window(display.root, 230, Some(b"notes\0Editor\0"))?;
+        display.focus(editor)?;
+        let right = Rect {
+            x: 320,
+            width: 320,
+            ..BOUNDS
+        };
+        let left = Rect { x: 0, ..right };
+        let first = d.observe(Default::default()).await?;
+        assert_eq!(first.bounds, right);
+        assert_eq!(
+            d.capture_bounds(&Default::default()).await.unwrap()?.1,
+            right
+        );
+        let full = X11Desktop::with_settings(&ControlSettings {
+            default_capture_source: DefaultCaptureSource::FullDesktop,
+            ..Default::default()
+        })?;
+        assert_eq!(full.observe(Default::default()).await?.bounds, BOUNDS);
+        let request = CaptureRequest {
+            monitor_id: Some("RIGHT".into()),
+            ..Default::default()
+        };
+        assert_eq!(full.observe(request.clone()).await?.bounds, right);
+        c.configure_window(editor, &ConfigureWindowAux::new().x(10))?
+            .check()?;
+        let second = d.observe(Default::default()).await?;
+        assert_eq!(second.bounds, left);
+        assert!(d.window_identity(&first).is_none());
+        assert_ne!(d.source_revision(second.observation_id), 0);
+
+        // A background manager still protects its own monitor. Use an instance ID
+        // inside a reparented client, with a generic class and no title.
+        let frame = display.window(display.root, 350, None)?;
+        let manager = display.window(frame, 0, Some(b"keepassxc\0Qt\0"))?;
+        assert_eq!(d.app_coverage(right, &[]), AppCoverage::Excluded);
+        assert_eq!(d.preflight_focus(&second).await, CheckResult::Matched);
+        c.configure_window(frame, &ConfigureWindowAux::new().x(260))?
+            .check()?;
+        assert_eq!(d.preflight_focus(&second).await, CheckResult::Changed);
+        c.configure_window(frame, &ConfigureWindowAux::new().x(350))?
+            .check()?;
+        let list = c.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+        c.change_property32(
+            PropMode::REPLACE,
+            display.root,
+            list,
+            AtomEnum::WINDOW,
+            &[editor, manager],
+        )?
+        .check()?;
+        assert_eq!(d.app_coverage(left, &[]), AppCoverage::Covered);
+        assert_eq!(d.app_coverage(right, &[]), AppCoverage::Excluded);
+        assert_eq!(d.observe(Default::default()).await?.bounds, left);
+        assert!(d.observe(request.clone()).await.is_err());
+        assert!(d.observe_passive(request.clone()).await.is_err());
+        c.unmap_window(frame)?.check()?;
+        assert_eq!(d.app_coverage(right, &[]), AppCoverage::Covered);
+        c.map_window(frame)?.check()?;
+        let atom = |name| c.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let state = atom(b"_NET_WM_STATE");
+        c.change_property32(
+            PropMode::REPLACE,
+            manager,
+            state,
+            AtomEnum::ATOM,
+            &[atom(b"_NET_WM_STATE_HIDDEN")],
+        )?
+        .check()?;
+        assert_eq!(d.app_coverage(right, &[]), AppCoverage::Covered);
+        c.delete_property(manager, state)?.check()?;
+        let workspace = atom(b"_NET_WM_DESKTOP");
+        c.change_property32(
+            PropMode::REPLACE,
+            display.root,
+            atom(b"_NET_CURRENT_DESKTOP"),
+            AtomEnum::CARDINAL,
+            &[1],
+        )?
+        .check()?;
+        c.change_property32(
+            PropMode::REPLACE,
+            manager,
+            workspace,
+            AtomEnum::CARDINAL,
+            &[2],
+        )?
+        .check()?;
+        assert_eq!(d.app_coverage(right, &[]), AppCoverage::Covered);
+        c.delete_property(manager, workspace)?.check()?;
+        assert_eq!(d.app_coverage(right, &[]), AppCoverage::Excluded);
+
+        let revision = d.visibility_revision();
+        d.configure_boundaries(&BoundariesConfig {
+            protect_password_managers: false,
+            ..Default::default()
+        });
+        assert_ne!(d.visibility_revision(), revision);
+        assert!(d.window_identity(&second).is_none());
+        assert_eq!(d.observe(request.clone()).await?.bounds, right);
+        d.configure_exclusions(&["keepassxc".into()])?;
+        assert!(d.observe(request).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn app_exclusion_checks_the_native_source_and_suppresses_metadata() -> TestResult {
         let test = "x11::app_exclusion_checks_the_native_source_and_suppresses_metadata";
         if std::env::var(XVFB_CHILD).as_deref() != Ok(test) {
@@ -1048,6 +1240,7 @@ mod x11 {
         let capture_left = CaptureRequest {
             monitor_id: Some("LEFT".into()),
             max_size: None,
+            full_desktop: false,
         };
         display.focus(private)?;
         let clear = d.observe(capture_left.clone()).await?;
@@ -1069,12 +1262,14 @@ mod x11 {
         let full = CaptureRequest {
             monitor_id: None,
             max_size: Some((32, 24)),
+            full_desktop: true,
         };
         for request in [
             full,
             CaptureRequest {
                 monitor_id: Some("RIGHT".into()),
                 max_size: None,
+                full_desktop: false,
             },
         ] {
             assert_eq!(d.app_coverage(BOUNDS, &apps), AppCoverage::Excluded);
@@ -1403,6 +1598,7 @@ mod atspi {
             stall_extents: AtomicBool,
             stalled_calls: AtomicUsize,
             unidentified: AtomicBool,
+            password_manager: AtomicBool,
             app_reads: AtomicUsize,
             window_reads: AtomicUsize,
             forbidden_reads: AtomicUsize,
@@ -1453,7 +1649,9 @@ mod atspi {
                 match self.0 {
                     "/app" => {
                         self.1.app_reads.fetch_add(1, Relaxed);
-                        if self.1.unidentified.load(Relaxed) {
+                        if self.1.password_manager.load(Relaxed) {
+                            "KeePassXC"
+                        } else if self.1.unidentified.load(Relaxed) {
                             " "
                         } else {
                             "Fixture Editor"
@@ -1583,8 +1781,7 @@ mod atspi {
         async fn x11_protection_follows_the_live_window_across_a_cached_observation() {
             use deskdive::{
                 control::{
-                    Action, ControlConfig, Envelope, ExecutionMode, ResultMsg, Update,
-                    start_control,
+                    Action, ControlConfig, Envelope, ResultMsg, TaskKind, Update, start_control,
                 },
                 models::routing::build_models,
                 overlay::FakeOverlay,
@@ -1599,7 +1796,7 @@ mod atspi {
             let first = display.editor(0, std::process::id()).unwrap();
             let owner = start_control(
                 ControlConfig {
-                    execution_mode: ExecutionMode::StepConfirm,
+                    task_kind: TaskKind::Run,
                     ..Default::default()
                 },
                 Arc::new(display.desktop.clone()),
@@ -1609,7 +1806,7 @@ mod atspi {
             )
             .await
             .unwrap();
-            let type_key = || async {
+            let enter = |action| async {
                 let status = owner.status().await.unwrap();
                 owner
                     .submit(
@@ -1621,9 +1818,7 @@ mod atspi {
                             seq: status.next_seq,
                             command_id: status.next_seq.to_string(),
                         },
-                        Update::Ready(Action::Key {
-                            chord: vec!["a".into()],
-                        }),
+                        Update::Ready(action),
                     )
                     .await
                     .unwrap()
@@ -1632,23 +1827,63 @@ mod atspi {
             display.editor(0, std::process::id()).unwrap();
             state.focus.store(0, Relaxed);
             assert_eq!(
-                type_key().await,
+                enter(Action::Key {
+                    chord: vec!["a".into()]
+                })
+                .await,
                 ResultMsg::Failed("protected_entry".into())
             );
+            let handoff = owner
+                .status()
+                .await
+                .unwrap()
+                .supervision
+                .unwrap()
+                .handoff
+                .unwrap();
+            assert!(handoff.local_resume_required);
             assert!(owner.resume().await.is_err());
             owner.resume_local().await.unwrap();
             state.focus.store(3, Relaxed);
             owner.observe(Default::default()).await.unwrap();
             assert_eq!(
-                type_key().await,
+                enter(Action::Key {
+                    chord: vec!["a".into()]
+                })
+                .await,
                 ResultMsg::Failed("protected_entry".into())
             );
+            let handoff = owner
+                .status()
+                .await
+                .unwrap()
+                .supervision
+                .unwrap()
+                .handoff
+                .unwrap();
+            assert!(handoff.local_resume_required);
             assert!(owner.resume().await.is_err());
             owner.resume_local().await.unwrap();
             display.focus(first).unwrap();
             owner.observe(Default::default()).await.unwrap();
-            assert!(matches!(type_key().await, ResultMsg::Nack { .. }));
-            assert!(owner.status().await.unwrap().review_id.is_some());
+            // Unavailable editability in a different, stable window is ordinary input.
+            let result = enter(Action::Text("hello".into())).await;
+            assert!(
+                matches!(
+                    result,
+                    ResultMsg::Executed { .. } | ResultMsg::AppliedUnverified { .. }
+                ),
+                "{result:?}"
+            );
+            let handoff = owner
+                .status()
+                .await
+                .unwrap()
+                .supervision
+                .unwrap()
+                .handoff
+                .unwrap();
+            assert!(!handoff.local_resume_required && handoff.handoff_ready.is_none());
             owner.stop().await.unwrap();
         }
 
@@ -1851,7 +2086,7 @@ mod atspi {
                 );
                 assert_eq!(entry.window.is_none(), expected == EntryState::Unavailable);
             }
-            assert_eq!(state.app_reads.load(Relaxed), 0);
+            assert_eq!(state.app_reads.load(Relaxed), 1);
             assert_eq!(state.forbidden_reads.load(Relaxed), 0);
         }
 
@@ -1878,6 +2113,15 @@ mod atspi {
             assert_eq!(state.window_reads.load(Relaxed), 0);
             assert_eq!(state.forbidden_reads.load(Relaxed), 0);
             state.unidentified.store(false, Relaxed);
+            state.password_manager.store(true, Relaxed);
+            assert!(
+                provider
+                    .snapshot(BINDING.reference, 8, &[], LIMITS)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(state.window_reads.load(Relaxed), 0);
+            state.password_manager.store(false, Relaxed);
             // The window's title is not an application identifier.
             let sample = provider
                 .snapshot(BINDING.reference, 8, &["Fixture window".into()], LIMITS)
@@ -1907,7 +2151,7 @@ mod physical {
             file: std::os::fd::OwnedFd::from(socket).into(),
             group: path.display().to_string(),
             escape: true,
-            buttons_only: false,
+            touchpad: false,
         }))
     }
 
@@ -1951,13 +2195,13 @@ mod physical {
 
     #[test]
     fn tool_and_contact_edges_never_impersonate_keyboard_activity() {
-        for buttons_only in [false, true] {
-            let mut motion = (0., 0.);
+        for touchpad in [false, true] {
+            let mut motion = Motion::default();
             for code in (0x140..=0x148).chain([BTN_TOUCH]).chain(0x14d..=0x14f) {
                 for value in [1, 2, 0] {
                     let bytes = tests::record(10, EV_KEY, code, value);
                     assert!(
-                        read_sample(&bytes[..], buttons_only, &mut motion)
+                        read_sample(&bytes[..], touchpad, &mut motion)
                             .unwrap()
                             .is_none(),
                         "code {code:#x} value {value}"
@@ -1966,10 +2210,10 @@ mod physical {
             }
             let esc = tests::record(20, EV_KEY, KEY_ESC, 1);
             assert_eq!(
-                read_sample(&esc[..], buttons_only, &mut motion)
+                read_sample(&esc[..], touchpad, &mut motion)
                     .unwrap()
                     .is_none(),
-                buttons_only
+                touchpad
             );
         }
     }
@@ -2037,7 +2281,7 @@ mod physical {
     }
 
     #[tokio::test]
-    async fn i2c_split_clickpad_reports_only_physical_button_edges() {
+    async fn i2c_split_clickpad_filters_non_button_edges_and_unpaired_coordinates() {
         let dir = tempfile::tempdir().unwrap();
         let _keyboard = UnixListener::bind(dir.path().join("event0")).unwrap();
         let pad = UnixListener::bind(dir.path().join("event1")).unwrap();
@@ -2058,8 +2302,8 @@ mod physical {
                 assert!(!clickpad(&bitmap("9")?, &bitmap("0")?, &props)); // pure EV_ABS
                 device.escape = keys.has(KEY_ESC.into());
                 assert!(![0, 1, 6, 8].into_iter().any(|axis| rel.has(axis)));
-                device.buttons_only = clickpad(&bitmap("b")?, &keys, &props);
-                assert!(!device.escape && device.buttons_only);
+                device.touchpad = clickpad(&bitmap("b")?, &keys, &props);
+                assert!(!device.escape && device.touchpad);
             }
             Ok(Some(device))
         });
@@ -2413,7 +2657,7 @@ async fn wayland_evdev_requires_explicit_session_opt_in() {
 
 #[cfg(feature = "wayland")]
 #[test]
-fn wayland_stage_three_and_four_require_every_independent_proof() {
+fn wayland_input_requires_independent_proofs() {
     use desktop::{InterventionCapability, InterventionSource, WaylandEvidence};
     use std::time::Duration;
 
@@ -2430,18 +2674,14 @@ fn wayland_stage_three_and_four_require_every_independent_proof() {
         virtual_keyboard_verified: false,
         release_verified: true,
         hold_verified: true,
-        trusted_presentation: true,
-        physical_approval: true,
-        focus_and_hit_ownership: true,
+        ..Default::default()
     };
     assert!(!deskdive::config::ControlSettings::default().wayland_input);
     assert!(!complete.capabilities(false).input_injection);
     assert!(!complete.supports_hold(false));
-    assert!(!complete.supports_confirmation(false));
     // All proofs supplied is a hypothetical positive control for the gate.
     assert!(complete.capabilities(true).input_injection);
     assert!(complete.supports_hold(true));
-    assert!(complete.supports_confirmation(true));
     for (missing, evidence) in [
         (
             "live takeover",
@@ -2467,7 +2707,6 @@ fn wayland_stage_three_and_four_require_every_independent_proof() {
     ] {
         assert!(!evidence.capabilities(true).input_injection, "{missing}");
         assert!(!evidence.supports_hold(true), "{missing}");
-        assert!(!evidence.supports_confirmation(true), "{missing}");
     }
     let keyboard = WaylandEvidence {
         pointer_verified: false,
@@ -2477,7 +2716,6 @@ fn wayland_stage_three_and_four_require_every_independent_proof() {
     assert!(keyboard.supports_keyboard(true));
     assert!(!keyboard.supports_pointer(true));
     assert!(!keyboard.supports_hold(true));
-    assert!(!keyboard.supports_confirmation(true));
     for source in [InterventionSource::XInput2, InterventionSource::Fake] {
         let evidence = WaylandEvidence {
             live_takeover: Some(InterventionCapability {
@@ -2490,7 +2728,6 @@ fn wayland_stage_three_and_four_require_every_independent_proof() {
         assert!(!evidence.capabilities(true).physical_input_monitoring);
         assert!(!evidence.capabilities(true).input_injection);
         assert!(!evidence.supports_hold(true));
-        assert!(!evidence.supports_confirmation(true));
     }
     let hold_unproven = WaylandEvidence {
         hold_verified: false,
@@ -2498,39 +2735,6 @@ fn wayland_stage_three_and_four_require_every_independent_proof() {
     };
     assert!(hold_unproven.capabilities(true).input_injection);
     assert!(!hold_unproven.supports_hold(true));
-    for (missing, evidence) in [
-        (
-            "clean exclusion",
-            WaylandEvidence {
-                clean_exclusion: false,
-                ..complete
-            },
-        ),
-        (
-            "trusted presentation",
-            WaylandEvidence {
-                trusted_presentation: false,
-                ..complete
-            },
-        ),
-        (
-            "physical approval",
-            WaylandEvidence {
-                physical_approval: false,
-                ..complete
-            },
-        ),
-        (
-            "focus and hit ownership",
-            WaylandEvidence {
-                focus_and_hit_ownership: false,
-                ..complete
-            },
-        ),
-    ] {
-        assert!(evidence.capabilities(true).input_injection);
-        assert!(!evidence.supports_confirmation(true), "{missing}");
-    }
 }
 
 #[cfg(feature = "wayland")]
@@ -2651,12 +2855,7 @@ async fn forced_wayland_remains_capture_only_on_unproven_gnome_and_kde() {
         assert_eq!(x11.pointer_mask(), pointer);
         assert_eq!(x11.keymap(), keys);
     }
-    // Even a reachable X11 overlay and advertised layer-shell cannot supply
-    // the selected Wayland compositor's trusted confirmation provenance.
     assert_eq!(desktop::wayland::has_layer_shell(), Some(kde));
-    let overlay = deskdive::overlay::platform_overlay().unwrap();
-    assert!(!overlay.supports_confirmation());
-    assert!(overlay.active_trusted().is_none());
     UnixStream::connect(socket)
         .unwrap()
         .write_all(b"stop server!")
@@ -2756,6 +2955,8 @@ fn doctor_distinguishes_layer_shell_from_capture_and_input() {
             "no zwlr_layer_shell_v1"
         }));
         assert_eq!(check("Input injection")["ok"], false);
+        assert_eq!(check("Wayland focus")["ok"], false);
+        assert_eq!(check("Wayland preflight")["ok"], false);
         assert_eq!(check("Supervised actions")["ok"], false);
         assert_eq!(check("Wayland capture")["ok"], false);
         let monitor = check("Wayland input monitor");

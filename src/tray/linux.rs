@@ -32,7 +32,9 @@ struct Snapshot {
 
 impl From<&QuickPanel> for Snapshot {
     fn from(panel: &QuickPanel) -> Self {
-        let pending = panel.session_state == Some(crate::control::SessionState::Reviewing);
+        let private = panel
+            .handoff
+            .is_some_and(|handoff| handoff.local_resume_required);
         let catalog = I18nCatalog::new(panel.settings.locale);
         let mut menu = vec![(
             1,
@@ -51,8 +53,8 @@ impl From<&QuickPanel> for Snapshot {
         Self {
             title: format!("DeskDive · {}", panel.status_label()),
             tooltip: panel.tray_tooltip(),
-            status: if pending { "NeedsAttention" } else { "Active" },
-            replay: panel.replay_action(),
+            status: if private { "NeedsAttention" } else { "Active" },
+            replay: if private { None } else { panel.replay_action() },
             menu,
         }
     }
@@ -663,8 +665,13 @@ mod tests {
         .await
         .unwrap();
         let mut panel = QuickPanel {
-            session_state: Some(crate::control::SessionState::Reviewing),
-            active_route: Some("llama / local".into()),
+            session_state: Some(crate::control::SessionState::Paused),
+            handoff: Some(crate::control::HandoffStatus {
+                app_scope: crate::control::AppScope::Unrestricted,
+                local_resume_required: true,
+                handoff_ready: Some(true),
+            }),
+            active_route: Some("Local".into()),
             last_trace: Some((uuid::Uuid::new_v4(), 88)),
             ..QuickPanel::default()
         };
@@ -722,6 +729,7 @@ mod tests {
             );
         }
         panel.session_state = Some(crate::control::SessionState::Ready);
+        panel.handoff = None;
         tray.update(panel.clone()).unwrap();
         for member in ["NewTitle", "NewToolTip"] {
             let message = timeout(LIMIT, signals.try_next())

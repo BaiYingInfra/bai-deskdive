@@ -144,7 +144,13 @@ impl Codec for Protocol {
         let last = turn.last_mut().ok_or_else(invalid_response)?;
         let part = match self {
             Self::Ollama { .. } => {
-                last["images"] = json!([data]);
+                last.as_object_mut()
+                    .ok_or_else(invalid_response)?
+                    .entry("images")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .ok_or_else(invalid_response)?
+                    .push(json!(data));
                 return Ok(());
             }
             Self::Anthropic { .. } => json!({"type":"image","source":{
@@ -184,6 +190,15 @@ impl Codec for Protocol {
                 .as_array_mut()
                 .unwrap()
                 .insert(0, json!({"role":"user","content":epoch.prefix}));
+        }
+        let base = super::base_instructions(cfg.motor, epoch.mode(), !declarations.is_empty());
+        if matches!(self, Self::Anthropic { .. }) {
+            payload["system"] = json!(base);
+        } else {
+            payload["messages"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, json!({"role":"system","content":base}));
         }
         let path = match self {
             Self::Anthropic { thinking } => {
@@ -267,10 +282,19 @@ impl Codec for Protocol {
         if let Some(error) = &reply.protocol_error {
             return Err(ModelError::Protocol(error.clone()));
         }
-        if !(completed || (done && (!reply.text.is_empty() || !reply.calls.is_empty()))) {
+        if !completed && !done {
             return Err(ModelError::Protocol(
                 "Chat stream ended before completion".into(),
             ));
+        }
+        if reply.text.trim().is_empty() && reply.calls.is_empty() {
+            // A terminal choice with no answer is an empty utterance. Owner
+            // decides whether to retry it, without replaying a blank message.
+            return Ok(Assistant {
+                text: String::new(),
+                calls: Vec::new(),
+                items: Vec::new(),
+            });
         }
         let mut assistant = match self {
             Self::Anthropic { .. } => anthropic::assistant(&reply)?,

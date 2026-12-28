@@ -90,7 +90,13 @@ impl Owner {
         {
             if self.protected_input || self.desktop.binding() != self.binding {
                 self.context.clear_screen();
+                self.revoke_visual_history();
             } else if !client_frame {
+                self.visual_history.record(
+                    self.binding.reference,
+                    crate::models::exchange::FrameView::Clean,
+                    frame,
+                );
                 // A client-only capture cannot supply a different monitor's
                 // foreground metadata to a running Brain exchange.
                 let window = self.desktop.window_identity(frame);
@@ -133,6 +139,12 @@ impl Owner {
                 observation,
                 after_resume_of: None,
             });
+            if let Some(started_ns) = self.clock.at_ns(frame.captured_at) {
+                self.emit_timeline(ControlTimelineEvent::ObservationCaptured {
+                    observation_id: frame.observation_id,
+                    started_ns: self.clock.recording_ns(started_ns),
+                });
+            }
         }
     }
 
@@ -150,9 +162,7 @@ impl Owner {
 
     pub(super) fn open_attempt(&mut self, reply: &Destination, update: &Update) {
         let mut effect = effect(update);
-        if !effect.requires_execution_authority()
-            || self.config.execution_mode == ExecutionMode::DryRun
-        {
+        if !effect.requires_execution_authority() || self.config.task_kind == TaskKind::Plan {
             return;
         }
         if self.binding.kind != SurfaceKind::Native && effect.is_actuation() {
@@ -173,20 +183,30 @@ impl Owner {
             proposed_from: if reply.local() {
                 self.local_observation_id()
             } else {
-                self.status.observation_id
+                reply
+                    .source
+                    .as_ref()
+                    .map(|frame| frame.observation_id)
+                    .or(self.status.observation_id)
             }
             .and_then(|id| self.reference(id)),
             ..Default::default()
         };
-        let mut deadline = self.turn.as_ref().unwrap().deadline;
+        let mut deadline = self
+            .turn
+            .as_ref()
+            .unwrap()
+            .deadline
+            .min(Instant::now() + self.config.model_timeout);
         if let Some(scope) = self.workflow() {
             deadline = deadline.min(scope.deadline);
         }
         if let Some(expiry) = self.authority.expires_at() {
             deadline = deadline.min(expiry.into());
         }
+        self.turn.as_mut().unwrap().deadlines.action_end = Some(deadline);
         let mut attempt = Attempt::new(step.clone(), effect, evidence, deadline);
-        // Keep the same tree through review, even if another client reads a snapshot.
+        // Keep the same tree even if another client reads a snapshot.
         if update.node_ids().next().is_some() {
             attempt.semantic = self
                 .remote
@@ -239,7 +259,7 @@ impl Owner {
             let mut p = a.progress.lock().unwrap();
             let decision = p.decision.take();
             if p.refusal == Some(RefusalCode::ProtectedEntry)
-                || decision == Some(PolicyDecision::Deny(PolicyReason::ProtectedEntry))
+                || decision == Some(BoundaryDecision::Deny(PolicyReason::ProtectedEntry))
             {
                 p.defer_proposal = false;
                 drop(p);
@@ -261,11 +281,8 @@ impl Owner {
             });
         }
         self.remote.policy_reason = match decision {
-            PolicyDecision::Pass => None,
-            PolicyDecision::Deny(reason) => Some(PolicyRestriction::Deny(reason)),
-            PolicyDecision::RequireReview { source, reason } => {
-                Some(PolicyRestriction::RequireReview { source, reason })
-            }
+            BoundaryDecision::Allow => None,
+            BoundaryDecision::Deny(reason) => Some(PolicyRestriction::Deny(reason)),
         };
         self.emit(SessionFact::PolicyEvaluated {
             step: a.step.clone(),
@@ -274,27 +291,9 @@ impl Owner {
         });
     }
 
-    pub(super) fn review_fact(&mut self, review_id: u64, disposition: ReviewDisposition) {
-        if let Some(a) = &self.attempt {
-            let progress = a.progress.lock().unwrap();
-            if progress.refusal == Some(RefusalCode::ProtectedEntry) {
-                self.context.clear_screen();
-                self.protected_input = true;
-                self.stream.set_protected_input(true);
-            }
-            let evidence = progress.evidence;
-            drop(progress);
-            self.emit(SessionFact::ReviewSettled {
-                step: a.step.clone(),
-                review_id,
-                disposition,
-                evidence,
-            });
-        }
-    }
-
     pub(super) fn released(&mut self, ok: bool) {
         let held = if ok {
+            self.input_window.lock().unwrap().release();
             HeldInputs::default()
         } else {
             self.desktop
@@ -405,6 +404,52 @@ impl Owner {
         });
         self.emit(SessionFact::actuation(&receipt, refusal));
         if receipt.dispatch != DispatchDisposition::NotDispatched {
+            // Correlate both events with the source. Settlement time includes
+            // capture and verification latency and cannot represent either edge.
+            let first = self.input_window.lock().unwrap().first.take().or_else(|| {
+                // Background providers return a receipt directly from the press.
+                if matches!(
+                    a.bound.get().map(|b| &b.request().action),
+                    Some(policy::PolicyAction::PressButton { .. })
+                ) && let Ok(ResultMsg::AppliedUnverified { receipt, .. }) = result
+                {
+                    return Some(*receipt);
+                }
+                None
+            });
+            if let Some(edge) = first
+                && evidence.dispatched_against.is_some()
+                && let Some(sent) = self.clock.at_ns(edge.started_at)
+            {
+                let observation_id = edge.observation_id;
+                self.emit_timeline(ControlTimelineEvent::ActionDispatched {
+                    step: step.clone(),
+                    observation_id,
+                    at_ns: self.clock.recording_ns(sent),
+                });
+                let observed_move = self.active_step.as_ref().and_then(Step::observed_move);
+                if let Some(after) = self.client_observation.as_ref().or(self.last.as_ref())
+                    && receipt.dispatch == DispatchDisposition::Dispatched
+                    && ((verification == V::Confirmed
+                        && self.reference(after.observation_id) == evidence.observed_after)
+                        || (matches!(result, Ok(ResultMsg::Executed { .. }))
+                            && observed_move == Some(after.observation_id)))
+                    && after.observation_id != observation_id
+                    && after.captured_at >= edge.completed_at
+                    && let Some(at) = self.clock.at_ns(after.captured_at)
+                {
+                    if observed_move.is_some()
+                        && let Some(task) = &mut self.turn
+                    {
+                        task.verified_progress();
+                    }
+                    self.emit_timeline(ControlTimelineEvent::FirstEffect {
+                        step: step.clone(),
+                        observation_id,
+                        at_ns: self.clock.recording_ns(at),
+                    });
+                }
+            }
             self.emit(SessionFact::VerificationSettled {
                 step,
                 disposition: verification,
@@ -423,18 +468,33 @@ impl Owner {
             }
             _ => None,
         };
+        let verified_refreshed = match result {
+            Ok(ResultMsg::Verified(ev)) if p.dispatch == DispatchDisposition::Dispatched => {
+                matches!(
+                    (evidence.dispatched_against, evidence.observed_after),
+                    (Some(before), Some(after)) if before != after
+                ) && self
+                    .client_observation
+                    .as_ref()
+                    .or(self.last.as_ref())
+                    .is_some_and(|frame| frame.observation_id == ev.observation_id)
+            }
+            _ => false,
+        };
         let refreshed = self.held.clear()
             && self.holding.is_none()
             && self.desktop.binding() == self.binding
-            && completed.is_some_and(|at| {
-                self.client_observation
-                    .as_ref()
-                    .or(self.last.as_ref())
-                    .is_some_and(|frame| {
-                        frame.captured_at >= at
-                            && self.reference(frame.observation_id) != evidence.dispatched_against
-                    })
-            });
+            && (verified_refreshed
+                || completed.is_some_and(|at| {
+                    self.client_observation
+                        .as_ref()
+                        .or(self.last.as_ref())
+                        .is_some_and(|frame| {
+                            frame.captured_at >= at
+                                && self.reference(frame.observation_id)
+                                    != evidence.dispatched_against
+                        })
+                }));
         let needs_observation = pending.needs_observation() && !refreshed;
         if needs_observation {
             self.reconcile_after = Some(completed.unwrap_or_else(Instant::now));
@@ -678,7 +738,6 @@ mod tests {
         for enabled in [true, false] {
             let mut cfg = ControlConfig::default();
             cfg.session_events.enabled = enabled;
-            cfg.policy.require_verified_non_protected_entry = true;
             let mut owner = Owner::new(
                 cfg,
                 Arc::new(crate::desktop::FakeDesktop::new()),
@@ -737,7 +796,7 @@ mod tests {
                 })
                 .unwrap();
             owner.context.set_objective(owner.turn_id, "late request");
-            owner.turn.as_mut().unwrap().answer = "late reply".into();
+            owner.turn.as_mut().unwrap().utterance.answer = "late reply".into();
             owner.finish_command();
             owner.context.finish_flush("replacement");
             owner.context.finish_flush("duplicate");
@@ -764,5 +823,86 @@ mod tests {
             assert!(!owner.permits(&origin));
             assert!(owner.proposal_origin().turn_id > origin.turn_id);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn verified_uncertain_with_post_action_observation_does_not_block_followup_clicks() {
+        let click = Update::Ready(Action::Click {
+            target: Target::Point(crate::desktop::NormPoint { x: 0.5, y: 0.6 }),
+            button: crate::desktop::MouseButton::Left,
+            count: 1,
+        });
+
+        // Positive case: Verified(Uncertain) already captured and published a new post-action frame.
+        let mut owner = test_owner();
+        owner.begin_turn();
+        let before = owner.desktop.observe(Default::default()).await.unwrap();
+        owner.publish_observation(&before, false);
+        owner.last = Some(before.clone());
+        owner.open_attempt(&Destination::new(owner.proposal_origin()), &click);
+        let attempt = owner.attempt.as_ref().unwrap().clone();
+        attempt.mark(before.observation_id, DispatchDisposition::Dispatched);
+        attempt.progress.lock().unwrap().evidence.dispatched_against =
+            owner.reference(before.observation_id);
+        let after = owner.desktop.observe(Default::default()).await.unwrap();
+        assert_ne!(after.observation_id, before.observation_id);
+        owner.publish_observation(&after, false);
+        owner.last = Some(after.clone());
+        owner.settle_attempt(&Ok(ResultMsg::Verified(Evidence {
+            observation_id: after.observation_id,
+            verdict: Verdict::Uncertain {
+                reason: "No clear target change".into(),
+            },
+            elapsed: Duration::from_millis(17),
+        })));
+        assert!(owner.reconcile_after.is_none());
+        assert!(owner.unresolved.is_empty());
+        assert!(owner.input_error(&click, false).is_none());
+
+        // Negative case: Verified(Uncertain) pointing at the pre-action frame still requires reconciliation.
+        let mut owner = test_owner();
+        owner.begin_turn();
+        let before = owner.desktop.observe(Default::default()).await.unwrap();
+        owner.publish_observation(&before, false);
+        owner.last = Some(before.clone());
+        owner.open_attempt(&Destination::new(owner.proposal_origin()), &click);
+        let attempt = owner.attempt.as_ref().unwrap().clone();
+        attempt.mark(before.observation_id, DispatchDisposition::Dispatched);
+        attempt.progress.lock().unwrap().evidence.dispatched_against =
+            owner.reference(before.observation_id);
+        owner.settle_attempt(&Ok(ResultMsg::Verified(Evidence {
+            observation_id: before.observation_id,
+            verdict: Verdict::Uncertain {
+                reason: "No clear target change".into(),
+            },
+            elapsed: Duration::from_millis(17),
+        })));
+        assert!(owner.reconcile_after.is_some());
+        assert!(matches!(
+            owner.input_error(&click, false),
+            Some(ControlError::Desktop(DesktopError::Unavailable(reason)))
+                if reason == "input_unavailable"
+        ));
+
+        // Negative case: missing pre-action binding (dispatched_against == None) stays fail-closed.
+        let mut owner = test_owner();
+        owner.begin_turn();
+        let before = owner.desktop.observe(Default::default()).await.unwrap();
+        owner.publish_observation(&before, false);
+        owner.last = Some(before.clone());
+        owner.open_attempt(&Destination::new(owner.proposal_origin()), &click);
+        let attempt = owner.attempt.as_ref().unwrap().clone();
+        attempt.mark(before.observation_id, DispatchDisposition::Dispatched);
+        let after = owner.desktop.observe(Default::default()).await.unwrap();
+        owner.publish_observation(&after, false);
+        owner.last = Some(after.clone());
+        owner.settle_attempt(&Ok(ResultMsg::Verified(Evidence {
+            observation_id: after.observation_id,
+            verdict: Verdict::Uncertain {
+                reason: "No clear target change".into(),
+            },
+            elapsed: Duration::from_millis(17),
+        })));
+        assert!(owner.reconcile_after.is_some());
     }
 }

@@ -171,7 +171,7 @@ async fn routed_tool_free_chat_keeps_conversation_but_never_retries_a_tool() {
         .await;
     assert!(
         matches!(events.as_slice(), [
-        Ok(BrainEvent::TextDelta(text)), Ok(BrainEvent::Finished), Err(ModelError::Protocol(_))
+        Ok(BrainEvent::TextDelta(text)), Ok(BrainEvent::UtteranceComplete), Err(ModelError::Protocol(_))
     ] if text == "ready"),
         "{events:?}"
     );
@@ -204,7 +204,7 @@ fn parsing_rejects_embedded_credentials_without_quoting_input() {
 fn ctx() -> Ctx {
     Ctx {
         budget: None,
-        execution_mode: Default::default(),
+        task_kind: Default::default(),
         command_origin: None,
         memory: Default::default(),
         session_id: "test".into(),
@@ -290,7 +290,11 @@ async fn serve(listener: &TcpListener, role: &str, key: &str, reply: &str) -> Va
     let body: Value = serde_json::from_slice(&body).unwrap();
     if matches!(role, "chat/completions" | "messages" | "api/chat") {
         assert_eq!(body["model"], "fixture");
-        assert!(body["messages"][0]["content"].to_string().contains("ping"));
+        assert!(
+            body["messages"][usize::from(role != "messages")]["content"]
+                .to_string()
+                .contains("ping")
+        );
     } else if role == "responses" {
         assert_eq!(body["model"], "fixture");
         assert_eq!(body["input"][0]["content"][0]["text"], "ping");
@@ -349,7 +353,6 @@ fn opencode_risk_uses_the_catalog_credential_at_startup_and_binding() {
             projected.endpoint.as_deref(),
             Some("https://opencode.ai/inference/systemone/v1/systemone")
         );
-        // The host relies on this exact error to enforce StepConfirm.
         assert!(
             matches!(app.resolve_role("decide", &store), Err(ModelError::MissingEnv { variable, .. }) if variable == "OPENCODE_API_KEY")
         );
@@ -703,7 +706,10 @@ async fn aggregate_routes_the_four_traits_and_keeps_clipboard_comparisons_local(
         .unwrap();
     assert_eq!(
         brain,
-        [BrainEvent::TextDelta("hello".into()), BrainEvent::Finished]
+        [
+            BrainEvent::TextDelta("hello".into()),
+            BrainEvent::UtteranceComplete
+        ]
     );
     let goal = MotorGoal::Locate {
         query: Target::Query("button".into()),
@@ -995,67 +1001,6 @@ async fn gemini_decisions_preserves_question_names_frame_order_and_candidate_ids
     );
 }
 
-#[tokio::test]
-async fn gemini_decisions_is_local_first_and_fails_closed_on_malformed_risk() {
-    use deskdive::{
-        config::{AppConfig, EnvFileStore},
-        control::{Action, Update},
-        models::{Catalog, RiskEscalation, RiskInput, RoutePlan, SessionMeter},
-    };
-    let (endpoint, requests) = fixture::http(vec![
-        serde_json::json!({"answers":{"review":{"type":"noul","noul":0.0}},
-            "usage":{"total_input_tokens":65,"total_output_tokens":0}}),
-        serde_json::json!({"answers":{"review":{"type":"noul","noul":-0.1}}}),
-    ])
-    .await;
-    let app = AppConfig::from_toml_str(&format!(
-        r#"
-        version=1
-        [routing]
-        decide="p"
-        verify="p"
-        [providers.p]
-        kind="gemini-decisions"
-        model="fixture"
-        endpoint="{endpoint}/proxy/v1beta/"
-    "#
-    ))
-    .unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let meter =
-        SessionMeter::new(None).with_usage_sink(Arc::new(move |event| tx.send(event).unwrap()));
-    let bundle = RoutePlan::resolve(&app, &Catalog::builtin())
-        .unwrap()
-        .bind(
-            &app,
-            &EnvFileStore::new(home.path().join("env")),
-            Some(meter),
-        )
-        .unwrap();
-    for (text, verdict) in [
-        ("delete", RiskEscalation::Review),
-        ("safe draft", RiskEscalation::Allow),
-        ("edit", RiskEscalation::Review),
-    ] {
-        let input = RiskInput {
-            update: Update::Ready(Action::Text(text.into())),
-            frame: None,
-        };
-        assert_eq!(
-            bundle.decider.risk_escalation(ctx(), input).await.unwrap(),
-            verdict
-        );
-    }
-    let requests = requests.await.unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(rx.try_recv().unwrap().usage.input_tokens, 65);
-    for request in requests {
-        assert!(request.headers.starts_with("POST /proxy/v1beta/decisions "));
-        assert!(!request.body.to_string().contains("delete"));
-    }
-}
-
 fn gateway_update(id: u64, update: Value) -> Value {
     serde_json::json!({
         "type":"update", "envelope":{"session_id":"test","generation_id":7,"seq":id,
@@ -1239,7 +1184,7 @@ async fn aggregate_http_streams_non_tool_events_and_emergencies_before_close() {
                 turn_id: 1,
             },
         ),
-        (json!({"type":"finished"}), BrainEvent::Finished),
+        (json!({"type":"finished"}), BrainEvent::UtteranceComplete),
     ] {
         socket
             .write_all(format!("{record}\n").as_bytes())
@@ -1493,7 +1438,7 @@ async fn aggregate_websocket_suppresses_only_the_rejected_turns_trailing_finish(
         }
         assert!(
             matches!(events.as_slice(),
-                [BrainEvent::Update {envelope,..}, BrainEvent::Finished] if envelope.command_id == "tool-2"
+                [BrainEvent::Update {envelope,..}, BrainEvent::UtteranceComplete] if envelope.command_id == "tool-2"
             ),
             "{events:?}"
         );
@@ -1765,7 +1710,7 @@ async fn routed_responses_requires_store_false_declaration_before_upload() {
             tokio::time::timeout(Duration::from_secs(6), async { tokio::join!(peer, events) })
                 .await
                 .unwrap();
-        assert!(result.unwrap().contains(&BrainEvent::Finished));
+        assert!(result.unwrap().contains(&BrainEvent::UtteranceComplete));
     }
 }
 
@@ -1793,21 +1738,21 @@ async fn routed_http_brains_send_the_selected_metadata_and_bounded_jpeg() {
             "ollama",
             "api/chat",
             "authorization: Bearer deskdive",
-            "/messages/0/images/0",
+            "/messages/1/images/0",
             r#"{"message":{"content":"ok"},"done":true}"#,
         ),
         (
             "openai-compat",
             "chat/completions",
             "authorization: Bearer deskdive",
-            "/messages/0/content/1/image_url/url",
+            "/messages/1/content/1/image_url/url",
             chat,
         ),
         (
             "deepseek-chat",
             "chat/completions",
             "authorization: Bearer deskdive",
-            "/messages/0/content/1/image_url/url",
+            "/messages/1/content/1/image_url/url",
             chat,
         ),
     ] {
@@ -1852,7 +1797,7 @@ async fn routed_http_brains_send_the_selected_metadata_and_bounded_jpeg() {
             server,
             bundle.brain.open(ctx(), inputs).try_collect::<Vec<_>>()
         );
-        assert!(events.unwrap().contains(&BrainEvent::Finished));
+        assert!(events.unwrap().contains(&BrainEvent::UtteranceComplete));
     }
 }
 
@@ -1926,7 +1871,10 @@ async fn reloading_toml_switches_cloud_and_local_adapters_behind_identical_brain
         .unwrap_or_else(|_| panic!("{adapter} did not complete its loopback request"));
         assert_eq!(
             output.unwrap(),
-            [BrainEvent::TextDelta("same".into()), BrainEvent::Finished]
+            [
+                BrainEvent::TextDelta("same".into()),
+                BrainEvent::UtteranceComplete
+            ]
         );
     }
 }
@@ -1980,9 +1928,9 @@ async fn gateway_ws_half_close_drains_every_brain_turn_until_end() {
         result,
         [
             BrainEvent::TextDelta("one".into()),
-            BrainEvent::Finished,
+            BrainEvent::UtteranceComplete,
             BrainEvent::TextDelta("two".into()),
-            BrainEvent::Finished
+            BrainEvent::UtteranceComplete
         ]
     );
     server.await.unwrap();
@@ -2270,7 +2218,7 @@ fn example_profiles_resolve_offline_without_provider_credentials() {
     let example =
         deskdive::config::AppConfig::from_toml_str(include_str!("../deskdive.example.toml"))
             .unwrap();
-    assert_eq!(example.version, Some(1));
+    assert_eq!(example.version, Some(2));
     assert_eq!(
         example.routing.brain,
         deskdive::config::RoleRoute::WithModel {
@@ -2452,7 +2400,8 @@ async fn target_guidance_follows_the_selected_motor() {
         .await;
         client.await.unwrap().unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][1]["role"], "user");
         let click = body["tools"]
             .as_array()
             .unwrap()
@@ -2525,7 +2474,7 @@ async fn app_config_vision_tool_guards_and_no_midstream_text_replay() {
     .await
     .expect("req1");
     let body: Value = serde_json::from_slice(&body).unwrap();
-    let parts = body["messages"][0]["content"].as_array().unwrap();
+    let parts = body["messages"][1]["content"].as_array().unwrap();
     assert_eq!(parts[1]["image_url"]["detail"], "low");
     let args1 = serde_json::json!({"target": {"query": "{\"bounds\":[0,0,10,10]}"}}).to_string();
     let sse1 = format!(
@@ -2687,7 +2636,7 @@ async fn app_memory_does_not_override_a_disabled_default_session() {
             reason: EpochRotationReason::MemoryReloaded,
         },
         replacement: Arc::new(EpochSnapshot {
-            execution_mode: Default::default(),
+            task_kind: Default::default(),
             anchors: Default::default(),
             summary: String::new(),
             memory: Some(MemorySnapshot {
@@ -2725,7 +2674,7 @@ async fn app_routes_qwen_with_cached_profile_and_guide_policy() {
         http_headers.X-Project="http-only"
         cache={{cache_prompt=true,id_slot=7}}
         [control]
-        execution_mode="guide"
+        task_kind="guide"
         [memory]
         enabled=false
         profile="routing-fixture"
@@ -2741,7 +2690,7 @@ async fn app_routes_qwen_with_cached_profile_and_guide_policy() {
     let caps = bundle.capabilities;
     assert!(caps.brain_audio_input && caps.brain_audio_output && caps.brain_video);
     let mut qwen_ctx = ctx();
-    qwen_ctx.execution_mode = app.control.execution_mode;
+    qwen_ctx.task_kind = app.control.task_kind;
     let mut output = bundle.brain.open(qwen_ctx, stream::pending().boxed());
     let server = async {
         let mut socket = accept_hdr_async(
@@ -2996,14 +2945,8 @@ async fn local_decider_distinguishes_instructions_and_requires_the_configured_wa
 }
 
 #[tokio::test]
-async fn local_decider_requires_clear_visual_and_label_evidence_and_reviews_risk() {
-    use deskdive::{
-        control::Update,
-        models::{
-            Decider, LocalDecider, RerankInput, RerankVerdict, RiskEscalation, RiskInput,
-            VerifyFramesInput,
-        },
-    };
+async fn local_decider_requires_clear_visual_and_label_evidence() {
+    use deskdive::models::{Decider, LocalDecider, RerankInput, RerankVerdict, VerifyFramesInput};
     let local = LocalDecider::default();
     for (shade, expected) in [(0, 0), (30, 1), (255, 2)] {
         let input = VerifyFramesInput {
@@ -3032,20 +2975,6 @@ async fn local_decider_requires_clear_visual_and_label_evidence_and_reviews_risk
             local.rerank_candidates(ctx(), input).await.unwrap(),
             expected
         );
-    }
-    for (intent, expected) in [
-        ("delete", RiskEscalation::Review),
-        ("open", RiskEscalation::Allow),
-    ] {
-        let input = RiskInput {
-            update: Update::SemanticAction {
-                intent: intent.into(),
-                target: "folder".into(),
-                expected_effect: "folder changed".into(),
-            },
-            frame: None,
-        };
-        assert_eq!(local.risk_escalation(ctx(), input).await.unwrap(), expected);
     }
 }
 
@@ -3124,11 +3053,8 @@ verify="short"
 }
 
 #[tokio::test]
-async fn decider_ranks_specific_labels_and_reviews_missing_visual_targets_and_batches() {
-    use deskdive::{
-        control::{Action, ActionBlock, ActionBlockStep, Update},
-        models::{Decider, LocalDecider, RerankInput, RerankVerdict, RiskEscalation, RiskInput},
-    };
+async fn decider_ranks_specific_labels() {
+    use deskdive::models::{Decider, LocalDecider, RerankInput, RerankVerdict};
     let d = LocalDecider::default();
     for (labels, expected) in [
         (["Close", "Save"], RerankVerdict::Selected { index: 1 }),
@@ -3140,34 +3066,6 @@ async fn decider_ranks_specific_labels_and_reviews_missing_visual_targets_and_ba
             frame: None,
         };
         assert_eq!(d.rerank_candidates(ctx(), input).await.unwrap(), expected);
-    }
-    let click = |q: &str| {
-        Update::Ready(Action::Click {
-            target: Target::Query(q.into()),
-            button: deskdive::desktop::MouseButton::Left,
-            count: 1,
-        })
-    };
-    let batch = ActionBlock::new(vec![
-        ActionBlockStep::TypeText {
-            text: "hello".into(),
-        },
-        ActionBlockStep::PressKey {
-            chord: vec!["Enter".into()],
-        },
-    ])
-    .unwrap();
-    for (update, frame) in [
-        (click("unknown payment button"), None),
-        (click("Open"), Some(screen(1).frame)),
-        (Update::Block(batch), None),
-    ] {
-        assert_eq!(
-            d.risk_escalation(ctx(), RiskInput { update, frame })
-                .await
-                .unwrap(),
-            RiskEscalation::Review
-        );
     }
 }
 
@@ -3380,7 +3278,7 @@ async fn owner_honors_brain_provider_timeout_beyond_the_global_deadline() {
         respond(
             socket,
             "application/json",
-            r#"{"choices":[{"message":{"content":"hello"}}]}"#,
+            r#"{"choices":[{"message":{"tool_calls":[{"id":"f","function":{"name":"finish","arguments":{"status":"completed","summary":"hello"}}}]},"finish_reason":"tool_calls"}]}"#,
         )
         .await;
     };
@@ -3624,7 +3522,7 @@ async fn unpriced_remote_calls_are_refused_before_transport_only_when_capped() {
 async fn aggregate_rechecks_guide_after_a_mode_switch_even_for_raw_blocks() {
     use deskdive::{
         config::{AppConfig, EnvFileStore},
-        control::ExecutionMode,
+        control::TaskKind,
         models::routing::build_models_for_app,
     };
     use serde_json::json;
@@ -3639,7 +3537,6 @@ async fn aggregate_rechecks_guide_after_a_mode_switch_even_for_raw_blocks() {
         endpoint="http://{}/v1"
         api_key_env="CARGO_PKG_NAME"
         [control]
-        action_block_enabled=true
     "#,
         listener.local_addr().unwrap()
     ))
@@ -3667,9 +3564,9 @@ async fn aggregate_rechecks_guide_after_a_mode_switch_even_for_raw_blocks() {
             respond(socket, "application/json", &event.to_string()).await;
         }
     });
-    for mode in [ExecutionMode::Standard, ExecutionMode::Guide] {
+    for mode in [TaskKind::Run, TaskKind::Guide] {
         let mut context = ctx();
-        context.execution_mode = mode;
+        context.task_kind = mode;
         let events = brain
             .open(
                 context,
@@ -3678,7 +3575,7 @@ async fn aggregate_rechecks_guide_after_a_mode_switch_even_for_raw_blocks() {
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        assert_eq!(events, [BrainEvent::Finished]);
+        assert_eq!(events, [BrainEvent::UtteranceComplete]);
     }
     server.await.unwrap();
 }

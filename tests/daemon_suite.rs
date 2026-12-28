@@ -63,7 +63,7 @@ fn isolated_home(name: &str) -> bool {
 
 use deskdive::{
     config::{AppConfig, persist::save_runtime_settings},
-    control::{ActionPacing, ExecutionMode},
+    control::{ActionPacing, TaskKind},
 };
 #[test]
 fn save_preserves_comments_and_provider_references_and_refuses_secrets() {
@@ -72,7 +72,7 @@ fn save_preserves_comments_and_provider_references_and_refuses_secrets() {
     let source = "version=1\n[routing]\n[providers.shared]\nkind='openai'\napi_key_env='MY_KEY'\n# retained\n[control]\npacing='fast' # keep me\n";
     std::fs::write(&path, source).unwrap();
     let settings = RuntimeSettings {
-        mode: ExecutionMode::Guide,
+        mode: TaskKind::Guide,
         pacing: ActionPacing::Calm,
         motion_trail: false,
         ..Default::default()
@@ -81,7 +81,7 @@ fn save_preserves_comments_and_provider_references_and_refuses_secrets() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("api_key_env='MY_KEY'\n# retained") && text.contains("# keep me"));
     let loaded = AppConfig::from_file(&path).unwrap();
-    assert_eq!(loaded.control.execution_mode, ExecutionMode::Guide);
+    assert_eq!(loaded.control.task_kind, TaskKind::Guide);
     assert_eq!(loaded.control.pacing, ActionPacing::Calm);
     assert!(!loaded.ui.motion_trail);
     let invalid = source.replace("MY_KEY", "sk-abcdefghijklmnopqrstuvwxyz123456");
@@ -546,66 +546,6 @@ async fn private_socket_recovers_dead_instance_and_shuts_down() {
 }
 
 #[tokio::test]
-async fn missing_risk_credential_floor_survives_mode_changes_and_session_reset() {
-    use deskdive::control::{ControlConfig, SessionResetReason};
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.toml");
-    let mut app = AppConfig::default();
-    app.control.execution_mode = ExecutionMode::StepConfirm;
-    let config = ControlConfig {
-        min_execution_mode: ExecutionMode::StepConfirm,
-        ..ControlConfig::from(&app)
-    };
-    let control = Arc::new(support::Harness::default())
-        .start_with_config(config)
-        .await;
-    let server = DaemonServer::new(
-        control.clone(),
-        Arc::new(FakeOverlay::new()),
-        &path,
-        &app,
-        JsonlLedger::new(dir.path().join("ledger")).unwrap(),
-    )
-    .unwrap();
-    control
-        .reset_session(SessionResetReason::UserRequested)
-        .await
-        .unwrap();
-    let relax = PanelAction::SetMode(ExecutionMode::Standard);
-    assert!(matches!(
-        server.panel_action(relax).await,
-        IpcResponse::Error { .. }
-    ));
-    assert!(matches!(
-        server
-            .request(IpcRequest::UpdateSettings(RuntimeSettingsPatch {
-                mode: Some(ExecutionMode::Standard),
-                ..Default::default()
-            }))
-            .await,
-        IpcResponse::Error { .. }
-    ));
-    assert!(!path.exists());
-    assert_eq!(server.settings().borrow().revision, 0);
-    assert_eq!(server.settings().borrow().mode, ExecutionMode::StepConfirm);
-    control
-        .set_execution_mode(ExecutionMode::Guide)
-        .await
-        .unwrap();
-    control
-        .set_execution_mode(ExecutionMode::StepConfirm)
-        .await
-        .unwrap();
-    assert!(
-        control
-            .set_execution_mode(ExecutionMode::Standard)
-            .await
-            .is_err()
-    );
-}
-
-#[tokio::test]
 async fn settings_are_versioned_and_only_panel_can_relax_mode() {
     if !isolated_home("settings_are_versioned_and_only_panel_can_relax_mode") {
         return;
@@ -620,13 +560,13 @@ async fn settings_are_versioned_and_only_panel_can_relax_mode() {
         })
     };
     assert!(matches!(
-        server.request(patch(ExecutionMode::Guide)).await,
+        server.request(patch(TaskKind::Guide)).await,
         IpcResponse::Settings(_)
     ));
     changes.changed().await.unwrap();
-    assert_eq!(changes.borrow().mode, ExecutionMode::Guide);
+    assert_eq!(changes.borrow().mode, TaskKind::Guide);
     assert!(matches!(
-        server.request(patch(ExecutionMode::Standard)).await,
+        server.request(patch(TaskKind::Run)).await,
         IpcResponse::Error { .. }
     ));
     let runtime = deskdive::runtime_scope::RuntimePaths::resolve()
@@ -635,14 +575,14 @@ async fn settings_are_versioned_and_only_panel_can_relax_mode() {
         .clone();
     let other = deskdive::control::DesktopClaim::try_acquire(&runtime).unwrap();
     assert!(
-        matches!(server.panel_action(PanelAction::SetMode(ExecutionMode::Standard)).await,
+        matches!(server.panel_action(PanelAction::SetMode(TaskKind::Run)).await,
         IpcResponse::Error { code, .. } if code == "busy")
     );
-    assert_eq!(changes.borrow().mode, ExecutionMode::Guide);
+    assert_eq!(changes.borrow().mode, TaskKind::Guide);
     drop(other);
     assert!(matches!(
         server
-            .panel_action(PanelAction::SetMode(ExecutionMode::Standard))
+            .panel_action(PanelAction::SetMode(TaskKind::Run))
             .await,
         IpcResponse::Settings(_)
     ));
@@ -652,8 +592,8 @@ async fn settings_are_versioned_and_only_panel_can_relax_mode() {
         AppConfig::from_file(dir.path().join("config.toml"))
             .unwrap()
             .control
-            .execution_mode,
-        ExecutionMode::Standard
+            .task_kind,
+        TaskKind::Run
     );
 }
 
@@ -761,7 +701,7 @@ async fn stricter_mode_interrupts_a_turn_even_after_client_disconnect() {
         }
     );
     server
-        .panel_action(PanelAction::SetMode(ExecutionMode::Guide))
+        .panel_action(PanelAction::SetMode(TaskKind::Guide))
         .await;
     assert_eq!(
         control.status().await.unwrap().state,
@@ -998,6 +938,8 @@ async fn priced_turns_persist_individual_costs_and_replayable_click_history() {
         ..Default::default()
     };
     let mut default_models = build_models(&RoutingConfig::default()).unwrap();
+    default_models.capabilities.declared.structured_tools =
+        deskdive::models::StructuredTools::Declared;
     default_models.brain = metered.clone();
     default_models.speech = harness.clone();
     default_models.motor = harness.clone();
@@ -1094,7 +1036,11 @@ async fn priced_turns_persist_individual_costs_and_replayable_click_history() {
         })
         .await
         .unwrap();
-        tx.unbounded_send(BrainEvent::Finished).unwrap();
+        tx.unbounded_send(BrainEvent::TaskFinish(deskdive::control::TaskFinish {
+            status: deskdive::control::FinishDisposition::Completed,
+            summary: "Click completed".into(),
+        }))
+        .unwrap();
         assert!(cmd.await.unwrap().is_success());
         if turn_idx == 1 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -1252,7 +1198,7 @@ async fn ipc_rejects_forged_requests_and_oversized_frames_before_dispatch() {
 
 #[tokio::test]
 async fn dry_run_submit_over_daemon_ipc_preserves_planned_outcome_for_mcp() {
-    use deskdive::control::ExecutionMode;
+    use deskdive::control::TaskKind;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     struct ServerIpc(DaemonServer);
     impl DaemonIpc for ServerIpc {
@@ -1268,10 +1214,10 @@ async fn dry_run_submit_over_daemon_ipc_preserves_planned_outcome_for_mcp() {
     let dir = tempfile::tempdir().unwrap();
     let io = Arc::new(support::Harness::default());
     let mut cfg = support::config();
-    cfg.execution_mode = ExecutionMode::DryRun;
+    cfg.task_kind = TaskKind::Plan;
     let control = io.start_with_config(cfg).await;
     let mut app = AppConfig::default();
-    app.control.execution_mode = ExecutionMode::DryRun;
+    app.control.task_kind = TaskKind::Plan;
     let server = DaemonServer::new(
         control,
         Arc::new(FakeOverlay::new()),
@@ -1346,7 +1292,7 @@ async fn dry_run_submit_over_daemon_ipc_preserves_planned_outcome_for_mcp() {
 #[tokio::test]
 async fn ipc_v2_review_is_optional_on_status_and_registration_and_absent_from_settings() {
     use deskdive::{
-        control::{AppScope, ReviewPolicy, ReviewStatus, SupervisionStatus},
+        control::{AppScope, HandoffStatus, SupervisionStatus},
         host::{ExternalReply, ExternalRequest, SurfaceCapabilities},
     };
     use serde_json::json;
@@ -1368,17 +1314,15 @@ async fn ipc_v2_review_is_optional_on_status_and_registration_and_absent_from_se
 
     for review in [
         None,
-        Some(ReviewStatus {
-            review_policy: ReviewPolicy::Standard,
+        Some(HandoffStatus {
             app_scope: AppScope::Denylist,
-            require_verified_non_protected_entry: true,
             local_resume_required: true,
             handoff_ready: Some(true),
         }),
     ] {
         let supervision = status.session.supervision.as_mut().unwrap();
-        supervision.review = review;
-        caps.review = review;
+        supervision.handoff = review;
+        caps.handoff = review;
         let wire = serde_json::to_value(&*supervision).unwrap();
         let expected = review.map(|value| json!(value));
         assert_eq!(wire.get("review"), expected.as_ref());
@@ -1405,7 +1349,7 @@ async fn ipc_v2_review_is_optional_on_status_and_registration_and_absent_from_se
         serde_json::from_value::<IpcRequest>(json!({"update_settings":override_policy})).is_err()
     );
     let mut surface = json!(caps.surface);
-    surface["review"] = json!(caps.review);
+    surface["review"] = json!(caps.handoff);
     assert!(serde_json::from_value::<SurfaceCapabilities>(surface).is_err());
     server.control().stop().await.unwrap();
 }
@@ -1466,7 +1410,7 @@ async fn handoff_closes_a_stalled_observation_response_before_resume() {
             .unwrap()
             .supervision
             .unwrap()
-            .review
+            .handoff
             .unwrap()
             .handoff_ready
             != Some(true)
@@ -1922,14 +1866,11 @@ mod passive_watch {
         fn verify_frames(&self, _: Ctx, _: VerifyFramesInput) -> Decision<Verdict> {
             unreachable!()
         }
-        fn risk_escalation(&self, _: Ctx, _: RiskInput) -> Decision<RiskEscalation> {
-            unreachable!()
-        }
         fn rerank_candidates(&self, _: Ctx, _: RerankInput) -> Decision<RerankVerdict> {
             unreachable!()
         }
         fn assess_condition(&self, ctx: Ctx, input: ConditionInput) -> Decision<ConditionVerdict> {
-            assert_eq!(ctx.execution_mode, ExecutionMode::Guide);
+            assert_eq!(ctx.task_kind, TaskKind::Guide);
             assert_eq!(input.condition, "ready?");
             if ctx.budget.as_ref().is_some_and(BudgetGuard::exceeded) {
                 return Box::pin(async { Err(ModelError::Unavailable("budget exhausted".into())) });
@@ -2168,11 +2109,10 @@ mod passive_watch {
 
     #[tokio::test]
     async fn handoff_waits_for_passive_workers_after_the_capture_future_is_dropped() {
-        use deskdive::control::{Action, ResultMsg, ReviewPolicy, SessionState, Update};
+        use deskdive::control::{Action, ResultMsg, SessionState, Update};
         for (watch, tap) in [(false, false), (true, false), (false, true)] {
             let dir = tempfile::tempdir().unwrap();
             let mut app = config("ollama");
-            app.control.review_policy = ReviewPolicy::Unattended;
             app.frame_tap.enabled = tap;
             let io = Arc::new(support::Harness {
                 entry: Some(desktop::TextEntryEvidence::Protected),
@@ -2223,7 +2163,8 @@ mod passive_watch {
                     loop {
                         let status = control.status().await.unwrap();
                         assert_eq!(status.state, SessionState::Paused);
-                        if status.supervision.unwrap().review.unwrap().handoff_ready == Some(true) {
+                        if status.supervision.unwrap().handoff.unwrap().handoff_ready == Some(true)
+                        {
                             return;
                         }
                         tokio::task::yield_now().await;
@@ -2615,18 +2556,15 @@ async fn status_reports_live_voice_device_recovery_and_degraded_states() {
 mod v05_ipc {
     use super::*;
     use deskdive::{
-        control::{
-            ControlStatus, InterventionKind, PauseCause, ProposalOrigin, RefusalCode, SessionState,
-        },
+        control::{ControlStatus, InterventionKind, ProposalOrigin, RefusalCode, SessionState},
         host::{
             ActRequest, ClientId, ExternalAction, ExternalReply, ExternalRequest, HostError,
-            IpcHost, ObserveResult, RequestId, RequestState, SubmissionOutcome,
+            IpcHost, RequestId, RequestState,
         },
         session_events::{SessionEvent, SessionFact},
-        surface::{ConnectionBinding, ConnectionScope, local::LocalListener},
     };
     use std::{sync::atomic::Ordering, time::Duration};
-    use tokio::{io::AsyncReadExt, net::UnixStream, task::JoinHandle, time::timeout};
+    use tokio::{io::AsyncReadExt, task::JoinHandle, time::timeout};
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -2783,6 +2721,7 @@ mod v05_ipc {
                 roi: None,
                 max_size: None,
                 since_observation_id: None,
+                full_desktop: false,
             })
         };
         let ExternalReply::Image { viewport, .. } = observe().await else {
@@ -2832,9 +2771,8 @@ mod v05_ipc {
 
     #[tokio::test]
     async fn ipc_tightening_and_session_reset_preserve_the_execution_ceiling() {
-        use deskdive::control::{ReviewPolicy, SessionResetOutcome, SessionResetReason};
-        let mut app = AppConfig::default();
-        app.control.review_policy = ReviewPolicy::Unattended;
+        use deskdive::control::{SessionResetOutcome, SessionResetReason};
+        let app = AppConfig::default();
         let f = Fixture::start(&app).await;
         let before = f.status().await;
         let client = f.register().await;
@@ -2848,18 +2786,17 @@ mod v05_ipc {
             })
         };
         assert!(matches!(
-            settings.request(mode(ExecutionMode::Guide)).await.unwrap(),
-            IpcResponse::Settings(settings) if settings.mode == ExecutionMode::Guide
+            settings.request(mode(TaskKind::Guide)).await.unwrap(),
+            IpcResponse::Settings(settings) if settings.mode == TaskKind::Guide
         ));
         let paused = f.status().await;
         assert_eq!(paused.state, SessionState::Paused);
         assert_ne!(paused.execution_epoch, before.execution_epoch);
-        let review = paused.supervision.unwrap().review.unwrap();
-        assert_eq!(review.review_policy, ReviewPolicy::Standard);
-        assert!(review.local_resume_required);
+        let handoff = paused.supervision.unwrap().handoff.unwrap();
+        assert!(!handoff.local_resume_required);
         assert!(paused.grant_owner.is_none());
         assert!(matches!(
-            settings.request(mode(ExecutionMode::Standard)).await.unwrap(),
+            settings.request(mode(TaskKind::Run)).await.unwrap(),
             IpcResponse::Error { code, .. } if code == "local_mode_change_required"
         ));
         let IpcResponse::Reset(SessionResetOutcome::Reset {
@@ -2875,17 +2812,17 @@ mod v05_ipc {
         assert_eq!(reset.state, SessionState::Paused);
         let supervision = reset.supervision.unwrap();
         assert!(!supervision.external_working);
-        assert_eq!(supervision.review, Some(review));
+        assert_eq!(supervision.handoff, Some(handoff));
         assert!(matches!(
             f.ipc.request(IpcRequest::Resume).await.unwrap(),
-            IpcResponse::Error { .. }
+            IpcResponse::Accepted
         ));
         let ExternalReply::Registered(caps) = f.external(ExternalRequest::RegisterClient).await
         else {
             panic!("missing registration after reset");
         };
         assert_ne!(caps.client_scope, client);
-        assert_eq!(caps.review, Some(review));
+        assert_eq!(caps.handoff, Some(handoff));
         assert!(!caps.action_admission);
         assert!(caps.operations.release && caps.operations.get_result);
         assert!(f.io.applied.lock().unwrap().is_empty());
@@ -2976,158 +2913,6 @@ mod v05_ipc {
             IpcResponse::Error { .. }
         ));
         fixture.close().await;
-    }
-
-    #[tokio::test]
-    async fn persistent_controller_loss_revokes_review_but_short_lived_ipc_keeps_it() {
-        let mut app = AppConfig::default();
-        app.control.execution_mode = ExecutionMode::StepConfirm;
-        for (persistent, explicit) in [(false, true), (true, true), (true, false)] {
-            let f = Fixture::start(&app).await;
-            let ordinary = f.register().await;
-            let (client, connection) = if persistent {
-                let endpoint =
-                    LocalListener::endpoint(f.ipc.endpoint(), ConnectionScope::Controller);
-                let (binding, stream) = timeout(Duration::from_secs(3), async {
-                    let mut stream = UnixStream::connect(&endpoint).await.unwrap();
-                    let len = stream.read_u32().await.unwrap() as usize;
-                    assert!((1..=deskdive::surface::frame::MAX_METADATA_BYTES).contains(&len));
-                    let mut bytes = vec![0; len];
-                    stream.read_exact(&mut bytes).await.unwrap();
-                    let binding: ConnectionBinding = rmp_serde::from_slice(&bytes).unwrap();
-                    (binding, stream)
-                })
-                .await
-                .unwrap();
-                assert_eq!(binding.scope, ConnectionScope::Controller);
-                assert_eq!(binding.session_id, f.status().await.session_id);
-                assert_ne!(binding.registration_id, ordinary);
-                (binding.registration_id, Some(stream))
-            } else {
-                (ordinary, None)
-            };
-
-            let turn = if explicit {
-                let origin = f.begin(client).await;
-                let working = f.status().await;
-                assert!(working.supervision.as_ref().unwrap().external_working);
-                assert_eq!(working.grant_owner, None);
-                assert_eq!(
-                    f.get_result(client, 1).await,
-                    RequestState::Begun(origin.clone())
-                );
-                origin.turn_id
-            } else {
-                0
-            };
-            let reply = f
-                .external(ExternalRequest::Observe {
-                    client,
-                    include_image: true,
-                    monitor_id: None,
-                    roi: None,
-                    max_size: None,
-                    since_observation_id: None,
-                })
-                .await;
-            let ExternalReply::Image {
-                viewport,
-                result: ObserveResult::Full(_),
-            } = reply
-            else {
-                panic!("expected synthetic image observation: {reply:?}");
-            };
-            let reply = f
-                .external(ExternalRequest::Act {
-                    client,
-                    request_id: RequestId(2),
-                    action: ActRequest {
-                        observation: viewport.source,
-                        coordinates: Default::default(),
-                        action: ExternalAction::Update(point_move()),
-                        options: Default::default(),
-                    },
-                })
-                .await;
-            let ExternalReply::Result(RequestState::Submitted(ref submitted)) = reply else {
-                panic!("expected pending review: {reply:?}");
-            };
-            let SubmissionOutcome::Reviewing(review_id) = submitted.outcome else {
-                panic!("expected pending review: {submitted:?}");
-            };
-            let reviewing = f.status().await;
-            assert_eq!(reviewing.state, SessionState::Reviewing);
-            assert_eq!(reviewing.review_id, Some(review_id.0));
-            assert_eq!(reviewing.grant_owner, Some(GrantOwner::Mcp));
-            assert_eq!(
-                f.get_result(client, 2).await,
-                RequestState::Submitted(submitted.clone())
-            );
-            assert!(f.io.applied.lock().unwrap().is_empty());
-
-            if persistent {
-                // Only the liveness connection is dropped here. All the ordinary
-                // request-response exchanges have already ended.
-                f.io.trace.lock().unwrap().clear();
-                drop(connection);
-                let paused = timeout(Duration::from_secs(3), async {
-                    loop {
-                        let state = f.status().await;
-                        if state.state == SessionState::Paused && state.grant_owner.is_none() {
-                            break state;
-                        }
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
-                assert_eq!(paused.pause_cause, Some(PauseCause::ExternalInput));
-                assert_ne!(paused.execution_epoch, reviewing.execution_epoch);
-                assert!(!paused.supervision.as_ref().unwrap().external_working);
-                assert!(paused.review_id.is_none());
-                assert_eq!(
-                    f.get_result(client, 2).await,
-                    RequestState::Refused(RefusalCode::ResultUnavailable)
-                );
-                assert!(f.io.applied.lock().unwrap().is_empty());
-                assert!(f.io.trace.lock().unwrap().contains(&"release"));
-                assert_eq!(
-                    f.ipc.request(IpcRequest::Resume).await.unwrap(),
-                    IpcResponse::Accepted
-                );
-                let next = f.begin(ordinary).await;
-                assert!(next.turn_id > turn);
-                f.finish(ordinary, next.turn_id, 2).await;
-            } else {
-                // The initiating request connection is gone. Only a local review
-                // decision can settle the pending action.
-                let mut outcomes = f.server.control().review_outcomes();
-                f.io.confirm(review_id.0);
-                let (id, result) = timeout(Duration::from_secs(3), outcomes.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(id, review_id.0);
-                assert!(result.is_ok(), "{result:?}");
-                let settled = f.get_result(client, 2).await;
-                assert!(
-                    matches!(settled, RequestState::Submitted(ref reply) if matches!(reply.outcome, SubmissionOutcome::Applied { .. })),
-                    "{settled:?}"
-                );
-                assert_eq!(f.io.applied.lock().unwrap().len(), 1);
-                assert_eq!(f.status().await.grant_owner, None);
-                f.finish(client, turn, 3).await;
-                assert_eq!(
-                    f.external(ExternalRequest::RetireClient { client }).await,
-                    ExternalReply::Acknowledged
-                );
-                assert_eq!(
-                    f.get_result(client, 1).await,
-                    RequestState::Refused(RefusalCode::ResultUnavailable)
-                );
-            }
-            f.close().await;
-        }
     }
 
     #[tokio::test]
@@ -3501,5 +3286,58 @@ async fn obsolete_status_owner_cannot_be_used_as_execution_authority() {
     );
     assert!(
         matches!(server.request(request).await, IpcResponse::Error { code, .. } if code == "shell_unavailable")
+    );
+}
+
+#[test]
+fn v2_strict_readers_keep_original_mode_tags_and_cannot_restore_approval() {
+    use serde_json::json;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldSettings {
+        mode: String,
+        #[serde(rename = "revision")]
+        _revision: u64,
+        #[serde(rename = "pacing")]
+        _pacing: String,
+        #[serde(rename = "motion_trail")]
+        _trail: bool,
+        #[serde(rename = "skin")]
+        _skin: String,
+        #[serde(rename = "locale")]
+        _locale: String,
+        #[serde(rename = "hud_anchor")]
+        _anchor: String,
+        #[serde(rename = "hud_style")]
+        _style: String,
+        #[serde(rename = "muted")]
+        _muted: bool,
+    }
+    assert_eq!(deskdive::daemon::IPC_PROTOCOL_VERSION, 2);
+    for (kind, tag) in [
+        (TaskKind::Run, "standard"),
+        (TaskKind::Plan, "dry_run"),
+        (TaskKind::Guide, "guide"),
+    ] {
+        let settings = RuntimeSettings {
+            mode: kind,
+            ..Default::default()
+        };
+        let bytes = rmp_serde::to_vec_named(&settings).unwrap();
+        let old: OldSettings = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(old.mode, tag);
+        assert_eq!(
+            rmp_serde::from_slice::<RuntimeSettings>(&bytes).unwrap(),
+            settings
+        );
+    }
+    for mode in ["step_confirm", "step-confirm", "dry_run", "plan"] {
+        let patch: RuntimeSettingsPatch = serde_json::from_value(json!({"mode":mode})).unwrap();
+        assert_eq!(patch.mode, Some(TaskKind::Plan));
+        assert_eq!(json!(patch)["mode"], "dry_run");
+    }
+    assert!(
+        serde_json::from_value::<RuntimeSettingsPatch>(json!({"mode":"run","unknown":true}))
+            .is_err()
     );
 }

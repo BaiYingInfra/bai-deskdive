@@ -148,7 +148,12 @@ async fn cancel_pending_authorization_waits_for_retirement() {
     }
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut service = Service::start().await;
-        let desktop = WaylandDesktop::new().unwrap();
+        // Input without monitoring cannot authorize a RemoteDesktop prompt.
+        let desktop = WaylandDesktop::with_settings(&ControlSettings {
+            wayland_input: true,
+            ..Default::default()
+        })
+        .unwrap();
         let mut capture = desktop.observe(CaptureRequest::default());
         let request = tokio::select! {
             _ = &mut capture => panic!("published before consent"),
@@ -190,6 +195,7 @@ async fn combined_consent_is_ephemeral_and_shutdown_discards_inflight_frames() {
         fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
         let desktop = WaylandDesktop::with_settings(&ControlSettings {
             wayland_input: true,
+            wayland_monitor: true,
             wayland_restore_token: true,
             ..Default::default()
         })
@@ -237,7 +243,9 @@ async fn combined_consent_is_ephemeral_and_shutdown_discards_inflight_frames() {
         assert!(frame.pointer.is_none());
         assert!(!desktop.capabilities().input_injection);
         assert!(!desktop.supports_hold());
-        assert!(!desktop.capabilities().keyboard_confirmation);
+        let proof = desktop.wayland_evidence().unwrap();
+        assert!(!proof.focus_and_hit_ownership);
+        assert!(!proof.supports_pointer(true) && !proof.supports_keyboard(true));
         let mut late = desktop.observe_passive(CaptureRequest::default());
         assert!(futures::poll!(&mut late).is_pending());
         let mut idle = desktop.wait_passive_captures_idle();
@@ -255,6 +263,49 @@ async fn combined_consent_is_ephemeral_and_shutdown_discards_inflight_frames() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn visibility_changes_invalidate_cached_frames_without_starting_a_portal() {
+    use deskdive::config::{BoundariesConfig, PrivacyConfig};
+    use deskdive::desktop::{AppCoverage, Rect};
+    if private_portal("visibility_changes_invalidate_cached_frames_without_starting_a_portal") {
+        return;
+    }
+    let desktop = WaylandDesktop::new().unwrap();
+    let source = Rect {
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 360,
+    };
+    let initial = desktop.visibility_revision();
+    desktop.configure_boundaries(&BoundariesConfig::default());
+    assert_eq!(desktop.visibility_revision(), initial);
+    assert_eq!(desktop.app_coverage(source, &[]), AppCoverage::Covered);
+    desktop.configure_boundaries(&BoundariesConfig {
+        protect_password_managers: false,
+        ..Default::default()
+    });
+    let revision = desktop.visibility_revision();
+    assert_ne!(revision, initial);
+    assert_eq!(desktop.app_coverage(source, &[]), AppCoverage::Covered);
+    let policy = PrivacyConfig {
+        allowed_apps: vec!["Editor".into()],
+        ..Default::default()
+    };
+    assert!(desktop.configure_visibility(&policy).is_err());
+    assert_ne!(desktop.visibility_revision(), revision);
+    assert_eq!(desktop.app_coverage(source, &[]), AppCoverage::Uncertain);
+    assert!(!desktop.capabilities().capture);
+    for capture in [
+        desktop.observe(Default::default()),
+        desktop.observe_passive(Default::default()),
+    ] {
+        assert!(
+            matches!(capture.await, Err(DesktopError::Unavailable(detail)) if detail.contains("coverage"))
+        );
+    }
 }
 
 #[tokio::test]

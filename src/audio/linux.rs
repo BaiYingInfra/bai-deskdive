@@ -16,8 +16,6 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::models::speech::PlaybackEcho;
-use crate::recording::audio::timestamp_ns;
 
 pub struct LinuxAudio {
     arecord: PathBuf,
@@ -25,8 +23,7 @@ pub struct LinuxAudio {
     pub(super) microphone: Option<String>,
     voice_state: Arc<Mutex<VoiceDeviceState>>,
     output: Mutex<Output>,
-    echo: PlaybackEcho,
-    tap: Option<Arc<AudioTap>>,
+    session: Arc<AudioSession>,
 }
 
 #[derive(Default)]
@@ -35,10 +32,12 @@ struct Output {
     current: Option<Arc<Session>>,
 }
 
+type PlaybackPacket = (Option<PlaybackKey>, Pcm);
+
 /// A contiguous burst of audio shares a single aplay process. Cancellation
 /// never waits behind the data channel, even when the child's pipe is full.
 struct Session {
-    tx: mpsc::Sender<Pcm>,
+    tx: mpsc::Sender<PlaybackPacket>,
     stop: CancellationToken,
     worker: AbortHandle,
     completion: Shared<BoxFuture<'static, Result<(), String>>>,
@@ -57,7 +56,10 @@ impl LinuxAudio {
 
     pub fn with_tap(tap: Option<Arc<AudioTap>>) -> Self {
         let mut audio = Self::new();
-        audio.tap = tap;
+        audio.session = Arc::new(AudioSession {
+            tap,
+            ..Default::default()
+        });
         audio
     }
 
@@ -69,9 +71,45 @@ impl LinuxAudio {
             microphone: None,
             voice_state: Arc::default(),
             output: Mutex::default(),
-            echo: PlaybackEcho::default(),
-            tap: None,
+            session: Arc::default(),
         }
+    }
+
+    fn enqueue(
+        &self,
+        key: Option<PlaybackKey>,
+        mut pcm: Pcm,
+    ) -> BoxFuture<'_, Result<(), AudioError>> {
+        let generation = self.output.lock().unwrap().generation;
+        Box::pin(async move {
+            while !pcm.is_empty() {
+                let session = {
+                    let mut output = self.output.lock().unwrap();
+                    if generation != output.generation {
+                        return Ok(());
+                    }
+                    let Some(active) = &output.current else {
+                        output.current = Some(Arc::new(Session::start(
+                            &self.aplay,
+                            (key, pcm),
+                            self.session.clone(),
+                        )?));
+                        return Ok(());
+                    };
+                    active.clone()
+                };
+                if !session.stop.is_cancelled() {
+                    match session.tx.send((key, pcm)).await {
+                        Ok(()) => return Ok(()),
+                        Err(error) => (_, pcm) = error.0,
+                    }
+                }
+                // EOF was already sent. Wait for the device to drain before
+                // opening a new process, unless a flush invalidated this frame.
+                self.finish(session).await?;
+            }
+            Ok(())
+        })
     }
 
     async fn finish(&self, session: Arc<Session>) -> Result<(), AudioError> {
@@ -84,7 +122,7 @@ impl LinuxAudio {
         {
             // The last pipe write may have raced the cancellation request.
             if session.stop.is_cancelled() {
-                self.echo.interrupted();
+                self.session.echo.interrupted();
             }
             output.current = None;
         }
@@ -106,54 +144,39 @@ impl AudioBackend for LinuxAudio {
         PlaybackPrecision::Unknown
     }
 
-    fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
+    fn session(&self) -> Option<&AudioSession> {
+        Some(&self.session)
+    }
+
+    fn active_devices(&self) -> (Option<String>, Option<String>) {
+        let output = std::env::var("PULSE_SINK")
+            .ok()
+            .filter(|sink| !sink.trim().is_empty());
+        (self.microphone.clone(), output)
+    }
+
+    fn capture_timed_16k(&self) -> CaptureStream {
         let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
         tokio::spawn(capture(
             self.arecord.clone(),
             self.microphone.clone(),
             tx,
-            self.tap.clone(),
+            self.session.clone(),
             self.voice_state.clone(),
         ));
-        self.echo.capture(capture_stream(rx))
+        self.session.capture_stream(rx)
     }
 
     fn voice_device_state(&self) -> VoiceDeviceState {
         self.voice_state.lock().unwrap().clone()
     }
 
-    fn play_24k(&self, mut pcm: Pcm) -> BoxFuture<'_, Result<(), AudioError>> {
-        let generation = self.output.lock().unwrap().generation;
-        Box::pin(async move {
-            while !pcm.is_empty() {
-                let session = {
-                    let mut output = self.output.lock().unwrap();
-                    if generation != output.generation {
-                        return Ok(());
-                    }
-                    let Some(active) = &output.current else {
-                        output.current = Some(Arc::new(Session::start(
-                            &self.aplay,
-                            pcm,
-                            self.tap.clone(),
-                            self.echo.clone(),
-                        )?));
-                        return Ok(());
-                    };
-                    active.clone()
-                };
-                if !session.stop.is_cancelled() {
-                    match session.tx.send(pcm).await {
-                        Ok(()) => return Ok(()),
-                        Err(error) => pcm = error.0,
-                    }
-                }
-                // EOF was already sent. Wait for the device to drain before
-                // opening a new process, unless a flush invalidated this frame.
-                self.finish(session).await?;
-            }
-            Ok(())
-        })
+    fn play_24k(&self, pcm: Pcm) -> BoxFuture<'_, Result<(), AudioError>> {
+        self.enqueue(None, pcm)
+    }
+
+    fn play_keyed_24k(&self, key: PlaybackKey, pcm: Pcm) -> BoxFuture<'_, Result<(), AudioError>> {
+        self.enqueue(Some(key), pcm)
     }
 
     fn flush_playback(&self) -> BoxFuture<'_, Result<(), AudioError>> {
@@ -162,7 +185,7 @@ impl AudioBackend for LinuxAudio {
                 let mut output = self.output.lock().unwrap();
                 output.generation += 1;
                 let Some(active) = &output.current else {
-                    self.echo.interrupted();
+                    self.session.echo.interrupted();
                     return Ok(());
                 };
                 active.stop.cancel();
@@ -239,8 +262,8 @@ pub(super) async fn list_microphones() -> Result<Vec<Microphone>, AudioError> {
 pub(super) async fn capture(
     program: PathBuf,
     device: Option<String>,
-    tx: mpsc::Sender<Result<Pcm, AudioError>>,
-    tap: Option<Arc<AudioTap>>,
+    tx: CaptureTx,
+    session: Arc<AudioSession>,
     state: Arc<Mutex<VoiceDeviceState>>,
 ) {
     let mut cmd = command(&program, "16000");
@@ -254,7 +277,7 @@ pub(super) async fn capture(
             let result = tokio::select! {
                 biased;
                 _ = tx.closed() => Ok(()),
-                result = read_frames(&mut child, &tx, tap.as_deref(), &state) => result,
+                result = read_frames(&mut child, &tx, &session, &state) => result,
             };
             if child.id().is_some() {
                 let _ = child.kill().await;
@@ -273,14 +296,14 @@ pub(super) async fn capture(
 
 async fn read_frames(
     child: &mut Child,
-    tx: &mpsc::Sender<Result<Pcm, AudioError>>,
-    tap: Option<&AudioTap>,
+    tx: &CaptureTx,
+    session: &AudioSession,
     state: &Mutex<VoiceDeviceState>,
 ) -> io::Result<()> {
     let mut stdout = child.stdout.take().unwrap();
     let mut frame = [0; CAPTURE_SAMPLES * 2];
     let mut filled = 0;
-    let mut next_ns = 0;
+    let mut cursor = MicCursor::default();
     let mut first = true;
     let mut deadline = Instant::now() + PACKET_TIMEOUT;
     loop {
@@ -301,17 +324,19 @@ async fn read_frames(
                     .iter()
                     .map(|bytes| i16::from_le_bytes(*bytes))
                     .collect();
-                if let Some(tap) = tap.filter(|tap| tap.is_active()) {
-                    // arecord can deliver several packets in a single burst.
-                    let duration =
-                        samples.len() as u64 * 1_000_000_000 / u64::from(TAP_MIC_RATE_HZ);
-                    let start = timestamp_ns().saturating_sub(duration).max(next_ns);
-                    tap.try_push_mic(start, &samples);
-                    next_ns = start + duration;
+                let interval = cursor.ending_at(session.clock.now_ns(), samples.len());
+                // Let an active consumer drain kernel pipe bursts before dropping.
+                for _ in 0..4 {
+                    if tx.capacity() > 0 || tx.is_closed() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
                 }
-                tx.send(Ok(samples))
-                    .await
-                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                if let Err(mpsc::error::TrySendError::Closed(_)) =
+                    session.try_capture(tx, interval, samples)
+                {
+                    return Ok(());
+                }
             }
             if read == 0 {
                 if !filled.is_multiple_of(2) {
@@ -333,9 +358,8 @@ async fn read_frames(
 impl Session {
     fn start(
         program: &Path,
-        first: Pcm,
-        tap: Option<Arc<AudioTap>>,
-        echo: PlaybackEcho,
+        first: PlaybackPacket,
+        session: Arc<AudioSession>,
     ) -> Result<Self, AudioError> {
         let mut child = command(program, "24000")
             .stdin(Stdio::piped())
@@ -348,7 +372,7 @@ impl Session {
             tokio::select! {
                 biased;
                 _ = cancelled.cancelled() => child.kill().await,
-                result = write_frames(&mut child, first, rx, tap.as_deref(), &echo) => {
+                result = write_frames(&mut child, first, rx, &session) => {
                     if result.is_err() && child.id().is_some() {
                         let _ = child.kill().await;
                     }
@@ -375,10 +399,9 @@ impl Session {
 
 async fn write_frames(
     child: &mut Child,
-    mut frame: Pcm,
-    mut rx: mpsc::Receiver<Pcm>,
-    tap: Option<&AudioTap>,
-    echo: &PlaybackEcho,
+    mut frame: PlaybackPacket,
+    mut rx: mpsc::Receiver<PlaybackPacket>,
+    session: &AudioSession,
 ) -> io::Result<()> {
     // Allow two 20 ms packet intervals before signalling EOF to aplay.
     const IDLE: Duration = Duration::from_millis(40);
@@ -386,22 +409,18 @@ async fn write_frames(
     // signal the player before closing its pipe can trigger a device drain.
     let stdin = child.stdin.as_mut().unwrap();
     let mut buffer = [0; 4096];
-    let mut next_ns = 0;
+    let mut cursor = PlaybackCursor::default();
     loop {
-        for samples in frame.chunks(buffer.len() / 2) {
+        let (key, pcm) = frame;
+        for samples in pcm.chunks(buffer.len() / 2) {
             for (sample, bytes) in samples.iter().zip(buffer.as_chunks_mut::<2>().0.iter_mut()) {
                 *bytes = sample.to_le_bytes();
             }
             stdin.write_all(&buffer[..samples.len() * 2]).await?;
-            echo.speaker(samples);
-            if let Some(tap) = tap.filter(|tap| tap.is_active()) {
-                // Pipe acceptance gives a recording timestamp. aplay exposes
-                // no device cursor that could confirm what the user heard.
-                let start = timestamp_ns().max(next_ns);
-                tap.try_push_playback(start, samples);
-                next_ns =
-                    start + samples.len() as u64 * 1_000_000_000 / u64::from(TAP_PLAYBACK_RATE_HZ);
-            }
+            let interval = cursor.stamp(session.clock.now_ns(), samples.len());
+            session.echo.speaker(samples);
+            // Pipe acceptance provides no device cursor.
+            session.playback(key, interval, PlaybackPrecision::Unknown, samples);
         }
         frame = match timeout(IDLE, rx.recv()).await {
             Ok(Some(next)) => next,
@@ -494,17 +513,17 @@ mod tests {
         assert!(broken, "pipe read end did not close after child exit");
         child.stdin = Some(pipe);
         let (_, rx) = mpsc::channel(1);
-        let error = write_frames(
-            &mut child,
-            vec![123; 480],
-            rx,
-            Some(&tap),
-            &PlaybackEcho::default(),
-        )
-        .await
-        .unwrap_err();
+        let session = AudioSession {
+            tap: Some(tap),
+            ..Default::default()
+        };
+        let mut timing = session.subscribe_playback();
+        let error = write_frames(&mut child, (None, vec![123; 480]), rx, &session)
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         assert!(frames.try_recv().is_err());
+        assert!(timing.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -527,17 +546,30 @@ mod tests {
         );
         audio.aplay = program("play", "cat > accepted");
 
-        let mut input = audio.capture_16k();
-        assert_eq!(input.next().await.unwrap().unwrap(), [0; 320]);
-        assert_eq!(input.next().await.unwrap().unwrap(), [0x1234, i16::MIN]);
+        let mut input = audio.capture_timed_16k();
+        let packet = input.next().await.unwrap().unwrap();
+        let partial = input.next().await.unwrap().unwrap();
+        assert_eq!(packet.samples, [0; 320]);
+        assert_eq!(partial.samples, [0x1234, i16::MIN]);
+        assert_eq!(partial.interval.end_ns - partial.interval.start_ns, 125_000);
         assert!(input.next().await.is_none());
         let mic = frames.try_recv().unwrap();
         let tail = frames.try_recv().unwrap();
+        let clock = audio.session.clock;
+        assert_eq!(
+            mic.timestamp_ns,
+            clock.recording_ns(packet.interval.start_ns)
+        );
+        assert_eq!(
+            tail.timestamp_ns,
+            clock.recording_ns(partial.interval.start_ns)
+        );
         assert_eq!(mic.source, TapSource::Mic16k);
         assert_eq!(mic.samples, [0; 320]);
         assert_eq!(tail.samples, [0x1234, i16::MIN]);
         assert!(tail.timestamp_ns >= mic.timestamp_ns + 20_000_000);
 
+        let mut timing = audio.session.subscribe_playback();
         audio.play_24k(vec![123; 480]).await.unwrap();
         audio.play_24k(vec![-234; 480]).await.unwrap();
         assert_eq!(audio.playback_precision(), PlaybackPrecision::Unknown);
@@ -553,6 +585,10 @@ mod tests {
         assert!(audio.playback_position().is_none());
         let first = frames.try_recv().unwrap();
         let second = frames.try_recv().unwrap();
+        assert_eq!(
+            first.timestamp_ns,
+            clock.recording_ns(timing.try_recv().unwrap().interval.start_ns)
+        );
         assert_eq!(first.source, TapSource::Playback24k);
         assert_eq!(first.samples, [123; 480]);
         assert_eq!(second.samples, [-234; 480]);

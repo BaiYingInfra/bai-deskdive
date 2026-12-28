@@ -1,5 +1,5 @@
 //! Retained HUD surface snapshot for optional Windows operator recording compositing.
-//! Never affects `WDA_EXCLUDEFROMCAPTURE` or AI/MCP/review observations.
+//! Never affects `WDA_EXCLUDEFROMCAPTURE` or AI/MCP observations.
 
 use std::sync::{Arc, Mutex};
 

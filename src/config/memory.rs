@@ -47,7 +47,7 @@ impl std::fmt::Debug for MemorySnapshot {
 /// reference data and must never be included in event diagnostics.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EpochSnapshot {
-    pub execution_mode: crate::control::ExecutionMode,
+    pub task_kind: crate::control::TaskKind,
     pub anchors: crate::models::brain::history::PinnedAnchors,
     pub summary: String,
     pub memory: Option<MemorySnapshot>,
@@ -56,7 +56,7 @@ pub struct EpochSnapshot {
 impl std::fmt::Debug for EpochSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EpochSnapshot")
-            .field("execution_mode", &self.execution_mode)
+            .field("task_kind", &self.task_kind)
             .field("memory_revision", &self.memory.as_ref().map(|m| m.revision))
             .finish_non_exhaustive()
     }

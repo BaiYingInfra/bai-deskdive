@@ -1,14 +1,27 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
-use futures::{future::BoxFuture, stream::BoxStream};
+use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
-    sync::mpsc,
+    sync::{broadcast, mpsc},
     time::{Instant, sleep_until, timeout},
 };
 
-use crate::models::{PlaybackKey, PlaybackPrecision};
+use crate::{
+    config::AudioTopologyConfig,
+    models::{
+        AudioDropCounters, AudioDropStage, AudioInterval, PlaybackKey, PlaybackPrecision, TimedPcm,
+        speech::PlaybackEcho,
+    },
+    recording::audio::SessionClock,
+};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -50,13 +63,161 @@ fn packet_timeout(first: bool) -> &'static str {
     }
 }
 
-fn capture_stream(
-    mut receiver: mpsc::Receiver<Result<Pcm, AudioError>>,
-) -> BoxStream<'static, Result<Pcm, AudioError>> {
-    Box::pin(futures::stream::poll_fn(move |cx| receiver.poll_recv(cx)))
+pub use crate::models::Pcm;
+
+type CaptureResult = Result<TimedPcm, AudioError>;
+type CaptureTx = mpsc::Sender<CaptureResult>;
+pub type CaptureStream = BoxStream<'static, CaptureResult>;
+
+/// One bounded queue loss per rejected or evicted packet. Recorder tap losses
+/// and intentionally gated audio are accounted for separately.
+#[derive(Default)]
+pub struct AudioDrops {
+    capture: AtomicU64,
+    forward: AtomicU64,
 }
 
-pub use crate::models::Pcm;
+impl AudioDrops {
+    pub fn record(&self, stage: AudioDropStage) {
+        let counter = match stage {
+            AudioDropStage::Capture => &self.capture,
+            AudioDropStage::Forward => &self.forward,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn counters(&self) -> AudioDropCounters {
+        AudioDropCounters {
+            capture: self.capture.load(Ordering::Relaxed),
+            forward: self.forward.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// With unknown precision the interval describes submission only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaybackTiming {
+    pub key: Option<PlaybackKey>,
+    pub interval: AudioInterval,
+    pub precision: PlaybackPrecision,
+}
+
+impl PlaybackTiming {
+    pub fn confirmed_interval(self) -> Option<AudioInterval> {
+        (self.precision == PlaybackPrecision::Confirmed).then_some(self.interval)
+    }
+}
+
+/// Session-local timing and diagnostics are independent of recording.
+#[derive(Default)]
+pub struct AudioSession {
+    pub clock: SessionClock,
+    echo: PlaybackEcho,
+    tap: Option<Arc<AudioTap>>,
+    playback: OnceLock<broadcast::Sender<PlaybackTiming>>,
+}
+
+impl AudioSession {
+    pub fn set_topology(
+        &self,
+        config: &AudioTopologyConfig,
+        input: Option<&str>,
+        output: Option<&str>,
+    ) {
+        self.echo.set_topology(config, input, output);
+    }
+
+    pub fn verified_isolation(&self) -> bool {
+        self.echo.verified_isolation()
+    }
+
+    pub fn suppressed_count(&self) -> u64 {
+        self.echo.suppressed_count()
+    }
+
+    pub fn drops(&self) -> &AudioDrops {
+        &self.echo.drops
+    }
+
+    /// Metadata only. Subscribers can detect gaps via `RecvError::Lagged`.
+    pub fn subscribe_playback(&self) -> broadcast::Receiver<PlaybackTiming> {
+        self.playback
+            .get_or_init(|| broadcast::channel(64).0)
+            .subscribe()
+    }
+
+    fn capture_stream(&self, mut receiver: mpsc::Receiver<CaptureResult>) -> CaptureStream {
+        self.echo
+            .capture(futures::stream::poll_fn(move |cx| receiver.poll_recv(cx)).boxed())
+    }
+
+    fn try_capture(
+        &self,
+        tx: &CaptureTx,
+        interval: AudioInterval,
+        samples: Pcm,
+    ) -> Result<(), mpsc::error::TrySendError<CaptureResult>> {
+        if let Some(tap) = &self.tap {
+            tap.try_push_mic(self.clock.recording_ns(interval.start_ns), &samples);
+        }
+        let result = tx.try_send(Ok(TimedPcm { samples, interval }));
+        if matches!(result, Err(mpsc::error::TrySendError::Full(_))) {
+            self.drops().record(AudioDropStage::Capture);
+        }
+        result
+    }
+
+    fn playback(
+        &self,
+        key: Option<PlaybackKey>,
+        interval: AudioInterval,
+        precision: PlaybackPrecision,
+        samples: &[i16],
+    ) {
+        if let Some(tx) = self.playback.get() {
+            let _ = tx.send(PlaybackTiming {
+                key,
+                interval,
+                precision,
+            });
+        }
+        if let Some(tap) = &self.tap {
+            tap.try_push_playback(self.clock.recording_ns(interval.start_ns), samples);
+        }
+    }
+}
+
+/// One cursor per device stream. Bursts and callback jitter must not make
+/// successive packets overlap. Keep the fractional nanoseconds at 24 kHz.
+#[derive(Default)]
+struct SampleCursor<const RATE: u32> {
+    next_ns: u64,
+    remainder: u64,
+}
+
+impl<const RATE: u32> SampleCursor<RATE> {
+    fn stamp(&mut self, start_ns: u64, count: usize) -> AudioInterval {
+        let start_ns = start_ns.max(self.next_ns);
+        let duration = count as u64 * 1_000_000_000 + self.remainder;
+        self.remainder = duration % u64::from(RATE);
+        self.next_ns = start_ns + duration / u64::from(RATE);
+        AudioInterval {
+            start_ns,
+            end_ns: self.next_ns,
+            sample_rate_hz: RATE,
+        }
+    }
+}
+
+type MicCursor = SampleCursor<TAP_MIC_RATE_HZ>;
+type PlaybackCursor = SampleCursor<TAP_PLAYBACK_RATE_HZ>;
+
+impl MicCursor {
+    fn ending_at(&mut self, end_ns: u64, count: usize) -> AudioInterval {
+        let duration = count as u64 * 1_000_000_000 / u64::from(TAP_MIC_RATE_HZ);
+        self.stamp(end_ns.saturating_sub(duration), count)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Microphone {
@@ -144,13 +305,13 @@ pub async fn test_microphone(
         "arecord".into(),
         device.map(str::to_owned),
         tx,
-        None,
+        Arc::default(),
         Arc::default(),
     );
     // Pin even the default endpoint for the duration of the test so the
     // reported ID always refers to the device that supplied the samples.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let capture = native::capture(tx, Some(input.id.clone()), None, Arc::default());
+    let capture = native::capture(tx, Some(input.id.clone()), Arc::default(), Arc::default());
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let capture = async move { drop(tx) };
 
@@ -163,7 +324,7 @@ pub async fn test_microphone(
 async fn measure(
     input: Microphone,
     duration: Duration,
-    mut frames: mpsc::Receiver<Result<Pcm, AudioError>>,
+    mut frames: mpsc::Receiver<CaptureResult>,
 ) -> Result<MicrophoneTest, AudioError> {
     let mut report = MicrophoneTest {
         device: input,
@@ -186,7 +347,7 @@ async fn measure(
                 break;
             }
             frame = frames.recv() => {
-                let Some(samples) = frame.transpose()? else { break };
+                let Some(TimedPcm { samples, .. }) = frame.transpose()? else { break };
                 if samples.len() == CAPTURE_SAMPLES {
                     last = Instant::now();
                     report.packets += 1;
@@ -266,7 +427,28 @@ pub fn heard_prefix(
 }
 
 pub trait AudioBackend: Send + Sync {
-    fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>>;
+    /// Built-in backends share this clock and counters across device reopens.
+    fn session(&self) -> Option<&AudioSession> {
+        None
+    }
+    /// Active `(input_id, output_id)` endpoints used to verify `AudioTopologyProfile::Isolated`.
+    fn active_devices(&self) -> (Option<String>, Option<String>) {
+        (None, None)
+    }
+    /// Legacy backends cannot reconstruct sample timing at delivery.
+    fn capture_timed_16k(&self) -> CaptureStream {
+        futures::stream::once(async {
+            Err(AudioError::Unavailable(
+                "Microphone timing unavailable".into(),
+            ))
+        })
+        .boxed()
+    }
+    fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
+        self.capture_timed_16k()
+            .map(|frame| frame.map(|packet| packet.samples))
+            .boxed()
+    }
     fn play_24k(&self, pcm: Pcm) -> BoxFuture<'_, Result<(), AudioError>>;
     fn play_keyed_24k(&self, _key: PlaybackKey, pcm: Pcm) -> BoxFuture<'_, Result<(), AudioError>> {
         self.play_24k(pcm)

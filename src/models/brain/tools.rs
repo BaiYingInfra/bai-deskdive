@@ -13,24 +13,19 @@ use crate::{
     overlay::OverlayShape,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::models) enum FinishOnSuccess {
-    #[default]
-    Never,
-    OnExecuted,
-    OnConfirmed,
-}
-
-impl FinishOnSuccess {
-    fn for_tool(name: &str) -> Self {
-        match name {
-            "annotate" | "circle" | "box" | "arrow" | "label" | "clear" | "move" => {
-                Self::OnExecuted
-            }
-            "key" | "text" | "click" | "drag" | "scroll" => Self::OnConfirmed,
-            _ => Self::Never,
-        }
+pub(in crate::models) fn finish(
+    args: Value,
+    standalone: bool,
+) -> Result<crate::control::TaskFinish, ModelError> {
+    if !standalone {
+        return Err(invalid(
+            "finish requires a standalone call in a tool-enabled Run task",
+        ));
     }
+    if !args.is_object() {
+        return Err(invalid("finish requires an object"));
+    }
+    serde_json::from_value(args).map_err(|_| invalid("Invalid finish status or summary"))
 }
 
 pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
@@ -92,6 +87,9 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         )
     };
     vec![
+        json!({"name":crate::models::FINISH_TOOL_NAME,
+            "description":"End the task with a short summary. Call alone after checking the result or when blocked.",
+            "parameters":serde_json::from_str::<Value>(crate::models::FINISH_TOOL_SCHEMA).expect("finish schema")}),
         json!({"name":"save_screenshot","description":"Save one local screenshot on the operator's request.",
             "parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}),
         function(
@@ -102,7 +100,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "click",
-            "Move the pointer to a target and click it (defaults to one left click; no separate move call needed). After clicking, inspect the updated screenshot: if the requested change is now visible (even if verification reports uncertain), finish by replying briefly with no tool calls instead of clicking again.",
+            "Move to the target and click once with the left button by default. Check the updated screenshot before repeating a click.",
             json!({"target":target,
             "button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":u8::MAX}}),
             &["target"],
@@ -140,7 +138,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "stop",
-            "Shut down and exit the DeskDive assistant session immediately. Never call stop to complete a normal user request; finish by responding to the user with no tool calls instead.",
+            "Exit the DeskDive session immediately. Use only when the user asks to shut down DeskDive.",
             json!({}),
             &[],
         ),
@@ -187,7 +185,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "action_block",
-            "When blocks are enabled, propose 1 to 3 sequential steps. Use exactly one action per item. A review stops the sequence.",
+            "When blocks are enabled, propose 1 to 3 sequential steps. Use exactly one action per item.",
             json!({"steps":{"type":"array","minItems":1,"maxItems":ActionBlock::MAX_STEPS,
                 "items":{"type":"object","additionalProperties":false,"minProperties":1,"maxProperties":1,"properties":{
                     "move":{"type":"object","properties":{"target":target},"required":["target"]},
@@ -215,19 +213,6 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             &["intent", "target", "expected_effect"],
         ),
     ]
-}
-
-pub(in crate::models) fn allow_finish_on_success(tools: &mut [Value]) {
-    for tool in tools {
-        if FinishOnSuccess::for_tool(tool["name"].as_str().unwrap_or_default())
-            != FinishOnSuccess::Never
-        {
-            tool["parameters"]["properties"]["finish_on_success"] = json!({
-                "type":"boolean",
-                "description":"Set true when this single action completes the user's request and no further step or written answer is needed."
-            });
-        }
-    }
 }
 
 // Gemini's Schema protobuf rejects additionalProperties.
@@ -292,17 +277,14 @@ pub(in crate::models) struct RejectedBatch {
 pub(in crate::models) fn batch<'a>(
     motor: super::MotorMode,
     calls: impl Iterator<Item = &'a super::chat::Call>,
-    chat: bool,
-) -> Result<(Vec<Update>, FinishOnSuccess), RejectedBatch> {
+) -> Result<Vec<Update>, RejectedBatch> {
     let results: Vec<_> = calls
         .map(|call| {
             let args = call.args()?;
-            super::trace::tool(call, &args, chat);
-            checked(motor, &call.name, args, chat)
+            super::trace::tool(call, &args);
+            checked(motor, &call.name, args)
         })
         .collect();
-    let mut finish = FinishOnSuccess::Never;
-    let mut updates = Vec::with_capacity(results.len());
     if let Some(index) = results.iter().position(Result::is_err) {
         let responses = results.iter().map(feedback).collect();
         let mut results = results;
@@ -312,11 +294,7 @@ pub(in crate::models) fn batch<'a>(
             responses,
         });
     }
-    if let [Ok((_, rule))] = results.as_slice() {
-        finish = *rule;
-    }
-    updates.extend(results.into_iter().flatten().map(|(update, _)| update));
-    Ok((updates, finish))
+    Ok(results.into_iter().flatten().collect())
 }
 
 fn serialized_coordinates(text: &str) -> bool {
@@ -405,9 +383,8 @@ impl ActionBlock {
             }
             rest = rest.strip_prefix(';').ok_or_else(syntax)?.trim_start();
         }
-        let (Update::Block(block), _) =
-            checked(motor, "action_block", json!({"steps":steps}), false)
-                .map_err(|failure| failure.error)?
+        let Update::Block(block) = checked(motor, "action_block", json!({"steps":steps}))
+            .map_err(|failure| failure.error)?
         else {
             unreachable!()
         };
@@ -464,13 +441,11 @@ pub(super) fn schema(name: &str) -> Option<&'static Value> {
     SCHEMAS.iter().find(|tool| tool["name"] == name)
 }
 
-fn check_fields(name: &str, args: &Value, chat: bool) -> Result<(), ModelError> {
+fn check_fields(name: &str, args: &Value) -> Result<(), ModelError> {
     let schema = schema(name).ok_or_else(|| invalid("Unknown desktop tool"))?;
     if args.as_object().is_some_and(|args| {
-        args.keys().any(|key| {
-            !(chat && key == "finish_on_success")
-                && schema["parameters"]["properties"].get(key).is_none()
-        })
+        args.keys()
+            .any(|key| schema["parameters"]["properties"].get(key).is_none())
     }) {
         return Err(invalid(
             "Unexpected tool argument. Use only declared fields.",
@@ -497,7 +472,7 @@ pub(in crate::models) fn gateway_update(
             check_mode(motor, name, args)?;
             // Typed text and wait carry a string and a Duration, respectively.
             if !matches!(name.as_str(), "text" | "wait") {
-                check_fields(name, args, false)?;
+                check_fields(name, args)?;
             }
             normalize_action_targets(name, args, false)?;
         }
@@ -511,24 +486,18 @@ pub(in crate::models) fn checked(
     motor: super::MotorMode,
     name: &str,
     args: Value,
-    chat: bool,
-) -> Result<(Update, FinishOnSuccess), ToolError> {
+) -> Result<Update, ToolError> {
     let validate = || -> Result<_, ToolError> {
         if name == "save_screenshot" {
             if !args.as_object().is_some_and(|obj| obj.is_empty()) {
                 return Err(invalid("save_screenshot requires an empty object").into());
             }
-            return Ok((Update::StillExport, FinishOnSuccess::Never));
+            return Ok(Update::StillExport);
         }
         check_mode(motor, name, &args)?;
-        let finish = match args.get("finish_on_success") {
-            None | Some(Value::Null | Value::Bool(false)) => FinishOnSuccess::Never,
-            Some(Value::Bool(true)) => FinishOnSuccess::for_tool(name),
-            Some(_) => return Err(invalid("finish_on_success must be a boolean").into()),
-        };
         let update = parse(name, &args).and_then(validated)?;
-        check_fields(name, &args, chat)?;
-        Ok((update, finish))
+        check_fields(name, &args)?;
+        Ok(update)
     };
     validate().inspect_err(|failure| warn_rejected(name, &args, failure.code))
 }
@@ -549,9 +518,7 @@ fn warn_rejected(name: &str, args: &Value, tool_code: &'static str) {
 
 #[cfg(test)]
 pub(in crate::models) fn update(name: &str, args: Value) -> Result<Update, ModelError> {
-    checked(super::MotorMode::Unspecified, name, args, false)
-        .map(|(update, _)| update)
-        .map_err(|failure| failure.error)
+    checked(super::MotorMode::Unspecified, name, args).map_err(|failure| failure.error)
 }
 
 fn invalid(message: impl Into<String>) -> ModelError {
@@ -577,7 +544,12 @@ fn point(value: &Value, field: &str) -> Result<NormPoint, ModelError> {
     let axis = |key: &str| {
         value[key]
             .as_f64()
-            .ok_or_else(|| invalid(format!("{field}.{key} must be a number in [0,1]")))
+            .filter(|v| (0.0..=1.0).contains(v))
+            .ok_or_else(|| {
+                invalid(format!(
+                    r#"{field}.{key} must be a number in [0,1] (use {{"x":0.5,"y":0.5}})"#
+                ))
+            })
     };
     Ok(NormPoint {
         x: axis("x")?,
@@ -660,6 +632,13 @@ fn is_flat_point(value: &Value) -> bool {
     })
 }
 
+fn target_point(value: &Value, field: &str) -> Result<Target, ModelError> {
+    if let Some([x, y]) = value.as_array().map(Vec::as_slice) {
+        return point(&json!({"x":x, "y":y}), field).map(Target::Point);
+    }
+    point(value, field).map(Target::Point)
+}
+
 fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
     if let Some(query) = value.as_str() {
         let trimmed = query.trim();
@@ -675,11 +654,11 @@ fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
             return Ok(Target::Query(query.into()));
         }
         if let Some(p) = fields.get("point") {
-            return point(p, &format!("{field}.point")).map(Target::Point);
+            return target_point(p, &format!("{field}.point"));
         }
     }
-    if is_flat_point(value) {
-        return point(value, field).map(Target::Point);
+    if value.is_array() || is_flat_point(value) {
+        return target_point(value, field);
     }
     Err(invalid(format!(
         r#"{field} must contain exactly one of {{"query":"label"}}, {{"point":{{"x":0.5,"y":0.5}}}} or {{"x":0.5,"y":0.5}} with coordinates in [0,1]"#
@@ -699,7 +678,12 @@ fn normalize_action_targets(
     };
     for &field in fields {
         if let Some(raw) = args.get_mut(field)
-            && (is_flat_point(raw) || (allow_strings && raw.is_string()))
+            && (raw.is_array()
+                || is_flat_point(raw)
+                || raw
+                    .as_object()
+                    .is_some_and(|o| o.len() == 1 && o.get("point").is_some_and(Value::is_array))
+                || (allow_strings && raw.is_string()))
         {
             *raw = json!(target(raw, field)?);
         }
@@ -928,7 +912,7 @@ mod tests {
         let steps = json!([{"wait":{"ms":1}},{"move":{"target":{"point":{"x":0.2,"y":0.4}}}}]);
         let args = json!({"steps":steps});
         assert!(
-            checked(mode, "action_block", args.clone(), false)
+            checked(mode, "action_block", args.clone())
                 .unwrap_err()
                 .is_target_mismatch()
         );
@@ -1040,10 +1024,10 @@ mod tests {
                 ]}),
             ),
         ] {
-            let parsed = checked(super::super::MotorMode::Grounded, name, args, true)
+            let parsed = checked(super::super::MotorMode::Grounded, name, args)
                 .unwrap_or_else(|e| panic!("{name} failed: {}", e.error));
             if name == "action_block"
-                && let (Update::Block(block), _) = parsed
+                && let Update::Block(block) = parsed
             {
                 assert_eq!(block.steps().len(), 3);
                 assert!(matches!(
@@ -1064,7 +1048,7 @@ mod tests {
             json!({"target":"{\"point\":{\"x\":0,\"y\":1}}"}),
             json!({"target":{"query":"Save","point":{"x":0,"y":1}}}),
         ] {
-            let err = checked(super::super::MotorMode::Grounded, "click", bad, true)
+            let err = checked(super::super::MotorMode::Grounded, "click", bad)
                 .expect_err("coordinates must fail TARGET_MODE_MISMATCH");
             assert!(err.is_target_mismatch(), "{}", err.error);
         }
@@ -1074,7 +1058,6 @@ mod tests {
                 super::super::MotorMode::Grounded,
                 "action_block",
                 json!({"steps":[{"click":{"target":"0.2,0.5"}}]}),
-                true,
             )
             .is_err()
         );
@@ -1088,9 +1071,62 @@ mod tests {
                     {"type_text":{"text":"3"}},
                     {"type_text":{"text":"4"}}
                 ]}),
-                true,
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn point_accepts_two_number_array_and_preserves_bounds_and_grounded_rejection() {
+        let parsed = checked(
+            super::super::MotorMode::Direct,
+            "click",
+            json!({"target":{"point":[0.5,0.722]}}),
+        )
+        .map_err(|err| err.error)
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            Update::Ready(Action::Click {
+                target: Target::Point(NormPoint { x, y }),
+                ..
+            }) if (x - 0.5).abs() < 1e-9 && (y - 0.722).abs() < 1e-9
+        ));
+        for (name, args) in [
+            ("click", json!({"target":[0.5,0.722]})),
+            ("drag", json!({"from":[0,1],"to":[0.5,0.25]})),
+            ("action_block", json!({"steps":[{"move":{"target":[0,1]}}]})),
+        ] {
+            assert!(checked(super::super::MotorMode::Direct, name, args.clone()).is_ok());
+            assert!(
+                checked(super::super::MotorMode::Grounded, name, args)
+                    .unwrap_err()
+                    .is_target_mismatch()
+            );
+        }
+        let block = checked(
+            super::super::MotorMode::Direct,
+            "action_block",
+            json!({"steps":[{"click":{"target":{"point":[0.25,0.75]}}}]}),
+        )
+        .map_err(|err| err.error)
+        .unwrap();
+        assert!(matches!(block, Update::Block(_)));
+        for bad in [
+            json!({"target":[0.5,-0.01]}),
+            json!({"target":[0.5,0.5,0.5]}),
+            json!({"target":{"point":[1.5,0.5]}}),
+            json!({"target":{"point":[0.5]}}),
+            json!({"target":{"point":["0.5","0.5"]}}),
+        ] {
+            assert!(checked(super::super::MotorMode::Direct, "click", bad).is_err());
+        }
+        let err = checked(
+            super::super::MotorMode::Grounded,
+            "click",
+            json!({"target":{"point":[0.5,0.722]}}),
+        )
+        .expect_err("grounded mode must reject point arrays");
+        assert!(err.is_target_mismatch(), "{}", err.error);
     }
 }

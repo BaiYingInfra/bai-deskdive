@@ -6,7 +6,7 @@ pub mod support;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
     config::{AppConfig, EnvFileStore},
-    control::{Action, Envelope, ResultMsg, SessionState, Update},
+    control::{Action, Envelope, SessionState, Update},
     models::{
         BrainEvent, BrainInput, ModelCapabilities, TurnAuthority, routing::build_models_for_app,
     },
@@ -105,7 +105,7 @@ async fn http_brain_resizes_to_the_default_or_explicit_edge_without_upscaling() 
         ];
         send_to_brain("openai-compat", &url, vision, inputs).await;
         let requests = requests.await.unwrap();
-        let data = jpeg_data(&requests[0].body["messages"][0]["content"][1]["image_url"]["url"]);
+        let data = jpeg_data(&requests[0].body["messages"][1]["content"][1]["image_url"]["url"]);
         assert_eq!(jpeg_dimensions(data), expected);
     }
 }
@@ -247,9 +247,9 @@ async fn late_active_withdrawal_preserves_the_next_turn_and_its_finish() {
     until(|| io.trace.lock().unwrap().contains(&"holding")).await;
     let token = io.tokens.lock().unwrap()[0].clone();
     for event in [
-        BrainEvent::Finished,
+        BrainEvent::UtteranceComplete,
         update("new", "keep", 1),
-        BrainEvent::Finished,
+        BrainEvent::UtteranceComplete,
         BrainEvent::ToolWithdrawn {
             command_id: "old".into(),
             turn_id: TurnAuthority::first(&ctx).turn_id,
@@ -335,130 +335,4 @@ async fn typed_withdrawal_prunes_only_the_queued_call() {
         control.status().await.unwrap().generation_id,
         status.generation_id
     );
-}
-
-#[tokio::test]
-async fn duplex_abort_pauses_and_tool_withdrawn_cancels_pending_review() {
-    let io = duplex();
-    let control = io.start().await;
-    control.command("test".into()).await.unwrap();
-    until(|| io.brain_inputs.lock().unwrap().len() >= 2).await;
-    let (_, brain) = io.brains.lock().unwrap()[0].clone();
-    let status = control.status().await.unwrap();
-    let active = envelope(&status);
-    brain
-        .unbounded_send(BrainEvent::Update {
-            envelope: active.clone(),
-            update: Update::Ready(Action::Text("slow".into())),
-        })
-        .unwrap();
-    until(|| io.trace.lock().unwrap().contains(&"holding")).await;
-    brain
-        .unbounded_send(BrainEvent::Update {
-            envelope: active,
-            update: Update::Cancelled("abort".into()),
-        })
-        .unwrap();
-    timeout(Duration::from_secs(2), async {
-        while control.status().await.unwrap().state != SessionState::Paused {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-
-    control.resume().await.unwrap();
-    control.command("review".into()).await.unwrap();
-    until(|| io.brains.lock().unwrap().len() >= 2).await;
-    let (ctx, brain2) = io.brains.lock().unwrap()[1].clone();
-    let turn_id = TurnAuthority::first(&ctx).turn_id;
-    let status2 = control.status().await.unwrap();
-    let rev_env = envelope(&status2);
-    brain2
-        .unbounded_send(BrainEvent::Update {
-            envelope: rev_env.clone(),
-            update: Update::Ready(Action::Key {
-                chord: vec!["Delete".into()],
-            }),
-        })
-        .unwrap();
-    timeout(Duration::from_secs(2), async {
-        while control.status().await.unwrap().state != SessionState::Reviewing {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let review_id = control.status().await.unwrap().review_id.unwrap();
-    let mut outcomes = control.review_outcomes();
-    brain2
-        .unbounded_send(BrainEvent::ToolWithdrawn {
-            command_id: rev_env.command_id,
-            turn_id,
-        })
-        .unwrap();
-    tokio::task::yield_now().await;
-    io.confirm(review_id);
-    let (_, res) = timeout(Duration::from_secs(2), outcomes.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(res, Ok(ResultMsg::Failed(r)) if r.contains("cancelled before confirmation")));
-    assert!(io.applied.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn withdrawal_uses_the_turn_that_submitted_the_review_before_admission() {
-    for original in [true, false] {
-        let io = duplex();
-        let control = io.start().await;
-        control.command("test".into()).await.unwrap();
-        until(|| io.brain_inputs.lock().unwrap().len() >= 2).await;
-        let (ctx, brain) = io.brains.lock().unwrap()[0].clone();
-        let turn_id = TurnAuthority::first(&ctx).turn_id;
-        let origin = envelope(&control.status().await.unwrap());
-        // The queued turn transition is read while admission is still in flight.
-        for event in [
-            BrainEvent::Update {
-                envelope: origin.clone(),
-                update: Update::Ready(Action::Key {
-                    chord: vec!["Delete".into()],
-                }),
-            },
-            BrainEvent::Finished,
-            BrainEvent::TextDelta("next turn".into()),
-        ] {
-            brain.unbounded_send(event).unwrap();
-        }
-        until(|| {
-            io.scenes
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|s| matches!(s.pill, deskdive::overlay::PillState::Reviewing(_)))
-        })
-        .await;
-        let id = io.last_review().review_id;
-        let mut outcomes = control.review_outcomes();
-        brain
-            .unbounded_send(BrainEvent::ToolWithdrawn {
-                command_id: origin.command_id,
-                turn_id: if original { turn_id } else { turn_id + 1 },
-            })
-            .unwrap();
-        tokio::task::yield_now().await;
-        io.confirm(id);
-        let (_, result) = timeout(Duration::from_secs(2), outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        if original {
-            assert!(
-                matches!(result, Ok(ResultMsg::Failed(r)) if r.contains("cancelled before confirmation"))
-            );
-        } else {
-            assert!(matches!(result, Ok(ResultMsg::Executed { .. })));
-        }
-        assert_eq!(io.applied.lock().unwrap().len(), usize::from(!original));
-    }
 }

@@ -236,6 +236,22 @@ impl ControlValidation {
             (1..=ActionBlock::MAX_STEPS).contains(&block.steps().len()),
             "Expected 1 to 3 steps",
         )?;
+        if let Some(timing) = block.timing() {
+            let mut previous = 0;
+            require(
+                timing.len() == block.steps().len(),
+                "Expected one timing per step",
+            )?;
+            for step in timing {
+                require(
+                    previous <= step.offset_ms
+                        && step.offset_ms < step.expiry_ms
+                        && step.expiry_ms <= super::block::WORKFLOW_DEADLINE_SECS * 1000,
+                    "Step offsets must be nondecreasing and precede expiry within 12 seconds",
+                )?;
+                previous = step.offset_ms;
+            }
+        }
         block
             .steps()
             .iter()

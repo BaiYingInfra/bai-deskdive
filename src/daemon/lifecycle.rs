@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::GrantOwner;
 use crate::{
     config::{HudAnchor, HudStyle, SkinId},
-    control::{ActionPacing, ControlStatus, ExecutionMode},
+    control::{ActionPacing, ControlStatus, TaskKind},
     i18n::Locale,
 };
 
@@ -41,12 +41,78 @@ where
         .ok_or_else(|| serde::de::Error::custom("unsupported IPC locale"))
 }
 
+// IPC v2 clients decode mode names strictly. An old confirmation request
+// cannot authorize input here, so it can only be represented as a plan.
+mod mode_v2 {
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Mode {
+        #[serde(alias = "run")]
+        Standard,
+        #[serde(
+            rename = "dry_run",
+            alias = "dry-run",
+            alias = "plan",
+            alias = "step_confirm",
+            alias = "step-confirm"
+        )]
+        Plan,
+        Guide,
+    }
+
+    impl From<TaskKind> for Mode {
+        fn from(kind: TaskKind) -> Self {
+            match kind {
+                TaskKind::Run => Self::Standard,
+                TaskKind::Plan => Self::Plan,
+                TaskKind::Guide => Self::Guide,
+            }
+        }
+    }
+
+    impl From<Mode> for TaskKind {
+        fn from(mode: Mode) -> Self {
+            match mode {
+                Mode::Standard => Self::Run,
+                Mode::Plan => Self::Plan,
+                Mode::Guide => Self::Guide,
+            }
+        }
+    }
+
+    pub fn serialize<S: serde::Serializer>(kind: &TaskKind, s: S) -> Result<S::Ok, S::Error> {
+        Mode::from(*kind).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TaskKind, D::Error> {
+        Mode::deserialize(d).map(Into::into)
+    }
+
+    pub mod patch {
+        use super::*;
+        pub fn serialize<S: serde::Serializer>(
+            kind: &Option<TaskKind>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            kind.map(Mode::from).serialize(s)
+        }
+        pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<TaskKind>, D::Error> {
+            Option::<Mode>::deserialize(d).map(|kind| kind.map(Into::into))
+        }
+    }
+}
+
 /// One coherent snapshot for the resident session's watch channel.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeSettings {
     pub revision: u64,
-    pub mode: ExecutionMode,
+    #[serde(with = "mode_v2")]
+    pub mode: TaskKind,
     pub pacing: ActionPacing,
     pub motion_trail: bool,
     pub skin: SkinId,
@@ -67,7 +133,8 @@ impl RuntimeSettings {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeSettingsPatch {
-    pub mode: Option<ExecutionMode>,
+    #[serde(with = "mode_v2::patch")]
+    pub mode: Option<TaskKind>,
     pub pacing: Option<ActionPacing>,
     pub motion_trail: Option<bool>,
     pub skin: Option<SkinId>,
@@ -135,4 +202,4 @@ pub struct ShellStatus {
     pub error: Option<String>,
 }
 
-pub const SHELL_SCOPE: &str = "DeskDive reviews and interrupts desktop actions sent through its MCP tools. The agent's own shell, files and other tools follow its own permissions.";
+pub const SHELL_SCOPE: &str = "DeskDive enforces boundaries on desktop actions sent through its MCP tools. The agent's own shell, files and other tools follow its own permissions.";

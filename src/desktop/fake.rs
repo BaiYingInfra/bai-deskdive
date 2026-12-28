@@ -6,6 +6,7 @@ use tokio::sync::broadcast;
 
 use super::driver::{Action, Held};
 use super::*;
+use crate::control::policy::{ObservationAllowlist, WindowSurface};
 
 #[derive(Clone)]
 pub struct FakeDesktop {
@@ -58,9 +59,16 @@ impl FakeDesktop {
     }
 
     pub fn with_monitors(monitors: Vec<MonitorInfo>) -> Result<Self, DesktopError> {
+        Self::with_monitors_and_source(monitors, Default::default())
+    }
+
+    pub fn with_monitors_and_source(
+        monitors: Vec<MonitorInfo>,
+        source: crate::config::DefaultCaptureSource,
+    ) -> Result<Self, DesktopError> {
         let desktop = CoordinateMapper::new(monitors.clone())?.bounds(None)?;
         Ok(Self {
-            core: Arc::default(),
+            core: DesktopCore::with_source(source),
             state: Arc::new(Mutex::new(State {
                 monitors,
                 desktop,
@@ -233,21 +241,81 @@ impl Driver for FakeDesktop {
         })
     }
 
-    fn probe_app_exclusion(&self, _: Rect, apps: &[String]) -> AppCoverage {
+    fn password_manager_visible(&self, source: Rect) -> bool {
+        let state = self.state.lock().unwrap();
+        state.active_window.as_ref().is_some_and(|w| {
+            VisibleWindow {
+                app: w.app.as_deref().unwrap_or_default(),
+                bounds: w.bounds,
+                visible: true,
+                minimized: false,
+                cloaked: false,
+            }
+            .protects(source)
+        })
+    }
+
+    fn probe_app_exclusion(
+        &self,
+        source: Rect,
+        policy: ObservationAllowlist<'_>,
+    ) -> VisibilityOutcome {
         let state = self.state.lock().unwrap();
         let Some(visible) = &state.windows else {
-            return AppCoverage::Uncertain;
+            return VisibilityOutcome::UnverifiedIdentity;
         };
-        if visible.iter().any(|w| w.excluded(apps))
-            || state
-                .active_window
-                .as_ref()
-                .is_some_and(|w| semantic::app_excluded(apps, || w.app.as_deref()))
-        {
-            AppCoverage::Excluded
-        } else {
-            AppCoverage::Covered
+        let active = state.active_window.as_ref();
+        for w in visible {
+            // Only the focused fake window has independently known bounds.
+            if let Some(window) = active.filter(|window| window.id == w.id) {
+                if window.app != w.app {
+                    return VisibilityOutcome::UnverifiedIdentity;
+                }
+                if window.bounds.is_some_and(|b| b.overlap_area(source) == 0) {
+                    continue;
+                }
+            }
+            if w.id.trim().is_empty() {
+                return VisibilityOutcome::UnverifiedIdentity;
+            }
+            let app = w.app.as_deref();
+            let class = w.class.as_deref();
+            let result = policy.check(app, class, WindowSurface::from_window_class(app, class));
+            if result != VisibilityOutcome::Allowed {
+                return result;
+            }
         }
+        if let Some(w) = active
+            && !visible.iter().any(|v| v.id == w.id)
+            && w.bounds.is_none_or(|b| b.overlap_area(source) != 0)
+        {
+            if w.id.trim().is_empty() {
+                return VisibilityOutcome::UnverifiedIdentity;
+            }
+            let app = w.app.as_deref();
+            return policy.check(app, None, WindowSurface::from_window_class(app, None));
+        }
+        VisibilityOutcome::Allowed
+    }
+
+    fn window_visibility(
+        &self,
+        policy: ObservationAllowlist<'_>,
+        id: &str,
+        app: Option<&str>,
+        class: Option<&str>,
+    ) -> VisibilityOutcome {
+        let state = self.state.lock().unwrap();
+        let class = class.or_else(|| {
+            state
+                .windows
+                .as_ref()?
+                .iter()
+                .find(|w| w.id == id)?
+                .class
+                .as_deref()
+        });
+        policy.check(app, class, WindowSurface::from_window_class(app, class))
     }
 
     fn active_window(
@@ -349,8 +417,20 @@ impl Driver for FakeDesktop {
     }
 
     async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
-        let window = self.active_window(&[])?.map(|(_, identity)| identity);
-        Ok(TextEntryEvidence::Clear.sampled_in(window))
+        let Some((_, window)) = self.active_window(&[])? else {
+            return Ok(TextEntryEvidence::Unavailable);
+        };
+        let privacy = self.core.privacy();
+        if self.window_visibility(
+            ObservationAllowlist(&privacy),
+            &window.id,
+            window.app.as_deref(),
+            None,
+        ) != VisibilityOutcome::Allowed
+        {
+            return Ok(TextEntryEvidence::Unavailable);
+        }
+        Ok(TextEntryEvidence::Clear.sampled_in(Some(window)))
     }
 
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
@@ -438,6 +518,230 @@ mod tests {
             },
             anchor: None,
         }
+    }
+
+    fn pair() -> Vec<MonitorInfo> {
+        [-100, 0]
+            .into_iter()
+            .map(|x| MonitorInfo {
+                id: if x < 0 { "left" } else { "right" }.into(),
+                bounds: Rect {
+                    x,
+                    y: -10,
+                    width: 100,
+                    height: 50,
+                },
+                primary: x == 0,
+                scale_factor: if x == 0 { 1.0 } else { 2.0 },
+                work_area: None,
+            })
+            .collect()
+    }
+
+    fn foreground(x: i32) -> WindowInfo {
+        WindowInfo {
+            id: "editor".into(),
+            app: Some("Editor".into()),
+            title: "document".into(),
+            editable: None,
+            bounds: Some(Rect {
+                x,
+                y: -5,
+                width: 90,
+                height: 30,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn equal_size_switch_retires_targets_and_preserves_signed_coordinates() {
+        let d = FakeDesktop::with_monitors(pair()).unwrap();
+        d.set_active_window(Some(foreground(-60)));
+        let a = d.observe(Default::default()).await.unwrap();
+        let target = pin(&d, &a);
+        assert_eq!(a.bounds, pair()[0].bounds);
+        assert_eq!(
+            d.observation_metadata()[0].monitor_id.as_deref(),
+            Some("left")
+        );
+        let resized = d
+            .observe(CaptureRequest {
+                max_size: Some((20, 10)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(resized.frame.dimensions(), (20, 10));
+        assert_eq!(
+            d.source_revision(resized.observation_id),
+            target.evidence.source_revision
+        );
+        let passive = d
+            .observe_passive(CaptureRequest {
+                full_desktop: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(passive.bounds.x, -100);
+        assert_eq!(passive.bounds.width, 200);
+        assert_eq!(d.preflight(&target).await, CheckResult::Matched);
+        d.set_active_window(Some(foreground(-30)));
+        let b = d.observe(Default::default()).await.unwrap();
+        assert_eq!(b.bounds, pair()[1].bounds);
+        assert_eq!(b.frame.dimensions(), a.frame.dimensions());
+        assert_ne!(
+            d.source_revision(b.observation_id),
+            target.evidence.source_revision
+        );
+        d.set_active_window(Some(foreground(-60)));
+        let c = d.observe(Default::default()).await.unwrap();
+        assert_eq!(c.bounds, a.bounds);
+        assert_ne!(
+            d.source_revision(c.observation_id),
+            target.evidence.source_revision
+        );
+        assert_eq!(d.preflight(&target).await, CheckResult::Changed);
+        assert!(matches!(
+            d.apply(
+                a.observation_id,
+                Primitive::Text("old".into()),
+                Default::default()
+            )
+            .await,
+            Err(DesktopError::StaleObservation(_))
+        ));
+        assert!(d.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_sources_and_missing_foreground_never_widen_a_monitor() {
+        use crate::config::DefaultCaptureSource::FullDesktop;
+        let d = FakeDesktop::with_monitors(pair()).unwrap();
+        for focus in [None, Some(foreground(-400))] {
+            d.set_active_window(focus);
+            assert_eq!(
+                d.observe(Default::default()).await.unwrap().bounds,
+                pair()[1].bounds
+            );
+        }
+        d.set_active_window(Some(foreground(-70)));
+        let full = d
+            .observe(CaptureRequest {
+                full_desktop: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(full.bounds.width, 200);
+        assert!(d.observation_metadata()[0].monitor_id.is_none());
+        let wide = FakeDesktop::with_monitors_and_source(pair(), FullDesktop).unwrap();
+        wide.set_active_window(Some(foreground(-70)));
+        assert_eq!(
+            wide.observe(Default::default()).await.unwrap().bounds,
+            full.bounds
+        );
+        for desktop in [d, wide] {
+            let request = CaptureRequest {
+                monitor_id: Some("right".into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                desktop.observe(request.clone()).await.unwrap().bounds,
+                pair()[1].bounds
+            );
+            desktop.set_monitors(vec![pair().remove(0)]).unwrap();
+            assert!(desktop.observe(request.clone()).await.is_err());
+            assert!(desktop.observe_passive(request).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_windows_do_not_inherit_file_manager_visibility() {
+        for (desktop, taskbar) in [(false, false), (true, false), (false, true), (true, true)] {
+            let d = FakeDesktop::new();
+            let policy = crate::config::PrivacyConfig {
+                allowed_apps: vec!["explorer.exe".into()],
+                allow_desktop: desktop,
+                allow_primary_taskbar: taskbar,
+                ..Default::default()
+            };
+            d.configure_visibility(&policy).unwrap();
+            for (class, allowed) in [
+                ("CabinetWClass", true),
+                ("Progman", desktop),
+                ("WorkerW", desktop),
+                ("Shell_TrayWnd", taskbar),
+                ("Shell_SecondaryTrayWnd", false),
+                ("Unknown", false),
+            ] {
+                let w = WindowInfo {
+                    app: Some("explorer.exe".into()),
+                    ..foreground(0)
+                };
+                d.set_windows(Some(vec![FocusCandidate {
+                    id: w.id.clone(),
+                    title: w.title.clone(),
+                    app: w.app.clone(),
+                    class: Some(class.into()),
+                }]));
+                d.set_active_window(Some(w));
+                let result = d.observe(Default::default()).await;
+                assert_eq!(result.is_ok(), allowed, "{class}");
+                assert_eq!(d.observe_passive(Default::default()).await.is_ok(), allowed);
+                assert_eq!(
+                    !DesktopBackend::list_windows(&d)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .is_empty(),
+                    allowed
+                );
+                assert_eq!(
+                    DesktopBackend::text_entry_evidence(&d).await.unwrap()
+                        == TextEntryEvidence::Clear,
+                    allowed
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_foreground_on_another_display_is_omitted_and_unverified_coverage_fails() {
+        let d = FakeDesktop::with_monitors(pair()).unwrap();
+        let policy = crate::config::PrivacyConfig {
+            allowed_apps: vec!["Editor".into(), "Viewer".into()],
+            excluded_apps: vec!["editor".into()],
+            ..Default::default()
+        };
+        d.configure_exclusions(&policy.excluded_apps).unwrap();
+        d.configure_visibility(&policy).unwrap();
+        d.configure_visibility(&policy).unwrap();
+        assert!(d.configure_visibility(&Default::default()).is_err());
+        d.set_active_window(Some(foreground(-95)));
+        let request = CaptureRequest {
+            monitor_id: Some("right".into()),
+            ..Default::default()
+        };
+        assert!(d.observe(request.clone()).await.is_err());
+        d.set_windows(Some(vec![]));
+        assert!(d.observe(Default::default()).await.is_err());
+        let frame = d.observe(request.clone()).await.unwrap();
+        assert!(frame.active_window.is_none());
+        assert!(d.window_identity(&frame).is_none());
+        assert_eq!(frame.observation_id, 1);
+        assert_eq!(d.app_coverage(pair()[0].bounds, &[]), AppCoverage::Excluded);
+        for app in [None, Some("Other".into()), Some("Editor".into())] {
+            d.set_windows(Some(vec![FocusCandidate {
+                id: "other".into(),
+                app,
+                title: "hidden".into(),
+                class: None,
+            }]));
+            assert!(d.observe(request.clone()).await.is_err());
+            assert!(d.observe_passive(request.clone()).await.is_err());
+        }
+        assert_eq!(d.observation_metadata().len(), 1);
     }
 
     #[tokio::test]

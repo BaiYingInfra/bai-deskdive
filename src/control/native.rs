@@ -15,7 +15,7 @@ tokio::task_local! { static BACKGROUND_PROVIDER: Arc<dyn SemanticProvider>; }
 
 impl ControlHandle {
     /// Bind one semantic provider at session construction. Owner still
-    /// enforces the same native surface, allowlist and review policy.
+    /// enforces the same native surface and application boundaries.
     pub async fn start_with_background_provider(
         config: ControlConfig,
         desktop: Arc<dyn DesktopBackend>,
@@ -34,18 +34,15 @@ impl ControlHandle {
 }
 
 pub(super) struct BackgroundActions {
-    settings: crate::config::BackgroundActionsConfig,
+    settings: crate::config::BackgroundConfig,
     excluded: Vec<String>,
     provider: SemanticCoordinator,
 }
 
 impl BackgroundActions {
     pub fn new(config: &ControlConfig, desktop: &dyn DesktopBackend) -> Option<Self> {
-        let settings = &config.background_actions;
-        if !settings.enabled
-            || settings.allowed_apps.is_empty()
-            || desktop.binding().kind != SurfaceKind::Native
-        {
+        let settings = &config.background;
+        if settings.apps.is_empty() || desktop.binding().kind != SurfaceKind::Native {
             return None;
         }
         let provider = match BACKGROUND_PROVIDER.try_with(Arc::clone) {
@@ -74,12 +71,7 @@ impl execution::Policy {
             return Err(DesktopError::Unavailable("Background actions unavailable".into()).into());
         };
         semantic::check_application(app, &actions.excluded)?;
-        if !actions
-            .settings
-            .allowed_apps
-            .iter()
-            .any(|allowed| allowed == app)
-        {
+        if !actions.settings.apps.iter().any(|allowed| allowed == app) {
             return Err(
                 DesktopError::Unavailable("Background application unavailable".into()).into(),
             );
@@ -110,6 +102,13 @@ impl work::Work {
             ControlValidation::background_intent(update)
                 .ok_or_else(|| ControlError::InvalidRequest("Expected press_button".into()))?;
         let actions = self.policy.buttons(&application)?;
+        if !self.policy.permits_app(&application) {
+            let reason = PolicyReason::AppNotAllowed;
+            return Err(match &self.attempt {
+                Some(attempt) => attempt.deny(reason),
+                None => DesktopError::Preflight(reason.refusal_code()).into(),
+            });
+        }
         let binding = self
             .wait(
                 actions
@@ -118,11 +117,7 @@ impl work::Work {
             )
             .await
             .map_err(|error| self.button_error(error))?;
-        let require_review = gate::background_review(update, &binding, actions.settings.confirm);
-        Ok(policy::PolicyAction::PressButton {
-            binding,
-            require_review,
-        })
+        Ok(policy::PolicyAction::PressButton { binding })
     }
 
     fn button_error(&self, error: ControlError) -> ControlError {
@@ -204,7 +199,7 @@ use crate::desktop::win32 as platform;
 pub(super) use platform::ResolvedLaunch;
 
 /// Keep the private OS destination on the attempt. Only the resolved identity
-/// enters the policy request, risk checks and confirmation card.
+/// enters the policy request.
 pub(super) async fn resolve_launch(
     work: &work::Work,
     target: &str,
@@ -223,9 +218,9 @@ pub(super) async fn resolve_launch(
         // A literal launcher argument is not proof of an installed app.
         // Never let a missing entry authorize itself via an allowlist.
         let policy = &work.policy.gate.settings;
-        if (!policy.allowed_apps.is_empty()
-            || !policy.denied_apps.is_empty()
-            || policy.external.is_some())
+        if (!policy.only_apps.is_empty()
+            || !policy.blocked_apps.is_empty()
+            || !policy.private_apps.is_empty())
             && let Some(attempt) = &work.attempt
         {
             return Err(attempt.refuse(RefusalCode::PolicyDenied));

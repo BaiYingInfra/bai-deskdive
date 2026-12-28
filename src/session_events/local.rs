@@ -293,7 +293,7 @@ mod tests {
             },
             PolicyEvaluated {
                 step: step.clone(),
-                decision: PolicyDecision::RequireReview,
+                decision: BoundaryDecision::Allow,
                 policy_revision: 5,
             },
             ReviewSettled {

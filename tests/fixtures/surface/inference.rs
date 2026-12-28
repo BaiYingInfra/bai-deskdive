@@ -5,7 +5,7 @@
 use super::WAIT;
 use deskdive::{
     config::{AppConfig, CredentialsStore, ProviderConfig, SecretSource, SecretValue},
-    control::{ActionPacing, ExecutionMode},
+    control::{ActionPacing, TaskKind},
     models::{
         Brain, BrainEvent, BrainInput, Catalog, Ctx, Input, ModelBundle, ModelError, Output,
         RoutePlan,
@@ -104,7 +104,7 @@ vision_max_edge=64
             listener.local_addr().unwrap()
         ))
         .unwrap();
-        app.control.execution_mode = ExecutionMode::Standard;
+        app.control.task_kind = TaskKind::Run;
         app.control.pacing = ActionPacing::Fast;
         app.session_events.enabled = true;
         Self {
@@ -180,7 +180,8 @@ pub async fn read(ws: &mut Socket) -> Value {
 }
 
 pub fn image(value: &Value) -> bool {
-    value["realtimeInput"]["video"].is_object()
+    value["clientContent"]["turns"][0]["parts"][0]["inlineData"]["mimeType"] == "image/jpeg"
+        || value["realtimeInput"]["video"].is_object()
         || value["item"]["content"][0]["type"] == "input_image"
         || value["type"] == "input_image_buffer.append"
 }
@@ -300,7 +301,7 @@ impl Standalone {
         let ctx = Ctx {
             budget: None,
             memory: Default::default(),
-            execution_mode: ExecutionMode::Standard,
+            task_kind: TaskKind::Run,
             command_origin: None,
             session_id: "offline-continuity".into(),
             generation_id: 1,

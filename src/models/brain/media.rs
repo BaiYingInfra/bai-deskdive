@@ -57,7 +57,9 @@ impl Vision {
 
 /// Encode off the async executor, preserving aspect ratio without upscaling.
 pub async fn jpeg(frame: Arc<RgbaImage>, limit: u32) -> Result<String, ModelError> {
-    encode(frame, (limit, limit), usize::MAX, None).await
+    encode(frame, (limit, limit), usize::MAX, None, false)
+        .await
+        .map(|(data, _)| data)
 }
 
 // Each three JPEG bytes occupy four bytes of padded Base64.
@@ -72,7 +74,15 @@ impl BrainVisual<'_> {
         edge: u32,
         point: Option<NormPoint>,
     ) -> Result<String, ModelError> {
-        encode(self.source.frame.clone(), (edge, edge), usize::MAX, point).await
+        encode(
+            self.source.frame.clone(),
+            (edge, edge),
+            usize::MAX,
+            point,
+            false,
+        )
+        .await
+        .map(|(data, _)| data)
     }
 
     pub(in crate::models) async fn realtime_jpeg(
@@ -86,9 +96,44 @@ impl BrainVisual<'_> {
             limit.unwrap_or_else(|| frame.dimensions()),
             REALTIME_JPEG_LIMIT,
             point,
+            false,
+        )
+        .await
+        .map(|(data, _)| data)
+    }
+
+    pub(in crate::models) async fn realtime_screen(
+        &self,
+        limit: Option<(u32, u32)>,
+        evidence: bool,
+    ) -> Result<(String, bool), ModelError> {
+        let frame = &self.source.frame;
+        encode(
+            frame.clone(),
+            limit.unwrap_or_else(|| frame.dimensions()),
+            REALTIME_JPEG_LIMIT,
+            None,
+            evidence,
         )
         .await
     }
+}
+
+/// Shrink only the optional upload. Cap against the source first so that a
+/// small desktop also benefits when the negotiated bounds are much larger.
+pub(in crate::models) fn optional_limit(
+    source: (u32, u32),
+    limit: Option<(u32, u32)>,
+    pressure: u8,
+) -> Option<(u32, u32)> {
+    if pressure == 0 {
+        return limit;
+    }
+    let (w, h) = limit.unwrap_or(source);
+    Some((
+        (w.min(source.0) >> pressure).max(1),
+        (h.min(source.1) >> pressure).max(1),
+    ))
 }
 
 fn fit_dimensions(
@@ -135,7 +180,8 @@ async fn encode(
     limit: (u32, u32),
     max_bytes: usize,
     point: Option<NormPoint>,
-) -> Result<String, ModelError> {
+    evidence: bool,
+) -> Result<(String, bool), ModelError> {
     let (new_w, new_h) = fit_dimensions(frame.width(), frame.height(), limit)?;
     tokio::task::spawn_blocking(move || {
         let mut pixels = if frame.dimensions() != (new_w, new_h) {
@@ -164,9 +210,19 @@ async fn encode(
         loop {
             output.bytes.clear();
             match JpegEncoder::new_with_quality(&mut output, 85).encode_image(pixels.as_ref()) {
-                Ok(()) => return Ok(STANDARD.encode(&output.bytes)),
+                Ok(()) => {
+                    return Ok((
+                        STANDARD.encode(&output.bytes),
+                        pixels.dimensions() != (new_w, new_h),
+                    ));
+                }
                 Err(ImageError::IoError(error)) if error.kind() == io::ErrorKind::FileTooLarge => {}
                 Err(_) => return Err(ModelError::Protocol("Cannot encode screen capture".into())),
+            }
+            if evidence {
+                return Err(ModelError::Unavailable(
+                    "Clean frame exceeds the realtime image limit".into(),
+                ));
             }
             pixels = Cow::Owned(image::imageops::resize(
                 pixels.as_ref(),
@@ -305,9 +361,14 @@ mod tests {
             .encode_image(&rgb)
             .unwrap();
         assert!(reference.len() <= REALTIME_JPEG_LIMIT);
-        let actual = encode(frame, (512, 512), REALTIME_JPEG_LIMIT, None)
+        assert!(matches!(
+            encode(frame.clone(), (512, 512), REALTIME_JPEG_LIMIT, None, true).await,
+            Err(ModelError::Unavailable(_))
+        ));
+        let (actual, reduced) = encode(frame, (512, 512), REALTIME_JPEG_LIMIT, None, false)
             .await
             .unwrap();
+        assert!(reduced);
         assert!(STANDARD.decode(actual).unwrap() == reference);
     }
 

@@ -295,7 +295,7 @@ locale="en"
         let errors = String::from_utf8(output.stderr).unwrap();
         assert_eq!(output.status.code(), Some(1), "{errors}");
         assert!(
-            errors.contains("Paused after runtime error") && errors.contains("HTTP 400"),
+            !errors.contains("Paused after runtime error") && errors.contains("HTTP 400"),
             "{errors}"
         );
         assert_eq!(
@@ -305,14 +305,21 @@ locale="en"
             1
         );
         assert!(!errors.contains("PRIVATE_") && !errors.contains("you have control"));
-        let paused = other.status().await.unwrap();
-        assert_eq!(paused.state, SessionState::Paused);
-        assert!(paused.error_pause && paused.pause_cause.is_none());
-        other.resume().await.unwrap();
-        assert!(!other.status().await.unwrap().error_pause);
+        let ready = other.status().await.unwrap();
+        assert!(matches!(
+            ready.state,
+            SessionState::Ready | SessionState::Listening
+        ));
+        assert!(!ready.error_pause && ready.pause_cause.is_none());
         let reply = async || {
             let mut socket = request(&listener, "PRIVATE_FOLLOWUP").await;
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"PRIVATE_REASONING\",\"content\":\"<think>PRIVATE_THOUGHT</think>do\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ne\"},\"finish_reason\":\"stop\"}]}\n\n").await.unwrap();
+            let event = serde_json::json!({"choices":[{"delta":{
+                "reasoning_content":"PRIVATE_REASONING",
+                "tool_calls":[{"index":0,"id":"finish","type":"function","function":{
+                    "name":"finish", "arguments":r#"{"status":"completed","summary":"done"}"#
+                }}]
+            },"finish_reason":"tool_calls"}]});
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {event}\n\n").as_bytes()).await.unwrap();
         };
         let (result, ()) = tokio::join!(other.prompt("PRIVATE_FOLLOWUP".into()), reply());
         assert_eq!(
@@ -340,7 +347,7 @@ locale="en"
         assert_eq!(detail.stage, control::FailureStage::Brain);
         assert_eq!(detail.kind, control::FailureKind::Transport);
         assert_eq!(detail.http_status, Some(400));
-        other.resume().await.unwrap();
+        assert!(!other.status().await.unwrap().error_pause);
         let child = cli("PRIVATE_ACTION");
         http_error_after_failed_recovery(&listener, &io).await;
         let output = child.wait_with_output().await.unwrap();
@@ -376,7 +383,7 @@ locale="en"
         lock.push(".lock");
         std::fs::File::open(lock).unwrap().lock().unwrap();
         let logs = std::fs::read_to_string(&log).unwrap();
-        assert!(!logs.contains("PRIVATE_") && !logs.contains(&paused.session_id));
+        assert!(!logs.contains("PRIVATE_") && !logs.contains(&ready.session_id));
         let failed = logs
             .lines()
             .filter(|s| s.contains("command_failed"))
@@ -399,9 +406,76 @@ locale="en"
             "generation",
             "turn",
             "epoch",
-            "pause",
         ] {
             assert!(!fields[key].is_null(), "{record}");
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_start_ack_only_polls_the_original_prompt_and_instance() {
+    struct Polling {
+        nonce: Uuid,
+        starts: Mutex<Vec<Uuid>>,
+        reads: Mutex<Vec<Uuid>>,
+    }
+    impl DaemonIpc for Polling {
+        fn attachment_status(&self) -> BoxFuture<'_, io::Result<(IpcResponse, bool)>> {
+            Box::pin(async {
+                Ok((IpcResponse::Status(serde_json::from_value(serde_json::json!({
+                "session":{"state":"ready","session_id":"test","generation_id":1,"scene_revision":0,"next_seq":1},
+                "instance":{"pid":1,"nonce":self.nonce,"protocol_version":2},
+                "prompt_report":true
+            })).unwrap()),true))
+            })
+        }
+        fn request(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
+            Box::pin(async move {
+                match request {
+                    IpcRequest::StartPrompt {
+                        nonce,
+                        request_id,
+                        text,
+                    } => {
+                        assert_eq!(nonce, self.nonce);
+                        assert_eq!(text, "test");
+                        self.starts.lock().unwrap().push(request_id);
+                        Err(io::ErrorKind::TimedOut.into())
+                    }
+                    IpcRequest::ReadPrompt { nonce, request_id } => {
+                        assert_eq!(nonce, self.nonce);
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        let mut reads = self.reads.lock().unwrap();
+                        reads.push(request_id);
+                        Ok(if reads.len() < 9 {
+                            IpcResponse::Accepted
+                        } else {
+                            IpcResponse::PromptReport {
+                                outcome: CommandOutcome::Completed,
+                                failure: None,
+                                text: Some("done".into()),
+                            }
+                        })
+                    }
+                    other => panic!("unexpected replay {other:?}"),
+                }
+            })
+        }
+    }
+    let ipc = Arc::new(Polling {
+        nonce: Uuid::new_v4(),
+        starts: Mutex::default(),
+        reads: Mutex::default(),
+    });
+    let host = IpcHost::attach(ipc.clone()).await.unwrap().unwrap();
+    let start = tokio::time::Instant::now();
+    let reply = host.prompt("test".into()).await.unwrap();
+    assert_eq!(
+        reply,
+        (Some(CommandOutcome::Completed), None, Some("done".into()))
+    );
+    assert!(start.elapsed() > deskdive::daemon::ipc::IPC_CLIENT_TIMEOUT);
+    let starts = ipc.starts.lock().unwrap();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(*ipc.reads.lock().unwrap(), vec![starts[0]; 9]);
 }

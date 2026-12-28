@@ -6,6 +6,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     task::{JoinHandle, JoinSet},
 };
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use super::{
@@ -131,6 +132,16 @@ pub enum IpcRequest {
         text: String,
         nonce: Uuid,
     },
+    /// Negotiated by StatusCurrent. A missing acknowledgement permits only a read.
+    StartPrompt {
+        nonce: Uuid,
+        request_id: Uuid,
+        text: String,
+    },
+    ReadPrompt {
+        nonce: Uuid,
+        request_id: Uuid,
+    },
     Observe(CaptureRequest),
     ObserveRoi {
         request: CaptureRequest,
@@ -219,6 +230,8 @@ impl std::fmt::Debug for IpcRequest {
             Self::StatusCurrent { .. } => "IpcRequest::StatusCurrent",
             Self::Shell(_) => "IpcRequest::Shell",
             Self::StopBound { .. } => "IpcRequest::StopBound",
+            Self::StartPrompt { .. } => "IpcRequest::StartPrompt",
+            Self::ReadPrompt { .. } => "IpcRequest::ReadPrompt",
             Self::PromptWithReport { .. } => "IpcRequest::PromptWithReport",
             Self::Prompt { .. } => "IpcRequest::Prompt",
             Self::Observe { .. } => "IpcRequest::Observe",
@@ -360,6 +373,11 @@ pub trait DaemonIpc: Send + Sync {
         self.request(request)
     }
 
+    /// The extension flag belongs to this status response and its instance nonce.
+    fn attachment_status(&self) -> BoxFuture<'_, io::Result<(IpcResponse, bool)>> {
+        Box::pin(async { self.status().await.map(|reply| (reply, false)) })
+    }
+
     fn status(&self) -> BoxFuture<'_, io::Result<IpcResponse>> {
         self.request(IpcRequest::StatusCurrent)
     }
@@ -408,11 +426,19 @@ impl LocalIpcClient {
 
     /// Read the additive operator fields without creating a controller registration.
     pub async fn current_status(&self) -> io::Result<super::CurrentStatus> {
+        Ok(self.status_fields().await?.current)
+    }
+
+    /// Include negotiated fields only when the daemon actually sent them.
+    pub async fn status_fields(&self) -> io::Result<StatusFields> {
         let reply: CurrentReply =
             tokio::time::timeout(self.timeout, self.exchange(IpcRequest::StatusCurrent, None))
                 .await
                 .map_err(|_| io::ErrorKind::TimedOut)??;
-        Ok(reply.status)
+        match reply {
+            CurrentReply::Status(fields) => Ok(*fields),
+            CurrentReply::Error { .. } => Err(io::ErrorKind::InvalidData.into()),
+        }
     }
 
     async fn exchange<T: DeserializeOwned>(
@@ -431,6 +457,8 @@ impl LocalIpcClient {
                     | IpcRequest::StopBound { .. }
                     | IpcRequest::ReadSessionEvents { .. }
                     | IpcRequest::PromptWithReport { .. }
+                    | IpcRequest::StartPrompt { .. }
+                    | IpcRequest::ReadPrompt { .. }
             )
         {
             transport::check_endpoint(&self.endpoint)?;
@@ -462,8 +490,20 @@ pub(crate) async fn connect_controller(
 // Same externally tagged "status" object as IpcResponse::Status, with the
 // extra fields only on a StatusCurrent response.
 #[derive(Serialize, Deserialize)]
-struct CurrentReply {
-    status: super::CurrentStatus,
+#[serde(rename_all = "snake_case")]
+enum CurrentReply {
+    Status(Box<StatusFields>),
+    Error { code: String, message: String },
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct StatusFields {
+    #[serde(flatten)]
+    current: super::CurrentStatus,
+    #[serde(default, skip_serializing_if = "crate::control::is_false")]
+    prompt_poll: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_kind: Option<crate::control::TaskKind>,
 }
 
 impl DaemonIpc for LocalIpcClient {
@@ -475,32 +515,55 @@ impl DaemonIpc for LocalIpcClient {
         self.request_with_jpeg_bin_v1(request, None)
     }
 
+    fn attachment_status(&self) -> BoxFuture<'_, io::Result<(IpcResponse, bool)>> {
+        Box::pin(async move {
+            tokio::time::timeout(self.timeout, async {
+                match self
+                    .exchange::<CurrentReply>(IpcRequest::StatusCurrent, None)
+                    .await
+                {
+                    Ok(CurrentReply::Status(fields)) => {
+                        return Ok((
+                            IpcResponse::Status(fields.current.status),
+                            fields.prompt_poll,
+                        ));
+                    }
+                    Ok(CurrentReply::Error { code, message })
+                        if !matches!(code.as_str(), "unknown_variant" | "invalid_data") =>
+                    {
+                        return Ok((IpcResponse::Error { code, message }, false));
+                    }
+                    Ok(CurrentReply::Error { .. }) => (),
+                    // Older v2 daemons close the stream or return an unknown variant.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+                self.exchange(IpcRequest::Status, None)
+                    .await
+                    .map(|reply| (reply, false))
+            })
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?
+        })
+    }
+
     fn request_with_jpeg_bin_v1(
         &self,
         request: IpcRequest,
         nonce: Option<Uuid>,
     ) -> BoxFuture<'_, io::Result<IpcResponse>> {
         Box::pin(async move {
-            tokio::time::timeout(self.timeout, async {
-                if !matches!(request, IpcRequest::StatusCurrent) {
-                    let jpeg_bin_v1 = nonce.filter(|_| request.may_return_image());
-                    return self.exchange(request, jpeg_bin_v1).await;
-                }
-                // Older v2 daemons close the stream on an unknown request variant.
-                match self.exchange(request, None).await {
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
-                        ) => {}
-                    Ok(IpcResponse::Error { code, .. })
-                        if matches!(code.as_str(), "unknown_variant" | "invalid_data") => {}
-                    reply => return reply,
-                }
-                self.exchange(IpcRequest::Status, None).await
-            })
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC request timed out"))?
+            if matches!(request, IpcRequest::StatusCurrent) {
+                return self.attachment_status().await.map(|(reply, _)| reply);
+            }
+            let jpeg_bin_v1 = nonce.filter(|_| request.may_return_image());
+            tokio::time::timeout(self.timeout, self.exchange(request, jpeg_bin_v1))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC request timed out"))?
         })
     }
 }
@@ -605,6 +668,7 @@ fn bind_listeners(
     Ok(async move {
         let _guard = guard;
         let mut clients = JoinSet::new();
+        let stop_replies = TaskTracker::new();
         // Listener errors also settle the Owner before the runtime is torn down.
         let result = async {
             loop {
@@ -620,12 +684,16 @@ fn bind_listeners(
                     }
                     stream = listener.accept() => {
                         let stream = stream?;
-                        clients.spawn(serve(stream, server.clone()));
+                        clients.spawn(serve(stream, server.clone(), stop_replies.clone()));
                     }
                 }
             }
         }.await;
         cancel.cancel();
+        // A standalone console exits on the state change, before the Owner
+        // has replied. Drain only accepted stop requests, never slow readers.
+        stop_replies.close();
+        stop_replies.wait().await;
         clients.abort_all();
         result
     })
@@ -634,6 +702,7 @@ fn bind_listeners(
 async fn serve(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     server: DaemonServer,
+    stop_replies: TaskTracker,
 ) -> io::Result<()> {
     let bytes = tokio::time::timeout(
         Duration::from_secs(10),
@@ -691,6 +760,8 @@ async fn serve(
     let current_status = matches!(request, IpcRequest::StatusCurrent);
     let legacy_status_client = matches!(request, IpcRequest::Status);
     let shutdown = matches!(request, IpcRequest::Shutdown);
+    let _stop = matches!(request, IpcRequest::Stop | IpcRequest::StopBound { .. })
+        .then(|| stop_replies.token());
     // Register before capture, including encoders that run on blocking workers.
     // Let the request settle so cancellation never detaches a running encoder.
     use crate::host::{ExternalReply, ExternalRequest, RequestState};
@@ -715,9 +786,11 @@ async fn serve(
     if current_status && let IpcResponse::Status(status) = response {
         return send(
             &mut stream,
-            &CurrentReply {
-                status: server.project_current(status),
-            },
+            &CurrentReply::Status(Box::new(StatusFields {
+                prompt_poll: true,
+                task_kind: Some(status.settings.mode),
+                current: server.project_current(status),
+            })),
             MAX_RESPONSE,
         )
         .await;

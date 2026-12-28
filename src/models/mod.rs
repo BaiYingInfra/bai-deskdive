@@ -8,7 +8,7 @@ use thiserror::Error;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::control::{CommandOrigin, Envelope, ExecutionMode, ResultMsg, Update};
+use crate::control::{CommandOrigin, Envelope, ResultMsg, TaskKind, Update};
 use crate::desktop::{MouseButton, NormPoint, Observation, PointerState, Rect};
 
 pub mod aggregate;
@@ -34,7 +34,7 @@ pub use catalog::{
 };
 pub use decider::{
     AddressabilityVerdict, ConditionInput, ConditionVerdict, Decider, LocalDecider, NoopDecider,
-    RerankInput, RerankVerdict, RiskEscalation, RiskInput, VerifyFramesInput,
+    RerankInput, RerankVerdict, VerifyFramesInput,
 };
 pub use exchange::{
     ExchangeRef, FrameDelivery, FrameRecipient, FrameView, LifecycleAck, LifecycleCapabilities,
@@ -120,7 +120,7 @@ impl fmt::Debug for BudgetGuard {
 pub struct Ctx {
     pub budget: Option<BudgetGuard>,
     pub memory: crate::config::MemoryConfig,
-    pub execution_mode: ExecutionMode,
+    pub task_kind: TaskKind,
     /// Owner-stamped ingress metadata. Tool requests never inherit this authority.
     pub command_origin: Option<CommandOrigin>,
     pub session_id: String,
@@ -196,6 +196,41 @@ impl TurnAuthority {
 
 /// Signed mono samples. Capture uses 16 kHz and playback uses 24 kHz.
 pub type Pcm = Vec<i16>;
+
+/// Monotonic sample interval aligned to a shared Session origin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioInterval {
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub sample_rate_hz: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimedPcm {
+    pub samples: Pcm,
+    pub interval: AudioInterval,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioDropStage {
+    Capture,
+    Forward,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDropCounters {
+    pub capture: u64,
+    pub forward: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EotFallbackStatus {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub fallback_count: u64,
+}
 
 /// A companion may only renew forwarding of already captured audio. Apply
 /// this hint to the output of keyword::monitor, never to its microphone input.
@@ -290,8 +325,14 @@ impl BrainVisual<'_> {
     }
 }
 
+/// JSON schema for the standalone finish tool arguments.
+pub const FINISH_TOOL_NAME: &str = "finish";
+pub const FINISH_TOOL_SCHEMA: &str = r#"{"type":"object","properties":{"status":{"type":"string","enum":["completed","blocked"]},"summary":{"type":"string"}},"required":["status","summary"],"additionalProperties":false}"#;
+
 #[derive(Clone)]
 pub enum BrainInput {
+    /// Request another response for the active task without new user input.
+    Continue,
     /// Owner requests a drain for a mode or memory change. The adapter may
     /// also initiate a drain itself when it reaches an image/context budget.
     FlushEpoch {
@@ -323,6 +364,7 @@ pub enum BrainInput {
 impl std::fmt::Debug for BrainInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Continue => "BrainInput::Continue",
             Self::FlushEpoch { .. } => "BrainInput::FlushEpoch",
             Self::RotateEpoch { .. } => "BrainInput::RotateEpoch",
             Self::Text { .. } => "BrainInput::Text",
@@ -370,7 +412,9 @@ pub enum BrainEvent {
         elapsed_ms: u64,
     },
     Interrupted,
-    Finished,
+    /// The provider ended one response, independent of the task.
+    UtteranceComplete,
+    TaskFinish(crate::control::TaskFinish),
 }
 
 impl std::fmt::Debug for BrainEvent {
@@ -387,7 +431,8 @@ impl std::fmt::Debug for BrainEvent {
             Self::ToolWithdrawn { .. } => "BrainEvent::ToolWithdrawn",
             Self::WaitingOnModel { .. } => "BrainEvent::WaitingOnModel",
             Self::Interrupted { .. } => "BrainEvent::Interrupted",
-            Self::Finished { .. } => "BrainEvent::Finished",
+            Self::UtteranceComplete => "BrainEvent::UtteranceComplete",
+            Self::TaskFinish(_) => "BrainEvent::TaskFinish",
         })
     }
 }

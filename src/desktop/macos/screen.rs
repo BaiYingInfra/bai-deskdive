@@ -13,7 +13,7 @@ use foreign_types::ForeignType;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
 use std::sync::{
-    Weak,
+    OnceLock, Weak,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -568,7 +568,9 @@ fn compose(
 unsafe extern "C" {
     fn CGRectMakeWithDictionaryRepresentation(value: CFRef, rect: *mut CGRect) -> bool;
     fn CGRectEqualToRect(a: CGRect, b: CGRect) -> bool;
+    fn CGRectIntersection(a: CGRect, b: CGRect) -> CGRect;
     fn CGWindowLevelForKey(key: i32) -> i32;
+    fn CFNumberGetTypeID() -> usize;
 }
 
 // NSRunningApplication and its NSString are autoreleased. Copy the identifier
@@ -647,8 +649,7 @@ pub(super) fn pixel_bounds(screens: &[Screen], rect: CGRect) -> Option<Rect> {
         bottom_px = bottom_px.max(bottom);
         covered += (x1 - x0) * (y1 - y0);
     }
-    // Never publish a clipped fragment as the whole window. Review falls
-    // back to the capture when points are missing or multiply covered.
+    // Never publish a clipped fragment as the whole window.
     if covered != (right - x) * (bottom - y) || covered == 0. {
         return None;
     }
@@ -683,37 +684,109 @@ fn window_coverage(
     }
 }
 
-pub(super) fn app_coverage(source: Rect, apps: &[String]) -> AppCoverage {
-    if apps.is_empty() {
-        return AppCoverage::Covered;
+pub(super) fn password_manager_visible(source: Rect, displays: &[Screen]) -> bool {
+    let _pool = Pool::new();
+    let Some(list) = window::copy_window_info(window::kCGWindowListOptionOnScreenOnly, 0) else {
+        tracing::warn!(
+            reason = "window_list_unavailable",
+            "Cannot verify display coverage"
+        );
+        return true;
+    };
+    manager_in_list(source, displays, &list, is_password_manager)
+}
+
+// OnScreenOnly omits minimized windows, hidden apps and windows on other
+// Spaces. A covered window can still be on screen. Never infer a safe hole
+// from the order of dictionaries, the title or the foreground application.
+fn manager_in_list(
+    source: Rect,
+    displays: &[Screen],
+    list: &CFArray,
+    protected: fn(&str) -> bool,
+) -> bool {
+    let mut managers = std::collections::HashMap::new();
+    for dict in list {
+        let rect = window_rect(*dict);
+        if rect.is_some_and(|r| {
+            r.is_empty()
+                || !displays
+                    .iter()
+                    .any(|s| s.pixels.overlap_area(source) > 0 && s.points.is_intersects(&r))
+        }) {
+            continue;
+        }
+        let pid = unsafe {
+            let owner = CFDictionaryGetValue(*dict, window::kCGWindowOwnerPID.cast());
+            msg!(owner, c"intValue", i32)
+        };
+        let Some(app) = managers
+            .entry(pid)
+            .or_insert_with(|| bundle_id(pid).filter(|app| protected(app)))
+        else {
+            continue;
+        };
+        let visible = unsafe {
+            let shown = CFDictionaryGetValue(*dict, window::kCGWindowIsOnscreen.cast());
+            (shown.is_null() || msg!(shown, c"boolValue", objc::ObjcBool) == objc::YES)
+                && window_alpha(*dict) != Some(0.)
+        };
+        // Clip separately in points before projecting each backing scale.
+        // A partially offscreen window must not block an unrelated display.
+        if displays.iter().any(|screen| {
+            if screen.pixels.overlap_area(source) == 0 {
+                return false;
+            }
+            let clipped = rect.map(|r| unsafe { CGRectIntersection(screen.points, r) });
+            if clipped.is_some_and(|r| r.is_empty()) {
+                return false;
+            }
+            VisibleWindow {
+                app,
+                bounds: clipped.and_then(|r| pixel_bounds(std::slice::from_ref(screen), r)),
+                visible,
+                minimized: false,
+                cloaked: false,
+            }
+            .protects(source)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn app_coverage(source: Rect, apps: ObservationAllowlist<'_>) -> VisibilityOutcome {
+    if apps.0.is_default() {
+        return VisibilityOutcome::Allowed;
     }
     let _pool = Pool::new();
     let Ok(displays) = screens() else {
-        return AppCoverage::Uncertain;
+        return VisibilityOutcome::UnverifiedIdentity;
     };
     let virtual_bounds = CoordinateMapper::new(displays.iter().map(Screen::info).collect())
         .and_then(|m| m.bounds(None));
     if !(displays.iter().any(|s| s.pixels == source) || virtual_bounds.ok() == Some(source)) {
-        return AppCoverage::Uncertain;
+        return VisibilityOutcome::UnverifiedIdentity;
     }
     // Include untitled, floating and desktop windows. Test the whole display
     // in Quartz points, matching capture_displays' backing-pixel selection.
     let Some(list) = window::copy_window_info(window::kCGWindowListOptionOnScreenOnly, 0) else {
-        return AppCoverage::Uncertain;
+        return VisibilityOutcome::UnverifiedIdentity;
     };
     list_coverage(source, apps, &displays, &list)
 }
 
 fn list_coverage(
     source: Rect,
-    apps: &[String],
+    apps: ObservationAllowlist<'_>,
     displays: &[Screen],
     list: &CFArray,
-) -> AppCoverage {
+) -> VisibilityOutcome {
     if list.is_empty() || !ScreenCaptureAccess.preflight() {
-        return AppCoverage::Uncertain;
+        return VisibilityOutcome::UnverifiedIdentity;
     }
-    let mut coverage = AppCoverage::Covered;
+    let mut coverage = VisibilityOutcome::Allowed;
     for dict in list {
         let intersects = window_rect(*dict)
             .filter(|rect| !rect.is_empty())
@@ -722,16 +795,79 @@ fn list_coverage(
                     source.contains(s.pixels.x, s.pixels.y) && s.points.is_intersects(&rect)
                 })
             });
-        match window_coverage(apps, intersects, || unsafe {
+        let identify = || unsafe {
             let owner = CFDictionaryGetValue(*dict, window::kCGWindowOwnerPID.cast());
             bundle_id(msg!(owner, c"intValue", i32))
-        }) {
-            AppCoverage::Excluded => return AppCoverage::Excluded,
-            AppCoverage::Uncertain => coverage = AppCoverage::Uncertain,
-            AppCoverage::Covered => {}
+        };
+        let outcome = if apps.0.has_allowlist() {
+            match intersects {
+                Some(false) => continue,
+                None => VisibilityOutcome::UnverifiedIdentity,
+                Some(true) => {
+                    let app = identify();
+                    apps.check(
+                        app.as_deref(),
+                        None,
+                        surface(*dict, app.as_deref(), displays),
+                    )
+                }
+            }
+        } else {
+            match window_coverage(&apps.0.excluded_apps, intersects, identify) {
+                AppCoverage::Covered => continue,
+                AppCoverage::Excluded => VisibilityOutcome::Excluded,
+                AppCoverage::Uncertain => VisibilityOutcome::UnverifiedIdentity,
+            }
+        };
+        match outcome {
+            VisibilityOutcome::Allowed => {}
+            VisibilityOutcome::Excluded => return outcome,
+            other => coverage = other,
         }
     }
     coverage
+}
+
+// Classification never removes a window from the disclosure scan.
+fn surface(dict: CFRef, app: Option<&str>, screens: &[Screen]) -> WindowSurface {
+    use WindowSurface::*;
+    unsafe {
+        let value = CFDictionaryGetValue(dict, window::kCGWindowLayer.cast());
+        if value.is_null() {
+            return Unverified;
+        }
+        let layer = msg!(value, c"intValue", i32);
+        if layer == CGWindowLevelForKey(2) || layer == CGWindowLevelForKey(18) {
+            return match app {
+                Some("com.apple.finder" | "com.apple.dock" | "com.apple.wallpaper.agent") => {
+                    Desktop
+                }
+                _ => Unverified,
+            };
+        }
+        if app == Some("com.apple.dock") && layer == CGWindowLevelForKey(7) {
+            let Some(rect) = window_rect(dict) else {
+                return Unverified;
+            };
+            if screens.iter().any(|s| CGRectEqualToRect(s.points, rect)) {
+                return Desktop;
+            }
+            if screens
+                .iter()
+                .any(|s| s.primary && s.points.is_intersects(&rect))
+                && !screens
+                    .iter()
+                    .any(|s| !s.primary && s.points.is_intersects(&rect))
+            {
+                return PrimaryTaskbar;
+            }
+            return Unverified;
+        }
+        if matches!(app, Some("com.apple.dock" | "com.apple.wallpaper.agent")) {
+            return Unverified;
+        }
+        Application
+    }
 }
 
 // Ordinary capture samples Quartz ordering only. NSWorkspace may be stale on a
@@ -739,16 +875,64 @@ fn list_coverage(
 // A preflight mismatch is confirmed separately, after the Quartz scan.
 pub(super) fn active_window(
     screens: &[Screen],
-    apps: &[String],
+    apps: ObservationAllowlist<'_>,
 ) -> Option<(WindowInfo, WindowIdentity)> {
     front_window(screens, apps, None, true)
+}
+
+// A direct DesktopBackend press has no Owner pin and cannot recover a
+// questionable hit through AX. Only an unobstructed foreground hit is safe.
+pub(super) fn check_direct_press(
+    driver: &MacDesktop,
+    screens: &[Screen],
+    display: Rect,
+    point: CGPoint,
+) -> Result<(), DesktopError> {
+    let _pool = Pool::new();
+    let privacy = driver.core.privacy();
+    let list = window::copy_window_info(window::kCGWindowListOptionOnScreenOnly, 0)
+        .ok_or(DesktopError::Preflight(RefusalCode::PreflightUnavailable))?;
+    let last = driver
+        .core
+        .metadata()
+        .pop()
+        .ok_or(DesktopError::Preflight(RefusalCode::StaleTarget))?;
+    if driver
+        .input
+        .lock()
+        .unwrap()
+        .clicks
+        .needs_observation(last.captured_at)
+    {
+        return Err(DesktopError::Preflight(RefusalCode::StaleTarget));
+    }
+    if manager_in_list(display, screens, &list, driver::semantic_protected) {
+        return Err(DesktopError::Unavailable(
+            "Password manager visible on target display".into(),
+        ));
+    }
+    if !privacy.is_default() {
+        list_coverage(display, ObservationAllowlist(&privacy), screens, &list)
+            .require_coverage()?;
+    }
+    let select = |anchor| {
+        window_in_list(&list, screens, &privacy.excluded_apps, anchor, false)
+            .filter(|w| !w.confirm_pid)
+            .ok_or(DesktopError::Preflight(RefusalCode::PreflightUnavailable))
+    };
+    if select(None)?.identity != select(Some(point))?.identity {
+        return Err(DesktopError::Unavailable(
+            "Unbound press on an inactive window. Re-observe and verify the target.".into(),
+        ));
+    }
+    Ok(())
 }
 
 // Quartz returns front-to-back dictionaries. Focus and the first window
 // covering an anchor can belong to different applications.
 pub(super) fn front_window(
     screens: &[Screen],
-    apps: &[String],
+    apps: ObservationAllowlist<'_>,
     anchor: Option<CGPoint>,
     capture: bool,
 ) -> Option<(WindowInfo, WindowIdentity)> {
@@ -756,11 +940,11 @@ pub(super) fn front_window(
     // An independent hit probe has no preflight list to borrow. Check the
     // entire hit display before applying any cursor or HUD exception.
     let list = if let Some(point) = anchor
-        && !apps.is_empty()
+        && !apps.0.is_default()
     {
         let display = screens.iter().find(|s| s.points.contains(&point))?;
         let list = window::copy_window_info(window::kCGWindowListOptionOnScreenOnly, 0)?;
-        if list_coverage(display.pixels, apps, screens, &list) != AppCoverage::Covered {
+        if list_coverage(display.pixels, apps, screens, &list) != VisibilityOutcome::Allowed {
             return None;
         }
         list
@@ -770,7 +954,20 @@ pub(super) fn front_window(
             0,
         )?
     };
-    window_in_list(&list, screens, apps, anchor, capture).map(|w| w.metadata(screens))
+    let mut selected = window_in_list(&list, screens, &apps.0.excluded_apps, anchor, capture)?;
+    if capture
+        && !apps.0.is_default()
+        && apps.check(
+            selected.identity.app.as_deref(),
+            None,
+            WindowSurface::Application,
+        ) != VisibilityOutcome::Allowed
+    {
+        // Geometry still selects the correct display, including when its
+        // foreground is excluded. The driver withholds the whole identity.
+        selected.title.clear();
+    }
+    Some(selected.metadata(screens))
 }
 
 // Keep the original Quartz rectangle for the AX comparison. Converting to
@@ -799,6 +996,32 @@ impl QuartzWindow {
     }
 }
 
+// AX supplies a window object and a frame in points. Resolve its number
+// only when exactly one window owned by that PID has this unrounded frame.
+pub(super) fn unique_window(pid: i32, frame: CGRect) -> Option<u32> {
+    let list = window::copy_window_info(window::kCGWindowListOptionOnScreenOnly, 0)?;
+    let mut found = None;
+    for dict in &list {
+        unsafe {
+            let owner = CFDictionaryGetValue(*dict, window::kCGWindowOwnerPID.cast());
+            if owner.is_null() {
+                return None;
+            }
+            if msg!(owner, c"intValue", i32) != pid
+                || !CGRectEqualToRect(window_rect(*dict)?, frame)
+            {
+                continue;
+            }
+            let number = CFDictionaryGetValue(*dict, window::kCGWindowNumber.cast());
+            let id = msg!(number, c"unsignedIntValue", u32);
+            if id == 0 || found.replace(id).is_some() {
+                return None;
+            }
+        }
+    }
+    found
+}
+
 pub(super) fn quartz_identity(pid: i32, frame: CGRect) -> Option<(String, u32)> {
     let _pool = Pool::new();
     let list = window::copy_window_info(
@@ -815,12 +1038,17 @@ pub(super) fn quartz_identity(pid: i32, frame: CGRect) -> Option<(String, u32)> 
 fn window_alpha(dict: CFRef) -> Option<f64> {
     unsafe {
         let value = CFDictionaryGetValue(dict, window::kCGWindowAlpha.cast());
-        if value.is_null() {
+        if value.is_null() || CFGetTypeID(value) != CFNumberGetTypeID() {
             return None;
         }
         let alpha = msg!(value, c"doubleValue", f64);
         (0.0..=1.0).contains(&alpha).then_some(alpha)
     }
+}
+
+fn reject_window(reason: &'static str) -> Option<QuartzWindow> {
+    tracing::debug!(reason, "Quartz window rejected");
+    None
 }
 
 fn window_in_list(
@@ -832,6 +1060,7 @@ fn window_in_list(
 ) -> Option<QuartzWindow> {
     let mut pending: Option<QuartzWindow> = None;
     let mut deferred_alpha = None;
+    let mut verify_hit = false;
     for dict in list {
         unsafe {
             let value = |key| CFDictionaryGetValue(*dict, key);
@@ -850,50 +1079,16 @@ fn window_in_list(
                     .then_some(text)
             };
             let layer = value(window::kCGWindowLayer.cast());
-            if layer.is_null() {
-                return None;
+            if layer.is_null() || CFGetTypeID(layer) != CFNumberGetTypeID() {
+                return reject_window("invalid_window_layer");
             }
             let layer = msg!(layer, c"intValue", i32);
-            if layer != 0 {
-                if let Some(p) = anchor {
-                    let rect = window_rect(*dict)?;
-                    if !rect.contains(&p) {
-                        continue;
-                    }
-                    if filter::is_cursor(
-                        layer,
-                        CGWindowLevelForKey(19), // kCGCursorWindowLevelKey
-                        string(window::kCGWindowOwnerName.cast()),
-                        string(window::kCGWindowName.cast()),
-                    ) {
-                        continue;
-                    }
-                    // Only the canvas is permanently mouse-transparent. A
-                    // visible Pill or panel can still intercept the press.
-                    let id = msg!(
-                        value(window::kCGWindowNumber.cast()),
-                        c"unsignedIntValue",
-                        u32
-                    );
-                    let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
-                    let dock_level = CGWindowLevelForKey(7); // kCGDockWindowLevelKey
-                    if layer == dock_level
-                        && filter::is_dock_backdrop(
-                            bundle_id(pid).as_deref(),
-                            layer,
-                            dock_level,
-                            screens.iter().any(|s| CGRectEqualToRect(s.points, rect)),
-                        )
-                    {
-                        continue;
-                    }
-                    if !filter::is_canvas(id, pid, HUD.lock().ok()?.snapshot()?.0[0]) {
-                        return None;
-                    }
-                }
+            if layer != 0 && anchor.is_none() {
                 continue;
             }
-            let rect = window_rect(*dict)?;
+            let Some(rect) = window_rect(*dict) else {
+                return reject_window("missing_window_bounds");
+            };
             if rect.is_empty() || anchor.is_some_and(|p| !rect.contains(&p)) {
                 continue;
             }
@@ -904,14 +1099,59 @@ fn window_in_list(
                 u32
             );
             if pid <= 0 || id == 0 {
-                return None;
+                return reject_window("invalid_window_identity");
+            }
+            if pid as u32 == std::process::id() {
+                if anchor.is_some()
+                    && !filter::is_canvas(id, pid, HUD.lock().ok()?.snapshot()?.0[0])
+                {
+                    return reject_window("own_window_at_anchor");
+                }
+                continue;
+            }
+            if layer != 0 {
+                if filter::is_cursor(
+                    layer,
+                    CGWindowLevelForKey(19), // kCGCursorWindowLevelKey
+                    string(window::kCGWindowOwnerName.cast()),
+                    string(window::kCGWindowName.cast()),
+                ) {
+                    continue;
+                }
+                let bundle = bundle_id(pid);
+                if semantic::app_excluded(apps, || bundle.as_deref()) {
+                    return reject_window("excluded_auxiliary_window");
+                }
+                if filter::is_dock_backdrop(
+                    bundle.as_deref(),
+                    layer,
+                    CGWindowLevelForKey(7), // kCGDockWindowLevelKey
+                    screens.iter().any(|s| CGRectEqualToRect(s.points, rect)),
+                ) {
+                    continue;
+                }
+                if filter::transparent_auxiliary(layer, pid, id, window_alpha(*dict)) {
+                    verify_hit = true;
+                    continue;
+                }
+                return reject_window("occluded_by_auxiliary_window");
             }
             let identity = window_identity(pid, id);
-            if semantic::app_excluded(apps, || identity.app.as_deref()) {
-                return None;
+            if !capture && semantic::app_excluded(apps, || identity.app.as_deref()) {
+                return reject_window("excluded_window");
             }
             let title = string(window::kCGWindowName.cast()).unwrap_or_default();
             let alpha = window_alpha(*dict);
+            if anchor.is_some() {
+                match alpha {
+                    None => return reject_window("unknown_window_opacity"),
+                    Some(0.) => {
+                        verify_hit = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let choice = filter::select_window(
                 pending.as_ref().map(|w| w.pid),
                 pid,
@@ -944,27 +1184,37 @@ fn window_in_list(
                 } else {
                     String::new()
                 },
-                confirm_pid: choice.confirm_sibling(deferred_alpha),
+                confirm_pid: verify_hit || choice.confirm_sibling(deferred_alpha),
             });
             if choice == filter::Selection::Take {
                 break;
             }
         }
     }
-    let mut selected = pending?;
+    let Some(mut selected) = pending else {
+        return reject_window("no_matching_window");
+    };
     if !capture && anchor.is_none() {
         unsafe {
             let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id);
             let front = msg!(workspace, c"frontmostApplication", objc::Id);
-            selected.confirm_pid |= msg!(front, c"processIdentifier", i32) != selected.pid;
+            let pid = msg!(front, c"processIdentifier", i32);
+            if pid <= 0 {
+                return reject_window("foreground_pid_unavailable");
+            }
+            selected.confirm_pid |= pid != selected.pid;
         }
     }
     Some(selected)
 }
 
 pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> (CheckResult, Option<i32>) {
+    let reject = |result, reason: &'static str| {
+        tracing::debug!(reason, "Quartz preflight rejected");
+        (result, None)
+    };
     let Ok(displays) = screens() else {
-        return (CheckResult::Unavailable, None);
+        return reject(CheckResult::Unavailable, "displays_unavailable");
     };
     let Some(pin) = driver
         .core
@@ -972,38 +1222,72 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> (CheckRe
         .into_iter()
         .find(|m| m.observation_id == target.observation.observation_id.get())
     else {
-        return (CheckResult::Unavailable, None);
+        return reject(CheckResult::Unavailable, "observation_unavailable");
     };
+    if driver
+        .input
+        .lock()
+        .unwrap()
+        .clicks
+        .needs_observation(pin.captured_at)
+    {
+        return reject(CheckResult::Changed, "reobserve_after_activation");
+    }
     if !displays.iter().map(Screen::info).eq(pin.monitors) {
-        return (CheckResult::Changed, None);
+        return reject(CheckResult::Changed, "display_topology_changed");
     }
     let point = match target.anchor {
         Some((x, y)) => {
+            if !pin.bounds.contains(x, y) {
+                return reject(CheckResult::Changed, "anchor_outside_source");
+            }
             let Some(display) = displays.iter().find(|s| s.pixels.contains(x, y)) else {
-                return (CheckResult::Changed, None);
+                return reject(CheckResult::Changed, "anchor_in_display_gap");
             };
             Some(display.to_point(x, y))
         }
         None => None,
     };
     let _pool = Pool::new();
-    let apps = driver.exclusions();
+    let privacy = driver.core.privacy();
+    let apps = ObservationAllowlist(&privacy);
     let Some(list) = window::copy_window_info(window::kCGWindowListOptionOnScreenOnly, 0) else {
-        return (CheckResult::Unavailable, None);
+        return reject(CheckResult::Unavailable, "window_list_unavailable");
     };
     // One ordering for all three passes. No hit-test exemptions or desktop
     // filtering may narrow the source used to prove exclusion.
-    if !apps.is_empty() {
+    if manager_in_list(pin.bounds, &displays, &list, driver::semantic_protected) {
+        return reject(CheckResult::Changed, "password_manager_visible");
+    }
+    if !privacy.is_default() {
         match list_coverage(pin.bounds, apps, &displays, &list) {
-            AppCoverage::Uncertain => return (CheckResult::Unavailable, None),
-            AppCoverage::Excluded => return (CheckResult::Changed, None),
-            AppCoverage::Covered => {}
+            VisibilityOutcome::Allowed => {}
+            VisibilityOutcome::Excluded => return reject(CheckResult::Changed, "excluded_window"),
+            VisibilityOutcome::NotAllowlisted => {
+                return reject(CheckResult::Changed, "window_not_allowlisted");
+            }
+            _ => return reject(CheckResult::Unavailable, "unverified_window_coverage"),
         }
     }
+    let apps = &privacy.excluded_apps;
     let Some(selected) = window_in_list(&list, &displays, apps, None, false) else {
-        return (CheckResult::Unavailable, None);
+        return reject(CheckResult::Unavailable, "foreground_unavailable");
     };
-    let confirm_pid = selected.confirm_pid.then_some(selected.pid);
+    let hit = point.and_then(|point| window_in_list(&list, &displays, apps, Some(point), false));
+    if point.is_some() && hit.is_none() {
+        return reject(CheckResult::Unavailable, "hit_unavailable");
+    }
+    // A separate window can consume its first click for activation. Prove
+    // both the actual AX recipient and a fresh Quartz hit before dispatch.
+    let confirm_pid = match &hit {
+        Some(hit)
+            if hit.confirm_pid || selected.confirm_pid || hit.identity != selected.identity =>
+        {
+            Some(hit.pid)
+        }
+        _ => selected.confirm_pid.then_some(selected.pid),
+    };
+    let hit_bounds = hit.as_ref().and_then(|w| pixel_bounds(&displays, w.rect));
     let (window, identity) = selected.metadata(&displays);
     let binding = driver.binding();
     let live = SurfaceEvidence {
@@ -1016,18 +1300,42 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> (CheckRe
             outer_bounds,
             visible_frame_bounds: None,
         }),
-        hit: point.and_then(|point| {
-            window_in_list(&list, &displays, apps, Some(point), false).map(|w| w.identity)
-        }),
+        hit: hit.map(|w| w.identity),
     };
     let sampled = target.anchor.map(|anchor| viewport::ResolvedPoint {
         anchor,
         region: None,
     });
-    (
-        target.check(binding.kind, None, &live, sampled.as_ref()),
-        confirm_pid,
-    )
+    let result = target.check(binding.kind, None, &live, sampled.as_ref());
+    // A stale sibling may head the focus list while the actual hit still
+    // identifies the pinned window. Never retry a changed or missing hit.
+    if result == CheckResult::Changed
+        && let (Some(focus), Some(pin)) = (&live.foreground, &target.evidence.foreground)
+        && focus.id != pin.id
+        && focus.process_id == pin.process_id
+        && focus.app == pin.app
+        && live.hit.as_ref() == Some(pin)
+        && live.binding == target.evidence.binding
+        && live.source_revision == target.evidence.source_revision
+        && hit_bounds.is_some()
+        && hit_bounds == target.evidence.geometry.map(|g| g.outer_bounds)
+        && target.same_window() == CheckResult::Matched
+    {
+        return (result, pin.process_id.and_then(|pid| pid.try_into().ok()));
+    }
+    if result != CheckResult::Matched {
+        let reason = if live.hit != target.evidence.hit {
+            "hit_changed"
+        } else if live.foreground != target.evidence.foreground {
+            "foreground_changed"
+        } else if live.geometry != target.evidence.geometry {
+            "window_geometry_changed"
+        } else {
+            "binding_or_source_changed"
+        };
+        return reject(result, reason);
+    }
+    (result, confirm_pid)
 }
 
 #[cfg(test)]
@@ -1102,7 +1410,9 @@ mod tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             let app = loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                if let Some(app) = active_window(&displays, &[]).and_then(|(w, _)| w.app)
+                if let Some(app) =
+                    active_window(&displays, ObservationAllowlist(&Default::default()))
+                        .and_then(|(w, _)| w.app)
                     && previous.as_ref() != Some(&app)
                 {
                     break app;
@@ -1121,7 +1431,11 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires Screen Recording, Accessibility and a focused document in a logged-in session"]
     async fn quartz_and_accessibility_select_the_same_document() {
-        let (info, identity) = active_window(&screens().unwrap(), &[]).unwrap();
+        let (info, identity) = active_window(
+            &screens().unwrap(),
+            ObservationAllowlist(&Default::default()),
+        )
+        .unwrap();
         let expected = identity.process_id.unwrap() as i32;
         assert!(
             ax_worker::confirm_frontmost(expected, move || {
@@ -1231,16 +1545,20 @@ mod tests {
     }
 
     #[test]
-    fn only_cursor_passes_through_to_the_document_in_the_quartz_fixture() {
+    fn only_the_cursor_passes_without_an_independent_hit_check() {
         let _pool = Pool::new();
         let document = OwnedCF(unsafe { dd_test_anchor_window(0) });
-        for kind in 1..=4 {
+        for kind in 1..=7 {
             let overlay = OwnedCF(unsafe { dd_test_anchor_window(kind) });
             let list = CFArray::from_copyable(&[overlay.0, document.0]);
             let hit = window_in_list(&list, &[], &[], Some(CGPoint::new(5., 5.)), false);
             assert_eq!(
-                hit.map(|w| w.id),
-                (kind == 1).then_some(100),
+                hit.map(|w| (w.id, w.confirm_pid)),
+                match kind {
+                    1 => Some((100, false)),
+                    5 => Some((100, true)),
+                    _ => None,
+                },
                 "overlay {kind}"
             );
         }
@@ -1690,6 +2008,7 @@ mod tests {
             .observe(CaptureRequest {
                 monitor_id: Some(display.id.clone()),
                 max_size: Some((801, 601)),
+                full_desktop: false,
             })
             .await
             .unwrap();
@@ -1713,6 +2032,7 @@ mod tests {
             .observe(CaptureRequest {
                 monitor_id: Some(display.id),
                 max_size: Some((1024, 768)),
+                full_desktop: false,
             })
             .await
             .unwrap();

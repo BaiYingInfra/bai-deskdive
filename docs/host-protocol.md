@@ -32,6 +32,7 @@ Short-lived IPC requests do not define client identity. External hosts register 
 `HostCapabilities::for_client(client)` negotiates capabilities down from `Owner` and the bound surface:
 
 - `surface`: `SurfaceCapabilities { kind, binding_generation, gestures, max_hold_ms, frame_formats, regions }`.
+- Note: `max_hold_ms` is the immutable internal ceiling (capped at `1000`; `0` when Hold or priority `Release` is unavailable).
   - `kind`: `native`, `external_capture`, or `external_control`.
   - `gestures`: `{ move, click, drag, scroll, key, hold, text }`.
   - `max_hold_ms`: capped at `1000` (`0` when Hold or priority `Release` is unavailable).
@@ -41,21 +42,19 @@ Short-lived IPC requests do not define client identity. External hosts register 
   - On `external_capture`, `gestures` are cleared and `act`, `release`, and `action_admission` are forced to `false`.
 - Top-level flags: `intervention`, `confirmation`, `preflight`, `client_scope`, `action_admission`, `text_entry`.
 
-Headless `Standard` mode keeps `observe`, `act`, and `release` available as supported by the surface, while setting `confirmation: false`. Any action requiring local approval immediately returns `confirmation_unavailable` instead of blocking indefinitely or bypassing review.
+Headless `run` mode keeps `observe`, `act`, and `release` available as supported by the surface. Emergency stop remains available through double Escape (when physical input monitoring is active), `deskdive stop`, or Unix `SIGUSR1`.
 
-### Review status in IPC v2
+### Handoff status in IPC v2
 
-IPC v2 adds the optional read-only field `review: Option<ReviewStatus>` to **`SupervisionStatus`, `HostCapabilities` and `SecondaryStatus` only**. A sender may omit it. Missing `review` means **unknown**, including on older daemons. Never infer Standard, unrestricted access or permission to resume from an absent field.
+IPC v2 preserves the optional read-only compatibility field `review: Option<ReviewStatus>` on **`SupervisionStatus`, `HostCapabilities` and `SecondaryStatus` only** for older clients, while internal control reads `HandoffStatus` (`handoff_ready`, `local_resume_required`). A sender may omit it. Missing status means **unknown**, including on older daemons. Never infer unrestricted access or permission to resume from an absent field.
 
-| `ReviewStatus` field | Wire meaning |
+| Field | Wire meaning |
 | --- | --- |
-| `review_policy` | Effective `standard`, `reduced` or `unattended`, independent of execution mode. |
-| `app_scope` | `unrestricted`, `denylist`, `allowlist` or `allowlist_and_denylist`. This describes the two app lists only. |
-| `require_verified_non_protected_entry` | Whether text entry requires verified evidence of an unprotected field. |
-| `local_resume_required` | When true, an IPC client cannot resume the session. |
 | `handoff_ready` | Optional boolean. `false` means wait for capture and sharing to stop. `true` means manual entry is ready. `null` means no handoff is in progress. |
+| `local_resume_required` | When true, an IPC client cannot resume the session until local protected handoff clears. |
+| `app_scope` | Compatibility summary describing configured boundary app lists (`unrestricted`, `denylist`, `allowlist`, or `allowlist_and_denylist`). |
 
-Read current status after a mode change, takeover, pause or Resume. The MCP `session_status` result can expose `supervision.review` and `host_capabilities.review`. Discard stale capability snapshots. The summary omits rule lists, window titles, commands, images and credentials.
+Read current status after a task-kind change, takeover, pause or Resume. The summary omits rule lists, window titles, commands, images and credentials.
 
 `StatusCurrent` can also include `handoff_stop_failed` and native `capabilities`. A missing field means unknown. Legacy `Status` keeps its existing shape. Set `--review-policy <standard|reduced|unattended>` at [local Owner startup](./cli-and-tui.md#choosing-review-at-owner-startup). An attached host inherits that choice. MCP rejects review overrides in tool arguments, including nested ones, with JSON-RPC `-32602`. Neither an adapter nor a companion can confirm or resume on the operator's behalf.
 
@@ -96,7 +95,7 @@ The host checks the same surface binding, display layout, source bounds, foregro
 | Canonical request | 16,384 bytes including backing slots. |
 | Deadline | Earliest of turn expiry, grant expiry and 12 seconds after acceptance. Review, waits, capture and encoding count. |
 
-Standard execution applies the active review policy. Guide refuses workflows. Dry run returns a plan with no dispatch or images. **Confirm each step** (`step_confirm`) requires local review before the first step, even if it is a wait. Any review discards the remaining steps and images. A pending receipt may include `review_progress` with completed and planned counts. Query `session_status` with `get_result` and the same ID for settlement. Finish is unavailable while work is pending.
+`run` tasks execute workflow steps within explicit `[boundaries]` and `[privacy]` rules. `guide` refuses workflows. `plan` returns a plan with no dispatch or images. Query `session_status` with `get_result` and the same ID for settlement. Finish is unavailable while work is pending.
 
 `checkpoints` accepts up to three strictly increasing, one-based step numbers before the final step. The example requests one checkpoint after the wait and a separate final image. Checkpoints are independent of `return_observation` and appear only on first delivery. Each JPEG has a limit of 786,432 bytes and a 100 ms encoding budget. At most four images travel in a reply. If the final image is unavailable, check `observation_error` and request a fresh observation. Do not repeat an action to recover an image. A lookup cannot replay or recapture them. Only a newly captured, delivered final image can become the next implicit target. Review, protected entry, exclusion, revocation and handoff suppress image delivery.
 
@@ -104,7 +103,7 @@ Standard execution applies the active review policy. Guide refuses workflows. Dr
 
 `return_observation` defaults to false. MCP callers can request a fresh image for move, click, scroll, drag, text, key, an actuating block or a workflow. Wait-only requests, inspect, overlays, hold, release and semantic actions cannot request this image. After a crop, obtain a full observation before requesting an automatic image or a workflow. Use `desktop_observe` with `roi` for another crop.
 
-`post_action = "client_managed"` is limited to point moves, clicks and scrolls. It skips optional verification while retaining intervention, review and progress checks. A client can still ask for an image on these actions. The legacy `update.block` stays behind `control.action_block_enabled`.
+`post_action = "client_managed"` is limited to point moves, clicks and scrolls. It skips optional verification while retaining intervention, boundary and progress checks. A client can still ask for an image on these actions.
 
 ### Foreground agent requests
 
@@ -112,7 +111,7 @@ With `shell_v1` in `StatusCurrent`, select a configured profile or pass an empty
 
 #### Host and preset compatibility notes
 
-- `deskdive connect <host>` configures the 6 supported MCP hosts (`claude-code`, `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`).
+- `deskdive connect <host>` configures the 7 supported MCP hosts (`claude-code`, `codex`, `gemini-cli`, `opencode`, `cursor`, `antigravity`, `github-copilot`).
 - `dsh` has no `deskdive connect dsh` command; use it via the `agent_shell` preset or manual stdio MCP configuration.
 - `cline` does not accept MCP desktop delivery in `agent_shell` and requires `desktop = "off"`.
 
@@ -161,7 +160,7 @@ Default-off (`[frame_tap] enabled = false`) local frame sharing emits clean excl
 
 `CompanionSignal` (`snake_case`, `deny_unknown_fields`): `request_status`, `pause`, `stop`, `submit_prompt { text }`, `voice_gate_hint { open }`, and `pointer_hint(PointerHint)`.
 
-`PointerHint` binds to `{ source, display_id, bounds, topology_revision, point, ttl_ms }` (TTL measured from local receipt, independent of the companion clock). Physical F8 and takeover always preempt companion hints. `SecondaryStatus` retains `state`, `pause_cause`, `error_pause` (omitted when false), `active`, `recording`, `microphone_active` and `pending_review`. The optional [`review` summary](#review-status-in-ipc-v2) is independent of whether a confirmation card is pending.
+`PointerHint` binds to `{ source, display_id, bounds, topology_revision, point, ttl_ms }` (TTL measured from local receipt, independent of the companion clock). Physical F8 and takeover always preempt companion hints. `SecondaryStatus` retains `state`, `pause_cause`, `error_pause` (omitted when false), `active`, `recording`, `microphone_active` and `pending_review`. The optional [`review` summary](#handoff-status-in-ipc-v2) is independent of whether a confirmation card is pending.
 
 Local IPC remains at `IPC_PROTOCOL_VERSION = 2`. `DaemonStatus` exposes `prompt_report: true` so attached clients can send `PromptWithReport { text, nonce }` (matching the active daemon instance nonce) and receive both the terminal `CommandOutcome` and any typed `FailureDetail`, including when a terminal failure follows `AppliedUnverified`. Session status snapshots also expose `error_pause: bool`, distinguishing an error-triggered pause (when `pause_cause` is `None`) from an operator or physical takeover pause.
 

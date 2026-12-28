@@ -117,10 +117,10 @@ impl Response {
         }
     }
 
-    pub(super) async fn check(
+    pub(super) async fn check<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         destination: &Destination,
-        socket: &mut Socket,
+        socket: &mut WebSocketStream<S>,
     ) -> Result<(), ModelError> {
         if let Phase::Superseded { deadline } = self.phase {
             if Instant::now() >= deadline {

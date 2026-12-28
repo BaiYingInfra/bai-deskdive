@@ -146,9 +146,11 @@ fn cached_geometry_and_live_health_are_independent_of_the_capture_lock() {
     remote.set_monitor(Some(monitor()));
     assert_eq!(input.monitors().unwrap(), vec![monitor()]);
     let caps = desktop.capabilities();
-    assert!(caps.input_injection && caps.physical_input_monitoring);
+    assert!(input.caps().input_injection);
+    assert!(!caps.input_injection && caps.physical_input_monitoring);
+    assert!(!desktop.wayland_evidence().unwrap().supports_pointer(true));
     assert_eq!(caps.intervention.unwrap().source, InterventionSource::Evdev);
-    assert!(!caps.keyboard_confirmation && !desktop.supports_hold());
+    assert!(!desktop.supports_hold());
     assert!(input.pointer().unwrap().is_none());
     desktop.monitor.send_replace(MonitorHealth::Lost);
     let caps = desktop.capabilities();

@@ -1,23 +1,22 @@
 use super::*;
 use crate::{
-    config::PolicySettings,
+    config::BoundariesConfig,
     control::{
-        AdmissionDecision::*, EntryEvidenceRef, ExecutionEpoch, HeldGroup, HeldKeys, HoldSpec,
-        ProposalOrigin, ResolvedTarget, SurfaceBindingRef, SurfaceGesture,
+        EntryEvidenceRef, ExecutionEpoch, HeldGroup, HeldKeys, HoldSpec, ProposalOrigin,
+        ResolvedTarget, SurfaceBindingRef, SurfaceGesture,
     },
     desktop::{
         EntryReason, EntrySource, EntryState, MouseButton, NormPoint, ObservationRef,
         SurfaceEvidence, WindowIdentity,
     },
 };
-use PolicyDecision::*;
+use BoundaryDecision::*;
 use PolicyReason::*;
-
-mod evaluator;
+use std::sync::Arc;
 
 fn gate() -> PolicyGate {
     PolicyGate {
-        settings: PolicySettings::default(),
+        settings: BoundariesConfig::default(),
         revision: 7,
     }
 }
@@ -41,10 +40,8 @@ fn hold() -> HoldSpec {
     }
 }
 
-async fn local(gate: &PolicyGate, state: &mut PolicyState, req: PolicyRequest) -> PolicyDecision {
-    gate.evaluate(state, req, None, CancellationToken::new())
-        .await
-        .decision()
+async fn local(gate: &PolicyGate, state: &mut PolicyState, req: PolicyRequest) -> BoundaryDecision {
+    gate.evaluate(state, req).await.decision()
 }
 
 fn request(action: PolicyAction) -> PolicyRequest {
@@ -102,64 +99,38 @@ fn entry(source: EntrySource, state: EntryState, time: u64) -> EntryEvidence {
 }
 
 #[tokio::test]
-async fn entry_policy_preserves_platform_floors_and_strict_overrides_review() {
-    let mut gate = gate();
+async fn only_positive_entry_evidence_latches_protection() {
+    let gate = gate();
     let mut req = request(PolicyAction::Native(ResolvedStep::Text("x".into())));
     for (platform, source) in [
         (EntryPlatform::MacOs, EntrySource::Ax),
         (EntryPlatform::Windows, EntrySource::Uia),
         (EntryPlatform::Linux, EntrySource::AtSpi),
     ] {
-        for strict in [false, true] {
-            gate.settings.require_verified_non_protected_entry = strict;
-            let mut state = PolicyState {
-                platform,
-                ..Default::default()
-            };
-            let unavailable = if strict || platform == EntryPlatform::MacOs {
-                Deny(EntryEvidenceRequired)
-            } else {
-                Pass
-            };
-            req.entry = None;
-            assert_eq!(local(&gate, &mut state, req.clone()).await, unavailable);
-            req.entry = Some(entry(source, EntryState::Unavailable, 1));
-            assert_eq!(local(&gate, &mut state, req.clone()).await, unavailable);
-            req.entry = Some(entry(source, EntryState::Clear, 2));
-            assert_eq!(local(&gate, &mut state, req.clone()).await, Pass);
-            req.entry = Some(entry(source, EntryState::UnknownFocus, 3));
-            assert_eq!(
-                local(&gate, &mut state, req.clone()).await,
-                Deny(EntryEvidenceRequired)
-            );
-            state.unknown_text_focus = UnknownTextFocus::Confirm;
-            let expected = if platform == EntryPlatform::MacOs && !strict {
-                RequireReview {
-                    source: ReviewSource::EntryEvidence,
-                    reason: ReviewReason::UnknownFocus,
-                }
-            } else {
-                Deny(EntryEvidenceRequired)
-            };
-            assert_eq!(local(&gate, &mut state, req.clone()).await, expected);
-            req.entry.as_mut().unwrap().sample.reason = Some(EntryReason::QueryFailed);
-            assert_eq!(
-                local(&gate, &mut state, req.clone()).await,
-                Deny(EntryEvidenceRequired)
-            );
-            req.entry = Some(entry(source, EntryState::Protected, 4));
-            assert_eq!(
-                local(&gate, &mut state, req.clone()).await,
-                Deny(ProtectedEntry)
-            );
+        let mut state = PolicyState {
+            platform,
+            ..Default::default()
+        };
+        for finding in [
+            EntryState::Unavailable,
+            EntryState::UnknownFocus,
+            EntryState::Clear,
+        ] {
+            req.entry = Some(entry(source, finding, 1));
+            assert_eq!(local(&gate, &mut state, req.clone()).await, Allow);
         }
+        req.entry = Some(entry(source, EntryState::Protected, 2));
+        assert_eq!(
+            local(&gate, &mut state, req.clone()).await,
+            Deny(ProtectedEntry)
+        );
     }
 }
 
 #[tokio::test]
 async fn runtime_app_and_window_ids_reject_bidi_and_control_characters() {
     let mut gate = gate();
-    gate.settings.denied_apps.push("Editor".into());
+    gate.settings.blocked_apps.push("Editor".into());
     let mut state = PolicyState::default();
     for c in ['\n', '\u{061c}', '\u{200f}', '\u{202e}', '\u{2066}'] {
         let id = format!("Editor{c}");
@@ -183,8 +154,8 @@ async fn runtime_app_and_window_ids_reject_bidi_and_control_characters() {
 #[tokio::test]
 async fn identity_errors_take_precedence_without_losing_positive_entry_evidence() {
     let mut gate = gate();
-    gate.settings.denied_apps.push("editor".into());
-    gate.settings.denied_actions.push(ActionClass::Text);
+    gate.settings.blocked_apps.push("editor".into());
+    gate.settings.blocked_actions.push(ActionClass::Text);
     let mut state = PolicyState {
         platform: EntryPlatform::Linux,
         ..Default::default()
@@ -234,7 +205,7 @@ async fn protection_survives_timeouts_for_the_same_window_until_newer_clear_evid
     }
     let mut other = req.clone();
     other.target.evidence.binding.binding_generation += 1;
-    assert_eq!(local(&gate, &mut state, other).await, Pass);
+    assert_eq!(local(&gate, &mut state, other).await, Allow);
     req.entry = None;
     assert_eq!(
         local(&gate, &mut state, req.clone()).await,
@@ -246,11 +217,33 @@ async fn protection_survives_timeouts_for_the_same_window_until_newer_clear_evid
         Deny(ProtectedEntry)
     );
     req.entry = Some(entry(EntrySource::Uia, EntryState::Clear, 12));
-    assert_eq!(local(&gate, &mut state, req).await, Pass);
+    assert_eq!(local(&gate, &mut state, req).await, Allow);
 }
 
 #[tokio::test]
-async fn review_cannot_reuse_an_unchanged_probe_after_a_positive_finding() {
+async fn protected_entries_stay_bound_to_each_window_after_sixty_four() {
+    let gate = gate();
+    let mut state = PolicyState::default();
+    let mut req = request(PolicyAction::Native(ResolvedStep::Text("x".into())));
+    for index in 0..80 {
+        let mut target = window("editor");
+        target.id = index.to_string();
+        state.remember_protected(req.target.evidence.binding, Some(target), 10);
+    }
+    assert_eq!(local(&gate, &mut state, req.clone()).await, Allow);
+    for index in [0, 64, 79] {
+        req.target.evidence.foreground.as_mut().unwrap().id = index.to_string();
+        assert_eq!(
+            local(&gate, &mut state, req.clone()).await,
+            Deny(ProtectedEntry)
+        );
+    }
+    req.target.evidence.binding.binding_generation += 1;
+    assert_eq!(local(&gate, &mut state, req).await, Allow);
+}
+
+#[tokio::test]
+async fn dispatch_cannot_reuse_an_unchanged_probe_after_a_positive_finding() {
     let gate = gate();
     let mut state = PolicyState {
         platform: EntryPlatform::Linux,
@@ -263,18 +256,113 @@ async fn review_cannot_reuse_an_unchanged_probe_after_a_positive_finding() {
     };
     let mut req = request(PolicyAction::External(SurfaceGesture::Hold(printable)));
     req.entry = Some(entry(EntrySource::AtSpi, EntryState::Unavailable, 1));
-    let bound = gate
-        .evaluate(&mut state, req.clone(), None, CancellationToken::new())
-        .await;
-    assert_eq!(bound.decision(), Pass);
+    let bound = gate.evaluate(&mut state, req.clone()).await;
+    assert_eq!(bound.decision(), Allow);
     let mut live = req.clone();
     live.entry = Some(entry(EntrySource::AtSpi, EntryState::Protected, 2));
     for evidence in [&live, &req] {
         assert_eq!(
             gate.recheck(&mut state, &bound, evidence),
-            Err(RefusalCode::ProtectedEntry)
+            Ok(Deny(ProtectedEntry))
         );
     }
+}
+
+#[tokio::test]
+async fn optional_editability_can_change_on_the_same_target_only() {
+    let gate = gate();
+    let mut state = PolicyState::default();
+    let mut req = request(PolicyAction::Native(ResolvedStep::Text("x".into())));
+    req.entry = Some(entry(EntrySource::AtSpi, EntryState::Clear, 1));
+    let bound = gate.evaluate(&mut state, req.clone()).await;
+    req.entry = Some(entry(EntrySource::AtSpi, EntryState::Unavailable, 2));
+    assert_eq!(gate.recheck(&mut state, &bound, &req), Ok(Allow));
+    req.entry.as_mut().unwrap().window = Some(window("other"));
+    assert_eq!(
+        gate.recheck(&mut state, &bound, &req),
+        Err(RefusalCode::StaleTarget)
+    );
+}
+
+#[tokio::test]
+async fn dispatch_rechecks_the_path_and_rejects_a_changed_approach() {
+    let mut gate = gate();
+    gate.settings
+        .blocked_regions
+        .push(crate::config::BlockedRegion {
+            display: "primary".into(),
+            x: 300,
+            y: 0,
+            width: 50,
+            height: 720,
+        });
+    let regions = RegionMap::new(&gate.settings.blocked_regions);
+    let desktop = crate::desktop::FakeDesktop::new();
+    use crate::desktop::DesktopBackend;
+    let mut frame = desktop.observe(Default::default()).await.unwrap();
+    let mut state = PolicyState::default();
+    let target = ResolvedTarget {
+        point: (100, 100),
+        bounds: None,
+    };
+    let mut req = request(PolicyAction::Native(ResolvedStep::Move(target)));
+    req.target.anchor = Some(target.point);
+    let bound = gate.evaluate_on(&mut state, req.clone(), Some((&regions, &frame)));
+    assert_eq!(bound.decision(), Allow);
+    frame.pointer.as_mut().unwrap().point.x = 1.0;
+    assert_eq!(
+        gate.recheck_on(&mut state, &bound, &req, Some((&regions, &frame))),
+        Ok(Deny(RegionBlocked))
+    );
+    frame.monitors[0].bounds.width += 1;
+    assert_eq!(
+        gate.recheck_on(&mut state, &bound, &req, Some((&regions, &frame))),
+        Ok(Deny(BoundaryUnresolved))
+    );
+}
+
+#[tokio::test]
+async fn release_and_stop_bypass_unresolved_regions_app_rules_and_deadlines() {
+    let mut gate = gate();
+    gate.settings
+        .blocked_regions
+        .push(crate::config::BlockedRegion {
+            display: "missing".into(),
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        });
+    gate.settings.private_apps.push("editor".into());
+    let mut state = PolicyState::default();
+    for action in [
+        PolicyAction::Release,
+        PolicyAction::ReleaseAll,
+        PolicyAction::HeldInputCleanup,
+        PolicyAction::Stop,
+    ] {
+        let mut req = request(action);
+        req.expires_at = Instant::now();
+        let bound = gate.evaluate(&mut state, req.clone()).await;
+        assert_eq!(bound.decision(), Allow);
+        assert_eq!(gate.recheck(&mut state, &bound, &req), Ok(Allow));
+    }
+}
+
+#[tokio::test]
+async fn preset_matches_native_ids_independently_of_explicit_app_rules() {
+    let mut gate = gate();
+    let mut state = PolicyState::default();
+    let mut req = request(PolicyAction::Native(ResolvedStep::Text("x".into())));
+    req.target.evidence.foreground = Some(window("Bitwarden.exe"));
+    assert_eq!(
+        local(&gate, &mut state, req.clone()).await,
+        Deny(AppNotAllowed)
+    );
+    gate.settings.protect_password_managers = false;
+    assert_eq!(local(&gate, &mut state, req.clone()).await, Allow);
+    gate.settings.private_apps.push("Bitwarden.exe".into());
+    assert_eq!(local(&gate, &mut state, req).await, Deny(AppNotAllowed));
 }
 
 #[tokio::test]
@@ -282,24 +370,24 @@ async fn open_url_uses_host_and_action_rules_independently_of_app_lists() {
     let open = |url: &str| request(PolicyAction::Native(ResolvedStep::OpenUrl(url.into())));
     for (allow, deny) in [(false, false), (true, false), (false, true), (true, true)] {
         for (host, expected) in [
-            (None, Pass),
-            (Some("docs.example"), Pass),
+            (None, Allow),
+            (Some("docs.example"), Allow),
             (Some("other.example"), Deny(UrlHostNotAllowed)),
         ] {
             let mut state = PolicyState::default();
             let mut gate = gate();
             if allow {
-                gate.settings.allowed_apps.push("other".into());
+                gate.settings.only_apps.push("other".into());
             }
             if deny {
-                gate.settings.denied_apps.push("editor".into());
+                gate.settings.blocked_apps.push("editor".into());
                 state.config.denied_apps.push("browser".into());
             }
-            gate.settings.allowed_url_hosts = host.into_iter().map(String::from).collect();
+            gate.settings.open_url_hosts = host.into_iter().map(String::from).collect();
             let mut req = open("HTTP://Docs.Example:8080/a?private");
             req.target.evidence.foreground = None;
             assert_eq!(local(&gate, &mut state, req.clone()).await, expected);
-            gate.settings.denied_actions.push(ActionClass::OpenUrl);
+            gate.settings.blocked_actions.push(ActionClass::OpenUrl);
             assert_eq!(local(&gate, &mut state, req).await, Deny(ActionNotAllowed));
             for url in [
                 "not a URL",
@@ -320,7 +408,7 @@ async fn open_url_uses_host_and_action_rules_independently_of_app_lists() {
 #[tokio::test]
 async fn url_allowlist_checks_only_explicit_open_url_destinations() {
     let mut gate = gate();
-    gate.settings.allowed_url_hosts.push("Docs.Example".into());
+    gate.settings.open_url_hosts.push("Docs.Example".into());
     let mut state = PolicyState {
         platform: EntryPlatform::Linux,
         ..Default::default()
@@ -328,7 +416,7 @@ async fn url_allowlist_checks_only_explicit_open_url_destinations() {
     for (step, expected) in [
         (
             ResolvedStep::OpenUrl("https://docs.example:443/a?q=x".into()),
-            Pass,
+            Allow,
         ),
         (
             ResolvedStep::OpenUrl("https://docs.example@other.example".into()),
@@ -342,53 +430,25 @@ async fn url_allowlist_checks_only_explicit_open_url_destinations() {
             ResolvedStep::OpenUrl("not a URL".into()),
             Deny(IdentityUnavailable),
         ),
-        (ResolvedStep::Text("https://other.example".into()), Pass),
-        (ResolvedStep::LaunchApp("browser".into()), Pass),
+        (ResolvedStep::Text("https://other.example".into()), Allow),
+        (ResolvedStep::LaunchApp("browser".into()), Allow),
     ] {
         let req = request(PolicyAction::Native(step));
-        let bound = gate
-            .evaluate(&mut state, req, None, CancellationToken::new())
-            .await;
+        let bound = gate.evaluate(&mut state, req).await;
         assert_eq!(bound.decision(), expected);
     }
 }
 
 #[test]
 fn policy_only_tightens_safety_admission() {
-    let review = Review { review_id: 42 };
-    assert_eq!(Pass.restrict(Allow, None), Ok(Allow));
+    let base = AdmissionDecision::Allow;
+    assert_eq!(Allow.restrict(base.clone()), Ok(base.clone()));
     assert_eq!(
-        PolicyDecision::RequireReview.restrict(Allow, Some(42)),
-        Ok(review.clone())
+        Deny(AppNotAllowed).restrict(base),
+        Err(RefusalCode::PolicyDenied)
     );
-    for decision in [Pass, PolicyDecision::RequireReview] {
-        assert_eq!(
-            decision.restrict(review.clone(), Some(99)),
-            Ok(review.clone())
-        );
-        assert_eq!(
-            decision.restrict(review.clone(), None),
-            Err(RefusalCode::ConfirmationUnavailable)
-        );
-    }
-    for base in [Allow, review] {
-        assert_eq!(
-            Deny(ExternalDenied).restrict(base, Some(42)),
-            Err(RefusalCode::PolicyDenied)
-        );
-    }
-    for blocked in [
-        Block("input_unavailable".into()),
-        Block("still disabled".into()),
-        RepeatBlocked,
-    ] {
-        for decision in [Pass, PolicyDecision::RequireReview, Deny(ExternalDenied)] {
-            assert_eq!(
-                decision.restrict(blocked.clone(), Some(42)),
-                Ok(blocked.clone())
-            );
-        }
-    }
+    let blocked = AdmissionDecision::RepeatBlocked;
+    assert_eq!(Allow.restrict(blocked.clone()), Ok(blocked));
 }
 
 #[tokio::test(start_paused = true)]
@@ -399,10 +459,8 @@ async fn decisions_expire_and_cannot_transfer_to_another_step_effect_or_binding(
         ..Default::default()
     };
     let req = request(PolicyAction::Native(ResolvedStep::Text("x".into())));
-    let bound = gate
-        .evaluate(&mut state, req.clone(), None, CancellationToken::new())
-        .await;
-    assert_eq!(gate.recheck(&mut state, &bound, &req), Ok(Pass));
+    let bound = gate.evaluate(&mut state, req.clone()).await;
+    assert_eq!(gate.recheck(&mut state, &bound, &req), Ok(Allow));
 
     let mut changed = req.clone();
     changed.step.step_index += 1;
@@ -452,106 +510,78 @@ async fn decisions_expire_and_cannot_transfer_to_another_step_effect_or_binding(
         gate.recheck(&mut state, &bound, &req),
         Err(RefusalCode::StaleContext)
     );
-    let expired = gate
-        .evaluate(&mut state, req, None, CancellationToken::new())
-        .await;
+    let expired = gate.evaluate(&mut state, req).await;
     assert_eq!(expired.decision(), Deny(Expired));
 }
 
 #[tokio::test]
-async fn overlapping_app_rules_block_high_impact_keys_in_every_review_tier() {
+async fn overlapping_app_rules_block_high_impact_keys() {
     use crate::{
-        control::{
-            Action, ControlConfig, Envelope, GrantOwner, ResultMsg, ReviewPolicy, Update,
-            start_control,
-        },
+        control::{Action, ControlConfig, Envelope, GrantOwner, ResultMsg, Update, start_control},
         desktop::FakeDesktop,
         models::routing::build_models,
         overlay::FakeOverlay,
         session_events::{SessionEventStream, SessionFact},
     };
 
-    for review_policy in [
-        ReviewPolicy::Standard,
-        ReviewPolicy::Reduced,
-        ReviewPolicy::Unattended,
-    ] {
-        let mut config = ControlConfig {
-            review_policy,
-            ..Default::default()
-        };
-        config.session_events.enabled = true;
-        config.policy.allowed_apps.push("Fake".into());
-        config.policy.denied_apps.push("Fake".into());
-        let desktop = Arc::new(FakeDesktop::new());
-        let owner = start_control(
-            config,
-            desktop.clone(),
-            Arc::new(FakeOverlay::new()),
-            None,
-            build_models(&Default::default()).unwrap(),
+    let mut config = ControlConfig {
+        ..Default::default()
+    };
+    config.session_events.enabled = true;
+    config.boundaries.only_apps.push("Fake".into());
+    config.boundaries.blocked_apps.push("Fake".into());
+    let desktop = Arc::new(FakeDesktop::new());
+    let owner = start_control(
+        config,
+        desktop.clone(),
+        Arc::new(FakeOverlay::new()),
+        None,
+        build_models(&Default::default()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let status = owner.status().await.unwrap();
+    let result = owner
+        .submit_with_owner(
+            GrantOwner::Mcp,
+            Envelope {
+                session_id: status.session_id,
+                generation_id: status.generation_id,
+                scene_revision: status.scene_revision,
+                observation_id: status.observation_id,
+                seq: status.next_seq,
+                command_id: "delete".into(),
+            },
+            Update::Ready(Action::Key {
+                chord: vec!["Shift".into(), "Delete".into()],
+            }),
         )
         .await
         .unwrap();
-        let status = owner.status().await.unwrap();
-        assert_eq!(
-            status.supervision.unwrap().review.unwrap().review_policy,
-            review_policy
-        );
-        let result = owner
-            .submit_with_owner(
-                GrantOwner::Mcp,
-                Envelope {
-                    session_id: status.session_id,
-                    generation_id: status.generation_id,
-                    scene_revision: status.scene_revision,
-                    observation_id: status.observation_id,
-                    seq: status.next_seq,
-                    command_id: "delete".into(),
-                },
-                Update::Ready(Action::Key {
-                    chord: vec!["Shift".into(), "Delete".into()],
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            result,
-            ResultMsg::Failed("policy_denied".into()),
-            "{review_policy:?}"
-        );
-        assert!(owner.status().await.unwrap().review_id.is_none());
-        assert!(desktop.recorded().is_empty());
-        let events = owner.session_events().await.unwrap().read_after(0);
-        assert!(events.iter().any(|e| matches!(
-            e.fact,
-            SessionFact::PolicyEvaluated {
-                decision: Deny(AppNotAllowed),
-                ..
-            }
-        )));
-        owner.stop().await.unwrap();
-    }
+    assert_eq!(result, ResultMsg::Failed("policy_denied".into()),);
+    assert!(owner.status().await.unwrap().review_id.is_none());
+    assert!(desktop.recorded().is_empty());
+    let events = owner.session_events().await.unwrap().read_after(0);
+    assert!(events.iter().any(|e| matches!(
+        e.fact,
+        SessionFact::PolicyEvaluated {
+            decision: Deny(AppNotAllowed),
+            ..
+        }
+    )));
+    owner.stop().await.unwrap();
 }
 
 #[tokio::test]
 async fn overlapping_app_rules_deny_before_review_or_evaluation() {
-    let mut gate = evaluator::configured();
-    gate.settings.allowed_apps = vec!["editor".into(), "browser".into()];
-    gate.settings.denied_apps.push("editor".into());
-    gate.settings.review_actions.push(ActionClass::LaunchApp);
+    let mut gate = gate();
+    gate.settings.only_apps = vec!["editor".into(), "browser".into()];
+    gate.settings.blocked_apps.push("editor".into());
     let mut state = PolicyState::default();
     state.config.denied_apps.push("browser".into());
     for app in ["editor", "browser"] {
         let req = request(PolicyAction::Native(ResolvedStep::LaunchApp(app.into())));
-        let bound = gate
-            .evaluate(
-                &mut state,
-                req,
-                Some(Arc::new(evaluator::Mock::NoIo)),
-                CancellationToken::new(),
-            )
-            .await;
+        let bound = gate.evaluate(&mut state, req).await;
         assert_eq!(bound.decision(), Deny(AppNotAllowed), "{app}");
     }
 }
@@ -563,21 +593,21 @@ async fn app_denials_match_exact_platform_identities_and_allowlists_stay_literal
     for (platform, app, rule, expected) in [
         (Windows, "CMD.EXE", "cmd", blocked),
         (Windows, "cmd.exe", "CmD.ExE", blocked),
-        (Windows, "mycmd.exe", "cmd", Pass),
-        (Windows, "cmd.exe.bak", "cmd", Pass),
-        (Windows, "Acme.Editor.Helper.exe", "Editor", Pass),
+        (Windows, "mycmd.exe", "cmd", Allow),
+        (Windows, "cmd.exe.bak", "cmd", Allow),
+        (Windows, "Acme.Editor.Helper.exe", "Editor", Allow),
         (
             Windows,
             "Acme.Editor.Helper.EXE",
             "acme.editor.helper",
             blocked,
         ),
-        (Windows, "Éditor.exe", "éditor", Pass),
+        (Windows, "Éditor.exe", "éditor", Allow),
         (MacOs, "org.acme.Editor", "org.acme.Editor", blocked),
-        (MacOs, "org.acme.Editor", "Editor", Pass),
-        (MacOs, "org.acme.Editor", "org.acme.editor", Pass),
-        (Linux, "Editor.exe", "Editor", Pass),
-        (Linux, "Editor", "editor", Pass),
+        (MacOs, "org.acme.Editor", "Editor", Allow),
+        (MacOs, "org.acme.Editor", "org.acme.editor", Allow),
+        (Linux, "Editor.exe", "Editor", Allow),
+        (Linux, "Editor", "editor", Allow),
         (Linux, "  Editor  ", "Editor", blocked),
         (Linux, " ", "Editor", Deny(IdentityUnavailable)),
         (Linux, "Ed\0itor", "Editor", Deny(IdentityUnavailable)),
@@ -589,13 +619,13 @@ async fn app_denials_match_exact_platform_identities_and_allowlists_stay_literal
         };
         let mut req = request(PolicyAction::Hold(hold()));
         req.target.evidence.foreground = Some(window(app));
-        gate.settings.denied_apps.push(rule.into());
+        gate.settings.blocked_apps.push(rule.into());
         assert_eq!(
             local(&gate, &mut state, req.clone()).await,
             expected,
             "{app:?} / {rule}"
         );
-        state.config.denied_apps = std::mem::take(&mut gate.settings.denied_apps);
+        state.config.denied_apps = std::mem::take(&mut gate.settings.blocked_apps);
         assert_eq!(
             local(&gate, &mut state, req).await,
             expected,
@@ -608,22 +638,22 @@ async fn app_denials_match_exact_platform_identities_and_allowlists_stay_literal
         ..Default::default()
     };
     let mut gate = gate();
-    gate.settings.denied_apps.push("cmd".into());
+    gate.settings.blocked_apps.push("cmd".into());
     for (path, expected) in [
         (r"C:\Windows\System32\cmd.exe", blocked),
         (r#""C:\Windows\System32\CMD.EXE""#, blocked),
-        (r"C:\Tools\mycmd.exe", Pass),
-        (r"C:\Tools\cmd\other.exe", Pass),
-        (r"{12345678-1234-1234-1234-123456789abc}\cmd.exe", Pass),
+        (r"C:\Tools\mycmd.exe", Allow),
+        (r"C:\Tools\cmd\other.exe", Allow),
+        (r"{12345678-1234-1234-1234-123456789abc}\cmd.exe", Allow),
         (r"..\cmd.exe", Deny(IdentityUnavailable)),
     ] {
         let req = request(PolicyAction::Native(ResolvedStep::LaunchApp(path.into())));
         assert_eq!(local(&gate, &mut state, req).await, expected, "{path}");
     }
-    gate.settings.denied_apps.clear();
-    gate.settings.allowed_apps.push("cmd.exe".into());
+    gate.settings.blocked_apps.clear();
+    gate.settings.only_apps.push("cmd.exe".into());
     for (app, expected) in [
-        ("cmd.exe", Pass),
+        ("cmd.exe", Allow),
         ("cmd", blocked),
         ("CMD.EXE", blocked),
         (" ", Deny(IdentityUnavailable)),
@@ -631,7 +661,7 @@ async fn app_denials_match_exact_platform_identities_and_allowlists_stay_literal
         let req = request(PolicyAction::Native(ResolvedStep::LaunchApp(app.into())));
         assert_eq!(local(&gate, &mut state, req).await, expected, "{app:?}");
     }
-    gate.settings.allowed_apps = vec!["cmd".into()];
+    gate.settings.only_apps = vec!["cmd".into()];
     let req = request(PolicyAction::Native(ResolvedStep::LaunchApp(
         "cmd.exe".into(),
     )));
@@ -641,7 +671,7 @@ async fn app_denials_match_exact_platform_identities_and_allowlists_stay_literal
 #[tokio::test]
 async fn app_rules_require_the_actual_destination_and_denial_wins() {
     let mut gate = gate();
-    gate.settings.allowed_apps = vec!["editor".into(), "blocked".into()];
+    gate.settings.only_apps = vec!["editor".into(), "blocked".into()];
     let mut state = PolicyState::default();
     state.config.denied_apps.push("blocked".into());
     let mut req = request(PolicyAction::Native(ResolvedStep::FocusWindow(
@@ -657,7 +687,7 @@ async fn app_rules_require_the_actual_destination_and_denial_wins() {
         Deny(AppNotAllowed)
     );
     req.destination = Some(window("editor"));
-    assert_eq!(local(&gate, &mut state, req.clone()).await, Pass);
+    assert_eq!(local(&gate, &mut state, req.clone()).await, Allow);
     req.action = PolicyAction::Native(ResolvedStep::LaunchApp("other".into()));
     assert_eq!(
         local(&gate, &mut state, req.clone()).await,
@@ -679,7 +709,7 @@ async fn app_rules_require_the_actual_destination_and_denial_wins() {
 #[tokio::test]
 async fn keyboard_targets_the_foreground_and_pointer_input_requires_a_hit() {
     let mut gate = gate();
-    gate.settings.allowed_apps.push("editor".into());
+    gate.settings.only_apps.push("editor".into());
     let mut state = PolicyState::default();
     let mut req = request(PolicyAction::Native(ResolvedStep::Key {
         chord: vec!["Left".into()],
@@ -696,7 +726,7 @@ async fn keyboard_targets_the_foreground_and_pointer_input_requires_a_hit() {
         target: NormPoint { x: 0.5, y: 0.5 },
         delta: 1,
     });
-    assert_eq!(local(&gate, &mut state, req.clone()).await, Pass);
+    assert_eq!(local(&gate, &mut state, req.clone()).await, Allow);
     req.target.evidence.foreground = Some(window("editor"));
     req.target.anchor = None;
     req.target.evidence.hit = None;
@@ -709,8 +739,8 @@ async fn keyboard_targets_the_foreground_and_pointer_input_requires_a_hit() {
 #[tokio::test]
 async fn drag_requires_both_app_identities_and_checks_both_lists() {
     let mut gate = gate();
-    gate.settings.allowed_apps = vec!["editor".into(), "files".into(), "blocked".into()];
-    gate.settings.denied_apps.push("blocked".into());
+    gate.settings.only_apps = vec!["editor".into(), "files".into(), "blocked".into()];
+    gate.settings.blocked_apps.push("blocked".into());
     let mut state = PolicyState::default();
     for action in [
         PolicyAction::Native(ResolvedStep::Drag {
@@ -730,7 +760,7 @@ async fn drag_requires_both_app_identities_and_checks_both_lists() {
         }),
     ] {
         for (from, to, expected) in [
-            (Some("editor"), Some("files"), Pass),
+            (Some("editor"), Some("files"), Allow),
             (Some("blocked"), Some("editor"), Deny(AppNotAllowed)),
             (Some("editor"), Some("blocked"), Deny(AppNotAllowed)),
             (Some("other"), Some("files"), Deny(AppNotAllowed)),
@@ -811,99 +841,13 @@ async fn configured_rules_restrict_each_public_action_including_both_hold_kinds(
     ] {
         let mut gate = gate();
         let req = request(action);
-        gate.settings.review_actions.push(class);
-        assert_eq!(
-            local(&gate, &mut state, req.clone()).await,
-            RequireReview {
-                source: ReviewSource::LocalPolicy,
-                reason: ReviewReason::ActionRestricted,
-            },
-            "{class:?}"
-        );
-        gate.settings.denied_actions.push(class);
+        gate.settings.blocked_actions.push(class);
         assert_eq!(
             local(&gate, &mut state, req).await,
             Deny(ActionNotAllowed),
             "{class:?}"
         );
     }
-}
-
-#[tokio::test]
-async fn review_first_required_at_dispatch_refuses_unreviewed_input() {
-    use crate::{
-        control::{
-            ControlConfig, ExecutionMode,
-            execution::{Attempt, Policy},
-            work::Work,
-        },
-        desktop::{DesktopBackend, FakeDesktop, Primitive},
-        host::PostAction,
-        models::{Ctx, routing::build_models},
-        overlay::FakeOverlay,
-    };
-    let desktop = Arc::new(FakeDesktop::new());
-    let frame = desktop.observe(Default::default()).await.unwrap();
-    let mut config = ControlConfig::default();
-    config.policy.review_actions.push(ActionClass::Key);
-    let models = build_models(&Default::default()).unwrap();
-    let req = request(PolicyAction::Native(ResolvedStep::Key {
-        chord: vec!["Left".into()],
-    }));
-    let attempt = Arc::new(Attempt::new(
-        req.step.clone(),
-        Effect::DesktopInput,
-        Default::default(),
-        req.expires_at,
-    ));
-    let work = Work {
-        ctx: Ctx {
-            budget: None,
-            memory: Default::default(),
-            execution_mode: ExecutionMode::Standard,
-            command_origin: None,
-            session_id: req.step.origin.session_id,
-            generation_id: req.step.origin.generation_id,
-            deadline: req.expires_at,
-            cancellation_token: CancellationToken::new(),
-        },
-        attempt: Some(attempt.clone()),
-        binding: desktop.binding(),
-        topology: 1,
-        semantic: None,
-        policy: Arc::new(Policy::new(&config, desktop.as_ref())),
-        review_policy: config.review_policy,
-        pacing: config.pacing,
-        post_action: PostAction::Automatic,
-        entry: None,
-        desktop: desktop.clone(),
-        verify: models.verify,
-        motor: models.motor,
-        decider: models.decider,
-        decider_calls_saved: 0,
-        continuous: false,
-        marker: None,
-        location: None,
-        overlay: Arc::new(FakeOverlay::new()),
-        capture_request: Default::default(),
-        capture_failed: Default::default(),
-        client_frame: false,
-        last: Some(frame.clone()),
-    };
-    let result = work
-        .apply_now(
-            &frame,
-            Primitive::Key {
-                chord: vec!["Left".into()],
-            },
-        )
-        .await;
-    assert!(result.is_err());
-    assert_eq!(
-        attempt.progress.lock().unwrap().refusal,
-        Some(RefusalCode::ConfirmationUnavailable)
-    );
-    assert!(desktop.recorded().is_empty());
 }
 
 #[tokio::test]
@@ -934,14 +878,6 @@ async fn action_rules_cover_all_effects_and_both_kinds_of_hold() {
     ] {
         assert_eq!(action.classification(), Some((effect, class)));
         let req = request(action);
-        state.config.review_actions = vec![class];
-        assert_eq!(
-            local(&gate, &mut state, req.clone()).await,
-            RequireReview {
-                source: ReviewSource::LocalPolicy,
-                reason: ReviewReason::ActionRestricted
-            }
-        );
         state.config.denied_actions.push(class);
         assert_eq!(local(&gate, &mut state, req).await, Deny(ActionNotAllowed));
         state.config.denied_actions.clear();

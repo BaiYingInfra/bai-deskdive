@@ -1,5 +1,5 @@
 //! Local Pill, companion and panel input only. Wayland pointer events cannot
-//! establish the physical origin required for trusted confirmation.
+//! establish physical origin for local resume.
 use super::{InputShape, Rect, UiInput, display::State, surface::Role};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum,

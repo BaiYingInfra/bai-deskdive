@@ -1,9 +1,7 @@
 use crossterm::event::KeyCode::{self, Backspace, Char, Down, End, Enter, Esc, Home, Up};
 use deskdive::{
     config::{AppConfig, EnvFileStore, PROVIDER_KINDS, QwenRegion, RoleRoute, SecretValue},
-    control::{
-        ActionPacing, ControlStatus, ExecutionMode, PauseCause, ReviewRejection, SessionState,
-    },
+    control::{ActionPacing, ControlStatus, PauseCause, SessionState, TaskKind},
     daemon::{
         DaemonIpc, DaemonStatus, InstanceMetadata, IpcRequest, IpcRequest::StatusCurrent,
         IpcResponse, IpcResponse::Status, RuntimeSettings,
@@ -401,8 +399,8 @@ fn live_supervision_discloses_hud_availability_and_acknowledged_frame_sharing_in
     use MsgKey::*;
     use deskdive::{
         control::{
-            HoldState, PolicyRestriction, SupervisionStatus, SurfaceKind,
-            policy::{ReviewReason, ReviewSource},
+            AppScope, HandoffStatus, HoldState, PolicyReason, PolicyRestriction, SupervisionStatus,
+            SurfaceKind,
         },
         overlay::FrameTapState,
     };
@@ -425,46 +423,33 @@ fn live_supervision_discloses_hud_availability_and_acknowledged_frame_sharing_in
                     catalog.text(key)
                 }
             };
-            for (visible, confirmation, frame_tap, expected) in [
-                (true, true, FrameTapState::Disabled, vec![]),
-                (true, true, FrameTapState::Available, vec![]),
-                (true, true, FrameTapState::Sharing, vec![FrameTapSharing]),
-                (true, true, FrameTapState::Revoked, vec![FrameTapRevoked]),
+            for (visible, frame_tap, expected) in [
+                (true, FrameTapState::Disabled, vec![]),
+                (true, FrameTapState::Available, vec![]),
+                (true, FrameTapState::Sharing, vec![FrameTapSharing]),
+                (true, FrameTapState::Revoked, vec![FrameTapRevoked]),
                 (
-                    false,
                     false,
                     FrameTapState::Revoked,
                     vec![FrameTapRevoked, HudAutoHidden],
                 ),
-                (
-                    true,
-                    false,
-                    FrameTapState::Disabled,
-                    vec![ConfirmationUnavailable],
-                ),
-                (true, true, FrameTapState::Disabled, vec![]),
             ] {
                 status.session.supervision = Some(SupervisionStatus {
                     surface: SurfaceKind::Native,
                     external_working: false,
                     hold: HoldState::Free,
                     hud_visible: visible,
-                    confirmation_available: confirmation,
+                    confirmation_available: false,
                     frame_tap,
                     companion: Default::default(),
                     companion_connected: false,
                     speech_gate: None,
                     policy_reason: None,
-                    review: None,
+                    handoff: None,
                 });
                 app.receive(&StatusCurrent, Ok(Status(status.clone())));
                 let text = draw(&app, 120, 32);
-                for key in [
-                    FrameTapSharing,
-                    FrameTapRevoked,
-                    HudAutoHidden,
-                    ConfirmationUnavailable,
-                ] {
+                for key in [FrameTapSharing, FrameTapRevoked, HudAutoHidden] {
                     assert_eq!(
                         text.lines().any(|line| line.trim() == t(key)),
                         expected.contains(&key),
@@ -473,47 +458,24 @@ fn live_supervision_discloses_hud_availability_and_acknowledged_frame_sharing_in
                 }
                 assert!(text.contains(t(RecOff)), "{text}");
             }
-            let mut review = status.clone();
-            review.session.state = SessionState::Reviewing;
-            let reasons = [
-                (
-                    ReviewSource::EntryEvidence,
-                    ReviewReason::UnknownFocus,
-                    ReviewUnknownFocus,
-                ),
-                (
-                    ReviewSource::LocalPolicy,
-                    ReviewReason::ActionRestricted,
-                    PolicyReviewActionRestricted,
-                ),
-                (
-                    ReviewSource::ExternalEvaluator,
-                    ReviewReason::EvaluatorRequested,
-                    PolicyReviewEvaluatorRequested,
-                ),
-            ];
-            for (source, reason, expected) in reasons {
-                let details = review.session.supervision.as_mut().unwrap();
-                details.policy_reason = Some(PolicyRestriction::RequireReview { source, reason });
-                assert_eq!(details.messages().next(), Some(expected));
-                app.receive(&StatusCurrent, Ok(Status(review.clone())));
+            for kind in [TaskKind::Run, TaskKind::Guide, TaskKind::Plan] {
+                status.settings.mode = kind;
+                let details = status.session.supervision.as_mut().unwrap();
+                details.handoff = Some(HandoffStatus {
+                    app_scope: AppScope::Allowlist,
+                    local_resume_required: false,
+                    handoff_ready: None,
+                });
+                details.policy_reason = Some(PolicyRestriction::Deny(PolicyReason::AppNotAllowed));
+                app.receive(&StatusCurrent, Ok(Status(status.clone())));
                 let text = draw(&app, 120, 32);
-                assert_eq!(
-                    text.lines()
-                        .filter(|line| line.trim() == t(StatusReviewing))
-                        .count(),
-                    1
-                );
-                for (_, _, key) in reasons {
-                    let label = t(key).replace(
-                        "{application}",
-                        &format!("[{}]", t(DoctorDetailUnavailable)),
-                    );
-                    assert_eq!(
-                        text.lines().any(|line| line.trim() == label),
-                        key == expected,
-                        "{locale:?}, {ascii}, {reason:?}, {key:?}\n{text}"
-                    );
+                for key in [
+                    kind.label(),
+                    AppScopeAllowlist,
+                    PolicyAppNotAllowed,
+                    BtnStop,
+                ] {
+                    assert!(text.contains(t(key)), "{locale:?} {ascii} {key:?}\n{text}");
                 }
             }
         }
@@ -659,10 +621,8 @@ fn handoff_failure_is_authoritative_and_independent_of_recording_errors() {
 }
 
 #[test]
-fn attached_review_is_read_only_and_gated_resume_stays_local() {
-    use deskdive::control::{
-        AppScope, HoldState, ReviewPolicy, ReviewStatus, SupervisionStatus, SurfaceKind,
-    };
+fn attached_handoff_discloses_scope_and_keeps_resume_local() {
+    use deskdive::control::{AppScope, HandoffStatus, HoldState, SupervisionStatus, SurfaceKind};
     let (_root, path, mut app) = fixture("");
     connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::ZhCn);
     let mut status = app.status.clone().unwrap();
@@ -672,16 +632,14 @@ fn attached_review_is_read_only_and_gated_resume_stays_local() {
         external_working: false,
         hold: HoldState::Free,
         hud_visible: true,
-        confirmation_available: true,
+        confirmation_available: false,
         frame_tap: deskdive::overlay::FrameTapState::Disabled,
         companion: Default::default(),
         companion_connected: false,
         speech_gate: None,
         policy_reason: None,
-        review: Some(ReviewStatus {
-            review_policy: ReviewPolicy::Standard,
+        handoff: Some(HandoffStatus {
             app_scope: AppScope::Denylist,
-            require_verified_non_protected_entry: true,
             local_resume_required: true,
             handoff_ready: Some(true),
         }),
@@ -697,21 +655,13 @@ fn attached_review_is_read_only_and_gated_resume_stays_local() {
     for label in [
         ui.text(MsgKey::TuiClientConfigPath),
         ui.text(MsgKey::AppScopeDenylist),
-        ui.text(MsgKey::ReviewStrictEntry),
-        ui.text(MsgKey::TuiOn),
-        ui.text(MsgKey::ReviewPolicyStandard),
+        ui.text(MsgKey::ReviewLocalResumeRequired),
         ui.text(MsgKey::ModelsNextStart),
         path.to_str().unwrap(),
     ] {
         assert!(settings.contains(label), "{settings}");
     }
-    for field in [
-        "review_policy",
-        "app_scope",
-        "require_verified_non_protected_entry",
-    ] {
-        assert!(!settings.contains(field), "{settings}");
-    }
+    assert!(!settings.contains("app_scope"));
 }
 
 #[test]
@@ -733,7 +683,6 @@ fn german_models_keeps_the_api_key_status_inline_in_wide_panes() {
 #[test]
 fn live_pause_reasons_follow_the_current_session_only() {
     use MsgKey::*;
-    use ReviewRejection::*;
 
     let (_dir, _path, mut app) = fixture("");
     connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::De);
@@ -744,18 +693,6 @@ fn live_pause_reasons_follow_the_current_session_only() {
         (PauseCause::PhysicalTakeover, PausePhysicalInput),
         (PauseCause::ExternalInput, PauseExternalInput),
         (PauseCause::MonitorLost, PauseMonitorLost),
-        (PauseCause::NoProgress, PauseNoProgress),
-        (PauseCause::Review(FocusChanged), ReviewFocusChanged),
-        (PauseCause::Review(DisplayChanged), ReviewDisplayChanged),
-        (PauseCause::Review(TargetChanged), ReviewTargetChanged),
-        (
-            PauseCause::Review(EvidenceUnavailable),
-            ReviewEvidenceUnavailable,
-        ),
-        (PauseCause::Review(Expired), ReviewExpired),
-        (PauseCause::Review(Withdrawn), ReviewWithdrawn),
-        (PauseCause::Review(AuthorityLost), ReviewAuthorityLost),
-        (PauseCause::Review(EntryBlocked), ReviewEntryBlocked),
     ];
     let de = I18nCatalog::new(Locale::De);
     for ascii in [false, true] {
@@ -792,7 +729,7 @@ fn live_pause_reasons_follow_the_current_session_only() {
                 StatusPausedShort
             };
             assert_eq!(text.matches(t(key)).count(), 1);
-            assert!(!text.contains(t(ReviewEntryBlocked)));
+            assert!(!text.contains(t(PauseMonitorLost)));
             assert_eq!(app.handle(Char('r')), Action::Request(IpcRequest::Resume));
         }
         data.session.error_pause = true;
@@ -801,7 +738,7 @@ fn live_pause_reasons_follow_the_current_session_only() {
         data.session.error_pause = false;
     }
     data.session.state = SessionState::Ready;
-    data.session.pause_cause = Some(PauseCause::Review(Expired));
+    data.session.pause_cause = Some(PauseCause::MonitorLost);
     data.settings.revision += 1;
     app.receive(&StatusCurrent, Ok(Status(data.clone())));
     data.settings.revision -= 1;
@@ -809,7 +746,7 @@ fn live_pause_reasons_follow_the_current_session_only() {
     app.receive(&StatusCurrent, Ok(Status(data)));
     let ready = draw(&app, 60, 24);
     assert!(ready.contains(de.ascii_text(StatusReady)));
-    assert!(!ready.contains(de.ascii_text(ReviewExpired)));
+    assert!(!ready.contains(de.ascii_text(PauseMonitorLost)));
     assert_eq!(app.handle(Char('r')), Action::None);
 }
 
@@ -852,11 +789,6 @@ fn still_notices_are_passive_localized_and_end_with_the_snapshot() {
     data.recording.elapsed_secs = Some(84);
     let de = I18nCatalog::new(Locale::De);
     for (state, notice, key) in [
-        (
-            SessionState::Reviewing,
-            Notice::Reviewing,
-            ReviewStillExport,
-        ),
         (SessionState::Running, Notice::Saving, StillExportSaving),
         (SessionState::Ready, Notice::Saved, StillExportSaved),
         (SessionState::Ready, Notice::Failed, StillExportFailed),
@@ -1076,9 +1008,7 @@ fn wizard_non_destructive() {
     assert_eq!(wizard.handle(Char('h')), WizardAction::SelfCheck);
     wizard.handle(Enter);
     wizard.handle(End);
-    assert_eq!(wizard.handle(Enter), WizardAction::Continue);
-    assert_eq!(wizard.step, Step::Mode);
-    wizard.handle(Esc);
+    assert_eq!(wizard.handle(Enter), WizardAction::Save);
     assert_eq!(wizard.step, Step::Model);
     wizard.handle(Esc);
     assert_eq!(wizard.step, Step::Language);
@@ -1129,8 +1059,6 @@ fn setup_paste_keeps_the_key_masked_until_explicit_save() {
     wizard.handle(End);
     wizard.paste("ignored\n");
     assert_eq!(wizard.step, Step::Model);
-    wizard.handle(Enter);
-    assert_eq!(wizard.step, Step::Mode);
     assert_eq!(wizard.handle(Enter), WizardAction::Save);
     let cfg = wizard.save(&path, &store).unwrap();
     assert_eq!(
@@ -1168,9 +1096,10 @@ fn wizard_presets_and_custom_round_trip_without_secrets() {
         }
         w.presets = vec![preset.clone()];
         w.handle(Enter);
-        w.handle(Enter);
+        let action = w.handle(Enter);
         let secret = "test-private-value";
-        if w.step == Step::Model {
+        if preset != Preset::Skip {
+            assert_eq!(action, WizardAction::Continue);
             if preset == Preset::Custom {
                 w.handle(Enter);
             }
@@ -1215,18 +1144,21 @@ fn wizard_presets_and_custom_round_trip_without_secrets() {
                 w.handle(Enter);
             }
             w.handle(End);
-            w.handle(Enter);
+            assert_eq!(
+                w.handle(Enter),
+                WizardAction::Save,
+                "{preset:?} {:?}",
+                w.notice
+            );
+        } else {
+            assert_eq!(action, WizardAction::Save);
         }
-        assert_eq!(w.step, Step::Mode, "{preset:?} {:?}", w.notice);
-        assert_eq!(w.mode, ExecutionMode::Standard);
-        w.handle(Char('c'));
-        w.handle(Char('c'));
-        assert_eq!(w.handle(Enter), WizardAction::Save);
         let cfg = w.save(&path, &env).unwrap();
         assert_eq!(cfg, AppConfig::from_file(&path).unwrap());
         assert_eq!(cfg.ui.locale.as_deref(), Some(w.locale.tag()));
         assert!(cfg.ui.onboarding_completed);
-        assert_eq!(cfg.control.pacing, ActionPacing::Calm);
+        assert_eq!(cfg.control.task_kind, TaskKind::Run);
+        assert_eq!(cfg.control.pacing, ActionPacing::Standard);
         let raw = fs::read_to_string(&path).unwrap();
         assert!(!raw.contains(secret) && !raw.contains("qwen3:8b") && !raw.contains("gpt-4o-mini"));
         match preset {
@@ -1280,7 +1212,14 @@ fn add_edit_delete_every_protocol() {
         keys(&mut a, &[Enter, Down, Enter]);
         erase(&mut a);
         type_text(&mut a, "model-1");
-        keys(&mut a, &[Enter, End, Enter]);
+        keys(&mut a, &[Enter]);
+        if kind == "aggregate" {
+            // Supplying an endpoint still leaves the Aggregate API key requirement in force (#384).
+            keys(&mut a, &[End, Up, Enter]);
+            type_text(&mut a, "test-fixture-value");
+            keys(&mut a, &[Enter]);
+        }
+        keys(&mut a, &[End, Enter]);
         assert_eq!(
             a.notice,
             Some(MsgKey::TuiSaved),
@@ -1863,6 +1802,10 @@ fn status_refresh_keeps_the_draft_and_rebases_after_restart() {
 async fn controls_and_replay() {
     let mut a = Console::default();
     connected(&mut a, uuid::Uuid::new_v4(), 2, Locale::En);
+    assert_eq!(a.handle(Char('U')), Action::None);
+    assert!(
+        matches!(a.handle(Char('u')), Action::Request(IpcRequest::UpdateSettings(p)) if p.muted == Some(true) && p.mode.is_none())
+    );
     assert_eq!(a.handle(Char('p')), Action::Request(IpcRequest::Pause));
     assert_eq!(a.handle(Char('x')), Action::Request(IpcRequest::Stop));
     keys(&mut a, &[Char('4'), Char('l'), Down]);
@@ -1901,7 +1844,7 @@ async fn controls_and_replay() {
         a.status.as_mut().unwrap().session.state = state;
         assert_eq!(a.handle(Char('r')), Action::Request(req.clone()));
     }
-    a.status.as_mut().unwrap().session.state = SessionState::Reviewing;
+    a.status.as_mut().unwrap().session.state = SessionState::Running;
     assert_eq!(a.handle(Char('r')), Action::None);
     assert_eq!(a.notice, Some(MsgKey::PanelReplayBusy));
     a.status.as_mut().unwrap().session.state = SessionState::Paused;
@@ -1938,7 +1881,7 @@ fn wizard_title_fits_60x24_across_all_locales() {
             } else {
                 c.text(MsgKey::SetupTitle)
             };
-            for step in [Step::Language, Step::Model, Step::Mode] {
+            for step in [Step::Language, Step::Model] {
                 let mut w = Wizard::default();
                 w.step = step;
                 w.locale = locale;
@@ -1946,6 +1889,7 @@ fn wizard_title_fits_60x24_across_all_locales() {
                 let mut term = Terminal::new(TestBackend::new(60, 24)).unwrap();
                 term.draw(|f| w.render(f, "")).unwrap();
                 let text = screen(&term);
+                assert!(text.contains(&format!("{}/2", step as usize + 1)), "{text}");
                 assert!(text.contains(title), "{locale:?} {step:?} truncated title");
                 if ascii {
                     assert!(
@@ -1965,6 +1909,45 @@ fn wizard_title_fits_60x24_across_all_locales() {
                     assert!(text.contains(&format!("> {name}")), "{text}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn endpoint_defaults_focus_the_first_missing_field_in_setup_and_models() {
+    let ui = I18nCatalog::new(Locale::En);
+    for (kind, focus) in [
+        ("ollama", MsgKey::ModelsModelId),
+        ("aggregate", MsgKey::ModelsEndpoint),
+    ] {
+        let (root, _, mut app) = fixture("");
+        let index = PROVIDER_KINDS.iter().position(|k| *k == kind).unwrap();
+        app.settings.locale = Locale::En;
+        let mut wizard = Wizard::new(root.path());
+        wizard.locale = Locale::En;
+        wizard.presets = vec![Preset::Custom];
+        wizard.handle(Enter);
+        wizard.handle(Enter);
+        keys(&mut app, &[Char('2'), Enter]);
+        for _ in 0..index {
+            app.handle(Down);
+            wizard.handle(Down);
+        }
+        for key in [Enter, End, Enter] {
+            assert_eq!(app.handle(key), Action::None);
+            assert_eq!(wizard.handle(key), WizardAction::Continue);
+        }
+        assert_eq!(app.notice, Some(MsgKey::ModelsRequired));
+        assert_eq!(wizard.notice, Some(MsgKey::ModelsRequired));
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| wizard.render(f, "")).unwrap();
+        for text in [draw(&app, 100, 30), screen(&term)] {
+            assert!(text.contains(&format!("> {}", ui.text(focus))), "{text}");
+            assert_eq!(
+                text.contains("http://127.0.0.1:11434"),
+                kind == "ollama",
+                "{text}"
+            );
         }
     }
 }

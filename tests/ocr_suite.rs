@@ -137,6 +137,7 @@ fn observe(client: ClientId, since: Option<u64>) -> ExternalRequest {
         roi: Some(ROI),
         max_size: Some((40, 20)),
         since_observation_id: since,
+        full_desktop: false,
     }
 }
 
@@ -192,6 +193,7 @@ async fn semantic_only_sparse_read_has_zero_pixels_no_image_id_and_no_ocr() {
             roi: None,
             max_size: None,
             since_observation_id: None,
+            full_desktop: false,
         })
         .await
         .unwrap();
@@ -269,7 +271,7 @@ async fn wrong_scope_exclusion_retirement_or_unrelated_pixels_fail_closed() {
     let mut caps = f.caps.clone();
     caps.instance_id = uuid::Uuid::new_v4();
     assert!(!f.image().matches(&caps, &f.access));
-    for change in 0..7 {
+    for change in 0..8 {
         let mut current = f.access.clone();
         match change {
             0 => current.generation_id += 1,
@@ -278,9 +280,15 @@ async fn wrong_scope_exclusion_retirement_or_unrelated_pixels_fail_closed() {
             3 => current.binding.reference.binding_generation += 1,
             4 => current.topology_revision += 1,
             5 => current.excluded_apps.push("unrelated".into()),
+            6 => current.visibility_revision += 1,
             _ => current.binding.kind = SurfaceKind::ExternalCapture,
         }
         assert!(!f.image().matches(&f.caps, &current));
+    }
+    let mut stale = f.caps.clone();
+    for revision in [None, Some(f.access.visibility_revision + 1)] {
+        stale.operations.visibility_revision = revision;
+        assert!(!f.image().matches(&stale, &f.access));
     }
     f.access.excluded_apps.push("org.example.Other".into());
     assert!(!f.image().matches(&f.caps, &f.access));
@@ -299,6 +307,45 @@ async fn wrong_scope_exclusion_retirement_or_unrelated_pixels_fail_closed() {
         .await
         .unwrap();
     assert!(f.host.control().observation_access(client).await.is_err());
+    f.host.control().stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn changing_password_manager_protection_retires_crops_and_ocr_without_exclusions() {
+    use deskdive::{config::BoundariesConfig, desktop::DesktopBackend};
+    let f = Fixture::new().await;
+    let client = f.caps.client_scope;
+    f.desktop.configure_boundaries(&BoundariesConfig {
+        protect_password_managers: false,
+        ..Default::default()
+    });
+    let current = f.host.control().observation_access(client).await.unwrap();
+    assert_ne!(current.visibility_revision, f.access.visibility_revision);
+    assert!(current.excluded_apps.is_empty());
+    assert!(!f.image().matches(&f.caps, &current));
+    assert!(
+        f.host
+            .request(ExternalRequest::Crop {
+                client,
+                source: f.viewport.source,
+                roi: ROI,
+                max_size: None,
+            })
+            .await
+            .is_err()
+    );
+    let reply = f
+        .host
+        .request(observe(client, Some(f.frame.observation_id)))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reply,
+        ExternalReply::Image {
+            result: ObserveResult::Full(_),
+            ..
+        }
+    ));
     f.host.control().stop().await.unwrap();
 }
 
@@ -403,6 +450,39 @@ fn normalized_vision_rows_are_bounded_top_left_pixels_with_no_semantic_authority
     }
 }
 
+#[test]
+fn vision_clamps_only_roundoff_before_counting_valid_rows() {
+    let native = include_str!("../src/desktop/semantic/ocr_macos.m");
+    let (before_limit, after_limit) = native.split_once("if (rows.count == 60)").unwrap();
+    assert!(before_limit.contains("!isfinite(right)"));
+    assert!(before_limit.contains("right = fmin(right, 1)"));
+    assert!(before_limit.contains("if (right <= x || top <= y) continue"));
+    assert!(after_limit.contains("@(right - x)"));
+
+    let decode = |bounds: [f64; 4], n| {
+        let row = json!({"text":"edge", "bounds":bounds});
+        let reply = json!({"width":40,"height":20,"rows":vec![row;n],"truncated":false});
+        ocr::Ocr::decode(&serde_json::to_vec(&reply).unwrap(), (40, 20))
+    };
+    for n in [60, 61] {
+        let rows = json!(decode([-1e-8, -1e-8, 1.0000001, 1.0000001], n).unwrap());
+        assert_eq!(rows["rows"].as_array().unwrap().len(), 60);
+        assert_eq!(rows["truncated"], n > 60);
+        assert_eq!(
+            rows["rows"][59]["bounds"],
+            json!({"x":0,"y":0,"width":40,"height":20})
+        );
+    }
+    for bounds in [
+        [-1e-7, 0., 1e-7, 1.],
+        [0., 1., 1., 1e-7],
+        [-0.01, 0., 1., 1.],
+        [0., 0., 1., 1.01],
+    ] {
+        assert!(decode(bounds, 1).is_none());
+    }
+}
+
 #[tokio::test]
 async fn supervisor_reaps_crash_timeout_and_cancelled_helper_before_handoff() {
     use tokio::process::Command;
@@ -463,7 +543,7 @@ async fn same_binary_vision_worker_accepts_a_clean_jpeg_in_budget() {
 #[tokio::test]
 async fn only_owner_authorized_clean_client_replies_can_reach_vision() {
     // The recipient is fixed by Owner::delivered. This path never accepts a
-    // caller-provided FrameDelivery, including a Frame Tap or a review image.
+    // caller-provided FrameDelivery, including a Frame Tap or a decorated image.
     let owner = include_str!("../src/control/owner/external.rs");
     let delivery = owner
         .split_once("fn delivered(")
@@ -483,7 +563,8 @@ async fn only_owner_authorized_clean_client_replies_can_reach_vision() {
         .split_once('}')
         .unwrap()
         .0;
-    assert!(blocked.contains("SessionState::Reviewing"));
+    assert!(blocked.contains("SessionState::Paused"));
+    assert!(blocked.contains("SessionState::Terminated"));
     let host_source = include_str!("../src/host/observation.rs");
     let image = host_source
         .split_once("async fn image(")

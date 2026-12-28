@@ -219,7 +219,7 @@ impl CompositeCapture {
             if !gaps.iter().any(|gap| gap.intersect(&area).is_some()) {
                 continue;
             }
-            let shape = self.contributing_shape(c, window, &g, area, region, &gaps)?;
+            let shape = contributing_shape(c, self.opacity, window, &g, area, region, &gaps)?;
             if shape.is_empty() {
                 continue;
             }
@@ -253,48 +253,48 @@ impl CompositeCapture {
         // Advertised wallpaper pixmaps do not prove what the root displays.
         Err("incomplete opaque client coverage".into())
     }
+}
 
-    fn contributing_shape(
-        &self,
-        c: &RustConnection,
-        window: Window,
-        g: &GetGeometryReply,
-        area: IntRect,
-        region: IntRect,
-        gaps: &[IntRect],
-    ) -> XResult<Vec<IntRect>> {
-        let rectangles = c.shape_get_rectangles(window, SK::BOUNDING)?;
-        let opacity = c.get_property(false, window, self.opacity, AtomEnum::ANY, 0, 1)?;
-        let shape: Vec<_> = rectangles
-            .reply()?
-            .rectangles
-            .into_iter()
-            .filter_map(|r| {
-                // Shape coordinates are relative to the inside of the border.
-                let rect = IntRect::from_xywh(
-                    area.x() + i32::from(g.border_width) + i32::from(r.x),
-                    area.y() + i32::from(g.border_width) + i32::from(r.y),
-                    r.width.into(),
-                    r.height.into(),
-                )?
-                .intersect(&area)?
-                .intersect(&region)?;
-                gaps.iter()
-                    .any(|gap| gap.intersect(&rect).is_some())
-                    .then_some(rect)
-            })
-            .collect();
+pub(in crate::desktop::x11) fn contributing_shape(
+    c: &RustConnection,
+    opacity: Atom,
+    window: Window,
+    g: &GetGeometryReply,
+    area: IntRect,
+    region: IntRect,
+    gaps: &[IntRect],
+) -> XResult<Vec<IntRect>> {
+    let rectangles = c.shape_get_rectangles(window, SK::BOUNDING)?;
+    let opacity = c.get_property(false, window, opacity, AtomEnum::ANY, 0, 1)?;
+    let shape: Vec<_> = rectangles
+        .reply()?
+        .rectangles
+        .into_iter()
+        .filter_map(|r| {
+            // Shape coordinates are relative to the inside of the border.
+            let rect = IntRect::from_xywh(
+                area.x() + i32::from(g.border_width) + i32::from(r.x),
+                area.y() + i32::from(g.border_width) + i32::from(r.y),
+                r.width.into(),
+                r.height.into(),
+            )?
+            .intersect(&area)?
+            .intersect(&region)?;
+            gaps.iter()
+                .any(|gap| gap.intersect(&rect).is_some())
+                .then_some(rect)
+        })
+        .collect();
 
-        if shape.is_empty() {
-            return Ok(shape);
-        }
-        let opacity = opacity.reply()?;
-        if opacity.type_ != x11rb::NONE && property_id(&opacity, AtomEnum::CARDINAL)? != u32::MAX {
-            return Err("non-opaque window property".into());
-        }
-
-        Ok(shape)
+    if shape.is_empty() {
+        return Ok(shape);
     }
+    let opacity = opacity.reply()?;
+    if opacity.type_ != x11rb::NONE && property_id(&opacity, AtomEnum::CARDINAL)? != u32::MAX {
+        return Err("non-opaque window property".into());
+    }
+
+    Ok(shape)
 }
 
 fn property_id(property: &xproto::GetPropertyReply, kind: AtomEnum) -> XResult<u32> {
@@ -305,7 +305,7 @@ fn property_id(property: &xproto::GetPropertyReply, kind: AtomEnum) -> XResult<u
 }
 
 /// Remove only proven opaque pixels. The four remaining strips never overlap.
-fn subtract(gaps: &mut Vec<IntRect>, opaque: IntRect) {
+pub(in crate::desktop::x11) fn subtract(gaps: &mut Vec<IntRect>, opaque: IntRect) {
     for i in (0..gaps.len()).rev() {
         let gap = gaps[i];
         if let Some(r) = gap.intersect(&opaque) {

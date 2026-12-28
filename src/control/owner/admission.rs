@@ -1,8 +1,8 @@
-use super::{Action, ControlError, Duration, Reason, Target, Update, Work, gate};
-use crate::control::{ExecutionMode, ReviewPolicy, gate::RiskBand, policy::ActionClass};
+use super::{Action, ControlError, Duration, Reason, Update, Work, gate};
+use crate::control::{PolicyReason, TaskKind, policy::ActionClass};
 use crate::desktop::TextEntryEvidence;
 use crate::models::{
-    ModelError, RiskEscalation, RiskInput,
+    ModelError,
     motor::{is_explicit, is_explicit_query},
 };
 
@@ -11,15 +11,8 @@ use crate::models::{
 pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
     match update {
         Update::SceneDelta { changes, .. } => !changes.is_empty(),
-        Update::SemanticAction { intent, target, .. }
-            if intent.eq_ignore_ascii_case("click") || gate::destructive(intent) =>
-        {
-            let query = if target.trim().is_empty() {
-                intent
-            } else {
-                target
-            };
-            is_explicit_query(query)
+        Update::SemanticAction { intent, target, .. } if intent.eq_ignore_ascii_case("click") => {
+            is_explicit_query(target)
         }
         Update::Ready(action) => match action {
             Action::Click { target, .. }
@@ -54,30 +47,53 @@ pub enum AdmissionDecision {
     Allow,
     Plan(crate::control::ResolvedAction),
     PlanButton { observation_id: u64 },
-    Review { review_id: u64 },
     Block(Reason),
     RepeatBlocked,
 }
 
 pub(super) struct SafetyAdmission {
-    pub review_id: u64,
     pub repeated: bool,
-    pub visual_context: bool,
 }
 
-// A risk check needs fresh evidence without replacing a caller's observation.
-async fn risk_capture(
-    work: &mut Work,
-    fresh: Option<&super::Observation>,
-) -> Result<super::Observation, ControlError> {
-    if let Some(frame) = fresh {
-        return Ok(frame.clone());
-    }
-    let request = work.capture_request.clone();
-    if work.last.is_some() {
-        work.capture_raw(request, None).await
-    } else {
-        work.capture(request).await
+tokio::task_local! {
+    static STEP_WINDOW: super::block::StepWindow;
+}
+
+impl super::Owner {
+    /// Arm the admission job. Subsequent jobs
+    /// inherit the deadline on the same attempt and never start another timer.
+    pub(super) fn schedule_admission(&mut self) {
+        let Some(run) = &mut self.block else { return };
+        if self.job.is_none() {
+            return;
+        }
+        let Some(mut window) = run.arm() else { return };
+        if run.index() == 0 {
+            run.grant = self.authority.current_owner();
+        }
+        if let Some(turn) = &self.turn {
+            window.expiry = window.expiry.min(turn.deadline);
+        }
+        if let Some(expiry) = self.authority.expires_at() {
+            window.expiry = window.expiry.min(expiry.into());
+        }
+        let job = self.job.take().unwrap();
+        self.job = Some(Box::pin(async move {
+            let (mut work, mut completion) = STEP_WINDOW.scope(window, job).await;
+            if let super::Completion::Admitted(_, update, decision) = &mut completion {
+                // Return exclusive ownership to the Owner before it builds
+                // the dispatch job.
+                work.attempt.take();
+                let now = super::Instant::now();
+                if !window.contains(now)
+                    || matches!(update, Update::Ready(Action::Wait(delay))
+                    if *delay >= window.expiry.saturating_duration_since(now))
+                {
+                    *decision = Err(ModelError::DeadlineExceeded.into());
+                }
+            }
+            (work, completion)
+        }));
     }
 }
 
@@ -87,52 +103,73 @@ impl SafetyAdmission {
         update: &Update,
         work: &mut Work,
     ) -> Result<AdmissionDecision, ControlError> {
-        let nodes = update.node_ids().next().is_some();
-        let mut base = self.safety(update, work, nodes).await?;
-        // A streaming Motor can reveal the drop only after pickup. With no
-        // advice or review to prepare, apply local rules at the sampled edges.
-        let policy = &work.policy.gate.settings;
-        let streaming_drag = work.continuous
-            && matches!(update, Update::Ready(Action::Drag { .. }))
-            && !uses_frame_coordinates(update)
-            && base == AdmissionDecision::Allow
-            && work.review_policy != ReviewPolicy::Standard
-            && policy.external.is_none()
-            && !policy.review_actions.contains(&ActionClass::Drag);
-        // Local restrictions and native launch identity must be settled before
-        // sending an otherwise admissible proposal to optional risk advice.
-        let background = super::ControlValidation::background_target(update).is_some();
-        let resolve_first = background
-            || work.entry.is_some()
-            || (!streaming_drag && *policy != Default::default())
-            || matches!(update, Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case("launch_app"));
-        if !resolve_first && base == AdmissionDecision::Allow {
-            base = self.advice(update, work, None).await?;
+        if let Ok(window) = STEP_WINDOW.try_with(|window| *window) {
+            work.ctx.deadline = work.ctx.deadline.min(window.expiry);
+            if super::Instant::now() < window.due {
+                work.wait(async {
+                    tokio::time::sleep_until(window.due).await;
+                    Ok::<_, ModelError>(())
+                })
+                .await?;
+            }
+            if !window.contains(super::Instant::now()) {
+                return Err(ModelError::DeadlineExceeded.into());
+            }
+            if work.ctx.cancellation_token.is_cancelled() {
+                return Err(ModelError::Cancelled.into());
+            }
         }
-        let review = matches!(base, AdmissionDecision::Review { .. });
-        if !matches!(
-            base,
-            AdmissionDecision::Allow | AdmissionDecision::Review { .. }
-        ) || (review && !work.overlay.supports_confirmation() && !resolve_first)
-        {
+        let nodes = update.node_ids().next().is_some();
+        let base = self.safety(update, work, nodes).await?;
+        if base != AdmissionDecision::Allow {
             return Ok(base);
         }
         let Some(attempt) = work.attempt.clone() else {
             return Ok(base);
         };
+        let policy = &work.policy.gate.settings;
+        let background = super::ControlValidation::background_target(update).is_some();
+        // Reject forbidden gestures before requesting any trajectory. The Motor
+        // may reveal the pickup and drop in separate bursts.
+        let streaming = if work.continuous
+            && !nodes
+            && attempt.hold.is_none()
+            && attempt.effect == super::Effect::DesktopInput
+            && !uses_frame_coordinates(update)
+        {
+            match update {
+                Update::Ready(Action::Drag { .. }) => Some(ActionClass::Drag),
+                Update::Ready(Action::Click { .. }) => Some(ActionClass::Click),
+                Update::Ready(Action::Move { .. }) => Some(ActionClass::Move),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if streaming.is_some_and(|class| policy.blocked_actions.contains(&class)) {
+            let reason = PolicyReason::ActionNotAllowed;
+            attempt.deny(reason);
+            return Ok(AdmissionDecision::Block(
+                reason.refusal_code().label().into(),
+            ));
+        }
+        // Move and click with app restrictions need a hit before any approach.
+        let streamed = streaming == Some(ActionClass::Drag)
+            || (streaming.is_some() && !work.policy.has_app_rules());
+        let resolve_first = background
+            || work.entry.is_some()
+            || (!streamed && *policy != Default::default())
+            || matches!(update, Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case("launch_app"));
         // Unrestricted native trajectories resolve at their actual motor edge.
-        // A configured policy must see the resolved proposal before review.
         if !nodes
             && !resolve_first
             && attempt.hold.is_none()
             && attempt.effect == super::Effect::DesktopInput
-            && (review
-                || matches!(update, Update::Ready(_))
+            && (matches!(update, Update::Ready(_))
                 || matches!(update,Update::SemanticAction{intent,..} if intent.eq_ignore_ascii_case("focus_window")))
         {
             return Ok(base);
         }
-        let needs_frame = work.last.is_none();
         let frame = work.before().await?;
         let refusal = |err| match attempt.progress.lock().unwrap().refusal {
             Some(code) => Ok(AdmissionDecision::Block(code.label().into())),
@@ -152,17 +189,6 @@ impl SafetyAdmission {
                 Ok(pin) => pin,
                 Err(err) => return refusal(err),
             };
-            if matches!(base, AdmissionDecision::Allow)
-                && let super::ResolvedStep::LaunchApp(id) = &pin.step
-                && gate::needs_builtin_review(
-                    work.review_policy,
-                    gate::risky_launch_id(id).then_some(RiskBand::HighImpact),
-                )
-            {
-                base = AdmissionDecision::Review {
-                    review_id: self.review_id,
-                };
-            }
             let decision = match work.evaluate(&frame, &pin).await {
                 Ok(decision) => decision,
                 Err(err) => return refusal(err),
@@ -170,23 +196,8 @@ impl SafetyAdmission {
             let _ = attempt.resolved.set(pin);
             decision
         };
-        if resolve_first
-            && base == AdmissionDecision::Allow
-            && decision == super::PolicyDecision::Pass
-        {
-            base = self
-                .advice(update, work, needs_frame.then_some(&frame))
-                .await?;
-        }
-        match decision.restrict(
-            base,
-            (work.overlay.supports_confirmation()
-                && (!background || work.overlay.is_visible_surface()))
-            .then_some(self.review_id),
-        ) {
+        match decision.restrict(base) {
             Ok(AdmissionDecision::Allow) if nodes => {
-                // Risk and policy checks can outlive the tree used to resolve
-                // the pin. Reviewed actions repeat this check at confirmation.
                 let live = work.capture(work.capture_request.clone()).await?;
                 if live.bounds != frame.bounds {
                     let code = super::RefusalCode::StaleTarget;
@@ -214,22 +225,15 @@ impl SafetyAdmission {
         nodes: bool,
     ) -> Result<AdmissionDecision, ControlError> {
         if matches!(update, Update::StillExport) {
-            return Ok(if work.ctx.execution_mode == ExecutionMode::StepConfirm {
-                AdmissionDecision::Review {
-                    review_id: self.review_id,
-                }
-            } else {
-                AdmissionDecision::Allow
-            });
+            return Ok(AdmissionDecision::Allow);
         }
         super::ControlValidation::update(update)?;
-        let mode = work.ctx.execution_mode;
-        if mode == ExecutionMode::Guide {
+        let mode = work.ctx.task_kind;
+        if mode == TaskKind::Guide {
             return Ok(AdmissionDecision::Block(
                 "Desktop input is disabled in Guide mode".into(),
             ));
         }
-        let mut high_impact = false;
         if nodes {
             let checked = if work.semantic.is_some() {
                 let frame = work.capture(work.capture_request.clone()).await?;
@@ -238,7 +242,7 @@ impl SafetyAdmission {
                 Err(super::RefusalCode::StaleContext)
             };
             match checked {
-                Ok(review) => high_impact = review,
+                Ok(_) => {}
                 Err(code) => {
                     if let Some(attempt) = &work.attempt {
                         attempt.refuse(code);
@@ -247,7 +251,7 @@ impl SafetyAdmission {
                 }
             }
         }
-        if mode == ExecutionMode::DryRun {
+        if mode == TaskKind::Plan {
             let frame = work.before().await?;
             if super::ControlValidation::background_target(update).is_some() {
                 work.resolve_button(update).await?;
@@ -269,7 +273,7 @@ impl SafetyAdmission {
             && let Some(attempt) = &work.attempt
             && attempt.effect == super::Effect::DesktopInput
         {
-            use crate::desktop::{win32, win32_plan::text::TextTarget};
+            use crate::desktop::win32;
             let multiline = text.contains(['\r', '\n']);
             let (entry, target) = work
                 .wait(win32::admit_text(
@@ -280,7 +284,6 @@ impl SafetyAdmission {
                 .await?;
             work.entry = Some(entry);
             match target {
-                Some(Ok(TextTarget::Terminal)) if multiline => high_impact = true,
                 // Positive protection must still latch through the common path below.
                 Some(Err(code)) if code != super::RefusalCode::ProtectedEntry => {
                     attempt.refuse(code);
@@ -309,88 +312,7 @@ impl SafetyAdmission {
             }
             return Ok(AdmissionDecision::Block(code.label().into()));
         }
-        let mandatory_review = mode == ExecutionMode::StepConfirm
-            || matches!(entry, Some(TextEntryEvidence::UnknownFocus { .. }))
-            || (matches!(entry, Some(TextEntryEvidence::Unavailable))
-                && work.policy.requires_clear());
-        let single_backspace_exempt = !mandatory_review
-            && work.review_policy == ReviewPolicy::Standard
-            && work.attempt.as_ref().is_none_or(|a| a.hold.is_none())
-            && gate::single_backspace(update)
-            && gate::editable(&work.capture(work.capture_request.clone()).await?);
-        let band = if high_impact {
-            Some(RiskBand::HighImpact)
-        } else if single_backspace_exempt {
-            None
-        } else if work.attempt.as_ref().is_some_and(|a| a.hold.is_some()) {
-            // Holds use a key or click for admission but never count as routine edits.
-            gate::requires_review(update).then_some(RiskBand::HighImpact)
-        } else {
-            gate::risk_band(update)
-        };
-        if mandatory_review || gate::needs_builtin_review(work.review_policy, band) {
-            work.decider_calls_saved += 1;
-            return Ok(AdmissionDecision::Review {
-                review_id: self.review_id,
-            });
-        }
         Ok(AdmissionDecision::Allow)
-    }
-
-    async fn advice(
-        &self,
-        update: &Update,
-        work: &mut Work,
-        fresh: Option<&super::Observation>,
-    ) -> Result<AdmissionDecision, ControlError> {
-        if matches!(update, Update::StillExport) {
-            return Ok(AdmissionDecision::Allow);
-        }
-        if work.review_policy != ReviewPolicy::Standard {
-            work.decider_calls_saved += 1;
-            return Ok(AdmissionDecision::Allow);
-        }
-        let (editable, frame) = match update {
-            Update::Ready(Action::Text(_))
-                if work.ctx.execution_mode == ExecutionMode::Standard =>
-            {
-                // Focus evidence is optional: unavailable capture stays None (fail-closed)
-                // instead of aborting before execution or post-action verification.
-                let editable = match risk_capture(work, fresh).await {
-                    Ok(obs) => Some(gate::editable(&obs)),
-                    Err(ControlError::Desktop(_)) => None,
-                    Err(error) => return Err(error),
-                };
-                (editable, None)
-            }
-            Update::Ready(Action::Click {
-                target: Target::Node(_),
-                ..
-            }) => (None, Some(work.before().await?.frame)),
-            Update::Ready(Action::Click {
-                target: Target::Point(_),
-                ..
-            }) if self.visual_context => (None, Some(risk_capture(work, fresh).await?.frame)),
-            _ => (None, None),
-        };
-        let input = RiskInput {
-            update: update.clone(),
-            frame,
-        };
-        match work
-            .decide(|decider, ctx| decider.risk_escalation_with_focus(ctx, input, editable))
-            .await
-        {
-            Ok(RiskEscalation::Allow) => return Ok(AdmissionDecision::Allow),
-            Ok(RiskEscalation::Review) | Err(ModelError::DeadlineExceeded) => {}
-            Err(ModelError::Transport(_) | ModelError::Http { .. } | ModelError::Io { .. }) => {
-                tracing::warn!("risk_advice_unavailable");
-            }
-            Err(error) => return Err(error.into()),
-        }
-        Ok(AdmissionDecision::Review {
-            review_id: self.review_id,
-        })
     }
 }
 

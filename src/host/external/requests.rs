@@ -111,7 +111,9 @@ fn metadata_bytes(canonical: Option<&CanonicalMutation>, state: &RequestState) -
             | CanonicalMutation::LegacySubmit { update, .. },
         ) => match update {
             Update::Ready(Action::Key { chord }) => size_of_val(chord.as_slice()),
-            Update::Block(block) => step_slots(block.steps()),
+            Update::Block(block) => {
+                step_slots(block.steps()) + block.timing().map_or(0, size_of_val)
+            }
             Update::SceneDelta { changes, .. } => size_of_val(changes.as_slice()),
             _ => 0,
         },
@@ -156,6 +158,12 @@ fn size(value: &impl Serialize, slots: usize) -> Option<usize> {
 pub(super) struct Requests(VecDeque<Entry>);
 
 impl Requests {
+    pub(super) fn discard_images(&mut self) {
+        for entry in &mut self.0 {
+            entry.image = None;
+        }
+    }
+
     fn index(&self, client: ClientId, id: RequestKey) -> Option<usize> {
         self.0
             .iter()
@@ -282,14 +290,14 @@ impl Requests {
         }
         let mut entry = self.0.remove(i).unwrap();
         entry.record.state = state;
-        let workflow = matches!(&entry.record.canonical, Some(CanonicalMutation::Act(act))
-            if matches!(act.action, ExternalAction::Workflow(_)));
+        let block = matches!(&entry.record.canonical, Some(CanonicalMutation::Act(act))
+            if matches!(act.action, ExternalAction::Workflow(_) | ExternalAction::Update(Update::Block(_))));
         entry.image = match &mut entry.record.state {
             RequestState::Submitted(reply) => reply
                 .observation
                 .take()
                 .filter(|_| {
-                    !workflow
+                    !block
                         && entry.record.canonical.is_some()
                         && matches!(id, RequestKey::Explicit(_))
                 })

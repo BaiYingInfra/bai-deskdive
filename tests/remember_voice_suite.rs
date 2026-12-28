@@ -4,7 +4,7 @@ pub mod support;
 
 use deskdive::{
     config::MemoryStore,
-    control::{CommandOrigin, CommandOutcome, ExecutionMode, GrantOwner, SessionState},
+    control::{CommandOrigin, CommandOutcome, SessionState},
     models::{
         BrainEvent, BrainInput, ConnectionId,
         brain::history::{EpochId, EpochRotationReason},
@@ -251,7 +251,9 @@ async fn only_committed_local_memory_rotates_an_existing_epoch() {
     .unwrap();
     assert_eq!(rotation.reason, EpochRotationReason::MemoryReloaded);
     assert_eq!(rotation.prompt_epoch, EpochId(7));
-    events.unbounded_send(BrainEvent::Finished).unwrap();
+    events
+        .unbounded_send(BrainEvent::UtteranceComplete)
+        .unwrap();
     events
         .unbounded_send(BrainEvent::BarrierReady(rotation))
         .unwrap();
@@ -329,27 +331,13 @@ async fn only_committed_local_memory_rotates_an_existing_epoch() {
         "Keep  THIS.\nnext\nactual"
     );
     assert!(io.brains.lock().unwrap().is_empty());
-    control
-        .set_execution_mode(ExecutionMode::StepConfirm)
-        .await
-        .unwrap();
     recorder
         .recognition
         .push(Ok(SpeechEvent::Final("dictate: Hello".into())));
     tokio::time::timeout(Duration::from_secs(2), async {
-        while control.status().await.unwrap().state != SessionState::Reviewing {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        control.acquire_grant(GrantOwner::Mcp, None).await.unwrap(),
-        Err(GrantOwner::Voice)
-    );
-    io.confirm(control.status().await.unwrap().review_id.unwrap());
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while control.status().await.unwrap().state != SessionState::Listening {
+        while io.applied.lock().unwrap().is_empty()
+            || control.status().await.unwrap().state != SessionState::Listening
+        {
             tokio::task::yield_now().await;
         }
     })

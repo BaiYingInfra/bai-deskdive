@@ -3,6 +3,8 @@
 use std::{collections::VecDeque, time::Duration};
 use tokio::time::Instant;
 
+use crate::config::AudioTopologyConfig;
+
 const ECHO_TAIL: Duration = Duration::from_millis(150);
 const VOICE_HOLD: Duration = Duration::from_millis(400);
 const SILENCE_POWER: f64 = 64.0 * 64.0;
@@ -13,6 +15,8 @@ pub(in crate::models) struct EchoGate {
     playback: VecDeque<Chunk>,
     tail_end: Option<Instant>,
     voice_until: Option<Instant>,
+    isolated: bool,
+    suppressed: u64,
 }
 
 struct Chunk {
@@ -26,6 +30,28 @@ fn power(pcm: &[i16]) -> f64 {
 }
 
 impl EchoGate {
+    pub fn set_topology(
+        &mut self,
+        config: &AudioTopologyConfig,
+        active_input: Option<&str>,
+        active_output: Option<&str>,
+    ) {
+        self.isolated = config.verified_isolation(
+            active_input.filter(|id| !id.trim().is_empty()),
+            active_output.filter(|id| !id.trim().is_empty()),
+        );
+        // Retain the speaker history so a changed path is protected immediately.
+        self.voice_until = None;
+    }
+
+    pub fn verified_isolation(&self) -> bool {
+        self.isolated
+    }
+
+    pub fn suppressed_count(&self) -> u64 {
+        self.suppressed
+    }
+
     pub fn speaker(&mut self, pcm: &[i16]) {
         let now = Instant::now();
         self.expire(now);
@@ -71,6 +97,9 @@ impl EchoGate {
     }
 
     pub fn microphone(&mut self, pcm: &[i16]) -> bool {
+        if self.isolated {
+            return true;
+        }
         let now = Instant::now();
         let speaker = self.speaker_power(now);
         if speaker < SILENCE_POWER {
@@ -82,12 +111,15 @@ impl EchoGate {
             self.voice_until = Some(now + VOICE_HOLD);
             return true;
         }
+        self.suppressed += 1;
         false
     }
 
     pub fn allows_activity(&mut self) -> bool {
         let now = Instant::now();
-        self.speaker_power(now) < SILENCE_POWER || self.voice_until.is_some_and(|end| now < end)
+        self.isolated
+            || self.speaker_power(now) < SILENCE_POWER
+            || self.voice_until.is_some_and(|end| now < end)
     }
 
     pub fn interrupted(&mut self) {
@@ -100,6 +132,47 @@ impl EchoGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AudioTopologyProfile;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_verified_active_endpoints_bypass_echo_and_switches_restore_it() {
+        use AudioTopologyProfile::*;
+        let mut gate = EchoGate::default();
+        let mic = Some("loop.monitor");
+        let output = Some("null");
+        let mut config = AudioTopologyConfig {
+            profile: Isolated,
+            verified_input_id: mic.map(String::from),
+            verified_output_id: output.map(String::from),
+        };
+        gate.set_topology(&config, mic, output);
+        gate.speaker(&[2000; 480]);
+        assert_eq!(gate.suppressed_count(), 0);
+        for (profile, input, sink) in [
+            (Isolated, Some("other.monitor"), output),
+            (Isolated, mic, Some("null-2")),
+            (Isolated, None, output),
+            (Isolated, mic, None),
+            (Unknown, mic, output),
+            (SharedAcoustic, mic, output),
+        ] {
+            config.profile = Isolated;
+            gate.set_topology(&config, mic, output);
+            assert!(gate.verified_isolation());
+            assert!(gate.microphone(&[100; 320]));
+            assert!(gate.allows_activity());
+            config.profile = profile;
+            gate.set_topology(&config, input, sink);
+            assert!(!gate.verified_isolation());
+            assert!(!gate.microphone(&[3000; 320]));
+            assert!(!gate.allows_activity());
+            assert!(gate.microphone(&[3001; 320]));
+            assert!(gate.allows_activity());
+        }
+        gate.interrupted();
+        assert!(gate.microphone(&[100; 320]));
+        assert_eq!(gate.suppressed_count(), 6);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn queued_playback_and_tail_expire_independently_of_input_rate() {

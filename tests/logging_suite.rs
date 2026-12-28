@@ -593,13 +593,13 @@ fn debug_sensitive_types() {
             prompt: PRIVATE.into(),
         },
         &helper,
-        &ExternalPolicy {
-            program: PRIVATE.into(),
-            args: vec![PRIVATE.into()],
-        },
         &external,
         &BrainInput::Text(PRIVATE.into()),
         &BrainEvent::TextDelta(PRIVATE.into()),
+        &BrainEvent::TaskFinish(TaskFinish {
+            status: FinishDisposition::Completed,
+            summary: PRIVATE.into(),
+        }),
         &SpeechEvent::Partial(PRIVATE.into()),
         &Target::Query(PRIVATE.into()),
         &IpcRequest::PromptWithReport {
@@ -700,20 +700,27 @@ fn path_canaries() {
 }
 
 #[test]
-fn empty_legacy_config_warns_without_echoing_the_source() {
-    let Some(log) = capture(
-        "empty_legacy_config_warns_without_echoing_the_source",
-        "warn",
-        None,
-        || {
-            AppConfig::from_toml_str(&format!("version = 1\n[uplinks] # {PRIVATE}\n")).unwrap();
-        },
-    ) else {
-        return;
-    };
-    assert_eq!(records(&log).len(), 1);
-    assert!(log.contains("[uplinks]") && log.contains("[shells.<name>]"));
-    assert!(!log.contains(PRIVATE));
+fn legacy_startup_notice_is_once_only_and_omits_the_source() {
+    let home = tempdir().unwrap();
+    let path = config(home.path(), &format!("[uplinks] # {PRIVATE}\n"));
+    let original = fs::read(&path).unwrap();
+    let output = checked(
+        binary(home.path())
+            .arg("--config")
+            .arg(&path)
+            .args(["mcp", "--headless"])
+            .output()
+            .unwrap(),
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        stderr.matches("migrated_in_memory=true").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("deskdive config migrate --preview"));
+    assert!(!stderr.contains(PRIVATE));
+    assert_eq!(fs::read(path).unwrap(), original);
 }
 
 #[test]
@@ -848,9 +855,16 @@ endpoint="http://{}/PRIVATE_CANARY/v1"
         stream.read_exact(&mut body).await.unwrap();
         assert!(String::from_utf8_lossy(&body).contains(PRIVATE));
         let response = if success {
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"result\"},\"finish_reason\":\"stop\"}]}\n\n"
+            let event = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0, "id":"finish", "type":"function", "function":{
+                    "name":"finish", "arguments":r#"{"status":"completed","summary":"result"}"#
+                }
+            }]},"finish_reason":"tool_calls"}]});
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {event}\n\n"
+            )
         } else {
-            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"PRIVATE_CANARY\",\"message\":\"PRIVATE_CANARY\"}}"
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"PRIVATE_CANARY\",\"message\":\"PRIVATE_CANARY\"}}".to_owned()
         };
         stream.write_all(response.as_bytes()).await.unwrap();
     };
@@ -1269,7 +1283,14 @@ fn takeover_is_independent() {
             let log = fs::read_to_string(path).unwrap();
             assert!(!log.contains(PRIVATE) && !log.contains("987654"), "{log}");
             if level == "warn" {
-                assert!(log.is_empty(), "{log}");
+                // A cancelled dispatch can report a control failure. Takeover
+                // diagnostics and protected content remain absent at warn.
+                for event in records(&log) {
+                    assert_eq!(event["level"], "ERROR");
+                    assert_eq!(event["fields"]["message"], "command_failed");
+                    assert_eq!(event["fields"]["stage"], "Control");
+                    assert!(event["fields"]["pause"].is_number());
+                }
             } else {
                 let lines = records(&log);
                 let event = lines
@@ -1278,7 +1299,7 @@ fn takeover_is_independent() {
                     .unwrap();
                 let f = &event["fields"];
                 assert_eq!(f["input_class"], "keyboard");
-                assert_eq!(f["review_state"], "none");
+                assert!(f.get("review_state").is_none());
                 assert_eq!(f["release_state"], "known");
                 assert_eq!(f["held_after"], 0);
                 assert_eq!(f["active_control"], true);
@@ -1312,10 +1333,7 @@ fn takeover_is_independent() {
         65536,
     );
     current().block_on(async {
-        let io = Arc::new(support::Harness {
-            entry: Some(desktop::TextEntryEvidence::Protected),
-            ..Default::default()
-        });
+        let io = Arc::new(support::Harness::default());
         let owner = io.start().await;
         let mut env = support::envelope(&owner.status().await.unwrap());
         env.observation_id = Some(987654);
@@ -1338,44 +1356,51 @@ fn takeover_is_independent() {
                 control::ResultMsg::Nack { reason, .. } if reason == "Stale observation"
             ));
         }
-        owner.command(PRIVATE.into()).await.unwrap();
-        let token = io.brains.lock().unwrap()[0].0.cancellation_token.clone();
-        io.trace.lock().unwrap().clear();
-        let input_lock = io.actuator.lock().await;
-        io.physical(InputKind::Key {
-            key: PRIVATE.into(),
-            pressed: true,
-        });
-        tokio::time::timeout(Duration::from_secs(2), token.cancelled())
-            .await
-            .unwrap();
-        assert!(
-            !fs::read_to_string(&path)
-                .unwrap()
-                .contains("takeover_settled")
-        );
-        assert!(!io.trace.lock().unwrap().contains(&"release"));
-        drop(input_lock);
-        let status = owner.status().await.unwrap();
-        assert!(io.trace.lock().unwrap().contains(&"release"));
-        assert_eq!(
-            status.pause_cause,
-            Some(control::PauseCause::PhysicalTakeover)
-        );
-        assert!(!status.error_pause);
-        owner.resume().await.unwrap();
-        owner.command(PRIVATE.into()).await.unwrap();
-        for _ in 0..2 {
-            io.physical(InputKind::Motion {
-                dx: 3.987654,
-                dy: 0.,
+        for keyboard in [true, false] {
+            io.trace.lock().unwrap().clear();
+            let active = owner.clone();
+            let pending = tokio::spawn(async move {
+                let env = support::envelope(&active.status().await.unwrap());
+                active.submit(env, Update::Ready(Action::Text("slow".into()))).await
             });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !io.trace.lock().unwrap().contains(&"holding") {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            let token = io.tokens.lock().unwrap().last().unwrap().clone();
+            // Queue ahead of release to observe cancellation before the log is emitted.
+            let mut lock = std::pin::pin!(io.actuator.lock());
+            assert!(futures::poll!(&mut lock).is_pending());
+            if keyboard {
+                io.physical(InputKind::Key { key: PRIVATE.into(), pressed: true });
+            } else {
+                for _ in 0..2 {
+                    io.physical(InputKind::Motion { dx: 3.987654, dy: 0. });
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(2), token.cancelled()).await.unwrap();
+            let held = lock.await;
+            if keyboard {
+                assert!(!fs::read_to_string(&path).unwrap().contains("takeover_settled"));
+            }
+            assert!(!io.trace.lock().unwrap().contains(&"release"));
+            drop(held);
+            let status = owner.status().await.unwrap();
+            assert!(io.trace.lock().unwrap().contains(&"release"));
+            assert_eq!(status.pause_cause, Some(control::PauseCause::PhysicalTakeover));
+            assert!(!status.error_pause);
+            assert!(pending.await.unwrap().is_err());
+            owner.resume().await.unwrap();
         }
-        assert_eq!(
-            owner.status().await.unwrap().pause_cause,
-            Some(control::PauseCause::PhysicalTakeover)
-        );
-        owner.resume().await.unwrap();
+        assert!(io.applied.lock().unwrap().is_empty());
+        owner.stop().await.unwrap();
+
+        let io = Arc::new(support::Harness {
+            entry: Some(desktop::TextEntryEvidence::Protected),
+            ..Default::default()
+        });
+        let owner = io.start().await;
         let current = support::envelope(&owner.status().await.unwrap());
         let protected = owner
             .submit(current, Update::Ready(Action::Text(PRIVATE.into())))

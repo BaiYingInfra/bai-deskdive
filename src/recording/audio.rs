@@ -10,11 +10,42 @@ use crate::audio::{AudioTap, AudioTapFrame, TapSource};
 
 pub const MIX_RATE_HZ: u32 = 48_000;
 
-/// Shared monotonic clock for both device streams and the recording timeline.
-/// CPAL's input and output stream clocks need not share an origin.
+static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Process time used by the recording tap, which may join a running session.
 pub fn timestamp_ns() -> u64 {
-    static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
     ORIGIN.elapsed().as_nanos() as u64
+}
+
+/// Copy this clock at session binding. Device callbacks, observations and
+/// actuations can then use their original instants even if delivery is delayed.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionClock {
+    origin_ns: u64,
+}
+
+impl Default for SessionClock {
+    fn default() -> Self {
+        Self {
+            origin_ns: timestamp_ns(),
+        }
+    }
+}
+
+impl SessionClock {
+    pub fn now_ns(self) -> u64 {
+        timestamp_ns() - self.origin_ns
+    }
+
+    /// A timestamp from before this session is unavailable.
+    pub fn at_ns(self, instant: impl Into<Instant>) -> Option<u64> {
+        let elapsed = instant.into().checked_duration_since(*ORIGIN)?;
+        (elapsed.as_nanos() as u64).checked_sub(self.origin_ns)
+    }
+
+    pub(crate) fn recording_ns(self, session_ns: u64) -> u64 {
+        self.origin_ns + session_ns
+    }
 }
 
 pub struct AudioMixer {
@@ -121,5 +152,28 @@ impl AudioMixer {
             let interpolated = i32::from(a) + (i32::from(b) - i32::from(a)) * phase / factor as i32;
             *dest = dest.saturating_add(interpolated as i16);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn session_instants_keep_their_capture_order_without_a_recorder() {
+        let clock = SessionClock::default();
+        let start = *ORIGIN + Duration::from_nanos(clock.origin_ns);
+        let event = |ms| tokio::time::Instant::from_std(start + Duration::from_millis(ms));
+        let completed = clock.at_ns(event(45)).unwrap();
+        let dispatched = clock.at_ns(event(40)).unwrap();
+        let second = clock.at_ns(event(25)).unwrap();
+        let first = clock.at_ns(event(12)).unwrap();
+        assert_eq!(
+            [first, second, dispatched, completed],
+            [12_000_000, 25_000_000, 40_000_000, 45_000_000]
+        );
+        assert_eq!(clock.at_ns(start - Duration::from_nanos(1)), None);
+        assert_eq!(clock.recording_ns(first), clock.origin_ns + first);
     }
 }

@@ -12,7 +12,6 @@ use super::{
     motor::{cancellable, telemetry, vision},
     wire::{decisions, gemini_decisions, systemone},
 };
-use crate::control::Update;
 use crate::desktop::Observation;
 use serde_json::{Value, json};
 
@@ -39,17 +38,6 @@ pub trait Decider: Send + Sync {
         self.addressability(ctx, transcript)
     }
     fn verify_frames(&self, ctx: Ctx, input: VerifyFramesInput) -> Decision<Verdict>;
-    /// Only consulted for an action already allowed by the deterministic gate.
-    fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation>;
-    /// Only the host can supply fresh OS evidence of editable focus.
-    fn risk_escalation_with_focus(
-        &self,
-        ctx: Ctx,
-        input: RiskInput,
-        _editable: Option<bool>,
-    ) -> Decision<RiskEscalation> {
-        self.risk_escalation(ctx, input)
-    }
     fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict>;
     /// Semantic visual condition assessment for passive watchers.
     /// Text-only or luminance-diff routes MUST return `Uncertain`.
@@ -80,12 +68,6 @@ pub enum AddressabilityVerdict {
     Uncertain,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RiskEscalation {
-    Allow,
-    Review,
-}
-
 /// Ordered full frames. OS predicates and clipboard digests stay local.
 #[derive(Clone, Debug)]
 pub struct VerifyFramesInput {
@@ -93,12 +75,6 @@ pub struct VerifyFramesInput {
     pub after: Arc<RgbaImage>,
     pub expected_effect: String,
     pub stop_condition: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct RiskInput {
-    pub update: Update,
-    pub frame: Option<Arc<RgbaImage>>,
 }
 
 #[derive(Clone, Debug)]
@@ -512,36 +488,6 @@ impl Decider for Remote {
         })
     }
 
-    fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation> {
-        let backend = self.clone();
-        Box::pin(async move {
-            let summary = serde_json::to_string(&input.update)
-                .map_err(|_| ModelError::Config("Invalid action".into()))?;
-            if !valid(&summary, 4000) {
-                return Ok(RiskEscalation::Review);
-            }
-            let data = json!({"mode":"risk_escalation","summary":summary});
-            // The local rule already considered the optional screenshot. A text-only
-            // secondary check evaluates the action summary alone.
-            let frame = input
-                .frame
-                .filter(|_| backend.http.accepts_decision_images());
-            let reply = backend
-                .request(&ctx, data, frame.into_iter().collect())
-                .await?;
-            let allow = if backend.typed() {
-                backend.probability(&reply, "review")? <= LOW
-            } else {
-                reply["verdict"] == "allow"
-            };
-            Ok(if allow {
-                RiskEscalation::Allow
-            } else {
-                RiskEscalation::Review
-            })
-        })
-    }
-
     fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict> {
         let backend = self.clone();
         Box::pin(async move {
@@ -585,9 +531,6 @@ fn prompt(data: Value) -> String {
         Some("addressability") => {
             "Is the transcript directed at the desktop assistant? Give a command, ignore or uncertain verdict."
         }
-        Some("risk_escalation") => {
-            "Review destructive, sensitive, ambiguous or visually mismatched actions. Give a review or allow verdict."
-        }
         _ => {
             "Choose the unique matching candidate. Give a selected verdict with zero-based index, or uncertain."
         }
@@ -623,10 +566,6 @@ pub(in crate::models) fn questions(state: &mut Value) -> Result<Vec<Question<'_>
         Some("addressability") => vec![predicate(
             "command",
             "Is this transcript a request directed to the desktop assistant, excluding ambient speech?",
-        )],
-        Some("risk_escalation") => vec![predicate(
-            "review",
-            "Does this action need review for data loss, disclosure, an external commitment, a sensitive or mismatched target, or ambiguity?",
         )],
         Some("assess_condition") => vec![predicate(
             "condition",

@@ -19,12 +19,17 @@ def remote_code(config):
     return bool(config.get("auto_map"))
 
 
-def decode_png(url):
-    prefix = "data:image/png;base64,"
-    if not isinstance(url, str) or not url.startswith(prefix):
-        raise ValueError("Expected an inline PNG")
-    raw = base64.b64decode(url[len(prefix):], validate=True)
-    with Image.open(BytesIO(raw), formats=["PNG"]) as image:
+def decode_image(url):
+    if not isinstance(url, str):
+        raise ValueError("Expected an inline image")
+    prefix, _, data = url.partition(",")
+    fmt = {
+        "data:image/png;base64": "PNG",
+        "data:image/jpeg;base64": "JPEG",
+        "data:image/jpg;base64": "JPEG",
+    }[prefix]
+    raw = base64.b64decode(data, validate=True)
+    with Image.open(BytesIO(raw), formats=[fmt]) as image:
         if image.width * image.height > 8192 * 4320:
             raise ValueError("Image too large")
         return image.convert("RGB")
@@ -45,7 +50,7 @@ def conversation(messages):
             if part["type"] == "text" and isinstance(part["text"], str):
                 content.append({"type": "text", "text": part["text"]})
             elif part["type"] == "image_url":
-                image = decode_png(part["image_url"]["url"])
+                image = decode_image(part["image_url"]["url"])
                 content.append({"type": "image", "image": image})
                 has_image = True
             else:
@@ -135,7 +140,7 @@ def normalize_answer(messages, answer: str) -> str:
     return json.dumps({"x": point["x"], "y": point["y"], "space": "norm1000"}, separators=(",", ":"))
 
 
-def create_app(model_id, generate, memory):
+def create_app(model_id, generate, memory, max_new_tokens=128):
     app = FastAPI(title="DeskDive Grounder")
     lock = Lock()
 
@@ -147,13 +152,16 @@ def create_app(model_id, generate, memory):
     def complete(request: dict):
         if request.get("model", model_id) != model_id or request.get("stream", False):
             raise HTTPException(422, "Expected the loaded model and a non-streaming request")
+        limit = request.get("max_tokens", max_new_tokens)
+        if type(limit) is not int or limit <= 0:
+            raise HTTPException(422, "Expected a positive integer max_tokens")
         start = perf_counter_ns()
         try:
             messages = conversation(request["messages"])
         except (KeyError, TypeError, ValueError, OSError, Image.DecompressionBombError) as exc:
-            raise HTTPException(422, "Expected chat messages with an inline PNG") from exc
+            raise HTTPException(422, "Expected chat messages with an inline PNG or JPEG") from exc
         with lock:
-            answer = generate(messages)
+            answer = generate(messages, min(limit, max_new_tokens))
         answer = normalize_answer(messages, answer)
         elapsed = (perf_counter_ns() - start) / 1_000_000
         return {
@@ -196,18 +204,18 @@ def load(model_id, max_new_tokens, device="cuda:0"):
     model = AutoModelForImageTextToText.from_pretrained(
         model_id, dtype=dtype, device_map=str(target_device), **options,
     ).eval()
-    generation_options = {"max_new_tokens": max_new_tokens, "do_sample": False}
+    generation_options = {"do_sample": False}
     if eos_ids := generation_eos_ids(model, processor):
         generation_options["eos_token_id"] = eos_ids
 
     @torch.inference_mode()
-    def generate(messages):
+    def generate(messages, limit):
         inputs = chat_inputs(processor, messages).to(device=target_device, dtype=dtype)
-        output = model.generate(**inputs, **generation_options)
+        output = model.generate(**inputs, max_new_tokens=limit, **generation_options)
         new_tokens = output[0, inputs["input_ids"].shape[1]:]
         return processor.decode(new_tokens, skip_special_tokens=True)
 
-    return create_app(model_id, generate, lambda: memory_stats(torch, target_device))
+    return create_app(model_id, generate, lambda: memory_stats(torch, target_device), max_new_tokens)
 
 
 def parse_args(argv=None):

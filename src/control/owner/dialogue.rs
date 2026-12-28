@@ -1,5 +1,4 @@
-//! A Brain stream stays open across tool calls. Both the initiating Brain and
-//! a local confirmer can receive the final outcome of a reviewed action.
+//! A Brain stream stays open across tool calls.
 use futures::{FutureExt, stream};
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
@@ -20,7 +19,6 @@ use crate::models::{
 };
 
 const DEFERRED_LIMIT: usize = 256;
-const MAX_QUEUED_UPDATES: usize = 8;
 const MAX_TOTAL_QUEUED: usize = 32;
 const MAX_PENDING_FEEDBACK: usize = 64;
 const MAX_PENDING_AUDIO: usize = 64;
@@ -40,6 +38,7 @@ pub(super) struct Destination {
     pub options: SubmitOptions,
     pub still: bool,
     pub discovery: bool,
+    pub source: Option<Box<Observation>>,
     pub post_frame: Option<Box<Observation>>,
     pub inline: Option<Box<crate::host::HostObservation>>,
     pub tool: Option<String>,
@@ -58,6 +57,7 @@ impl Destination {
             options: SubmitOptions::default(),
             still: false,
             discovery: false,
+            source: None,
             post_frame: None,
             inline: None,
             tool: None,
@@ -118,25 +118,21 @@ pub(super) async fn next_work(
     playback: &mut Option<BoxFuture<'static, Result<(), AudioError>>>,
     job: &mut Option<Job>,
     speech: &mut Option<Microphone>,
-    has_pending: bool,
     status: &ControlStatus,
 ) -> TurnWork {
     let has_job = job.is_some();
-    let busy = has_job || playback.is_some() || has_pending;
+    let busy = has_job || playback.is_some();
     let has_dialogue = dialogue.is_some();
     let (speech_ready, audio_sink) = {
         let active = dialogue.as_ref().filter(|brain| !brain.dormant);
         // Allow onset during a client capture, but keep PCM queued while
         // the waking prompt captures its own first frame.
         let ready = speech.is_some()
-            && (has_pending
-                || !has_job
-                || active.is_some()
-                || (has_dialogue && status.state == Listening));
+            && (!has_job || active.is_some() || (has_dialogue && status.state == Listening));
         (
             ready,
             active
-                .filter(|_| playback.is_some() && ready && !has_pending)
+                .filter(|_| playback.is_some() && ready)
                 .map(|brain| brain.input.clone()),
         )
     };
@@ -144,15 +140,11 @@ pub(super) async fn next_work(
         dialogue
             .as_mut()
             .unwrap()
-            .next_event(has_job, has_pending, busy, status)
+            .next_event(has_job, busy, status)
             .await
     };
     let poll_speech = async {
         let mic = speech.as_mut().unwrap();
-        if has_pending {
-            // A pending addressability request must never delay a local stop.
-            mic.clear_check("interrupted");
-        }
         mic.next_event(audio_sink).await
     };
     if busy {
@@ -163,7 +155,13 @@ pub(super) async fn next_work(
             result = async { playback.as_mut().unwrap().await }, if playback.is_some() => {
                 TurnWork::Playback(result)
             }
-            (work, completion) = async { job.as_mut().unwrap().await }, if job.is_some() => {
+            (mut work, completion) = async { job.as_mut().unwrap().await }, if job.is_some() => {
+                if let Completion::Submitted(reply, _, _) = &completion
+                    && reply.local() && reply.options.return_observation
+                {
+                    // The first action may have started without a client baseline.
+                    work.client_frame = true;
+                }
                 TurnWork::Job(Box::new(work), completion)
             }
             event = poll_speech, if speech_ready => TurnWork::Speech(event),
@@ -183,20 +181,22 @@ pub(super) struct StreamOrigin {
     exchange: ExchangeRef,
 }
 
+// Event is the dominant hot-path variant; avoid a per-event heap allocation.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum BrainStep {
     Cancelled,
+    Disconnected,
     ToolDelta,
     CorrectionReset(oneshot::Sender<()>),
     Event(BrainEvent, StreamOrigin),
-    // Reserve the rejected call's place in the ordered response stream.
-    Reject(Envelope, StreamOrigin, bool),
 }
 
 impl BrainStep {
     fn envelope(&self) -> Option<(&Envelope, u64)> {
         match self {
-            Self::Event(BrainEvent::Update { envelope, .. }, origin)
-            | Self::Reject(envelope, origin, _) => Some((envelope, origin.exchange.stream_turn)),
+            Self::Event(BrainEvent::Update { envelope, .. }, origin) => {
+                Some((envelope, origin.exchange.stream_turn))
+            }
             _ => None,
         }
     }
@@ -215,6 +215,9 @@ pub(super) struct Dialogue {
     playing: Option<Playing>,
     pub(super) frames: TransmittedObservations,
     baseline: Option<crate::models::FrameDelivery>,
+    offered: VecDeque<(Observation, u64)>,
+    acknowledged: Option<(Observation, u64, u64)>,
+    motion: crate::frame::FrameGate,
     pub(super) epoch: Option<PromptEpoch>,
     memory_reload: Option<Arc<crate::config::EpochSnapshot>>,
     events: stream::Peekable<stream::Fuse<Output<BrainEvent>>>,
@@ -223,6 +226,8 @@ pub(super) struct Dialogue {
     unread_feedback: Arc<AtomicUsize>,
     feedback_drained: Arc<Notify>,
     pending_audio: VecDeque<Vec<i16>>,
+    forwarding_drops: u64,
+    pub(super) paint: Option<oneshot::Receiver<(PointingCue, bool)>>,
     finishing: u64,
     eof: bool,
     stream_generation: u64,
@@ -241,7 +246,7 @@ impl Dialogue {
     pub(super) fn refresh_projection(
         &self,
         context: &crate::context::SessionContext,
-        mode: ExecutionMode,
+        mode: TaskKind,
         heard_revision: u64,
     ) {
         if self.projection.receiver_count() == 0 {
@@ -253,7 +258,7 @@ impl Dialogue {
             let changed =
                 state.response.exchange != self.exchange || state.response.origin != self.committed;
             let project = state.handover.context_revision != context.context_revision
-                || state.handover.snapshot.execution_mode != mode;
+                || state.handover.snapshot.task_kind != mode;
             if !changed
                 && !project
                 && state.playback == playback
@@ -346,40 +351,15 @@ impl Dialogue {
         current
     }
 
-    fn defer(&mut self, event: BrainEvent) -> Result<(), DialogueError> {
-        if self.deferred.len() == DEFERRED_LIMIT {
-            // Stopping reads here could hide a withdrawal behind a full queue.
-            return Err(ModelError::Protocol(
-                "Too many queued events while waiting for the desktop".into(),
-            )
-            .into());
-        }
-        if let BrainEvent::Update { envelope, update } = &event {
-            let waiting = self
+    fn full(&self) -> bool {
+        self.deferred.len() >= DEFERRED_LIMIT
+            || self.pending_feedback.len() >= MAX_PENDING_FEEDBACK
+            || self
                 .deferred
                 .iter()
-                .filter(|entry| entry.envelope().is_some());
-            if waiting.clone().count() >= MAX_TOTAL_QUEUED {
-                return Err(DialogueError::Limit("Too many queued updates"));
-            }
-            if waiting
-                .filter(|entry| matches!(entry, BrainStep::Event(..)))
+                .filter(|step| step.envelope().is_some())
                 .count()
-                >= MAX_QUEUED_UPDATES
-            {
-                if !matches!(update, Update::Begin(_) | Update::Delta(_)) {
-                    self.deferred.push_back(BrainStep::Reject(
-                        envelope.clone(),
-                        self.origin(),
-                        ControlValidation::still_request(update),
-                    ));
-                }
-                return Ok(());
-            }
-        }
-        self.deferred
-            .push_back(BrainStep::Event(event, self.origin()));
-        Ok(())
+                >= MAX_TOTAL_QUEUED
     }
 
     fn prune(&mut self, envelope: &Envelope) -> bool {
@@ -407,13 +387,12 @@ impl Dialogue {
     fn end_stream(&mut self) -> BrainStep {
         self.eof = true;
         self.pending_audio.clear();
-        BrainStep::Event(BrainEvent::Finished, self.origin())
+        BrainStep::Disconnected
     }
 
     pub async fn next_event(
         &mut self,
         has_job: bool,
-        reviewing: bool,
         busy: bool,
         status: &ControlStatus,
     ) -> Result<BrainStep, DialogueError> {
@@ -422,12 +401,11 @@ impl Dialogue {
                 .deferred
                 .iter()
                 .any(|step| matches!(step, BrainStep::Event(BrainEvent::Audio(_), _)));
-            let can_drain = !reviewing
-                && ((!has_job && !self.deferred.is_empty())
-                    || matches!(
-                        self.deferred.front(),
-                        Some(BrainStep::Event(BrainEvent::Audio(_), _))
-                    ));
+            let can_drain = (!has_job && !self.deferred.is_empty())
+                || matches!(
+                    self.deferred.front(),
+                    Some(BrainStep::Event(BrainEvent::Audio(_), _))
+                );
             // Give a self-waking transport another poll before dispatching a
             // queued action. A withdrawal may be waiting behind a cooperative yield.
             let incoming = tokio::select! {
@@ -441,7 +419,7 @@ impl Dialogue {
                     self.tool_delta = None;
                     continue;
                 }
-                event = self.events.next(), if !self.eof => event,
+                event = self.events.next(), if !self.eof && !self.full() => event,
                 // Drain the rejected attempt's text before reopening speech.
                 Some(ack) = self.correction_reset.recv(), if !self.eof && self.deferred.is_empty() => {
                     return Ok(BrainStep::CorrectionReset(ack));
@@ -474,7 +452,7 @@ impl Dialogue {
                     } => {}
                     // No turn owns this call. Retire the adapter with its pending ID.
                     BrainEvent::Update { .. } => return Ok(self.end_stream()),
-                    BrainEvent::Finished | BrainEvent::Interrupted => {
+                    BrainEvent::UtteranceComplete | BrainEvent::Interrupted => {
                         self.exchange.stream_turn += 1;
                         continue;
                     }
@@ -498,22 +476,30 @@ impl Dialogue {
                     update: Update::Cancelled(_),
                     ..
                 }
-                | BrainEvent::Finished
+                | BrainEvent::UtteranceComplete
                 | BrainEvent::ToolWithdrawn { .. } => {}
                 _ => {
                     // Count empty turns too, keeping the old authority until
                     // the next turn starts so late withdrawals still match.
                     self.advance_finished_turns();
+                    if matches!(event, BrainEvent::TaskFinish(_))
+                        && (has_job || self.deferred.iter().any(|s| s.envelope().is_some()))
+                    {
+                        return Err(ModelError::Protocol("finish must be standalone".into()).into());
+                    }
                     let defer = match event {
                         BrainEvent::Update {
                             update: Update::Ready(Action::Stop),
                             ..
-                        } => reviewing,
+                        } => false,
+                        // Commit the terminal summary before a socket can close
+                        // during playback. Pending tool batches were refused above.
+                        BrainEvent::TaskFinish(_) => false,
                         BrainEvent::Update { .. }
                         | BrainEvent::TextDelta(_)
                         | BrainEvent::InputTranscript(_) => busy || !self.deferred.is_empty(),
-                        BrainEvent::Audio(_) => reviewing || has_deferred_audio,
-                        BrainEvent::Finished
+                        BrainEvent::Audio(_) => has_deferred_audio,
+                        BrainEvent::UtteranceComplete
                         | BrainEvent::EpochStarted { .. }
                         | BrainEvent::BarrierReady(_)
                         | BrainEvent::FrameDelivery { .. }
@@ -523,7 +509,8 @@ impl Dialogue {
                         | BrainEvent::ToolWithdrawn { .. } => false,
                     };
                     if defer {
-                        self.defer(event)?;
+                        self.deferred
+                            .push_back(BrainStep::Event(event, self.origin()));
                         continue;
                     }
                 }
@@ -573,6 +560,9 @@ impl Dialogue {
     fn send_audio(&mut self, pcm: Vec<i16>) {
         if self.pending_audio.len() == MAX_PENDING_AUDIO {
             self.pending_audio.pop_front();
+            self.forwarding_drops = self.forwarding_drops.saturating_add(1);
+            tracing::warn!(target: "deskdive::control", stage = "forwarding",
+                dropped = self.forwarding_drops, "audio_queue_drop");
         }
         self.pending_audio.push_back(pcm);
         self.flush_input();
@@ -581,8 +571,79 @@ impl Dialogue {
     pub(super) fn replan(&mut self, origin: ProposalOrigin, revision: u64) {
         self.committed = origin;
         self.deferred.clear();
+        self.clear_delivery();
         self.frames = TransmittedObservations::default();
         self.frames.begin_epoch(None, revision);
+    }
+
+    pub(super) fn offer(&mut self, frame: &Observation, revision: u64) {
+        self.frames.offer(frame, revision);
+        // Keep the encoder's in-flight frame and the latest queued offers.
+        if self.offered.len() == 3 {
+            self.offered.remove(1);
+        }
+        self.offered.push_back((frame.clone(), revision));
+    }
+
+    fn acknowledge(&mut self, delivery: crate::frame::FrameDelivery, revision: u64) -> usize {
+        use crate::frame::FrameDelivery::*;
+        let id = match delivery {
+            Sent(id)
+            | Unchanged {
+                observation_id: id, ..
+            } => id,
+        };
+        let Some(index) = self
+            .offered
+            .iter()
+            .position(|(f, r)| *r == revision && f.observation_id == id)
+        else {
+            return 0;
+        };
+        let (frame, _) = self.offered.drain(..=index).next_back().unwrap();
+        self.frames.offer(&frame, revision);
+        self.frames.acknowledge(delivery);
+        let Some(visible) = self.frames.visible_id(id, revision) else {
+            return 0;
+        };
+        let avoided = if matches!(delivery, Unchanged { .. }) {
+            frame.frame.as_raw().len()
+        } else {
+            0
+        };
+        self.acknowledged = Some((frame, revision, visible));
+        avoided
+    }
+
+    pub(super) fn model_frame<'a>(
+        &'a self,
+        latest: &'a Observation,
+        revision: u64,
+    ) -> Option<(&'a Observation, u64)> {
+        if let Some(id) = self.frames.visible_id(latest.observation_id, revision) {
+            return Some((latest, id));
+        }
+        let (frame, scene, visible) = self.acknowledged.as_ref()?;
+        if *scene != revision
+            || frame.bounds != latest.bounds
+            || frame.monitors != latest.monitors
+            || frame.frame.dimensions() != latest.frame.dimensions()
+        {
+            return None;
+        }
+        Some((frame, *visible))
+    }
+
+    pub(super) fn clear_delivery(&mut self) {
+        self.offered.clear();
+        self.acknowledged = None;
+        self.motion = Default::default();
+    }
+
+    pub(super) fn moving(&mut self, frame: &Observation) -> bool {
+        let decision = self.motion.observe(frame);
+        self.motion.mark_sent(frame.observation_id);
+        decision.reason == crate::frame::FrameReason::ContentChanged
     }
 
     pub(super) fn connected(&self) -> bool {
@@ -627,7 +688,7 @@ impl Dialogue {
             self.pending_feedback.push_back(input);
         }
         if let Some(observation) = latest {
-            self.frames.offer(observation, revision);
+            self.offer(observation, revision);
             let visual = BrainVisual {
                 source: observation,
                 scene_revision: revision,
@@ -657,8 +718,8 @@ impl Dialogue {
             return true;
         }
         match std::pin::Pin::new(&mut self.events).peek().now_or_never() {
-            Some(None) => self.eof = true,
-            Some(Some(Ok(BrainEvent::Finished))) => {
+            Some(None) => return false,
+            Some(Some(Ok(BrainEvent::UtteranceComplete))) => {
                 let _ = self.events.next().now_or_never();
             }
             _ => return false,
@@ -790,21 +851,7 @@ fn addressed<'a>(config: &ControlConfig, text: &'a str) -> Option<&'a str> {
     if !config.wake_enabled {
         return Some(text);
     }
-    let text = text.trim_start();
-    let separator = |c: char| c.is_whitespace() || ",:，：!！".contains(c);
-    config
-        .wake_words
-        .iter()
-        .map(|w| w.trim())
-        .filter(|w| !w.is_empty())
-        .filter_map(|word| {
-            let prefix = text.get(..word.len())?;
-            let rest = &text[word.len()..];
-            (prefix.eq_ignore_ascii_case(word)
-                && (!word.is_ascii() || rest.starts_with(separator) || rest.is_empty()))
-            .then(|| rest.trim_start_matches(separator))
-        })
-        .min_by_key(|s| s.len())
+    crate::models::speech::keyword::strip_wake_word(text, &config.wake_words).map(|(_, rest)| rest)
 }
 
 struct AddressCheck {

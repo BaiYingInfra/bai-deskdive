@@ -1,5 +1,5 @@
 mod eot;
-mod keyword;
+pub(crate) mod keyword;
 mod openai;
 
 pub use eot::with_eot;
@@ -164,7 +164,6 @@ pub(super) fn loopback(url: &url::Url) -> bool {
 }
 
 pub(super) struct CapturePolicy {
-    filter_echo: bool,
     eot: Option<eot::Sidecar>,
     hints: Option<watch::Sender<keyword::Gate>>,
     gate: Option<watch::Receiver<keyword::Gate>>,
@@ -207,7 +206,9 @@ pub(crate) fn open_microphone(
     pcm: Input<Pcm>,
     config: &crate::control::ControlConfig,
     check: Option<TurnCheck>,
-    echo: Option<Arc<dyn crate::audio::AudioBackend>>,
+    // The capture stream carries the active device reference on both duplex
+    // and split routes, regardless of the optional playback backend.
+    _audio: Option<Arc<dyn crate::audio::AudioBackend>>,
 ) -> Output<SpeechEvent> {
     let (hints, gate) = config
         .companion
@@ -221,7 +222,6 @@ pub(crate) fn open_microphone(
     };
     let samples = |ms: u64| (ms as usize).saturating_mul(16);
     let policy = CapturePolicy {
-        filter_echo: echo.is_some(),
         early: samples(config.early_asr_ms),
         silence: samples(config.min_silence_ms),
         minimum: samples(config.min_speech_ms),
@@ -260,9 +260,7 @@ pub(super) fn capture(
     // Match the owner's warm dialogue horizon. Cancellation owns capture,
     // and each HTTP upload gets a fresh deadline in BoundedWire.
     ctx.deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(u32::MAX.into());
-    keyword::monitor(pcm, policy.gate.clone(), policy.filter_echo, |pcm| {
-        open(ctx, pcm, Some(policy))
-    })
+    keyword::monitor(pcm, policy.gate.clone(), |pcm| open(ctx, pcm, Some(policy)))
 }
 
 #[cfg(test)]
@@ -276,7 +274,7 @@ mod tests {
         Ctx {
             budget: None,
             memory: Default::default(),
-            execution_mode: Default::default(),
+            task_kind: Default::default(),
             command_origin: None,
             session_id: "microphone".into(),
             generation_id: 1,
@@ -339,6 +337,46 @@ mod tests {
             SpeechEvent::Audio(vec![1000; 320])
         );
         assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_seam_duplex_uses_device_topology_and_checks_stop_before_echo() {
+        use crate::{
+            audio::{AudioBackend, MockAudio},
+            config::{AudioTopologyConfig, AudioTopologyProfile},
+        };
+        let audio = MockAudio::new();
+        let session = audio.session().unwrap();
+        let config = AudioTopologyConfig {
+            profile: AudioTopologyProfile::Isolated,
+            verified_input_id: Some("mic".into()),
+            verified_output_id: Some("output".into()),
+        };
+        let pcm = audio.capture_16k().map(Result::unwrap).boxed();
+        let mut events = open_microphone(
+            &*passthrough_adapter(),
+            context(),
+            pcm,
+            &Default::default(),
+            None,
+            None,
+        );
+        audio.play_24k(vec![4000; 24000]).await.unwrap();
+        session.set_topology(&config, Some("loop.monitor"), Some("null"));
+        audio.push_capture(vec![100; 320]).unwrap();
+        audio.push_capture(clap().repeat(3)).unwrap();
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            SpeechEvent::EmergencyStop
+        );
+        assert_eq!(session.suppressed_count(), 1);
+        session.set_topology(&config, Some("mic"), Some("output"));
+        audio.push_capture(vec![101; 320]).unwrap();
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            SpeechEvent::Audio(vec![101; 320])
+        );
+        assert_eq!(session.suppressed_count(), 1);
     }
 
     #[tokio::test(start_paused = true)]

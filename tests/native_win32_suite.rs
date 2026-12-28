@@ -102,12 +102,42 @@ mod observation {
         assert!(capture::protected_texture(0x1000));
         assert!(capture::protected_texture(0x80002));
         assert!(!capture::protected_texture(0x800));
-        assert!(capture::proven(true, 7, 7, 0b110, 0b010));
-        assert!(capture::proven(true, 7, 7, 0, 0)); // GDI only
-        assert!(!capture::proven(false, 7, 7, 0b110, 0b010));
-        assert!(!capture::proven(true, 7, 0, 0b110, 0));
-        assert!(!capture::proven(true, 7, 7, 0b110, 0b001));
-        assert!(!capture::proven(true, 6, 7, 0b110, 0b010));
+        let check = capture::check_proof;
+        assert_eq!(check(true, 7, 7, 0b110, 0b010), Ok(()));
+        assert_eq!(check(true, 7, 7, 0, 0), Ok(())); // GDI only
+        assert_eq!(
+            check(false, 7, 7, 0b110, 0b010),
+            Err("HUD capture affinity unavailable")
+        );
+        assert_eq!(check(true, 7, 0, 0b110, 0), Err("HUD pixel proof missing"));
+        assert_eq!(
+            check(true, 7, 7, 0b110, 0b001),
+            Err("HUD exclusion unverified for this WGC display")
+        );
+        assert_eq!(
+            check(true, 6, 7, 0b110, 0b010),
+            Err("HUD pixel proof belongs to an earlier display layout")
+        );
+    }
+
+    #[test]
+    fn work_area_change_invalidates_both_the_proof_and_previous_output_mask() {
+        use super::{MonitorInfo, plan_contract::scope_displays};
+        let revision = |height| {
+            scope_displays(&mut [MonitorInfo {
+                id: "display".into(),
+                bounds: rect(-1920, 0, 1920, 1080),
+                scale_factor: 1.5,
+                primary: true,
+                work_area: Some(rect(-1920, 0, 1920, height)),
+            }])
+        };
+        let before = revision(1040);
+        let after = revision(1000);
+        assert_ne!(before, after);
+        assert!(capture::check_proof(true, after, before as usize, 1, 1).is_err());
+        assert!(capture::check_proof(true, after, after as usize, 0, 1).is_err());
+        assert!(capture::check_proof(true, after, after as usize, 1, 1).is_ok());
     }
 
     #[test]
@@ -300,7 +330,7 @@ fn isolated_probe(test: &str) -> bool {
 // Supply only the WinUser.h constants needed by the portable hook decoder here.
 #[cfg(not(windows))]
 mod input {
-    use deskdive::desktop::{F8Edge, InputEvent, InputKind, InputSource, Rect};
+    use deskdive::desktop::{F8Edge, InputEvent, InputKind, InputSource};
 
     const VK_ESCAPE: u16 = 0x1b;
     const VK_F8: u16 = 0x77;
@@ -337,36 +367,31 @@ mod input {
             super::check_slow_motion(&samples, expected).await;
         }
     }
+}
 
-    #[test]
-    fn trusted_card_wheel_requires_a_fresh_matching_hook_hit_in_the_viewport() {
-        let wheel = |presentation_id, time, delta| ReviewWheel {
-            hit: ReviewScrollHit {
-                window: 5,
-                presentation_id,
-                viewport: Rect {
-                    x: 10,
-                    y: 20,
-                    width: 100,
-                    height: 50,
-                },
-            },
-            time,
-            screen: (-300, 400),
-            delta,
-        };
-        let mut queue = VecDeque::new();
-        let valid = || wheel(1, 42, 120);
-        assert!(!valid().take(&mut queue, 5, (10, 20)));
-        queue.push_back(valid());
-        assert!(!valid().take(&mut queue, 5, (10, 70)));
-        assert!(!valid().take(&mut queue, 6, (10, 20)));
-        assert!(!wheel(2, 42, 120).take(&mut queue, 5, (10, 20)));
-        assert!(!wheel(1, 41, 120).take(&mut queue, 5, (10, 20)));
-        assert!(!wheel(1, 42, -120).take(&mut queue, 5, (10, 20)));
-        assert!(valid().take(&mut queue, 5, (10, 20)));
-        assert!(!valid().take(&mut queue, 5, (10, 20)));
-    }
+// Keep an actual dispatch outstanding while the hook samples arrive.
+// Waiting for a model response alone does not occupy the pointer.
+async fn start_actuation(io: &support::Harness, owner: &control::ControlHandle) {
+    use control::{Action, Update};
+    use std::time::Duration;
+    let header = support::envelope(&owner.status().await.unwrap());
+    let handle = owner.clone();
+    let pending = tokio::spawn(async move {
+        handle
+            .submit(header, Update::Ready(Action::Text("slow".into())))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !io.trace.lock().unwrap().contains(&"holding") {
+            assert!(
+                !pending.is_finished(),
+                "text dispatch ended before takeover"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 // #259b. Opposing jitter, the exact deadband, an idle gap, then seven
@@ -382,10 +407,8 @@ async fn check_slow_motion(samples: &[desktop::InputEvent], source: desktop::Inp
     let external = source == InputSource::ExternalInjected;
     for hz in [45, 50, 55, 89] {
         let io = Arc::new(support::Harness::default());
-        let mut config = support::config();
-        config.interrupt_on_external_input = external;
-        let owner = io.start_with_config(config).await;
-        owner.command("watch".into()).await.unwrap();
+        let owner = io.start().await;
+        start_actuation(&io, &owner).await;
         let start = tokio::time::Instant::now();
         for (i, (sample, step)) in samples.iter().zip(SLOW_STEPS).enumerate() {
             assert_eq!(sample.source, source);
@@ -404,18 +427,11 @@ async fn check_slow_motion(samples: &[desktop::InputEvent], source: desktop::Inp
                 ..sample.clone()
             });
             let state = owner.status().await.unwrap();
-            if i + 1 < samples.len() {
+            if external || i + 1 < samples.len() {
                 assert_eq!(state.state, SessionState::Running, "{hz} units/s at {i}");
             } else {
                 assert_eq!(state.state, SessionState::Paused);
-                assert_eq!(
-                    state.pause_cause,
-                    Some(if external {
-                        PauseCause::ExternalInput
-                    } else {
-                        PauseCause::PhysicalTakeover
-                    })
-                );
+                assert_eq!(state.pause_cause, Some(PauseCause::PhysicalTakeover));
                 owner.resume().await.unwrap();
                 owner.command("continue".into()).await.unwrap();
                 io.input.push(desktop::InputEvent {
@@ -452,7 +468,7 @@ async fn wheel_takeover_requires_nonzero_steps_and_an_eligible_source() {
     for (raw, delta) in wheel_cases().chain([(0, 0)]) {
         let io = std::sync::Arc::new(support::Harness::default());
         let owner = io.start().await;
-        owner.command("watch".into()).await.unwrap();
+        start_actuation(&io, &owner).await;
         for source in [
             InputSource::Synthetic,
             InputSource::ExternalInjected,
@@ -474,6 +490,47 @@ async fn wheel_takeover_requires_nonzero_steps_and_an_eligible_source() {
             } else {
                 assert_eq!(state.state, SessionState::Running, "raw={raw}");
             }
+        }
+        owner.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn missing_editability_never_overrides_elevation_or_confirmed_protection() {
+    use control::{Action, ResultMsg, Update};
+    use desktop::{CheckResult, Primitive, TextEntryEvidence};
+    use std::sync::Arc;
+
+    for (entry, preflight, refusal) in [
+        (TextEntryEvidence::Unavailable, CheckResult::Matched, None),
+        (
+            TextEntryEvidence::Unavailable,
+            CheckResult::Elevated,
+            Some("elevated_target"),
+        ),
+        (
+            TextEntryEvidence::Protected,
+            CheckResult::Matched,
+            Some("protected_entry"),
+        ),
+    ] {
+        let io = Arc::new(support::Harness {
+            entry: Some(entry),
+            ..Default::default()
+        });
+        io.preflight.lock().unwrap().push_back(preflight);
+        let owner = io.start().await;
+        let header = support::envelope(&owner.status().await.unwrap());
+        let result = owner
+            .submit(header, Update::Ready(Action::Text("book".into())))
+            .await
+            .unwrap();
+        if let Some(reason) = refusal {
+            assert_eq!(result, ResultMsg::Failed(reason.into()));
+            assert!(io.applied.lock().unwrap().is_empty());
+        } else {
+            assert!(matches!(io.applied.lock().unwrap().as_slice(),
+                [(_, Primitive::Text(text))] if text == "book"));
         }
         owner.stop().await.unwrap();
     }
@@ -538,6 +595,133 @@ fn rect(x: i32, y: i32, width: u32, height: u32) -> Rect {
     }
 }
 
+#[test]
+fn only_visible_native_password_managers_protect_the_intersecting_display() {
+    use desktop::VisibleWindow;
+    let left = rect(-1920, -100, 1920, 1080);
+    let right = rect(0, 0, 1920, 1080);
+    let manager = VisibleWindow {
+        app: r"C:\Program Files\KeePassXC\KeePassXC.EXE",
+        bounds: Some(rect(-400, 10, 400, 300)),
+        visible: true,
+        minimized: false,
+        cloaked: false,
+    };
+    assert!(manager.protects(left));
+    assert!(!manager.protects(right));
+    assert!(
+        VisibleWindow {
+            bounds: None,
+            ..manager
+        }
+        .protects(right)
+    );
+    assert!(
+        VisibleWindow {
+            bounds: Some(rect(-400, 10, 401, 300)),
+            ..manager
+        }
+        .protects(right)
+    );
+    for window in [
+        VisibleWindow {
+            visible: false,
+            ..manager
+        },
+        VisibleWindow {
+            minimized: true,
+            ..manager
+        },
+        VisibleWindow {
+            cloaked: true,
+            ..manager
+        },
+        VisibleWindow {
+            app: "KeePassXC.exe.viewer",
+            ..manager
+        },
+    ] {
+        assert!(!window.protects(left));
+    }
+}
+
+#[tokio::test]
+async fn display_selection_and_manager_policy_keep_separate_source_and_visibility_revisions() {
+    use deskdive::{
+        config::{BoundariesConfig, PrivacyConfig},
+        desktop::{CaptureRequest, DesktopBackend, FakeDesktop, WindowInfo},
+    };
+    let displays = [("main", 0), ("left", -200)].map(|(id, x)| MonitorInfo {
+        id: id.into(),
+        bounds: rect(x, 0, 200, 100),
+        scale_factor: if x == 0 { 1.0 } else { 1.5 },
+        primary: x == 0,
+        work_area: None,
+    });
+    let desktop = FakeDesktop::with_monitors(displays.to_vec()).unwrap();
+    let focus = |x, app: &str| {
+        desktop.set_active_window(Some(WindowInfo {
+            id: "0x43".into(),
+            app: Some(app.into()),
+            title: "Editor".into(),
+            bounds: Some(rect(x, 0, 160, 100)),
+            editable: None,
+        }));
+    };
+    let initial = desktop.visibility_revision();
+    focus(-120, "editor.exe");
+    let first = desktop.observe(Default::default()).await.unwrap();
+    assert_eq!(first.bounds, displays[1].bounds);
+    focus(-20, "editor.exe");
+    let next = desktop.observe(Default::default()).await.unwrap();
+    assert_eq!(next.bounds, displays[0].bounds);
+    assert!(desktop.window_identity(&first).is_none());
+    assert_eq!(desktop.visibility_revision(), initial);
+    focus(-180, "Bitwarden.exe");
+    let explicit = CaptureRequest {
+        monitor_id: Some("main".into()),
+        ..Default::default()
+    };
+    let clear = desktop.observe(explicit).await.unwrap();
+    assert_eq!(clear.bounds, displays[0].bounds);
+    assert!(clear.active_window.is_none());
+    assert!(desktop.observe_passive(Default::default()).await.is_err());
+    let full = CaptureRequest {
+        full_desktop: true,
+        ..Default::default()
+    };
+    assert!(desktop.observe(full.clone()).await.is_err());
+    desktop.configure_boundaries(&BoundariesConfig {
+        protect_password_managers: false,
+        ..Default::default()
+    });
+    let relaxed = desktop.visibility_revision();
+    assert_ne!(relaxed, initial);
+    assert!(desktop.observation_metadata().is_empty());
+    assert_eq!(
+        desktop.observe(full).await.unwrap().bounds,
+        rect(-200, 0, 400, 100)
+    );
+    desktop.set_windows(Some(vec![]));
+    let privacy = PrivacyConfig {
+        allowed_apps: vec!["Bitwarden.exe".into()],
+        excluded_apps: vec!["bitwarden.EXE".into()],
+        ..Default::default()
+    };
+    desktop.configure_visibility(&privacy).unwrap();
+    assert_ne!(desktop.visibility_revision(), relaxed);
+    assert!(desktop.observation_metadata().is_empty());
+    assert_eq!(
+        desktop.app_coverage(displays[1].bounds, &[]),
+        AppCoverage::Excluded
+    );
+    assert_eq!(
+        desktop.app_coverage(displays[0].bounds, &[]),
+        AppCoverage::Covered
+    );
+    assert!(desktop.observe(Default::default()).await.is_err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn cropped_mixed_dpi_actions_land_on_the_observed_monitor_after_sendinput_scaling() {
     use deskdive::desktop::{
@@ -564,7 +748,14 @@ async fn cropped_mixed_dpi_actions_land_on_the_observed_monitor_after_sendinput_
         },
     ])
     .unwrap();
-    let desk = d.observe(Default::default()).await.unwrap().bounds;
+    let desk = d
+        .observe(CaptureRequest {
+            full_desktop: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .bounds;
     assert_eq!(desk, rect(-256, -36, 448, 144));
     let decode = |v, origin, extent| {
         let absolute = win32_plan::absolute(v, origin, extent).unwrap();
@@ -584,6 +775,7 @@ async fn cropped_mixed_dpi_actions_land_on_the_observed_monitor_after_sendinput_
             .observe(CaptureRequest {
                 monitor_id: Some(id.into()),
                 max_size: Some((48, 27)),
+                full_desktop: false,
             })
             .await
             .unwrap();
@@ -711,7 +903,7 @@ fn explorer_restart_republishes_registration_and_menu_uses_latest_locale() {
     let id = uuid::Uuid::new_v4();
     panel.last_trace = Some((id, 42));
     assert_eq!(win32::replay_label(&panel), Some(("回放上次轨迹", id, 42)));
-    panel.session_state = Some(deskdive::control::SessionState::Reviewing);
+    panel.session_state = Some(deskdive::control::SessionState::Running);
     assert!(win32::replay_label(&panel).is_none());
 }
 
@@ -1127,14 +1319,16 @@ fn official_windows_release_budget_from_unpacked_artifacts() {
     };
     const MIB: u64 = 1024 * 1024;
     const WIN_X64_V051: u64 = 19_671_040;
+    const WIN_X64_V052: u64 = 20_448_256; // official v0.5.2 (629a2292) unpacked PE
     const HARD_CEILING: u64 = 26_214_400; // 25 MiB
     let baseline = size("DESKDIVE_OFFICIAL_V051_EXE");
     assert_eq!(baseline, WIN_X64_V051);
     let candidate = size("DESKDIVE_OFFICIAL_CANDIDATE_EXE");
     let growth = candidate.saturating_sub(baseline);
+    let v052_delta = candidate as i64 - WIN_X64_V052 as i64;
     let review = candidate > 22 * MIB || growth > 2 * MIB;
     eprintln!(
-        "official Windows baseline={baseline} B candidate={candidate} B growth={growth} B attribution_review_required={review}"
+        "official Windows v0.5.1={baseline} B v0.5.2={WIN_X64_V052} B candidate={candidate} B delta_v051={growth} B delta_v052={v052_delta} B attribution_review_required={review}"
     );
     assert!(
         candidate <= HARD_CEILING,
@@ -2621,7 +2815,44 @@ mod native_contract {
         CaptureRequest {
             monitor_id: Some(monitor.id.clone()),
             max_size: Some((160, 120)),
+            full_desktop: false,
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires two disjoint interactive Windows displays"]
+    async fn configured_windows_source_tracks_foreground_without_revealing_excluded_metadata() {
+        use deskdive::config::{ControlSettings, DefaultCaptureSource};
+        let desktop = Win32Desktop::with_settings(&ControlSettings::default()).unwrap();
+        let (initial, main) = primary(&desktop).await;
+        let other = initial.monitors.iter().find(|m| !m.primary).unwrap();
+        let window = Window::new(fixture_bounds(other), "Editor", None);
+        window.activate().await;
+        let before = desktop.visibility_revision();
+        let frame = desktop.observe(Default::default()).await.unwrap();
+        assert_eq!(frame.bounds, other.bounds);
+        desktop.configure_exclusions(&[own_exe()]).unwrap();
+        assert_ne!(desktop.visibility_revision(), before);
+        assert!(desktop.window_identity(&frame).is_none());
+        excluded(desktop.observe(Default::default()).await);
+        let clear = desktop.observe(request(&main)).await.unwrap();
+        assert!(clear.active_window.is_none());
+        assert_eq!(clear.bounds, main.bounds);
+        let full = Win32Desktop::with_settings(&ControlSettings {
+            default_capture_source: DefaultCaptureSource::FullDesktop,
+            ..Default::default()
+        })
+        .unwrap();
+        let selected = full
+            .capture_bounds(&Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(selected.0.is_none());
+        assert!(selected.1.contains(other.bounds.x, other.bounds.y));
+        assert!(selected.1.contains(main.bounds.x, main.bounds.y));
+        let selected = full.capture_bounds(&request(other)).await.unwrap().unwrap();
+        assert_eq!(selected, (Some(other.id.clone()), other.bounds));
     }
 
     #[tokio::test]
@@ -2635,6 +2866,7 @@ mod native_contract {
                 .observe_passive(CaptureRequest {
                     monitor_id: Some(monitor.id.clone()),
                     max_size: Some((257, bounds.height)),
+                    full_desktop: false,
                 })
                 .await
                 .unwrap();
@@ -2650,6 +2882,7 @@ mod native_contract {
                 .observe(CaptureRequest {
                     monitor_id: Some(monitor.id),
                     max_size: None,
+                    full_desktop: false,
                 })
                 .await
                 .unwrap();
@@ -3273,16 +3506,12 @@ mod capture {
         use deskdive::{
             desktop::{Observation, Win32Desktop},
             overlay::{
-                CaptureStrategy, ConfirmPreview, HudContext, HudOptions, HudPresentation,
-                NativeOverlay, OverlayShape, PillState, ReviewDetails, ReviewPrompt, Scene,
-                TrustedPresentation, hud_snapshot, panel::QuickPanel,
+                CaptureStrategy, HudOptions, NativeOverlay, OverlayShape, PillState, Scene,
+                hud_snapshot, panel::QuickPanel,
             },
             recording::RecordingState,
         };
-        use std::{
-            ptr::{null, null_mut},
-            time::Duration,
-        };
+        use std::ptr::{null, null_mut};
         use windows_sys::{
             Win32::{
                 Graphics::{
@@ -3473,17 +3702,12 @@ mod capture {
             assert_eq!(external(x, y), marked);
 
             if share {
-                let prompt = ReviewPrompt {
-                    review_id: 1,
-                    presentation_id: 9,
-                    details: ReviewDetails::from_summary("review ".repeat(200)),
-                    deadline: tokio::time::Instant::now() + Duration::from_secs(30),
-                };
-                scene.pill = PillState::Reviewing(prompt.clone());
-                let context = HudContext {
-                    presentation: HudPresentation::Trusted(TrustedPresentation::DesktopReview {
-                        prompt,
-                        preview: Some(ConfirmPreview::drag((x, y), (x + 100, y))),
+                scene.pill = PillState::Paused;
+                let context = overlay::HudContext {
+                    handoff: Some(deskdive::control::HandoffStatus {
+                        app_scope: deskdive::control::AppScope::Unrestricted,
+                        local_resume_required: true,
+                        handoff_ready: Some(true),
                     }),
                     ..Default::default()
                 };

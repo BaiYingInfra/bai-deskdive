@@ -548,6 +548,7 @@ fn custom_codex_off_checks_the_child_home() {
             binding_generation: 1,
         },
         run_id: Uuid::new_v4(),
+        end_turn: Default::default(),
         cwd,
         prompt: String::new(),
         resume: None,

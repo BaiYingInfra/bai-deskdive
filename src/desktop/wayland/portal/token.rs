@@ -1,4 +1,4 @@
-//! ScreenCast selection only. A restore token grants no input or trusted confirmation.
+//! ScreenCast selection only. A restore token grants no input authority.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};

@@ -10,8 +10,8 @@ use crate::{
     surface::{
         SurfaceBinding,
         frame::{
-            FrameBudget, FrameChannel, FrameError, FrameSequence, MAX_METADATA_BYTES,
-            MAX_PAYLOAD_BYTES,
+            FrameBudget, FrameChannel, FrameError, FrameSequence, FrameTiming, MAX_METADATA_BYTES,
+            MAX_PAYLOAD_BYTES, UNKNOWN_CAPTURE, ValidatedJpeg,
         },
     },
 };
@@ -51,6 +51,48 @@ struct Sample {
     source: u64,
     layout: u64,
     raster: (u32, u32),
+    timing: FrameTiming,
+}
+
+#[derive(Clone, Copy)]
+struct Received {
+    at: Instant,
+    session_ns: u64,
+}
+
+impl Received {
+    fn now() -> Self {
+        Self {
+            at: Instant::now(),
+            session_ns: crate::recording::audio::timestamp_ns(),
+        }
+    }
+
+    fn capture_time(self, metadata: &[u8]) -> Option<Instant> {
+        // A named record may supply a timestamp already correlated to this
+        // session or a cross-process relative capture age in microseconds.
+        // Legacy records and timestamps from a future beat remain unknown.
+        #[derive(Deserialize)]
+        struct Clock {
+            #[serde(default)]
+            capture_session_ns: Option<u64>,
+            #[serde(default)]
+            capture_age_us: Option<u64>,
+        }
+        let mut reader = rmp_serde::Deserializer::new(std::io::Cursor::new(metadata));
+        reader.set_max_depth(16);
+        let clock = Clock::deserialize(&mut reader).ok()?;
+        if let Some(session_ns) = clock.capture_session_ns {
+            let age = self.session_ns.checked_sub(session_ns)?;
+            return self.at.checked_sub(std::time::Duration::from_nanos(age));
+        }
+        if let Some(age_us) = clock.capture_age_us {
+            return self
+                .at
+                .checked_sub(std::time::Duration::from_micros(age_us));
+        }
+        None
+    }
 }
 
 struct Capture {
@@ -70,10 +112,12 @@ struct PendingCapture {
 }
 
 impl PendingCapture {
-    fn complete(mut self, record: Vec<u8>, at: Instant, binding: SurfaceBindingRef) {
+    fn complete(mut self, record: Vec<u8>, received: Received, binding: SurfaceBindingRef) {
         let guard = self.revoked.drop_guard();
         let samples = self.samples.as_deref().filter(|_| !self.reply.is_closed());
-        let Ok((ack, observation)) = self.cache.install(record, at, binding, &self.caps, samples)
+        let Ok((ack, observation)) = self
+            .cache
+            .install(record, received, binding, &self.caps, samples)
         else {
             return;
         };
@@ -105,25 +149,22 @@ impl Capture {
     fn install(
         &mut self,
         mut record: Vec<u8>,
-        at: Instant,
+        received: Received,
         binding: SurfaceBindingRef,
         caps: &SurfaceCapabilities,
         samples: Option<&Mutex<VecDeque<Sample>>>,
     ) -> Result<(FrameAck, Result<Observation, DesktopError>), RefusalCode> {
         let len = (record.len() as u32).to_be_bytes();
         record.splice(0..0, len);
-        let (meta, format, data) =
+        let (meta, format, data, header) =
             FrameChannel::parse_record(&record).map_err(|_| AdapterUnavailable)?;
         if meta.binding != binding {
             return Err(SurfaceRevoked);
         }
         let sequence = meta.frame;
-        let frame = match self
-            .frames
-            .enqueue_record(meta, format, data)
-            .and_then(|_| self.frames.take_next())
-        {
-            Ok(Some(frame)) => frame,
+        let captured_at = received.capture_time(header);
+        let (frame, jpeg) = match self.frames.receive_capture(meta, format, data) {
+            Ok(frame) => frame,
             Err(FrameError::FullFrameRequired) => {
                 if samples.is_some() {
                     self.retire();
@@ -135,7 +176,7 @@ impl Capture {
             }
             _ => return Err(AdapterUnavailable),
         };
-        let result = self.install_pixels(frame, at, caps, samples);
+        let result = self.install_pixels(frame, jpeg, captured_at, received.at, caps, samples);
         // A passive read consumes pixels locally without advertising them as
         // a delivered base for future foreground Repeat records.
         let ack = if result.is_ok() && samples.is_some() {
@@ -152,7 +193,9 @@ impl Capture {
     fn install_pixels(
         &mut self,
         frame: LocalFrame,
-        at: Instant,
+        jpeg: Option<ValidatedJpeg>,
+        captured_at: Option<Instant>,
+        received_at: Instant,
         caps: &SurfaceCapabilities,
         samples: Option<&Mutex<VecDeque<Sample>>>,
     ) -> Result<Observation, DesktopError> {
@@ -175,11 +218,16 @@ impl Capture {
                 })
                 .ok_or(DesktopError::Preflight(RefusalCode::StaleContext));
         }
-        let pixels = raster(&frame)?;
+        let pixels = raster(&frame, jpeg)?;
+        let timing = FrameTiming {
+            captured_at,
+            received_at,
+            decoded_at: Instant::now(),
+        };
         let bounds = meta.bounds;
         let mut obs = Observation {
             observation_id: 0,
-            captured_at: at,
+            captured_at: captured_at.unwrap_or_else(|| *UNKNOWN_CAPTURE),
             bounds,
             frame: Arc::new(pixels),
             monitors: vec![MonitorInfo {
@@ -203,6 +251,7 @@ impl Capture {
                 source: meta.source_revision,
                 layout: meta.layout_revision,
                 raster: obs.frame.dimensions(),
+                timing,
             });
             self.base = Some((meta.frame, obs.clone()));
         }
@@ -217,6 +266,7 @@ pub struct AdapterDesktop {
     samples: Arc<Mutex<VecDeque<Sample>>>,
     capture: Arc<tokio::sync::Mutex<Capture>>,
     require_full: AtomicBool,
+    private_apps: AtomicBool,
 }
 
 async fn send(helper: &dyn Helper, msg: RuntimeMessage) -> Result<(), RefusalCode> {
@@ -328,6 +378,7 @@ impl AdapterDesktop {
             samples: Default::default(),
             capture: Default::default(),
             require_full: Default::default(),
+            private_apps: Default::default(),
         })
     }
 
@@ -348,6 +399,15 @@ impl AdapterDesktop {
             _ = self.surface.revoked.cancelled() => Err(SurfaceRevoked),
             reply = rx => reply.map_err(|_|SurfaceRevoked),
         }
+    }
+
+    pub fn frame_timing(&self, id: u64) -> Option<FrameTiming> {
+        self.samples
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.timing)
     }
 
     async fn start_capture(&self) -> tokio::sync::OwnedMutexGuard<Capture> {
@@ -379,6 +439,10 @@ impl AdapterDesktop {
         request: CaptureRequest,
         passive: bool,
     ) -> Result<Observation, DesktopError> {
+        // Adapter frames carry no proof of application identity or coverage.
+        if self.private_apps.load(Ordering::Acquire) {
+            return Err(DesktopError::Preflight(RefusalCode::PolicyDenied));
+        }
         if request
             .monitor_id
             .as_deref()
@@ -431,13 +495,13 @@ impl Drop for AdapterDesktop {
     }
 }
 
-fn raster(frame: &LocalFrame) -> Result<RgbaImage, DesktopError> {
+fn raster(frame: &LocalFrame, jpeg: Option<ValidatedJpeg>) -> Result<RgbaImage, DesktopError> {
     let (w, h) = (frame.metadata.width, frame.metadata.height);
     let bytes = &frame.payload;
     match frame.format {
-        FrameFormat::Jpeg => image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
-            .map(|img| img.into_rgba8())
-            .map_err(|_| DesktopError::Preflight(AdapterUnavailable)),
+        FrameFormat::Jpeg => jpeg
+            .map(|validated| validated.image.into_rgba8())
+            .ok_or(DesktopError::Preflight(AdapterUnavailable)),
         FrameFormat::Rgb3 => {
             let (pixels, _) = bytes.as_chunks::<3>();
             Ok(RgbaImage::from_fn(w, h, |x, y| {
@@ -565,8 +629,8 @@ async fn transport(
                         Some(deadline) => tokio::time::timeout_at(deadline, body).await.map_err(|_| SurfaceRevoked)?,
                         None => body.await,
                     }.map_err(|_| SurfaceRevoked)?;
-                    let at = Instant::now();
-                    tokio::task::spawn_blocking(move || slot.complete(record, at, binding));
+                    let received = Received::now();
+                    tokio::task::spawn_blocking(move || slot.complete(record, received, binding));
                 }
                 AdapterMessage::Settled(settled) if active.as_ref()==Some(&settled.step)=>{
                     cleared=settled.held_inputs.clear();
@@ -606,6 +670,12 @@ impl ExternalActuator for AdapterDesktop {
     ) -> BoxFuture<'_, Result<AdapterSettlement, RefusalCode>> {
         Box::pin(async move {
             self.surface.validate_dispatch(&request)?;
+            if self
+                .frame_timing(request.observation.observation_id.get())
+                .is_none_or(|timing| timing.captured_at.is_none())
+            {
+                return Err(RefusalCode::ObservationExpired);
+            }
             // Do not wait behind a passive capture before submitting a press.
             // Fence both prior pixels and any sample taken during dispatch.
             self.require_full.store(true, Ordering::Release);
@@ -675,6 +745,10 @@ impl DesktopBackend for AdapterDesktop {
     }
     fn supports_hold(&self) -> bool {
         self.surface.capabilities().gestures.hold
+    }
+    fn configure_boundaries(&self, settings: &crate::config::BoundariesConfig) {
+        self.private_apps
+            .store(!settings.private_apps.is_empty(), Ordering::Release);
     }
     fn configure_exclusions(&self, _: &[String]) -> Result<(), DesktopError> {
         Ok(())
@@ -805,9 +879,29 @@ mod tests {
                 samples: Default::default(),
                 capture: Default::default(),
                 require_full: Default::default(),
+                private_apps: Default::default(),
             },
             rx,
         )
+    }
+
+    #[tokio::test]
+    async fn private_apps_refuse_active_and_passive_adapter_capture_before_request() {
+        let (desktop, mut requests) = adapter();
+        desktop.configure_boundaries(&crate::config::BoundariesConfig {
+            private_apps: vec!["editor".into()],
+            ..Default::default()
+        });
+        for capture in [
+            desktop.observe(Default::default()),
+            desktop.observe_passive(Default::default()),
+        ] {
+            assert!(matches!(
+                capture.await,
+                Err(DesktopError::Preflight(RefusalCode::PolicyDenied))
+            ));
+        }
+        assert!(requests.try_recv().is_err());
     }
 
     // Stop at the same eligibility callback the helper runs after taking its writer lock.
@@ -860,12 +954,20 @@ mod tests {
                 roi: None,
                 max_size: None,
                 since_observation_id: None,
+                full_desktop: false,
             }),
             async {
                 let Some(Request::Capture(slot)) = requests.recv().await else {
                     panic!()
                 };
-                slot.complete(frame_record(1, None), Instant::now(), binding);
+                slot.complete(
+                    frame_record(1, None),
+                    Received {
+                        at: Instant::now(),
+                        session_ns: 0,
+                    },
+                    binding,
+                );
                 assert!(matches!(
                     requests.recv().await,
                     Some(Request::Ack(FrameAck::Delivered(_)))
@@ -998,6 +1100,46 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn jpeg_publication_preserves_capture_receipt_and_decode_times() {
+        use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+        let (adapter, _) = adapter();
+        let binding = adapter.surface.binding();
+        let mut caps = adapter.surface.capabilities().clone();
+        caps.frame_formats.push(FrameFormat::Jpeg);
+        let mut record = frame_record(1, None);
+        record.truncate(record.len() - 16);
+        record.extend(b"JPEG");
+        JpegEncoder::new(&mut record)
+            .encode(&[0; 12], 2, 2, ExtendedColorType::Rgb8)
+            .unwrap();
+        let start = Instant::now();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let received = Received {
+            at: Instant::now(),
+            session_ns: 100_000_000,
+        };
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let mut cache = adapter.start_capture().await;
+        let (_, result) = cache
+            .install(record, received, binding, &caps, Some(&adapter.samples))
+            .unwrap();
+        let frame = result.unwrap();
+        let timing = adapter.frame_timing(frame.observation_id).unwrap();
+        assert_eq!(frame.captured_at, start);
+        assert_eq!(timing.received_at, received.at);
+        assert_eq!(timing.decoded_at, Instant::now());
+        assert_eq!(
+            timing.capture_age(Instant::now()),
+            Some(Duration::from_millis(110))
+        );
+        assert_eq!(frame.frame.get_pixel(0, 0).0, [0, 0, 0, 255]);
+        assert!(Arc::ptr_eq(
+            &cache.base.as_ref().unwrap().1.frame,
+            &frame.frame
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn capture_timeout_cannot_rebind_late_pixels() {
         let (adapter, mut requests) = adapter();
         let mut future = adapter.observe(Default::default());
@@ -1061,7 +1203,7 @@ mod tests {
             cache
                 .install(
                     encoded.as_ref()[4..].to_vec(),
-                    Instant::now(),
+                    Received::now(),
                     binding,
                     caps,
                     Some(samples),
@@ -1073,6 +1215,15 @@ mod tests {
             send(&mut cache, 1, None, &caps).0,
             FrameAck::Delivered(seq(1))
         );
+        let timing = adapter.frame_timing(1).unwrap();
+        assert_eq!(timing.capture_age(Instant::now()), None);
+        let mut action = dispatch(SurfaceGesture::Text("test".into()));
+        action.observation.observation_id = 1.try_into().unwrap();
+        assert_eq!(
+            adapter.dispatch(action).await,
+            Err(RefusalCode::ObservationExpired)
+        );
+        assert!(requests.try_recv().is_err());
         caps.frame_formats = vec![FrameFormat::Rept];
         let (ack, result) = send(&mut cache, 2, None, &caps);
         assert!(result.is_err());
@@ -1088,15 +1239,35 @@ mod tests {
         );
         // Dispatch cannot queue behind a passive capture and outlive
         // the caller's deadline while waiting to invalidate that capture.
-        let mut action = adapter.dispatch(dispatch(SurfaceGesture::Text("test".into())));
+        let (_, result) = cache
+            .install(
+                frame_record(5, None),
+                Received::now(),
+                binding,
+                &caps,
+                Some(samples),
+            )
+            .unwrap();
+        let mut request = dispatch(SurfaceGesture::Text("test".into()));
+        request.observation.observation_id = result.unwrap().observation_id.try_into().unwrap();
+        let mut action = adapter.dispatch(request);
         assert!(futures::poll!(&mut action).is_pending());
         assert!(matches!(requests.try_recv(), Ok(Request::Act(..))));
         drop(action);
         drop(cache);
         let mut cache = adapter.start_capture().await;
         assert_eq!(
-            send(&mut cache, 5, Some(4), &caps).0,
-            FrameAck::Skipped(seq(5))
+            cache
+                .install(
+                    frame_record(6, Some(5)),
+                    Received::now(),
+                    binding,
+                    &caps,
+                    Some(samples)
+                )
+                .unwrap()
+                .0,
+            FrameAck::Skipped(seq(6))
         );
     }
 }

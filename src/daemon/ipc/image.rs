@@ -143,6 +143,8 @@ mod tests {
             observation: Some(frame(4)),
             outcome: SubmissionOutcome::Block(BlockOutcome::Completed { completed_steps: 4 }),
             review_progress: None,
+            review_metadata: None,
+            observation_error: None,
         };
         check(IpcResponse::SubmittedWithOptions(reply.clone()), 1);
         check(

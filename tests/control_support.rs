@@ -105,7 +105,6 @@ pub fn config() -> ControlConfig {
     ControlConfig {
         deadband_px: 6.,
         double_escape_window: Duration::from_millis(400),
-        review_timeout: Duration::from_secs(10),
         model_timeout: Duration::from_secs(30),
         capture: CaptureRequest::default(),
         ..Default::default()
@@ -340,6 +339,10 @@ impl Overlay for Harness {
         true
     }
 
+    fn is_visible_surface(&self) -> bool {
+        true
+    }
+
     fn present_reserved(
         &self,
         scene: Scene,
@@ -347,7 +350,7 @@ impl Overlay for Harness {
         ticket: PresentationTicket,
     ) -> BoxFuture<'_, Result<(), OverlayError>> {
         Box::pin(async move {
-            if matches!(context.presentation, HudPresentation::DryRun(_)) {
+            if matches!(context.presentation, HudPresentation::Plan(_)) {
                 self.log("preview queued");
                 let _permit = self.preview_gate.lock().await;
                 self.preview_surface
@@ -608,6 +611,10 @@ impl Overlay for Recorder {
     }
 
     fn supports_confirmation(&self) -> bool {
+        true
+    }
+
+    fn is_visible_surface(&self) -> bool {
         true
     }
 

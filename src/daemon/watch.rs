@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use crate::{
     config::{AppConfig, WatchConfig},
-    control::{ControlConfig, ExecutionMode},
+    control::{ControlConfig, TaskKind},
     desktop::{CaptureRequest, DesktopBackend, MonitorInfo, Observation, Rect, WindowInfo},
     models::{
         BudgetGuard, ConditionInput, ConditionVerdict, Ctx, Decider, DecisionPlan, ResolvedRoute,
@@ -386,7 +386,7 @@ impl Watcher {
         let ctx = Ctx {
             budget: self.budget.clone(),
             memory: Default::default(),
-            execution_mode: ExecutionMode::Guide,
+            task_kind: TaskKind::Guide,
             command_origin: None,
             session_id: session_id.to_owned(),
             generation_id: 0,
@@ -489,9 +489,6 @@ mod tests {
             unreachable!()
         }
         fn verify_frames(&self, _: Ctx, _: VerifyFramesInput) -> Decision<Verdict> {
-            unreachable!()
-        }
-        fn risk_escalation(&self, _: Ctx, _: RiskInput) -> Decision<RiskEscalation> {
             unreachable!()
         }
         fn rerank_candidates(&self, _: Ctx, _: RerankInput) -> Decision<RerankVerdict> {

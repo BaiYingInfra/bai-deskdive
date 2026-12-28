@@ -3,12 +3,11 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use deskdive::{
     control::{
         CommandOrigin, CommandOutcome, ControlError, ControlHandle, FailureDetail, SessionEvent,
-        SessionState,
+        SessionState, TaskKind,
     },
     daemon::{IpcResponse, ShellRequest},
     host::{Host, IpcHost},
     i18n::{I18nCatalog, Locale, MsgKey::*},
-    ui_copy::HINT_DOUBLE_ESC,
 };
 use tokio::sync::mpsc;
 
@@ -195,16 +194,19 @@ fn show(
     stderr.line(I18nCatalog::new(locale).text(key));
 }
 
+async fn shell_selected(control: &ControlHandle, text: &str) -> Result<bool, ControlError> {
+    Ok(control.routes_to_shell(CommandOrigin::Cli, text)
+        && control
+            .shell_status()
+            .await?
+            .is_some_and(|s| s.selected.is_some()))
+}
+
 async fn submit_line(
     control: &ControlHandle,
     text: String,
 ) -> Result<Option<uuid::Uuid>, ControlError> {
-    if control.routes_to_shell(CommandOrigin::Cli, &text)
-        && control
-            .shell_status()
-            .await?
-            .is_some_and(|s| s.selected.is_some())
-    {
+    if shell_selected(control, &text).await? {
         let request_id = uuid::Uuid::new_v4();
         return match control
             .shell(ShellRequest::Start {
@@ -266,9 +268,7 @@ pub async fn run(
     let mut failed = false;
     let mut pending = false;
     let mut request = None;
-    stderr.line(format_args!(
-        "Type a command, /resume or quit. {HINT_DOUBLE_ESC}."
-    ));
+    stderr.line("Type a command, /resume or quit.");
     show(
         initial.state,
         initial.pause_cause,
@@ -279,17 +279,24 @@ pub async fn run(
     if initial.state == SessionState::Terminated {
         return Ok(());
     }
+    let mut terminal = None;
     if let Some(text) = prompt {
-        request = submit_line(control, text).await?;
-        pending = request.is_some()
-            || matches!(
-                control.status().await?.state,
-                SessionState::Running | SessionState::Reviewing
-            );
+        if !interactive && !shell_selected(control, &text).await? {
+            terminal = Some(Box::pin(
+                control.command_with_origin(CommandOrigin::LocalText, text),
+            ));
+        } else {
+            request = submit_line(control, text).await?;
+            pending = request.is_some()
+                || matches!(
+                    control.status().await?.state,
+                    SessionState::Running | SessionState::Reviewing
+                );
+        }
     }
     // Drain a command already accepted from stdin or --prompt. Continuous
     // voice input alone must never keep a closed terminal session running.
-    while !eof || pending {
+    while !eof || pending || terminal.is_some() {
         tokio::select! {
             biased;
             event = events.recv() => match event? {
@@ -302,8 +309,8 @@ pub async fn run(
                         let status = control.status().await?;
                         if status.state == state {
                             show(state, status.pause_cause, status.error_pause, locale, stderr);
-                            let review = status.supervision.and_then(|s| s.review);
-                            for key in deskdive::control::ReviewStatus::messages(review, control.handoff_stop_failed()) {
+                            let review = status.supervision.and_then(|s| s.handoff);
+                            for key in deskdive::control::HandoffStatus::notices(review, control.handoff_stop_failed()) {
                                 stderr.line(I18nCatalog::new(locale).text(key));
                             }
                         }
@@ -349,6 +356,27 @@ pub async fn run(
                     failed = true;
                 }
             },
+            outcome = async { terminal.as_mut().unwrap().await }, if terminal.is_some() => {
+                terminal = None;
+                let outcome = outcome?;
+                while let Ok(event) = events.try_recv() {
+                    match event {
+                        SessionEvent::Text(delta) => {
+                            let mut stdout = io::stdout().lock();
+                            stdout.write_all(delta.as_bytes())?;
+                            stdout.flush()?;
+                            writing = true;
+                        }
+                        SessionEvent::Error(reason) if !interactive => return Err(reason.into()),
+                        SessionEvent::Error(reason) => {
+                            stderr.line(reason);
+                            failed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                failed |= matches!(outcome, CommandOutcome::Blocked | CommandOutcome::Failed);
+            }
             line = lines.recv(), if !eof => {
                 let Some(line) = line else {
                     eof = true;
@@ -414,10 +442,25 @@ pub async fn run(
     Ok(())
 }
 
-async fn show_attached(host: &IpcHost) -> Result<bool, Error> {
+pub fn task_name(kind: TaskKind) -> &'static str {
+    match kind {
+        TaskKind::Run => "run",
+        TaskKind::Plan => "plan",
+        TaskKind::Guide => "guide",
+    }
+}
+
+async fn show_attached(host: &IpcHost, startup: bool) -> Result<bool, Error> {
     let status = host.daemon_status().await?;
-    let review = status.session.supervision.as_ref().and_then(|s| s.review);
+    let review = status.session.supervision.as_ref().and_then(|s| s.handoff);
     let stderr = Stderr::default();
+    if startup {
+        stderr.line(format_args!(
+            "task_kind={} stop=[deskdive stop, /stop{}]",
+            task_name(status.settings.mode),
+            if cfg!(unix) { ", SIGUSR1" } else { "" }
+        ));
+    }
     let ui = I18nCatalog::new(status.settings.locale);
     if let Some(name) = status.shell.and_then(|s| s.selected) {
         stderr.line(format_args!(
@@ -426,15 +469,9 @@ async fn show_attached(host: &IpcHost) -> Result<bool, Error> {
         ));
     }
     for key in
-        deskdive::control::ReviewStatus::notices(review, status.recording.error_code.is_some())
+        deskdive::control::HandoffStatus::notices(review, status.recording.error_code.is_some())
     {
         stderr.line(ui.text(key));
-    }
-    if let Some(review) = review {
-        let [policy, scope, entry, state] = review.posture_labels().map(|key| ui.text(key));
-        stderr.line(format_args!("{policy} · {scope}   {entry}  {state}"));
-    } else {
-        stderr.line(ui.text(ReviewStatusUnknown));
     }
     show(
         status.session.state,
@@ -465,7 +502,7 @@ fn failure_message(detail: FailureDetail) -> String {
 pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Error> {
     let mut lines = console()?;
     let mut first = prompt;
-    let mut supports_shell = show_attached(host).await?;
+    let mut supports_shell = show_attached(host, true).await?;
     loop {
         let line = match first.take() {
             Some(prompt) => prompt,
@@ -485,7 +522,7 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
                 if status
                     .session
                     .supervision
-                    .and_then(|s| s.review)
+                    .and_then(|s| s.handoff)
                     .is_some_and(|r| r.local_resume_required)
                 {
                     Stderr::default().line(
@@ -531,15 +568,29 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
                     continue;
                 }
                 let (outcome, failure, text) = host.prompt(line).await?;
-                if let (Some(CommandOutcome::Completed), None, Some(text)) =
-                    (outcome, failure, text)
+                // IPC v2 projects a blocked finish as Failed without a failure detail.
+                if let Some(text) = text
+                    && matches!(
+                        (outcome, failure),
+                        (
+                            Some(CommandOutcome::Completed | CommandOutcome::Failed),
+                            None
+                        ) | (
+                            Some(CommandOutcome::AppliedUnverified | CommandOutcome::Blocked),
+                            _
+                        )
+                    )
                 {
                     writeln!(io::stdout(), "{}", text.trim_end_matches(['\r', '\n']))?;
                 }
                 // A later status failure must never overwrite a confirmed outcome.
-                let status = show_attached(host).await;
+                let status = show_attached(host, false).await;
                 match outcome {
-                    Some(CommandOutcome::Failed) => {
+                    Some(
+                        CommandOutcome::Failed
+                        | CommandOutcome::Incomplete
+                        | CommandOutcome::Blocked,
+                    ) => {
                         let Some(detail) = failure else {
                             return Err("Command failed".into());
                         };
@@ -567,6 +618,6 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
                 continue;
             }
         }
-        supports_shell = show_attached(host).await?;
+        supports_shell = show_attached(host, false).await?;
     }
 }

@@ -22,6 +22,7 @@ fn invocation(cwd: &Path, desktop: bool) -> ShellRun {
             binding_generation: 1,
         },
         run_id,
+        end_turn: Default::default(),
         cwd: cwd.to_owned(),
         prompt: "one prompt".into(),
         resume: None,
@@ -436,7 +437,9 @@ if [ -f fail ]; then exit 7; fi
 "#,
         );
         let profile = custom(&program, "acp", true);
-        let turn = Turn::start(invocation(root, true), profile.clone(), LIMIT);
+        let run = invocation(root, true);
+        let end_turn = run.end_turn.clone();
+        let turn = Turn::start(run, profile.clone(), LIMIT);
         let setup: Value = serde_json::from_str(&wait_file(&root.join("setup")).await).unwrap();
         assert_eq!(
             setup["params"]["cwd"],
@@ -445,8 +448,10 @@ if [ -f fail ]; then exit 7; fi
         let prompt: Value = serde_json::from_str(&wait_file(&root.join("prompts")).await).unwrap();
         assert_eq!(prompt["method"], "session/prompt");
         turn.bound.send_replace(true);
+        assert!(!end_turn.load(std::sync::atomic::Ordering::Acquire));
         fs::write(root.join("proceed"), "yes").unwrap();
         let reply = turn.result().await.unwrap();
+        assert!(end_turn.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(reply.text, "answer");
         assert_eq!(reply.resume.unwrap().0, "session-X");
         let missing = Turn::start(invocation(root, true), profile.clone(), LIMIT);

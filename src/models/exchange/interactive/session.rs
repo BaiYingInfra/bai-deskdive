@@ -8,6 +8,8 @@ impl Session {
     ) -> Result<(), ModelError> {
         let connection_id = next_connection();
         self.surface = self.snapshot().map(|s| s.surface);
+        // Owner supplies the opening view. Do not race it with a passive capture.
+        self.capture.started(Instant::now());
         self.epoch = Some(PromptEpoch {
             connection_id,
             prompt_epoch,
@@ -60,7 +62,7 @@ impl Session {
             })
     }
 
-    fn exchange(&self) -> ExchangeRef {
+    pub(super) fn exchange(&self) -> ExchangeRef {
         if let Some(binding) = &self.active {
             return binding.exchange;
         }
@@ -105,23 +107,84 @@ impl Session {
     fn uploaded(&mut self) {
         self.usage.record_image();
         self.images += 1;
-        if self.images >= IMAGE_BUDGET {
+        if !self.capabilities.context_window_compression && self.images >= IMAGE_BUDGET {
             self.request_rotation(EpochRotationReason::ImageBudget);
         }
     }
 
-    async fn flush_image(
+    pub(super) async fn forward_ready_audio<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        ctx: &Ctx,
+        connection: &mut Connection<S>,
+        input: &mut futures::stream::Peekable<Input<BrainInput>>,
+    ) -> Result<bool, ModelError> {
+        if ctx.cancellation_token.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        // Combined frames already own their real microphone samples.
+        if self.capabilities.combined_av_frames {
+            return Ok(false);
+        }
+        // Look past replaceable successors, preserving all control edges.
+        for _ in 0..MAX_COALESCED_OBSERVATIONS {
+            let Some(Some(BrainInput::Audio(_) | BrainInput::Observation { .. })) =
+                tokio::task::unconstrained(Pin::new(&mut *input).peek()).now_or_never()
+            else {
+                return Ok(false);
+            };
+            match input.next().await {
+                Some(BrainInput::Observation {
+                    observation,
+                    scene_revision,
+                }) => {
+                    self.queue_frame(observation, scene_revision);
+                }
+                Some(audio @ BrainInput::Audio(_)) => {
+                    self.revoke();
+                    self.send_input(ctx, connection, audio).await?;
+                    return Ok(true);
+                }
+                _ => unreachable!(),
+            }
+        }
+        // Yield and recheck cancellation between batches of successors.
+        Ok(true)
+    }
+
+    pub(super) fn measure_write(&mut self, elapsed: Duration) {
+        // A write that occupies more than 100 ms competes with voice.
+        // Two slow writes reduce each optional dimension to one quarter.
+        if elapsed >= Duration::from_millis(100) {
+            self.image_pressure = (self.image_pressure + 1).min(2);
+            if self.image_pressure == 2
+                && self.visual.is_none()
+                && self.pending.is_empty()
+                && self.latest.take().is_some()
+            {
+                let dropped = self.next_sequence();
+                self.pacer.cancel();
+                self.pacer
+                    .feedback_pacing(PacingFeedback::CongestionDrop(dropped));
+            }
+        } else {
+            self.image_pressure = self.image_pressure.saturating_sub(1);
+        }
+    }
+
+    async fn flush_image<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
         destination: &Destination,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         input: &mut futures::stream::Peekable<Input<BrainInput>>,
     ) -> Result<bool, ModelError> {
+        let mut retired = false;
+        let deadline = self
+            .delivery_deadline()
+            .map_or(ctx.deadline, |d| d.min(ctx.deadline));
         loop {
-            let deadline = self
-                .delivery_deadline()
-                .map_or(ctx.deadline, |d| d.min(ctx.deadline));
             let watchdog = self.response.wakeup();
+            let demand = self.demand_at();
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(watchdog.unwrap_or(deadline)), if watchdog.is_some() => {
@@ -133,23 +196,28 @@ impl Session {
                 }
                 progress = socket_progress(&mut connection.socket) => match progress? {
                     Progress::Flushed => {
-                        self.uploaded();
-                        return Ok(true);
+                        connection.writing_image = false;
+                        return Ok(!retired);
                     }
                     Progress::Incoming(packet) => {
                         match self.handle_incoming(ctx, destination, connection, packet, true).await? {
-                            Some(false) => {}
-                            Some(true) => return Ok(false),
+                            Some(invalidated) => retired |= invalidated,
                             None => return Err(ModelError::Transport("WebSocket closed during image upload".into())),
                         }
                     }
                 },
-                // Keep capture moving for up to one second of 16 kHz audio.
-                // Leave non-audio commands in FIFO order for the main loop.
-                Some(BrainInput::Audio(_)) = Pin::new(&mut *input).peek(), if self.buffered_mic.len() < 16_000 => {
-                    if let Some(BrainInput::Audio(pcm)) = input.next().await {
-                        self.buffered_mic.extend(pcm);
+                // Keep one successor and up to one second of 16 kHz audio.
+                Some(BrainInput::Audio(_) | BrainInput::Observation { .. }) = Pin::new(&mut *input).peek(),
+                    if !retired && self.buffered_mic.len() < 16_000 => {
+                    match input.next().await {
+                        Some(BrainInput::Audio(pcm)) => self.buffered_mic.extend(pcm),
+                        Some(BrainInput::Observation { observation, scene_revision }) => self.queue_frame(observation, scene_revision),
+                        _ => unreachable!(),
                     }
+                }
+                _ = tokio::time::sleep_until(demand.unwrap_or(deadline)), if !retired && demand.is_some() => {
+                    self.request_frame();
+                    tokio::task::yield_now().await;
                 }
             }
         }
@@ -168,11 +236,11 @@ impl Session {
         }
     }
 
-    pub(super) async fn publish(
+    pub(super) async fn publish<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
         destination: &Destination,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         input: &mut futures::stream::Peekable<Input<BrainInput>>,
         frame: EncodedFrame,
     ) -> Result<(), ModelError> {
@@ -243,6 +311,12 @@ impl Session {
             let deadline = self
                 .delivery_deadline()
                 .map_or(ctx.deadline, |d| d.min(ctx.deadline));
+            let started = Instant::now();
+            if (!mark && !clear)
+                || (self.capabilities.max_fps.is_some() && connection.wire.pace_pointing())
+            {
+                self.pacer.started(started);
+            }
             tokio::time::timeout_at(deadline, connection.enqueue_image(ctx, jpeg, audio))
                 .await
                 .map_err(|_| ModelError::Transport("frame_delivery_timeout".into()))??;
@@ -263,7 +337,13 @@ impl Session {
             {
                 return Ok(());
             }
+            self.measure_write(started.elapsed());
             self.delivery.flushed(offered)?;
+            if !clear && (exchange != self.exchange() || !self.eligible()) {
+                self.delivery.cancel();
+                return Ok(());
+            }
+            self.uploaded();
             if combined {
                 self.audio = true;
                 self.awaiting_turn = true;
@@ -272,6 +352,7 @@ impl Session {
         }
         if clear {
             self.marked_source = None;
+            self.capture.started(Instant::now());
         }
         if !self.eligible() || exchange != self.exchange() {
             self.delivery.cancel();
@@ -309,7 +390,9 @@ impl Session {
                 jpeg,
                 pointable: true,
             });
-            self.pacer.feedback(FrameAck::Delivered(offered));
+            if unchanged.is_none() {
+                self.pacer.feedback(FrameAck::Delivered(offered));
+            }
         } else if let Some(base) = &mut self.baseline {
             base.delivery = delivery;
         }
@@ -360,11 +443,14 @@ impl Session {
             prompt_epoch,
         }) = self.epoch
         {
-            self.rotation.get_or_insert(EpochRotation {
+            let rotation = self.rotation.get_or_insert(EpochRotation {
                 connection_id,
                 prompt_epoch,
                 reason,
             });
+            if reason == EpochRotationReason::ServerGoAway && self.offer.is_none() {
+                rotation.reason = reason;
+            }
         }
     }
 
@@ -375,14 +461,23 @@ impl Session {
     pub(super) fn quiet(&self) -> bool {
         !self.awaiting_turn
             && !self.response.busy()
+            && self.active_response.is_none()
             && self.visual.is_none()
             && !self.audio_pending
+            && self.buffered_mic.is_empty()
             && self.pending_interrupted.is_empty()
             && self.pending.is_empty()
             && self.deferred_tools.is_empty()
             && self.delivery.idle()
             && self.pointing.is_empty()
             && (self.latest.is_none() || !self.can_upload())
+    }
+
+    pub(super) fn retiring(&self) -> bool {
+        self.offer.is_some()
+            && self
+                .rotation
+                .is_some_and(|r| r.reason == EpochRotationReason::ServerGoAway)
     }
 
     fn revoke(&mut self) {
@@ -402,17 +497,23 @@ impl Session {
         if !self.capabilities.vision || observation.observation_id == 0 || !self.eligible() {
             return;
         }
-        if let Some(wait) = &self.visual
-            && !wait.target.accepts(&observation)
-        {
-            return;
+        if let Some(wait) = &self.visual {
+            if !wait.target.accepts(&observation) {
+                if matches!(wait.target, PostAction::After { .. }) {
+                    self.capture
+                        .kick(CapturePriority::VerificationOrContinuation);
+                }
+                return;
+            }
+            self.capture.cancel();
         }
         if self.capabilities.combined_av_frames {
             self.pointing.clear();
         }
         if self.latest.replace((observation, revision)).is_some() {
             let skipped = self.next_sequence();
-            self.pacer.feedback(FrameAck::Skipped(skipped));
+            self.pacer
+                .feedback_pacing(PacingFeedback::Coalesced(skipped));
         }
         self.pacer.request(if self.visual.is_some() {
             CapturePriority::VerificationOrContinuation
@@ -472,12 +573,14 @@ impl Session {
         }
     }
 
-    fn admit_latest(&mut self, image_limit: Option<(u32, u32)>) {
-        if self.latest.is_none()
-            || FramePacer::next_recipient([((), &mut self.pacer)], Instant::now()).is_none()
-        {
+    pub(super) fn admit_latest(&mut self, image_limit: Option<(u32, u32)>) {
+        let now = Instant::now();
+        if self.latest.is_none() || self.pacer.due_at(now).is_none_or(|due| due > now) {
             return;
         }
+        // Reserve the encoding slot now. Charge the upload clock only when
+        // the write starts, even if the encoder waited for matching audio.
+        self.pacer.cancel();
         if let Some((observation, revision)) = self.latest.take() {
             let offered = self.next_sequence();
             let exchange = self.exchange();
@@ -494,14 +597,29 @@ impl Session {
                 source: &observation,
                 scene_revision: revision,
             };
-            let screen = Screen::new(&visual, self.surface, image_limit);
+            let evidence = self.visual.is_some();
+            let image_limit = if evidence {
+                image_limit
+            } else {
+                media::optional_limit(
+                    observation.frame.dimensions(),
+                    image_limit,
+                    self.image_pressure,
+                )
+            };
+            let mut screen = Screen::new(&visual, self.surface, image_limit);
             let cached = self
                 .baseline
                 .as_ref()
                 .filter(|base| {
-                    self.scene.revision == revision && base.matches(&screen, exchange, offered)
+                    (!evidence || !base.screen.reduced)
+                        && self.scene.revision == revision
+                        && base.matches(&screen, exchange, offered)
                 })
-                .map(|base| (base.jpeg.clone(), base.delivery.frame));
+                .map(|base| {
+                    screen.reduced = base.screen.reduced;
+                    (base.jpeg.clone(), base.delivery.frame)
+                });
             let marked = self.marked_source.is_some();
             self.offer_frame(
                 async move {
@@ -511,9 +629,12 @@ impl Session {
                             source: &observation,
                             scene_revision: revision,
                         }
-                        .realtime_jpeg(image_limit, None)
+                        .realtime_screen(image_limit, evidence)
                         .await
-                        .and_then(Baseline::cache_jpeg)
+                        .and_then(|(data, reduced)| {
+                            screen.reduced = reduced;
+                            Baseline::cache_jpeg(data)
+                        })
                         .map(|jpeg| (jpeg, None)),
                     };
                     EncodedFrame {
@@ -533,11 +654,11 @@ impl Session {
         }
     }
 
-    pub(super) async fn drain_and_admit(
+    pub(super) async fn drain_and_admit<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
         input: &mut futures::stream::Peekable<Input<BrainInput>>,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         open: &mut bool,
         next_frame: Instant,
         initial_fresh: bool,
@@ -599,16 +720,30 @@ impl Session {
         }
     }
 
-    pub(super) async fn handle_input(
+    pub(super) async fn handle_input<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
         input: &mut futures::stream::Peekable<Input<BrainInput>>,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         open: &mut bool,
         next_frame: Option<Instant>,
         item: Option<BrainInput>,
     ) -> Result<(), ModelError> {
-        if !matches!(item, Some(BrainInput::RotateEpoch(_))) {
+        if matches!(item, Some(BrainInput::Continue))
+            && self
+                .rotation
+                .is_some_and(|r| r.reason == EpochRotationReason::ServerGoAway)
+            && self.quiet()
+            && !self.task_finished
+        {
+            // A committed rotation must not send a fresh request to the old socket.
+            self.continue_after_rotation = true;
+            return Ok(());
+        }
+        if !matches!(
+            item,
+            Some(BrainInput::RotateEpoch(_) | BrainInput::ToolResult { .. })
+        ) {
             self.revoke();
         }
         match item {
@@ -667,6 +802,7 @@ impl Session {
             }
             Some(BrainInput::ToolResult { command_id, result }) => {
                 if self.pending.contains_key(&command_id) {
+                    self.revoke();
                     self.deferred_tools.push_back((command_id, result));
                 }
             }
@@ -692,7 +828,15 @@ impl Session {
         &mut self,
         ctx: &Ctx,
         events: &Events<BrainEvent>,
+        terminal: BrainEvent,
     ) -> Result<(), ModelError> {
+        self.task_finished = matches!(terminal, BrainEvent::TaskFinish(_));
+        if let BrainEvent::TaskFinish(finish) = &terminal {
+            self.answer.clear();
+            StagedTurn::append_delta(&mut self.answer, &finish.summary);
+            self.audio_pending = false;
+        }
+        self.speaking = false;
         self.baseline = None;
         self.response.disarm();
         self.done_while_pending = false;
@@ -737,13 +881,19 @@ impl Session {
         self.scene = tools::Scene::default();
         self.latest = None;
         self.pacer.cancel();
-        events.emit(BrainEvent::Finished).await
+        self.capture.cancel();
+        events.emit(terminal).await?;
+        if self.rotation.is_some() && self.owner.is_some() {
+            // Let Owner publish any remaining playback before the barrier.
+            tokio::task::yield_now().await;
+        }
+        Ok(())
     }
 
-    pub(super) async fn send_input(
+    pub(super) async fn send_input<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         item: BrainInput,
     ) -> Result<(), ModelError> {
         match item {
@@ -804,6 +954,66 @@ impl Session {
                 return Ok(());
             }
             BrainInput::Observation { .. } => unreachable!("observations use the video encoder"),
+            BrainInput::Continue => {
+                if self.task_finished {
+                    return Ok(());
+                }
+                if !self.pending.is_empty()
+                    || self.visual.is_some()
+                    || self.awaiting_turn
+                    || self.response.blocks_create()
+                {
+                    return Err(ModelError::Protocol(
+                        "No settled response to continue".into(),
+                    ));
+                }
+                // The Owner publishes the new socket identity after EpochStarted.
+                // A prior Continue can already be queued when that ACK arrives.
+                if let (Some(owner), Some(epoch)) = (&self.owner, self.epoch) {
+                    let ended = self.turns_ended;
+                    let mut state = owner.state.clone();
+                    let opening = state.borrow().clone();
+                    let deadline = opening
+                        .deadline
+                        .ok_or(ModelError::Cancelled)?
+                        .min(ctx.deadline);
+                    let current = tokio::time::timeout_at(
+                        deadline,
+                        state.wait_for(|s| {
+                            s.response.origin != opening.response.origin
+                                || s.surface != opening.surface
+                                || s.deadline.is_none()
+                                || (s.response.exchange.connection_id == epoch.connection_id
+                                    && s.response.exchange.prompt_epoch == epoch.prompt_epoch
+                                    && s.response.exchange.stream_turn > ended)
+                        }),
+                    )
+                    .await
+                    .map_err(|_| ModelError::DeadlineExceeded)?
+                    .map_err(|_| ModelError::Cancelled)?;
+                    if current.response.origin != opening.response.origin
+                        || current.surface != opening.surface
+                    {
+                        return Err(ModelError::Cancelled);
+                    }
+                }
+                self.bind_response();
+                if !self.eligible() {
+                    return Err(ModelError::Cancelled);
+                }
+                let next = if self.capabilities.continuation
+                    == Some(ContinuationTrigger::ResponseCreate)
+                {
+                    Outbound::Respond
+                } else {
+                    Outbound::Text(super::super::CONTINUE_PROMPT)
+                };
+                connection.dispatch(ctx, next).await?;
+                if connection.after_screen.is_none() {
+                    self.response.wait();
+                }
+                self.resumed = false;
+            }
             BrainInput::Text(ref text) => {
                 self.bind_response();
                 if !self.eligible() {
@@ -812,6 +1022,8 @@ impl Session {
                 if self.owner.is_none() {
                     self.staged.stage(&item);
                 }
+                self.task_finished = false;
+                self.continue_after_rotation = false;
                 connection.dispatch(ctx, Outbound::Text(text)).await?;
                 if connection.after_screen.is_none() && !text.is_empty() {
                     self.response.wait();
@@ -820,7 +1032,7 @@ impl Session {
                 self.resumed = false;
             }
             BrainInput::Audio(pcm) => {
-                if !self.capabilities.audio_input || pcm.is_empty() || !self.echo.microphone(&pcm) {
+                if !self.capabilities.audio_input || pcm.is_empty() {
                     return Ok(());
                 }
                 self.bind_response();
@@ -831,6 +1043,8 @@ impl Session {
                     self.buffered_mic.extend(pcm);
                     return Ok(());
                 }
+                self.task_finished = false;
+                self.continue_after_rotation = false;
                 connection.dispatch(ctx, Outbound::Audio(pcm)).await?;
                 self.audio = true;
                 self.resumed = false;
@@ -858,6 +1072,7 @@ impl Session {
                 {
                     return Ok(());
                 }
+                let is_view_tool = matches!(name.as_str(), "wait" | "inspect");
                 let target = PostAction::for_result(name, result, self.scene.observation_id);
                 self.batches.settle(command_id, Some(result))?;
                 let mut output = result.wire_payload();
@@ -891,17 +1106,28 @@ impl Session {
                     self.delivery.cancel();
                     self.pointing.clear();
                     self.scene.observation_id = None;
-                    if self.capabilities.vision && (self.owner.is_none() || step.is_some()) {
+                    if self.capabilities.vision
+                        && (self.owner.is_none() || step.is_some() || is_view_tool)
+                    {
+                        let now = Instant::now();
+                        let wait_until = (now + Duration::from_secs(1))
+                            .max(self.pacer.next_slot(now) + Duration::from_millis(250));
                         let deadline = state
                             .and_then(|s| s.deadline)
                             .unwrap_or(ctx.deadline)
-                            .min(Instant::now() + Duration::from_secs(1));
+                            .min(wait_until);
                         let hold_result = self.capabilities.continuation
                             == Some(ContinuationTrigger::ToolResponse);
                         self.visual = Some(VisualWait {
                             command_id: command_id.clone(),
                             target,
                             deadline,
+                            read_only: if is_view_tool && step.is_none() {
+                                self.active.clone()
+                            } else {
+                                None
+                            },
+                            expected: None,
                             step,
                             pending: None,
                             offered: None,
@@ -915,6 +1141,15 @@ impl Session {
                         if self.latest.is_some() {
                             self.pacer
                                 .request(CapturePriority::VerificationOrContinuation);
+                        } else if self
+                            .visual
+                            .as_ref()
+                            .is_some_and(|wait| matches!(wait.target, PostAction::After { .. }))
+                        {
+                            self.capture
+                                .kick(CapturePriority::VerificationOrContinuation);
+                        } else {
+                            self.capture.cancel();
                         }
                         if hold_result {
                             self.awaiting_turn = true;
@@ -932,10 +1167,10 @@ impl Session {
         Ok(())
     }
 
-    async fn answer_tool(
+    async fn answer_tool<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         id: &str,
         output: Value,
     ) -> Result<(), ModelError> {
@@ -968,15 +1203,19 @@ impl Session {
         output["retryable"] = json!(false);
     }
 
-    pub(super) async fn resume_visual(
+    pub(super) async fn resume_visual<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         failure: Option<RefusalCode>,
     ) -> Result<(), ModelError> {
         let Some(wait) = self.visual.take() else {
             return Ok(());
         };
+        self.capture.cancel();
+        if failure.is_none() {
+            self.capture.started(Instant::now());
+        }
         if !self.eligible() {
             self.pending.remove(&wait.command_id);
             self.invalidate();
@@ -1040,19 +1279,15 @@ impl Session {
         }
     }
 
-    fn account(&mut self, connection: &Connection, usage: &Value) {
+    fn account<S>(&mut self, connection: &Connection<S>, usage: &Value) {
         if usage.is_object() {
             self.usage.record(usage);
             connection.billing.settle_usage(usage);
-            let limit = match self.capabilities.context_window_tokens {
-                Some(8192) => 8192 - 2048,
-                Some(16384) => 16384 - 4096,
-                _ => CONTEXT_BUDGET,
-            };
+            let limit = self.capabilities.live_high_water_tokens().unwrap_or(96_000);
             if crate::context::BudgetAction::live(
                 self.capabilities.usage,
                 usage["input_tokens"].as_u64().unwrap_or_default(),
-                Some(limit),
+                Some(u64::from(limit)),
             )
             .requires_socket_rotation()
             {
@@ -1063,9 +1298,9 @@ impl Session {
 
     // Terminal usage belongs to its original response even after barge-in.
     // Only the active response can end a turn or issue new tool calls.
-    fn retire(
+    fn retire<S>(
         &mut self,
-        connection: &Connection,
+        connection: &Connection<S>,
         id: Option<String>,
         usage: &Value,
         cancelled: bool,
@@ -1111,11 +1346,11 @@ impl Session {
         true
     }
 
-    pub(super) async fn handle_incoming(
+    pub(super) async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
         destination: &Destination,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         incoming: Option<Value>,
         can_answer: bool,
     ) -> Result<Option<bool>, ModelError> {
@@ -1142,8 +1377,17 @@ impl Session {
             // response or tool authority from the previous attachment.
             return Ok(Some(false));
         }
+        let awaiting_prompt_send = connection.after_screen.is_some()
+            && !self.response.busy()
+            && self.pending.is_empty()
+            && self.visual.is_none()
+            && self.deferred_tools.is_empty();
+        let awaiting_continue = connection.after_screen.as_ref().is_some_and(|frame| {
+            frame["realtimeInput"]["text"].as_str() == Some(super::super::CONTINUE_PROMPT)
+        });
         for event in events {
             match &event {
+                Event::Calls(_) if awaiting_prompt_send && !awaiting_continue => continue,
                 Event::Audio { pcm, .. } if pcm.is_empty() => continue,
                 Event::Text(text) | Event::Transcript(text) if text.is_empty() => continue,
                 _ => {}
@@ -1155,7 +1399,7 @@ impl Session {
                 self.done_while_pending = false;
             }
             match event {
-                Event::Rotate => self.request_rotation(EpochRotationReason::ContextBudget),
+                Event::GoAway => self.request_rotation(EpochRotationReason::ServerGoAway),
                 Event::Usage(report) => self.account(connection, &report),
                 Event::EngineTurn(id) => {
                     if self.capabilities.cumulative_ack && self.eligible() {
@@ -1229,14 +1473,19 @@ impl Session {
                 Event::SpeechStarted | Event::Interrupted
                     if (matches!(event, Event::Interrupted)
                         && matches!(destination, Destination::Brain(_)))
-                        || self.echo.allows_activity() =>
+                        || self
+                            .standalone_echo
+                            .as_ref()
+                            .is_none_or(PlaybackEcho::allows_activity) =>
                 {
                     if let Destination::Speech(events) = destination {
                         if !self.speaking {
                             self.speaking = true;
                             events.emit(SpeechEvent::BargeIn).await?;
                         }
-                        self.echo.interrupted();
+                        if let Some(echo) = &self.standalone_echo {
+                            echo.interrupted();
+                        }
                     } else if let Destination::Brain(events) = destination
                         // Explicit interruptions can follow one another before
                         // turnComplete. A VAD onset is only a hint during output.
@@ -1244,9 +1493,12 @@ impl Session {
                             || (!self.interrupted && (self.has_interruptible_output() || connection.after_screen.is_some())))
                     {
                         self.revoke();
-                        self.echo.interrupted();
+                        if let Some(echo) = &self.standalone_echo {
+                            echo.interrupted();
+                        }
                         self.speaking = false;
-                        self.awaiting_turn = matches!(event, Event::Interrupted);
+                        self.awaiting_turn =
+                            matches!(event, Event::Interrupted) && !self.task_finished;
                         self.interrupt_output(events, connection).await?;
                         invalidated = true;
                     }
@@ -1256,10 +1508,17 @@ impl Session {
                     self.revoke();
                     match destination {
                         Destination::Brain(_) => {
-                            StagedTurn::append_delta(&mut self.transcript, &text);
-                            self.awaiting_turn = true;
+                            if !self.task_finished {
+                                StagedTurn::append_delta(&mut self.transcript, &text);
+                                self.awaiting_turn = true;
+                            }
                         }
-                        Destination::Speech(events) if self.echo.allows_activity() => {
+                        Destination::Speech(events)
+                            if self
+                                .standalone_echo
+                                .as_ref()
+                                .is_none_or(PlaybackEcho::allows_activity) =>
+                        {
                             if !self.speaking && !text.trim().is_empty() {
                                 self.speaking = true;
                                 events.emit(SpeechEvent::BargeIn).await?;
@@ -1291,7 +1550,11 @@ impl Session {
                     }
                 }
                 Event::Audio { pcm, item } => {
-                    if !self.capabilities.audio_output || !self.eligible() {
+                    if !self.capabilities.audio_output
+                        || self.task_finished
+                        || awaiting_prompt_send
+                        || !self.eligible()
+                    {
                         continue;
                     }
                     self.response.advance();
@@ -1302,7 +1565,9 @@ impl Session {
                     self.revoke();
                     self.interrupted = false;
                     self.awaiting_turn = true;
-                    self.echo.speaker(&pcm);
+                    if let Some(echo) = &self.standalone_echo {
+                        echo.speaker(&pcm);
+                    }
                     match destination {
                         Destination::Brain(events) => {
                             self.speaking = true;
@@ -1315,6 +1580,12 @@ impl Session {
                     }
                 }
                 Event::Text(text) => {
+                    if self.task_finished
+                        || awaiting_prompt_send
+                        || (self.answer.is_empty() && text.trim().is_empty())
+                    {
+                        continue;
+                    }
                     if let Destination::Brain(events) = destination
                         && self.eligible()
                     {
@@ -1376,7 +1647,8 @@ impl Session {
                             }
                         }
                         if self.done_while_pending && self.pending.is_empty() {
-                            self.finish_turn(ctx, events).await?;
+                            self.finish_turn(ctx, events, BrainEvent::UtteranceComplete)
+                                .await?;
                         }
                     }
                 }
@@ -1390,6 +1662,20 @@ impl Session {
                         continue;
                     }
                     self.response.retire(false);
+                    if self.task_finished {
+                        self.awaiting_turn = false;
+                        self.speaking = false;
+                        self.interrupted = false;
+                        self.audio_pending = false;
+                        self.done_while_pending = false;
+                        continue;
+                    }
+                    if awaiting_prompt_send {
+                        self.speaking = false;
+                        self.interrupted = false;
+                        self.audio_pending = false;
+                        continue;
+                    }
                     self.revoke();
                     if let Destination::Speech(events) = destination {
                         self.awaiting_turn = false;
@@ -1434,7 +1720,8 @@ impl Session {
                         self.interrupted = false;
                         invalidated = true;
                     } else {
-                        self.finish_turn(ctx, events).await?;
+                        self.finish_turn(ctx, events, BrainEvent::UtteranceComplete)
+                            .await?;
                     }
                 }
             }
@@ -1452,6 +1739,7 @@ impl Session {
     fn invalidate(&mut self) {
         self.visual = None;
         self.pacer.cancel();
+        self.capture.cancel();
         self.baseline = None;
         self.delivery.cancel();
         self.pointing.clear();
@@ -1459,10 +1747,10 @@ impl Session {
         self.scene = tools::Scene::default();
     }
 
-    async fn interrupt_output(
+    async fn interrupt_output<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         events: &Events<BrainEvent>,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
     ) -> Result<(), ModelError> {
         // Sample before Owner flushes playback. Retire locally before any
         // cancellation or playback write can block on the socket.
@@ -1481,11 +1769,11 @@ impl Session {
                 && let Some(id) = cancelled
                 && let Some(cancel) = connection.wire.cancel(&id)
             {
-                send(&mut connection.socket, cancel).await?;
+                connection.write(cancel).await?;
             }
             if let Some(report) = report {
                 for frame in report.now {
-                    send(&mut connection.socket, frame).await?;
+                    connection.write(frame).await?;
                 }
             }
             Ok(())
@@ -1510,6 +1798,7 @@ impl Session {
         self.playback = Playback::default();
         self.response.retire(true);
         self.interrupted = true;
+        self.continue_after_rotation = false;
         self.turn_withdrawn = false;
         self.staged.abort();
         self.transcript.clear();
@@ -1527,11 +1816,11 @@ impl Session {
         upstream.await
     }
 
-    async fn tool_calls(
+    async fn tool_calls<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
         events: &Events<BrainEvent>,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         calls: Vec<ToolCall>,
     ) -> Result<(), ModelError> {
         if !self.eligible() || self.interrupted {
@@ -1541,6 +1830,31 @@ impl Session {
             return Err(ModelError::Protocol(
                 "Structured tools unavailable for this session".into(),
             ));
+        }
+        if self.task_finished {
+            return Ok(());
+        }
+        if calls
+            .iter()
+            .any(|c| c.name == crate::models::FINISH_TOOL_NAME)
+        {
+            let standalone = ctx.task_kind == TaskKind::Run
+                && calls.len() == 1
+                && self.pending.is_empty()
+                && self.visual.is_none()
+                && self.deferred_tools.is_empty();
+            let call = calls.into_iter().next().ok_or_else(invalid_response)?;
+            if !standalone || call.id.trim().is_empty() {
+                return Err(invalid_response());
+            }
+            let finish = tools::finish(call.args?, standalone)?;
+            connection.after_screen = None;
+            self.response.retire(false);
+            self.active_response = None;
+            self.invalidate();
+            return self
+                .finish_turn(ctx, events, BrainEvent::TaskFinish(finish))
+                .await;
         }
         // A realtime call may be repeated in the terminal response. Gemini
         // addresses independent batches and may reuse a completed id.
@@ -1559,6 +1873,9 @@ impl Session {
             });
             if repeated
                 && (self.audio_policy != AudioPolicy::Continuous
+                    || self
+                        .rotation
+                        .is_some_and(|r| r.reason == EpochRotationReason::ServerGoAway)
                     || self.capabilities.combined_av_frames
                     || self.capabilities.no_response_create)
             {
@@ -1568,17 +1885,15 @@ impl Session {
                 return Err(ModelError::Protocol("Duplicate Live tool call id".into()));
             }
             let tool = if name == "observe" { "inspect" } else { &name };
-            let update =
-                if !history::tool_allowed(tool, ctx.execution_mode, self.blocks, self.still) {
-                    Err(ModelError::Protocol(
-                        "The current execution mode or profile does not permit this tool".into(),
-                    )
-                    .into())
-                } else {
-                    args.map_err(tools::ToolError::from)
-                        .and_then(|args| tools::checked(self.motor, tool, args, false))
-                        .map(|(update, _)| update)
-                };
+            let update = if !history::tool_allowed(tool, ctx.task_kind, self.blocks, self.still) {
+                Err(ModelError::Protocol(
+                    "The current execution mode or profile does not permit this tool".into(),
+                )
+                .into())
+            } else {
+                args.map_err(tools::ToolError::from)
+                    .and_then(|args| tools::checked(self.motor, tool, args))
+            };
             batch.push((id, name, update));
         }
         if batch.is_empty() {

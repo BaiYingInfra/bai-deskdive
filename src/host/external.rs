@@ -18,6 +18,38 @@ use crate::{
     surface::{GestureSet, SurfaceKind, frame::FrameFormats},
 };
 
+/// Preserve the IPC v2 status map for clients that expect the legacy fields.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct HandoffV2 {
+    review_policy: String,
+    app_scope: crate::control::AppScope,
+    require_verified_non_protected_entry: bool,
+    local_resume_required: bool,
+    handoff_ready: Option<bool>,
+}
+
+impl From<crate::control::HandoffStatus> for HandoffV2 {
+    fn from(status: crate::control::HandoffStatus) -> Self {
+        Self {
+            review_policy: "unattended".into(),
+            app_scope: status.app_scope,
+            require_verified_non_protected_entry: false,
+            local_resume_required: status.local_resume_required,
+            handoff_ready: status.handoff_ready,
+        }
+    }
+}
+
+impl From<HandoffV2> for crate::control::HandoffStatus {
+    fn from(wire: HandoffV2) -> Self {
+        Self {
+            app_scope: wire.app_scope,
+            local_resume_required: wire.local_resume_required,
+            handoff_ready: wire.handoff_ready,
+        }
+    }
+}
+
 mod canonical;
 mod registry;
 mod requests;
@@ -74,6 +106,8 @@ pub struct SurfaceCapabilities {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostOperations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility_revision: Option<u64>,
     pub observe: bool,
     pub semantic_only: bool,
     pub crop: bool,
@@ -91,6 +125,8 @@ pub struct HostOperations {
     pub workflow_v1: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub desktop_post_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_receipt_v1: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,9 +140,8 @@ pub struct HostCapabilities {
     pub client_scope: ClientId,
     pub action_admission: bool,
     pub text_entry: bool,
-    /// Owner policy at negotiation time. Absence means the policy is unknown.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review: Option<crate::control::ReviewStatus>,
+    #[serde(rename = "review", default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<crate::control::HandoffStatus>,
 }
 
 impl HostCapabilities {
@@ -125,6 +160,7 @@ impl HostCapabilities {
         }
         caps.operations.workflow_v1 &= caps.operations.act && surface.kind == SurfaceKind::Native;
         caps.operations.desktop_post_v1 &= caps.operations.act;
+        caps.operations.review_receipt_v1 &= caps.operations.act;
         if surface.kind != SurfaceKind::Native {
             caps.text_entry &= surface.gestures.text;
             surface.gestures.text = caps.text_entry;
@@ -174,9 +210,8 @@ pub struct SecondaryStatus {
     pub recording: bool,
     pub microphone_active: bool,
     pub pending_review: bool,
-    /// Current Owner policy, independent of any pending confirmation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review: Option<crate::control::ReviewStatus>,
+    #[serde(rename = "review", default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<crate::control::HandoffStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -246,6 +281,8 @@ pub enum ExternalRequest {
         max_size: Option<(u32, u32)>,
         #[serde(default, with = "decimal::optional")]
         since_observation_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "crate::control::is_false")]
+        full_desktop: bool,
     },
     Crop {
         client: ClientId,
@@ -329,21 +366,31 @@ impl ExternalRequest {
     /// Validate before selecting either the local or attached observation path.
     pub fn validate_selectors(&self) -> Result<(), HostError> {
         if let Self::Observe {
-            include_image: false,
+            include_image,
             monitor_id,
             roi,
             max_size,
             since_observation_id,
+            full_desktop,
             ..
         } = self
-            && (monitor_id.is_some()
-                || roi.is_some()
-                || max_size.is_some()
-                || since_observation_id.is_some())
         {
-            return Err(HostError::Invalid(
-                "image selectors require include_image=true".into(),
-            ));
+            if !include_image
+                && (monitor_id.is_some()
+                    || roi.is_some()
+                    || max_size.is_some()
+                    || since_observation_id.is_some()
+                    || *full_desktop)
+            {
+                return Err(HostError::Invalid(
+                    "image selectors require include_image=true".into(),
+                ));
+            }
+            if *full_desktop && monitor_id.is_some() {
+                return Err(HostError::Invalid(
+                    "full_desktop cannot be combined with monitor_id".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -419,6 +466,37 @@ pub enum ExternalReply {
     Acknowledged,
 }
 
+pub(crate) fn crop_guidance(workflow: bool) -> &'static str {
+    if workflow {
+        "After a crop, workflows require a full uncropped view. Call desktop_observe without roi first, even when return_observation is false. Another crop cannot supply the full view."
+    } else {
+        "After a crop, call desktop_observe without roi for a full uncropped view before keeping return_observation=true. For a cropped follow-up, omit return_observation and call desktop_observe with roi after the action."
+    }
+}
+
+impl SubmitReply {
+    pub(crate) fn check_post_image(&mut self, requested: bool) {
+        use super::SubmissionOutcome;
+        use crate::control::BlockOutcome;
+        if requested
+            && self.observation.is_none()
+            && matches!(
+                self.outcome,
+                SubmissionOutcome::Applied { .. }
+                    | SubmissionOutcome::Block(
+                        BlockOutcome::Completed { .. } | BlockOutcome::Aborted { .. }
+                    )
+            )
+        {
+            self.observation_error = Some(super::ObservationError {
+                code: "observation_unavailable".into(),
+                message: "Post-action observation unavailable. Call desktop_observe again without repeating the action.".into(),
+                retryable: false,
+            });
+        }
+    }
+}
+
 impl ExternalReply {
     /// Do not let an invalid optional image set erase a landed receipt.
     pub(crate) fn check_workflow_images(&mut self) {
@@ -437,6 +515,11 @@ impl ExternalReply {
                 return;
             }
         };
+        let duplicate = reply.observation.as_ref().is_some_and(|frame| {
+            checkpoints
+                .iter()
+                .any(|(_, check)| check.observation_id == frame.observation_id)
+        });
         let mut previous = 0;
         if checkpoints.len() > MAX_WORKFLOW_CHECKPOINTS
             || checkpoints.iter().any(|(ordinal, frame)| {
@@ -449,12 +532,11 @@ impl ExternalReply {
         {
             checkpoints.clear();
         }
-        if reply
-            .observation
-            .as_ref()
-            .is_some_and(|frame| frame.image.len() > MAX_WORKFLOW_JPEG_BYTES)
-        {
+        if reply.observation.as_ref().is_some_and(|frame| {
+            duplicate || frame.image.is_empty() || frame.image.len() > MAX_WORKFLOW_JPEG_BYTES
+        }) {
             reply.observation = None;
+            reply.check_post_image(true);
         }
     }
 }

@@ -75,6 +75,7 @@ impl ClientImage {
 }
 
 struct SessionProvider {
+    visibility_revision: u64,
     session_id: String,
     coordinator: Option<Arc<SemanticCoordinator>>,
 }
@@ -119,6 +120,7 @@ impl SemanticSource {
 
 #[derive(Default)]
 pub(super) struct Observations {
+    pub(super) desktop: Option<Arc<dyn crate::desktop::DesktopBackend>>,
     provider: Mutex<Option<SessionProvider>>,
     native: Option<Arc<dyn SemanticProvider>>,
     latest: Mutex<Option<ClientImage>>,
@@ -161,11 +163,11 @@ impl Observations {
             return None;
         }
         let mut slot = self.provider.lock().unwrap();
-        if slot
-            .as_ref()
-            .is_none_or(|p| p.session_id != access.session_id)
-        {
+        if slot.as_ref().is_none_or(|p| {
+            p.session_id != access.session_id || p.visibility_revision != access.visibility_revision
+        }) {
             *slot = Some(SessionProvider {
+                visibility_revision: access.visibility_revision,
                 session_id: access.session_id.clone(),
                 coordinator: self
                     .native
@@ -184,6 +186,7 @@ impl Observations {
         {
             #[cfg(any(all(test, unix), target_os = "macos"))]
             let _ = self.instance.set(caps.instance_id);
+            caps.operations.visibility_revision = Some(access.visibility_revision);
             caps.operations.crop =
                 access.binding.kind != SurfaceKind::Native || access.excluded_apps.is_empty();
             caps.operations.semantic_only = self.provider(&access).is_some();
@@ -276,9 +279,18 @@ impl Observations {
         } else {
             roi
         };
-        let (result, token, raster) = host.render(obs.clone(), request, render_roi, since).await?;
+        let (result, token, raster) = host
+            .render(
+                obs.clone(),
+                request,
+                render_roi,
+                since,
+                access.visibility_revision,
+            )
+            .await?;
         let current = control.observation_access(client).await?;
-        if current.generation_id != access.generation_id
+        if current.visibility_revision != access.visibility_revision
+            || current.generation_id != access.generation_id
             || current.binding != access.binding
             || current.session_id != access.session_id
             || (source.is_some() && current != access)
@@ -286,6 +298,7 @@ impl Observations {
             return Err(HostError::Unavailable("stale_context".into()));
         }
         let delivered = DeliveredView {
+            visibility_revision: current.visibility_revision,
             view_id: ViewId(self.next_view.fetch_add(1, Ordering::Relaxed) + 1),
             roi: roi.unwrap_or(obs.bounds),
             raster,
@@ -435,6 +448,7 @@ impl ObserveToken {
         request: CaptureRequest,
         roi: Option<Rect>,
         viewport: &RgbaImage,
+        visibility_revision: u64,
     ) -> Self {
         // Named fields disambiguate optional metadata. Hash the two raster sizes
         // too: identical bytes can represent differently shaped images.
@@ -447,6 +461,7 @@ impl ObserveToken {
         Self {
             monitor_id: request.monitor_id,
             bounds: obs.bounds,
+            visibility_revision,
             topology_hash: xxh3_64(&topology),
             roi,
             max_size: request.max_size,
@@ -625,6 +640,11 @@ mod tests {
         let provider = Arc::new(Provider::default());
         let state = Observations::default();
         *state.provider.lock().unwrap() = Some(SessionProvider {
+            visibility_revision: control
+                .observation_access(client)
+                .await
+                .unwrap()
+                .visibility_revision,
             session_id: control.status().await.unwrap().session_id,
             coordinator: Some(Arc::new(SemanticCoordinator::new(provider.clone()))),
         });
@@ -708,6 +728,7 @@ mod tests {
                 CaptureRequest {
                     monitor_id: None,
                     max_size: Some((40, 30)),
+                    full_desktop: false,
                 },
                 None,
                 None,
@@ -781,6 +802,7 @@ mod tests {
                 clock_origin: tokio::time::Instant::now(),
                 generation_id: 1,
                 topology_revision: 0,
+                visibility_revision: 0,
                 excluded_apps: Vec::new(),
             },
             coordinator: Arc::new(SemanticCoordinator::new(provider.clone())),

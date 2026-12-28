@@ -11,7 +11,13 @@ use std::{
 };
 
 use super::*;
-use crate::control::ActionPacing;
+use crate::{
+    config::{DefaultCaptureSource, PrivacyConfig},
+    control::{
+        ActionPacing,
+        policy::{ObservationAllowlist, WindowSurface},
+    },
+};
 
 struct Edge {
     target: TargetBinding,
@@ -25,6 +31,7 @@ struct Edge {
 tokio::task_local! {
     // Trajectory rows already carry their own deadlines and interpolation.
     static SAMPLED: ();
+    static REGIONS: Arc<RegionMap>;
     // Carry the resolved anchor through wrappers without changing legacy Primitive wire shapes.
     static EDGE: Edge;
     // Carry the native identity through DesktopBackend wrappers for one probe.
@@ -150,6 +157,16 @@ impl dyn DesktopBackend {
         EDGE.scope(edge, action).await
     }
 
+    pub(crate) async fn with_regions<T>(
+        regions: &Arc<RegionMap>,
+        action: impl Future<Output = T>,
+    ) -> T {
+        if regions.is_empty() {
+            return action.await;
+        }
+        REGIONS.scope(regions.clone(), action).await
+    }
+
     pub(crate) fn sample_timing() -> bool {
         SAMPLED.try_with(|_| ()).is_ok()
     }
@@ -171,6 +188,7 @@ const HISTORY_LEN: usize = 16;
 pub const FRAME_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 
 struct Slot {
+    source_revision: u64,
     meta: ObservationMeta,
     frame: Option<Arc<RgbaImage>>,
     active_window: Option<WindowInfo>,
@@ -192,6 +210,7 @@ pub(super) fn blocking_preflight(
 
 pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn core(&self) -> &DesktopCore;
+    const NATIVE_SEMANTICS: bool = false;
     /// Opt in only when exact physical strokes can be released after a layout change.
     fn supports_bounded_hold(&self) -> bool {
         false
@@ -221,8 +240,49 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn native_captures_idle(&self) -> bool {
         true
     }
-    fn probe_app_exclusion(&self, _source: Rect, _excluded_apps: &[String]) -> AppCoverage {
-        AppCoverage::Uncertain
+    /// Use native window enumeration when available. An unidentified app
+    /// alone is not evidence of a visible password manager.
+    fn password_manager_visible(&self, _source: Rect) -> bool {
+        false
+    }
+    fn replace_visibility(&self, current: &mut Arc<PrivacyConfig>, privacy: PrivacyConfig) {
+        self.retire_native_captures();
+        self.core().history.lock().unwrap().clear();
+        *current = Arc::new(privacy);
+        self.core()
+            .visibility_revision
+            .fetch_add(1, Ordering::Release);
+        self.register_visibility(current);
+    }
+    fn register_visibility(&self, current: &Arc<PrivacyConfig>) {
+        if Self::NATIVE_SEMANTICS {
+            let mut policies = NATIVE_POLICIES.lock().unwrap();
+            let privacy = Arc::downgrade(current);
+            policies.retain(|p| p.privacy.strong_count() != 0 && !p.privacy.ptr_eq(&privacy));
+            policies.push(NativePolicy {
+                privacy,
+                protect_password_managers: !self
+                    .core()
+                    .allow_password_managers
+                    .load(Ordering::Acquire),
+            });
+        }
+    }
+    fn probe_app_exclusion(
+        &self,
+        _source: Rect,
+        _policy: ObservationAllowlist<'_>,
+    ) -> VisibilityOutcome {
+        VisibilityOutcome::UnverifiedIdentity
+    }
+    fn window_visibility(
+        &self,
+        policy: ObservationAllowlist<'_>,
+        _id: &str,
+        app: Option<&str>,
+        alias: Option<&str>,
+    ) -> VisibilityOutcome {
+        policy.check(app, alias, WindowSurface::Application)
     }
     fn preflight_target<'a>(&'a self, _target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
         Box::pin(std::future::ready(CheckResult::Unavailable))
@@ -326,11 +386,43 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn record(&self, _primitive: Primitive) {}
 }
 
+// Native semantic-only providers are opened independently of the capture
+// driver. They must respect every live policy on the local desktop. Never
+// select a policy by process name or let one session overwrite another.
+struct NativePolicy {
+    privacy: std::sync::Weak<PrivacyConfig>,
+    protect_password_managers: bool,
+}
+
+static NATIVE_POLICIES: Mutex<Vec<NativePolicy>> = Mutex::new(Vec::new());
+
+pub(super) fn semantic_protected(app: &str) -> bool {
+    if !is_password_manager(app) {
+        return false;
+    }
+    let policies = NATIVE_POLICIES.lock().unwrap();
+    let mut live = policies.iter().filter(|p| p.privacy.strong_count() != 0);
+    live.next().is_none_or(|p| p.protect_password_managers)
+        || live.any(|p| p.protect_password_managers)
+}
+
+#[cfg(any(windows, target_os = "macos", feature = "tray", feature = "wayland"))]
+pub(super) fn semantic_privacy() -> Option<Arc<PrivacyConfig>> {
+    let mut policies = NATIVE_POLICIES.lock().unwrap();
+    policies.retain(|p| p.privacy.strong_count() != 0);
+    let mut live = policies.iter().filter_map(|p| p.privacy.upgrade());
+    let policy = live.next().unwrap_or_default();
+    live.all(|other| *other == *policy).then_some(policy)
+}
+
 #[derive(Default)]
 pub(super) struct DesktopCore {
     history: Mutex<VecDeque<Slot>>,
     capture_workers: tokio::sync::watch::Sender<usize>,
-    exclusions: std::sync::OnceLock<Vec<String>>,
+    privacy: Mutex<Arc<PrivacyConfig>>,
+    allow_password_managers: AtomicBool,
+    visibility_revision: AtomicU64,
+    default_capture_source: DefaultCaptureSource,
     sequence: AtomicU64,
     actions: tokio::sync::Mutex<()>,
     interrupt: Mutex<CancellationToken>,
@@ -362,8 +454,36 @@ impl Held {
 }
 
 impl DesktopCore {
-    pub(super) fn excluded_apps(&self) -> &[String] {
-        self.exclusions.get().map(Vec::as_slice).unwrap_or_default()
+    pub(super) fn with_source(default_capture_source: DefaultCaptureSource) -> Arc<Self> {
+        Arc::new(Self {
+            default_capture_source,
+            ..Self::default()
+        })
+    }
+
+    fn protects(&self, app: Option<&str>) -> bool {
+        !self.allow_password_managers.load(Ordering::Acquire)
+            && app.is_some_and(is_password_manager)
+    }
+
+    pub(super) fn privacy(&self) -> Arc<PrivacyConfig> {
+        self.privacy.lock().unwrap().clone()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    pub(super) fn refuse_visibility(&self, privacy: &PrivacyConfig) {
+        *self.privacy.lock().unwrap() = Arc::new(privacy.clone());
+        self.visibility_revision.fetch_add(1, Ordering::Release);
+        self.history.lock().unwrap().clear();
+    }
+
+    pub(super) fn source_revision(&self, id: u64) -> Option<u64> {
+        self.history
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|slot| slot.meta.observation_id == id)
+            .map(|slot| slot.source_revision)
     }
 
     pub(super) fn wheel(&self, delta: i32) {
@@ -449,6 +569,8 @@ impl DesktopCore {
 }
 
 struct Capture {
+    privacy: Arc<PrivacyConfig>,
+    monitor_id: Option<String>,
     observation: Observation,
     identity: Option<WindowIdentity>,
     geometry: Option<WindowGeometry>,
@@ -469,27 +591,62 @@ async fn capture(driver: &impl Driver, request: CaptureRequest) -> Result<Captur
 
 fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Capture, DesktopError> {
     let monitors = driver.monitors()?;
-    let bounds = CoordinateMapper::new(monitors.clone())?.bounds(request.monitor_id.as_deref())?;
+    let mapper = CoordinateMapper::new(monitors.clone())?;
+    let core = driver.core();
+    let privacy = core.privacy();
+    let apps = &privacy.excluded_apps;
+    let before = driver.active_window(apps)?;
+    let monitor_id = match request.monitor_id {
+        None if !request.full_desktop
+            && core.default_capture_source == DefaultCaptureSource::ForegroundDisplay =>
+        {
+            let bounds = before.as_ref().and_then(|(w, _)| w.bounds);
+            mapper
+                .select_foreground_display(bounds)
+                .map(|m| m.id.clone())
+        }
+        explicit => explicit,
+    };
+    let bounds = mapper.bounds(monitor_id.as_deref())?;
     let (w, h) = request.max_size.unwrap_or((bounds.width, bounds.height));
     if w == 0 || h == 0 {
         return Err(DesktopError::InvalidInput(format!("max_size {w}x{h}")));
     }
 
-    let apps = driver.core().excluded_apps();
-    let coverage = || {
-        if driver.app_coverage(bounds, apps) != AppCoverage::Covered {
-            return Err(DesktopError::Unavailable(
-                "App exclusion coverage failed".into(),
-            ));
+    let coverage = |sample: &Option<(WindowInfo, WindowIdentity)>| {
+        if !core.allow_password_managers.load(Ordering::Acquire)
+            && (driver.password_manager_visible(bounds)
+                || sample.as_ref().is_some_and(|(window, id)| {
+                    core.protects(id.app.as_deref())
+                        && window.bounds.is_none_or(|b| b.overlap_area(bounds) > 0)
+                }))
+        {
+            return VisibilityOutcome::Excluded.require_coverage();
         }
-        Ok(())
+        if privacy.is_default() {
+            Ok(())
+        } else {
+            driver
+                .probe_app_exclusion(bounds, ObservationAllowlist(&privacy))
+                .require_coverage()
+        }
     };
-    coverage()?;
-    let foreground = || {
-        let (window, identity) = driver
-            .active_window(apps)?
+    coverage(&before)?;
+    let foreground = |sample: Option<(WindowInfo, WindowIdentity)>| {
+        let (window, identity) = sample
             .filter(|(w, id)| {
-                !id.id.trim().is_empty() && !semantic::app_excluded(apps, || w.app.as_deref())
+                !id.id.trim().is_empty()
+                    && w.id == id.id
+                    && w.app == id.app
+                    && !core.protects(id.app.as_deref())
+                    && (privacy.is_default()
+                        || (!semantic::app_excluded(apps, || w.app.as_deref())
+                            && driver.window_visibility(
+                                ObservationAllowlist(&privacy),
+                                &id.id,
+                                id.app.as_deref(),
+                                None,
+                            ) == VisibilityOutcome::Allowed))
             })
             .unzip();
         let geometry = window.as_ref().and_then(|w| {
@@ -498,9 +655,9 @@ fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Captur
                 visible_frame_bounds: driver.visible_frame_bounds(w),
             })
         });
-        Ok::<_, DesktopError>((window, identity, geometry))
+        (window, identity, geometry)
     };
-    let (_, before, before_geometry) = foreground()?;
+    let (_, before, before_geometry) = foreground(before);
     let scale = (f64::from(w) / f64::from(bounds.width))
         .min(f64::from(h) / f64::from(bounds.height))
         .min(1.0);
@@ -508,8 +665,9 @@ fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Captur
     let output = (scaled(bounds.width), scaled(bounds.height));
     let captured_at = Instant::now();
     let frame = driver.capture_scaled(bounds, output)?;
-    let (active_window, identity, geometry) = foreground()?;
-    coverage()?;
+    let after = driver.active_window(apps)?;
+    coverage(&after)?;
+    let (active_window, identity, geometry) = foreground(after);
     if before != identity || before_geometry != geometry {
         return Err(DesktopError::Unavailable(
             "Foreground changed during capture".into(),
@@ -527,6 +685,8 @@ fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Captur
         })
     });
     Ok(Capture {
+        privacy,
+        monitor_id,
         observation: Observation {
             observation_id: 0,
             captured_at,
@@ -541,18 +701,40 @@ fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Captur
     })
 }
 
-fn publish(core: &DesktopCore, capture: Capture, monitor_id: Option<String>) -> Observation {
+fn publish(core: &DesktopCore, capture: Capture) -> Result<Observation, DesktopError> {
     let Capture {
+        privacy,
+        monitor_id,
         observation: mut obs,
         identity,
         geometry,
     } = capture;
+    let current = core.privacy.lock().unwrap();
+    if !Arc::ptr_eq(&current, &privacy) {
+        return Err(DesktopError::Cancelled);
+    }
     let mut history = core.history.lock().unwrap();
     obs.observation_id = core.sequence.fetch_add(1, Ordering::Relaxed) + 1;
     if let Some(pointer) = &mut obs.pointer {
         pointer.scroll = core.scroll.swap(0, Ordering::Relaxed);
     }
-    history.retain(|o| o.meta.monitors == obs.monitors);
+    // A revision lasts for one uninterrupted run on the same physical source.
+    // Returning to an earlier monitor must never revive its old targets.
+    let source_revision = match history.back() {
+        Some(last)
+            if last.meta.monitor_id == monitor_id
+                && last.meta.bounds == obs.bounds
+                && last.meta.monitors == obs.monitors =>
+        {
+            last.source_revision
+        }
+        _ => {
+            history.clear();
+            // Native bindings start at revision zero. Use the first sequence
+            // of each run so an evicted or previously visited source stays stale.
+            obs.observation_id - 1
+        }
+    };
     if history.len() == HISTORY_LEN {
         history.pop_front();
     }
@@ -576,6 +758,7 @@ fn publish(core: &DesktopCore, capture: Capture, monitor_id: Option<String>) -> 
         }
     }
     history.push_back(Slot {
+        source_revision,
         meta: ObservationMeta {
             observation_id: obs.observation_id,
             captured_at: obs.captured_at,
@@ -590,7 +773,7 @@ fn publish(core: &DesktopCore, capture: Capture, monitor_id: Option<String>) -> 
         geometry,
         pointer: obs.pointer,
     });
-    obs
+    Ok(obs)
 }
 
 /// Drop runs on task abort too, including while a drag is asleep between samples.
@@ -650,7 +833,7 @@ impl<D: Driver> Action<'_, D> {
 
     async fn preflight_for(&self, pin: &TargetBinding) -> Result<(), DesktopError> {
         self.check()?;
-        let check = self.driver.preflight_target(pin).await;
+        let check = self.driver.preflight(pin).await;
         self.check()?;
         match check {
             CheckResult::Matched => Ok(()),
@@ -723,6 +906,27 @@ impl<D: Driver> Action<'_, D> {
         Ok(())
     }
 
+    fn check_path(
+        monitors: &[MonitorInfo],
+        from: (i32, i32),
+        to: (i32, i32),
+    ) -> Result<(), DesktopError> {
+        REGIONS
+            .try_with(|map| map.check(monitors, from, to))
+            .unwrap_or(Ok(()))
+            .map_err(|reason| DesktopError::Preflight(reason.refusal_code()))
+    }
+
+    fn check_pointer(&self, target: (i32, i32)) -> Result<(), DesktopError> {
+        if REGIONS.try_with(|_| ()).is_ok() {
+            let (x, y, ..) = self.driver.pointer()?.ok_or(DesktopError::Preflight(
+                crate::control::RefusalCode::BoundaryUnresolved,
+            ))?;
+            Self::check_path(&self.driver.monitors()?, (x, y), target)?;
+        }
+        Ok(())
+    }
+
     fn resolve_current(&self, id: u64) -> Result<(), DesktopError> {
         self.driver.core().resolve(id, &self.driver.monitors()?)?;
         Ok(())
@@ -752,8 +956,14 @@ impl<D: Driver> Action<'_, D> {
         monitors: &[MonitorInfo],
     ) -> Result<(), DesktopError> {
         let Some((x, y, ..)) = self.driver.pointer()? else {
+            if REGIONS.try_with(|_| ()).is_ok() {
+                return Err(DesktopError::Preflight(
+                    crate::control::RefusalCode::BoundaryUnresolved,
+                ));
+            }
             return self.motion(target);
         };
+        Self::check_path(monitors, (x, y), target)?;
         if (x, y) == target {
             return Ok(());
         }
@@ -830,10 +1040,12 @@ impl<D: Driver> Action<'_, D> {
             {
                 continue;
             }
+            Self::check_path(monitors, last, point)?;
             self.motion(point)?;
             last = point;
         }
         // The display layout may have changed while this action was asleep.
+        Self::check_path(monitors, last, to)?;
         self.resolve_current(id)?;
         self.motion(to)?;
         let Some(pin) = destination else {
@@ -855,11 +1067,13 @@ impl<D: Driver> Action<'_, D> {
     }
 
     async fn run(&self, p: &Primitive) -> Result<(), DesktopError> {
+        if let Primitive::Release { button } = p {
+            return self.set(Held::Button(*button), false);
+        }
         self.check()?;
         let id = self.observation_id;
         let sampled = <dyn DesktopBackend>::sample_timing();
-        let monitors = if sampled && matches!(p, Primitive::Move { .. } | Primitive::Release { .. })
-        {
+        let monitors = if sampled && matches!(p, Primitive::Move { .. }) {
             // Capture validates the layout twice. Publishing a different layout
             // evicts every affected observation before another tick can use it.
             let history = self.driver.core().history.lock().unwrap();
@@ -871,8 +1085,11 @@ impl<D: Driver> Action<'_, D> {
         } else {
             self.driver.monitors()?
         };
+        if !sampled && let Ok(Some(point)) = EDGE.try_with(|edge| edge.target.anchor) {
+            Self::check_path(&monitors, point, point)?;
+        }
         let (bounds, identified) = self.driver.core().resolve(id, &monitors)?;
-        if !identified && !matches!(p, Primitive::Release { .. }) {
+        if !identified {
             return Err(DesktopError::Unavailable(
                 "Foreground window unavailable".into(),
             ));
@@ -890,6 +1107,7 @@ impl<D: Driver> Action<'_, D> {
             Primitive::Move { point } => {
                 let target = target_pixel(*point)?;
                 if sampled {
+                    self.check_pointer(target)?;
                     self.motion(target)?;
                 } else {
                     self.glide_to(id, target, &monitors).await?;
@@ -897,9 +1115,12 @@ impl<D: Driver> Action<'_, D> {
             }
             Primitive::Press { button } => {
                 self.preflight().await?;
+                if let Some(anchor) = self.target().and_then(|pin| pin.anchor) {
+                    self.check_pointer(anchor)?;
+                }
                 self.set(Held::Button(*button), true)?;
             }
-            Primitive::Release { button } => self.set(Held::Button(*button), false)?,
+            Primitive::Release { .. } => unreachable!(),
             Primitive::Click {
                 point,
                 button,
@@ -929,6 +1150,7 @@ impl<D: Driver> Action<'_, D> {
                         return Err(DesktopError::Cancelled);
                     }
                     self.preflight().await?;
+                    self.check_pointer(target)?;
                     self.driver.click_count(i);
                     self.set(Held::Button(*button), true)?;
                     let pressed = Instant::now();
@@ -942,6 +1164,7 @@ impl<D: Driver> Action<'_, D> {
             Primitive::Drag { from, to, button } => {
                 let from = target_pixel(*from)?;
                 let to = target_pixel(*to)?;
+                Self::check_path(&monitors, from, to)?;
                 let destination = EDGE
                     .try_with(|edge| edge.destination.clone())
                     .ok()
@@ -956,6 +1179,7 @@ impl<D: Driver> Action<'_, D> {
                     self.preflight_for(pin).await?;
                 }
                 self.preflight().await?;
+                self.check_pointer(from)?;
                 self.set_at(Held::Button(*button), true, Some(from))?;
                 if let Err(error) = self
                     .travel(id, from, to, &monitors, destination.as_ref())
@@ -987,6 +1211,7 @@ impl<D: Driver> Action<'_, D> {
                         self.resolve_current(id)?;
                     }
                     self.preflight().await?;
+                    self.check_pointer(target)?;
                     self.driver.wheel(delta.signum())?;
                     self.dispatched();
                     self.driver.core().wheel(delta.signum());
@@ -1023,7 +1248,49 @@ impl<D: Driver> Action<'_, D> {
     }
 }
 
+impl VisibilityOutcome {
+    pub(super) fn require_coverage(self) -> Result<(), DesktopError> {
+        match self {
+            Self::Allowed => Ok(()),
+            Self::IncompleteCoverage { platform } => Err(DesktopError::Unavailable(format!(
+                "Incomplete observation coverage on {platform}"
+            ))),
+            other => Err(DesktopError::Unavailable(format!(
+                "App exclusion coverage failed: {other:?}"
+            ))),
+        }
+    }
+}
+
 impl<D: Driver> DesktopBackend for D {
+    fn visibility_revision(&self) -> u64 {
+        self.core().visibility_revision.load(Ordering::Acquire)
+    }
+
+    fn configure_boundaries(&self, settings: &crate::config::BoundariesConfig) {
+        let core = self.core();
+        let mut current = core.privacy.lock().unwrap();
+        let mut next = current.as_ref().clone();
+        for app in &settings.private_apps {
+            if !next.excluded_apps.contains(app) {
+                next.excluded_apps.push(app.clone());
+            }
+        }
+        let allow = !settings.protect_password_managers;
+        if core.allow_password_managers.load(Ordering::Acquire) != allow || next != **current {
+            core.allow_password_managers.store(allow, Ordering::Release);
+            self.replace_visibility(&mut current, next);
+        } else {
+            self.register_visibility(&current);
+        }
+    }
+
+    fn source_revision(&self, observation_id: u64) -> u64 {
+        self.core()
+            .source_revision(observation_id)
+            .unwrap_or_default()
+    }
+
     fn supports_hold(&self) -> bool {
         let caps = self.caps();
         self.supports_bounded_hold()
@@ -1082,8 +1349,10 @@ impl<D: Driver> DesktopBackend for D {
                 action.preflight_for(&target).await?;
                 if matches!(input, Held::Button(_)) {
                     let (x, y) = target.anchor.ok_or(DesktopError::StaleObservation(0))?;
+                    action.check_pointer((x, y))?;
                     driver.move_to(x, y)?;
                     action.preflight_for(&target).await?;
+                    action.check_pointer((x, y))?;
                 }
                 action.set_at(input, true, target.anchor)?;
             }
@@ -1110,24 +1379,50 @@ impl<D: Driver> DesktopBackend for D {
     }
 
     fn configure_exclusions(&self, apps: &[String]) -> Result<(), DesktopError> {
-        if !apps.is_empty()
-            && self.core().exclusions.get_or_init(|| {
-                self.retire_native_captures();
-                apps.to_vec()
-            }) != apps
+        if apps.is_empty() || self.core().privacy().excluded_apps == apps {
+            return Ok(());
+        }
+        self.configure_visibility(&PrivacyConfig {
+            excluded_apps: apps.to_vec(),
+            ..Default::default()
+        })
+    }
+
+    fn configure_visibility(&self, privacy: &PrivacyConfig) -> Result<(), DesktopError> {
+        let core = self.core();
+        let mut current = core.privacy.lock().unwrap();
+        if current.as_ref() == privacy {
+            return Ok(());
+        }
+        // Some entry points bind exclusions before Owner supplies the complete policy.
+        if current.has_allowlist()
+            || (!current.excluded_apps.is_empty() && current.excluded_apps != privacy.excluded_apps)
         {
             return Err(DesktopError::Unavailable(
                 "Desktop already bound to another privacy policy".into(),
             ));
         }
+        self.replace_visibility(&mut current, privacy.clone());
         Ok(())
     }
 
     fn app_coverage(&self, source: Rect, excluded_apps: &[String]) -> AppCoverage {
-        if excluded_apps.is_empty() {
+        if !self.core().allow_password_managers.load(Ordering::Acquire)
+            && self.password_manager_visible(source)
+        {
+            return AppCoverage::Excluded;
+        }
+        let mut privacy = self.core().privacy();
+        if !excluded_apps.is_empty() && excluded_apps != privacy.excluded_apps {
+            Arc::make_mut(&mut privacy)
+                .excluded_apps
+                .extend_from_slice(excluded_apps);
+        }
+        if privacy.is_default() {
             AppCoverage::Covered
         } else {
-            self.probe_app_exclusion(source, excluded_apps)
+            self.probe_app_exclusion(source, ObservationAllowlist(&privacy))
+                .into()
         }
     }
 
@@ -1140,7 +1435,16 @@ impl<D: Driver> DesktopBackend for D {
         anchor: (i32, i32),
         foreground: &WindowIdentity,
     ) -> Option<WindowIdentity> {
-        self.hit_test(anchor, foreground)
+        let hit = self.hit_test(anchor, foreground)?;
+        let privacy = self.core().privacy();
+        (privacy.is_default()
+            || self.window_visibility(
+                ObservationAllowlist(&privacy),
+                &hit.id,
+                hit.app.as_deref(),
+                None,
+            ) == VisibilityOutcome::Allowed)
+            .then_some(hit)
     }
 
     fn window_geometry(&self, observation_id: u64) -> Option<WindowGeometry> {
@@ -1162,18 +1466,64 @@ impl<D: Driver> DesktopBackend for D {
     }
 
     fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
-        self.preflight_target(target)
+        let id = target.observation.observation_id.get();
+        Box::pin(async move {
+            let current =
+                || self.core().source_revision(id) == Some(target.evidence.source_revision);
+            if !current() {
+                return CheckResult::Changed;
+            }
+            let result = self.preflight_target(target).await;
+            if result == CheckResult::Matched && !current() {
+                return CheckResult::Changed;
+            }
+            result
+        })
     }
 
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         Box::pin(async move {
             // Only a live caller can publish pixels or consume the scroll delta.
-            let monitor_id = request.monitor_id.clone();
-            Ok(publish(
-                self.core(),
-                capture(self, request).await?,
-                monitor_id,
-            ))
+            publish(self.core(), capture(self, request).await?)
+        })
+    }
+
+    fn capture_bounds(
+        &self,
+        request: &CaptureRequest,
+    ) -> BoxFuture<'_, Option<CaptureBoundsResult>> {
+        let driver = self.clone();
+        let monitor_id = request.monitor_id.clone();
+        let full_desktop = request.full_desktop;
+        Box::pin(async move {
+            let result = tokio::task::spawn_blocking(
+                move || -> Result<(Option<String>, Rect), DesktopError> {
+                    let monitors = driver.monitors()?;
+                    let mapper = CoordinateMapper::new(monitors)?;
+                    let core = driver.core();
+                    let privacy = core.privacy();
+                    let monitor_id = match monitor_id {
+                        None if !full_desktop
+                            && core.default_capture_source
+                                == DefaultCaptureSource::ForegroundDisplay =>
+                        {
+                            let bounds = driver
+                                .active_window(&privacy.excluded_apps)?
+                                .and_then(|(w, _)| w.bounds);
+                            mapper
+                                .select_foreground_display(bounds)
+                                .map(|m| m.id.clone())
+                        }
+                        explicit => explicit,
+                    };
+                    let bounds = mapper.bounds(monitor_id.as_deref())?;
+                    Ok((monitor_id, bounds))
+                },
+            )
+            .await
+            .map_err(|e| DesktopError::Backend(e.to_string()))
+            .and_then(|res| res);
+            Some(result)
         })
     }
 
@@ -1181,7 +1531,13 @@ impl<D: Driver> DesktopBackend for D {
         &self,
         request: CaptureRequest,
     ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
-        Box::pin(async move { Ok(capture(self, request).await?.observation) })
+        Box::pin(async move {
+            let sample = capture(self, request).await?;
+            if !Arc::ptr_eq(&self.core().privacy(), &sample.privacy) {
+                return Err(DesktopError::Cancelled);
+            }
+            Ok(sample.observation)
+        })
     }
 
     fn wait_passive_captures_idle(&self) -> BoxFuture<'_, ()> {
@@ -1273,8 +1629,20 @@ impl<D: Driver> DesktopBackend for D {
     fn list_windows(&self) -> BoxFuture<'_, Result<Option<Vec<FocusCandidate>>, DesktopError>> {
         Box::pin(async move {
             let mut windows = Driver::list_windows(self).await?;
-            if let (Some(apps), Some(list)) = (self.core().exclusions.get(), &mut windows) {
-                list.retain(|w| !w.excluded(apps));
+            if let Some(list) = &mut windows {
+                let privacy = self.core().privacy();
+                list.retain(|w| {
+                    !w.id.trim().is_empty()
+                        && !self.core().protects(w.app.as_deref())
+                        && (privacy.is_default()
+                            || (!w.excluded(&privacy.excluded_apps)
+                                && self.window_visibility(
+                                    ObservationAllowlist(&privacy),
+                                    &w.id,
+                                    w.app.as_deref(),
+                                    w.class.as_deref(),
+                                ) == VisibilityOutcome::Allowed))
+                });
             }
             Ok(windows)
         })
@@ -1289,6 +1657,62 @@ impl<D: Driver> DesktopBackend for D {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_glide_uses_current_cursor_and_release_needs_no_display() {
+        let desktop = FakeDesktop::new();
+        let frame = desktop.observe(Default::default()).await.unwrap();
+        let regions = Arc::new(RegionMap::new(&[crate::config::BlockedRegion {
+            display: "primary".into(),
+            x: 600,
+            y: 0,
+            width: 15,
+            height: 720,
+        }]));
+        regions.bind(&frame.monitors);
+        let button = MouseButton::Left;
+        let apply = |id, primitive| desktop.apply(id, primitive, CancellationToken::new());
+        // A user moved the pointer after the admission sample.
+        desktop.inject_physical(InputKind::Motion { dx: 800., dy: 0. });
+        let point = NormPoint { x: 0.1, y: 0.2 };
+        let movement = apply(frame.observation_id, Primitive::Move { point });
+        let result = <dyn DesktopBackend>::with_sample_timing(<dyn DesktopBackend>::with_regions(
+            &regions, movement,
+        ))
+        .await;
+        assert!(matches!(
+            result,
+            Err(DesktopError::Preflight(
+                crate::control::RefusalCode::PolicyDenied
+            ))
+        ));
+        let click = Primitive::Click {
+            point,
+            button,
+            count: 1,
+        };
+        let result =
+            <dyn DesktopBackend>::with_regions(&regions, apply(frame.observation_id, click)).await;
+        assert!(matches!(
+            result,
+            Err(DesktopError::Preflight(
+                crate::control::RefusalCode::PolicyDenied
+            ))
+        ));
+        assert_eq!(desktop.pointer().unwrap().unwrap().0, 800);
+        assert!(desktop.recorded().is_empty());
+        apply(frame.observation_id, Primitive::Press { button })
+            .await
+            .unwrap();
+        assert_eq!(desktop.held_buttons(), [button]);
+        let mut monitors = frame.monitors;
+        monitors[0].bounds.height -= 1;
+        desktop.set_monitors(monitors).unwrap();
+        <dyn DesktopBackend>::with_regions(&regions, apply(0, Primitive::Release { button }))
+            .await
+            .unwrap();
+        assert!(desktop.held_buttons().is_empty());
+    }
 
     #[test]
     fn only_physical_non_repeat_f8_edges_change_the_latch() {
@@ -1473,6 +1897,13 @@ mod tests {
         fn native_captures_idle(&self) -> bool {
             !self.native_pending.load(Ordering::Acquire)
         }
+        fn probe_app_exclusion(
+            &self,
+            source: Rect,
+            policy: ObservationAllowlist<'_>,
+        ) -> VisibilityOutcome {
+            self.desktop.probe_app_exclusion(source, policy)
+        }
         fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
             self.capture_start.get_or_init(Instant::now);
             let frame = self.desktop.capture(bounds)?;
@@ -1610,6 +2041,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn policy_binding_and_background_changes_discard_inflight_pixels() {
+        for bind in [false, true] {
+            let privacy = PrivacyConfig {
+                allowed_apps: vec!["Fake".into()],
+                ..Default::default()
+            };
+            let mut driver = RecordedDriver::default();
+            driver.desktop.set_windows(Some(vec![]));
+            if !bind {
+                driver.configure_visibility(&privacy).unwrap();
+            }
+            driver.during_capture = Some(Arc::new(move |desktop| {
+                if bind {
+                    desktop.configure_visibility(&privacy).unwrap();
+                } else {
+                    desktop.set_windows(Some(vec![FocusCandidate {
+                        id: "2".into(),
+                        app: Some("Other".into()),
+                        class: None,
+                        title: String::new(),
+                    }]));
+                }
+            }));
+            assert!(driver.observe(Default::default()).await.is_err());
+            assert!(driver.core().metadata().is_empty());
+            driver.during_capture = None;
+            driver.desktop.set_windows(Some(vec![]));
+            assert_eq!(
+                driver
+                    .observe(Default::default())
+                    .await
+                    .unwrap()
+                    .observation_id,
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn capture_rejects_drift_before_allocating_an_id() {
         let changes: [fn(&FakeDesktop); 4] = [
             |d| d.set_active_window(None),
@@ -1715,7 +2185,7 @@ mod tests {
                 .unwrap()
                 .supervision
                 .unwrap()
-                .review
+                .handoff
                 .unwrap()
                 .handoff_ready
         };
@@ -1842,7 +2312,7 @@ mod tests {
                 binding,
                 topology_revision: 1,
                 layout_revision: 1,
-                source_revision: 0,
+                source_revision: driver.source_revision(frame.observation_id),
                 foreground: Some(foreground.clone()),
                 geometry: driver.window_geometry(frame.observation_id),
                 hit: Some(foreground.clone()),

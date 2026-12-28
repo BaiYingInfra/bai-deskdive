@@ -1,5 +1,5 @@
 use deskdive::control::RefusalCode;
-use deskdive::desktop::{DesktopError, InputSource, Rect, TextEntryEvidence};
+use deskdive::desktop::{DesktopError, InputSource, MouseButton, Rect, TextEntryEvidence};
 use deskdive::subprocess;
 #[path = "../src/desktop/macos/ax_worker.rs"]
 mod ax_worker;
@@ -140,18 +140,22 @@ fn conflicting_protected_or_failed_focus_cannot_clear_entry_or_offer_recovery() 
 }
 
 #[test]
-fn unknown_focus_is_evidence_only_and_never_discloses_the_target_on_rejection() {
+fn ordinary_unknown_editability_requires_an_identity_and_never_discloses_it_on_rejection() {
     use TextEntryEvidence::*;
-    protected::require_clear(Clear).unwrap();
+    protected::check_entry(Clear).unwrap();
+    let unknown = |id: &str| UnknownFocus {
+        application: "TextEdit".into(),
+        window_id: id.into(),
+    };
+    protected::check_entry(unknown("1432")).unwrap();
     for evidence in [
-        UnknownFocus {
-            application: "TextEdit".into(),
-            window_id: "1432".into(),
-        },
+        unknown(""),
+        unknown("0"),
+        unknown("bad"),
         Protected,
         Unavailable,
     ] {
-        let error = protected::require_clear(evidence).unwrap_err().to_string();
+        let error = protected::check_entry(evidence).unwrap_err().to_string();
         assert!(!error.contains("TextEdit") && !error.contains("1432"));
     }
 }
@@ -195,8 +199,6 @@ fn protected_input_requires_positive_focus_evidence() {
 }
 #[path = "../src/desktop/macos/filter.rs"]
 mod filter;
-#[path = "../src/desktop/macos/review.rs"]
-mod review;
 
 #[test]
 fn resident_observation_requires_an_explicit_nonzero_timeout() {
@@ -309,161 +311,6 @@ fn missing_canvas_distinguishes_unchanged_damage_from_clear_or_rebuild() {
 }
 
 #[test]
-fn appkit_and_quartz_corroborate_one_physical_release_in_either_delivery_order() {
-    use review::{Edge, Evidence, Target};
-    use std::time::Duration;
-    use tokio::time::Instant;
-    let presented_at = Instant::now();
-    let target = Target {
-        presentation_id: 42,
-        button: r(30, 20, 10, 8),
-        presented_at,
-        deadline: presented_at + Duration::from_secs(5),
-    };
-    let down = Edge {
-        number: 7,
-        source_id: 1,
-        timestamp_ns: 123_000_000_000,
-        pressed: true,
-    };
-    let up = Edge {
-        pressed: false,
-        timestamp_ns: down.timestamp_ns + 1,
-        ..down
-    };
-    assert!(up.physical(InputSource::Physical));
-    assert!(!up.physical(InputSource::ExternalInjected));
-    assert!(!up.physical(InputSource::Synthetic));
-    assert!(
-        !Edge {
-            timestamp_ns: 0,
-            ..up
-        }
-        .physical(InputSource::Physical)
-    );
-    assert!(down.matches_appkit(7, 123.));
-    assert!(!down.matches_appkit(8, 123.));
-    assert!(!down.matches_appkit(7, 123.001));
-    let eligible = presented_at + Duration::from_millis(250);
-    let local = (31, 27);
-    let mut evidence = Evidence::default();
-    evidence.present(Some(target));
-    evidence.appkit(down, local, eligible);
-    assert!(evidence.take().is_none());
-    assert!(evidence.tap(down, eligible));
-    let press = evidence.take().unwrap();
-    assert_eq!(
-        (press.presentation_id, press.edge, press.local),
-        (42, down, local)
-    );
-    evidence.present(Some(target));
-    let received = eligible + Duration::from_millis(50);
-    assert!(!evidence.tap(up, received));
-    assert!(evidence.take().is_none());
-    evidence.appkit(up, local, eligible + Duration::from_nanos(1));
-    let release = evidence.take().unwrap();
-    assert_eq!(release.edge, up);
-    assert_eq!(release.received_at, received);
-    assert!(evidence.take().is_none());
-    let appkit = include_str!("../src/overlay/macos/appkit.rs");
-    let emit = function_body(appkit, "fn collect_review_edges(");
-    assert!(emit.contains("UiInput::ReviewEdge") && emit.contains("NativeEventOrder::MacOs"));
-    assert!(emit.contains("received_at: hit.received_at"));
-    assert!(
-        function_body(
-            include_str!("../src/overlay/macos.rs"),
-            "fn confirms_on_release("
-        )
-        .contains("true")
-    );
-}
-
-#[test]
-fn stale_reordered_unmatched_or_replaced_review_edges_never_supply_a_release() {
-    use review::{Edge, Evidence, Target};
-    use std::time::Duration;
-    use tokio::time::Instant;
-    let start = Instant::now();
-    let target = Target {
-        presentation_id: 9,
-        button: r(1, 2, 10, 10),
-        presented_at: start,
-        deadline: start + Duration::from_secs(1),
-    };
-    let at = start + Duration::from_millis(300);
-    let down = Edge {
-        number: 8,
-        source_id: 1,
-        timestamp_ns: 500,
-        pressed: true,
-    };
-    let up = Edge {
-        timestamp_ns: 501,
-        pressed: false,
-        ..down
-    };
-    let local = (2, 2);
-    let armed = || {
-        let mut evidence = Evidence::default();
-        evidence.present(Some(target));
-        evidence.tap(down, at);
-        evidence.appkit(down, local, at);
-        assert_eq!(evidence.take().unwrap().edge, down);
-        evidence
-    };
-    for edge in [
-        Edge {
-            timestamp_ns: 499,
-            ..up
-        },
-        Edge {
-            timestamp_ns: 500,
-            ..up
-        },
-        Edge { source_id: 2, ..up },
-        Edge { number: 9, ..up },
-    ] {
-        let mut evidence = armed();
-        evidence.appkit(edge, local, at);
-        evidence.tap(edge, at);
-        assert!(evidence.take().is_none());
-    }
-    for replaced in [
-        None,
-        Some(Target {
-            presentation_id: 10,
-            ..target
-        }),
-    ] {
-        let mut evidence = armed();
-        evidence.present(replaced);
-        evidence.tap(up, at);
-        evidence.appkit(up, local, at);
-        assert!(evidence.take().is_none());
-    }
-    let mut mismatch = armed();
-    mismatch.tap(up, at);
-    mismatch.appkit(
-        Edge {
-            timestamp_ns: 502,
-            ..up
-        },
-        local,
-        at,
-    );
-    assert!(mismatch.take().is_none());
-    let mut outside = armed();
-    outside.tap(up, at);
-    outside.appkit(up, (11, 2), at);
-    assert!(outside.take().is_none());
-    let mut stale = Evidence::default();
-    stale.present(Some(target));
-    stale.tap(down, at);
-    stale.appkit(down, local, start + Duration::from_millis(249));
-    assert!(stale.take().is_none());
-}
-
-#[test]
 fn unqualified_webview_preview_and_interactive_menu_or_dialog_block_the_anchor() {
     let own = std::process::id() as i32;
     for (owner, title, pid, id) in [
@@ -478,8 +325,84 @@ fn unqualified_webview_preview_and_interactive_menu_or_dialog_block_the_anchor()
     }
     assert!(filter::is_canvas(7, own, 7));
     let hit = function_body(MAC_SCREEN, "fn window_in_list(");
-    assert!(hit.contains("if !filter::is_canvas("));
+    assert!(hit.contains("!filter::is_canvas("));
     assert!(!hit.contains("kCGWindowAlpha") && !hit.contains("WKWebView"));
+}
+
+#[test]
+fn only_proven_transparent_foreign_auxiliaries_can_be_checked_through() {
+    use filter::transparent_auxiliary;
+    let own = std::process::id() as i32;
+    let foreign = own + 1;
+    for layer in [-1, 1, 25] {
+        assert!(transparent_auxiliary(layer, foreign, 5, Some(0.)));
+        for alpha in [
+            None,
+            Some(f64::NAN),
+            Some(-0.1),
+            Some(f64::MIN_POSITIVE),
+            Some(1.),
+        ] {
+            assert!(!transparent_auxiliary(layer, foreign, 5, alpha));
+        }
+        for (pid, id) in [(own, 5), (0, 5), (-1, 5), (foreign, 0)] {
+            assert!(!transparent_auxiliary(layer, pid, id, Some(0.)));
+        }
+    }
+    assert!(!transparent_auxiliary(0, foreign, 5, Some(0.)));
+    let scan = function_body(MAC_SCREEN, "fn window_in_list(");
+    let (before, after) = scan.split_once("filter::transparent_auxiliary(").unwrap();
+    assert!(before.contains("own_window_at_anchor"));
+    assert!(before.contains("excluded_auxiliary_window"));
+    assert!(after.contains("verify_hit = true"));
+    assert!(after.contains("occluded_by_auxiliary_window"));
+    let preflight = function_body(MAC_SCREEN, "fn preflight(");
+    assert!(preflight.contains("hit.confirm_pid"));
+    let verify = function_body(MAC_DRIVER, "fn preflight_target<'a>(");
+    assert!(verify.contains("ax_worker::confirm_hit("));
+    assert!(verify.contains("ax_quartz_hit_unverified"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_activation_click_consumes_one_pair_and_retires_the_observation() {
+    use tokio::time::{Duration, Instant, advance};
+    let point = (-20, 12);
+    let mut clicks = filter::Clicks::default();
+    let button = MouseButton::Left;
+    clicks.bind(point, false);
+    assert!(clicks.begin(point, button).unwrap());
+    clicks.released(button).unwrap();
+    clicks.bind(point, true);
+    assert!(clicks.begin((-19, 12), button).is_err());
+    clicks.count = 2;
+    clicks.bind(point, true);
+    assert!(clicks.begin(point, button).is_err());
+    clicks.count = 1;
+    clicks.bind(point, true);
+    let before = Instant::now();
+    assert!(clicks.begin(point, button).unwrap());
+    clicks.released(MouseButton::Right).unwrap();
+    assert!(!clicks.needs_observation(before));
+    let error = clicks.released(button).unwrap_err();
+    assert!(matches!(error, DesktopError::Backend(ref reason) if reason.contains("Re-observe")));
+    assert_eq!(clicks.count, 0);
+    assert!(!clicks.begin(point, button).unwrap());
+    clicks.released(button).unwrap();
+    clicks.reset();
+    assert!(clicks.needs_observation(before));
+    advance(Duration::from_millis(1)).await;
+    assert!(!clicks.needs_observation(Instant::now()));
+    let action = function_body(MAC_DRIVER, "fn button(&self,");
+    let (post, released) = action.split_once("self.post_button(").unwrap();
+    assert!(post.contains("clicks.begin(") || post.contains(".begin("));
+    assert!(released.contains(".released(button)"));
+    assert!(!released.contains("post_button("));
+    let cleanup = function_body(MAC_DRIVER, "fn priority_release(");
+    assert!(cleanup.contains("self.button_needs_release(*button)"));
+    assert!(!cleanup.contains("preflight"));
+    assert!(
+        function_body(MAC_SCREEN, "fn preflight(").contains("needs_observation(pin.captured_at)")
+    );
 }
 
 #[test]
@@ -760,31 +683,31 @@ fn monitor_falls_back_to_geometry_only_for_unknown_targets() {
 }
 
 #[test]
-fn mismatched_quartz_window_needs_a_physical_hit_on_our_live_trusted_pill() {
+fn only_physical_hits_on_live_hud_windows_are_exempt_from_takeover() {
     use InputSource::*;
     use filter::Hit::*;
     let own = i64::from(std::process::id());
     let hit = |source, target, recipient, region| {
         filter::button_on_overlay(source, [1, 2, 3], target, recipient, region)
     };
-    assert!(hit(Physical, 9, own, TrustedPill));
-    assert!(hit(Physical, 2, 0, TrustedPill));
+    assert!(hit(Physical, 0, own, Pill));
+    assert!(hit(Physical, 2, 0, Pill));
     assert!(hit(Physical, 0, 0, Panel));
-    assert!(!hit(Physical, 9, 0, TrustedPill));
+    assert!(!hit(Physical, 9, 0, Pill));
     for region in [Pill, Panel, Outside] {
         assert!(!hit(Physical, 9, own, region));
     }
     for target in [0, 2, 9] {
-        assert!(!hit(Physical, target, own + 1, TrustedPill));
-        assert!(!hit(ExternalInjected, target, own, TrustedPill));
-        assert!(!hit(Synthetic, target, own, TrustedPill));
+        assert!(!hit(Physical, target, own + 1, Pill));
+        assert!(!hit(ExternalInjected, target, own, Pill));
+        assert!(!hit(Synthetic, target, own, Pill));
     }
     assert!(!filter::button_on_overlay(
         Physical,
         [1, 0, 3],
         9,
         own,
-        TrustedPill
+        Pill
     ));
 }
 
@@ -1338,7 +1261,7 @@ fn quartz_physical_f8_latch_survives_injected_edges_and_autorepeat() {
 }
 
 #[tokio::test]
-async fn reviewed_dual_no_value_is_scoped_to_the_exact_focus_and_action() {
+async fn dual_no_value_allows_entry_until_the_target_changes_or_becomes_unsafe() {
     use TextEntryEvidence::*;
     use std::future::ready;
 
@@ -1350,12 +1273,12 @@ async fn reviewed_dual_no_value_is_scoped_to_the_exact_focus_and_action() {
     };
     let absent = protected::ax_attribute(-25212, None);
     let evidence = |id| protected::merge_focus(focus(id), absent, absent, focus(id));
-    let reviewed = evidence(42);
-    assert!(matches!(reviewed, UnknownFocus { .. }));
-    for changed in [evidence(43), Clear, Protected, Unavailable] {
-        let mut samples = [reviewed.clone(), changed, reviewed.clone()].into_iter();
+    let initial = evidence(42);
+    assert!(matches!(initial, UnknownFocus { .. }));
+    for changed in [evidence(43), Protected, Unavailable] {
+        let mut samples = [initial.clone(), changed, initial.clone()].into_iter();
         let mut posted = String::new();
-        protected::with_reviewed_focus(reviewed.clone(), async {
+        protected::with_entry_target(initial.clone(), async {
             let result = protected::type_text(
                 "你好x",
                 || ready(Ok(samples.next().unwrap())),
@@ -1368,36 +1291,30 @@ async fn reviewed_dual_no_value_is_scoped_to_the_exact_focus_and_action() {
             assert!(result.is_err());
             assert_eq!(posted, "你");
             assert_eq!(samples.len(), 1);
-            // Even a return to the originally reviewed window needs fresh assent.
-            assert!(protected::require_clear(reviewed.clone()).is_err());
         })
         .await;
     }
-    protected::with_reviewed_focus(reviewed.clone(), async {
-        protected::guard_key_down(
-            "v",
-            &["Cmd".into()],
-            &Default::default(),
-            &Default::default(),
-            ready(Ok(reviewed.clone())),
-        )
-        .await
-        .unwrap();
-    })
-    .await;
-    assert!(protected::require_clear(reviewed).is_err());
+    protected::guard_key_down(
+        "v",
+        &["Cmd".into()],
+        &Default::default(),
+        &Default::default(),
+        ready(Ok(initial)),
+    )
+    .await
+    .unwrap();
 }
 
 mod entry_policy {
     use super::{TextEntryEvidence, protected, support};
     use deskdive::{
         control::{
-            Action, ControlConfig, ControlHandle, ResultMsg, SessionState, UnknownTextFocus,
-            Update, start_control,
+            Action, ControlConfig, ControlHandle, HeldInputs, ResultMsg, SessionState, Update,
+            start_control,
         },
         desktop::*,
         models::{ModelBundle, NoopDecider},
-        overlay::{NoopOverlay, Overlay},
+        overlay::NoopOverlay,
     };
     use futures::{future::BoxFuture, stream::BoxStream};
     use std::sync::{Arc, Mutex, atomic::Ordering};
@@ -1406,10 +1323,11 @@ mod entry_policy {
     struct Quartz {
         io: Arc<support::Harness>,
         entry: Mutex<TextEntryEvidence>,
+        held: Mutex<HeldInputs>,
     }
 
     // Only the native evidence and capability are injected. Owner admission,
-    // policy, review construction and resolution all use the real runtime.
+    // policy and private handoff all use the real runtime.
     impl DesktopBackend for Quartz {
         fn capabilities(&self) -> Capabilities {
             let mut caps = self.io.capabilities();
@@ -1446,30 +1364,30 @@ mod entry_policy {
         }
 
         fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            *self.held.lock().unwrap() = HeldInputs::default();
             self.io.release_all_inputs()
+        }
+
+        fn held_inputs(&self) -> Option<HeldInputs> {
+            Some(self.held.lock().unwrap().clone())
         }
     }
 
     async fn start(
         entry: TextEntryEvidence,
         config: ControlConfig,
-        trusted_review: bool,
     ) -> (Arc<Quartz>, ControlHandle) {
         let io = Arc::new(support::Harness::default());
         io.window.store(42, Ordering::Relaxed);
         let desktop = Arc::new(Quartz {
             io: io.clone(),
             entry: Mutex::new(entry),
+            held: Mutex::default(),
         });
-        let overlay: Arc<dyn Overlay> = if trusted_review {
-            io.clone()
-        } else {
-            Arc::new(NoopOverlay::default())
-        };
         let control = start_control(
             config,
             desktop.clone(),
-            overlay,
+            Arc::new(NoopOverlay::default()),
             None,
             ModelBundle {
                 decider: Arc::new(NoopDecider),
@@ -1501,8 +1419,7 @@ mod entry_policy {
         // backing pixels using the scale of the display under the pointer.
         for scale in [1_u64, 2] {
             for hz in [45, 50, 55, 89] {
-                let (desktop, owner) =
-                    start(TextEntryEvidence::Clear, support::config(), false).await;
+                let (desktop, owner) = start(TextEntryEvidence::Clear, support::config()).await;
                 owner.command("watch".into()).await.unwrap();
                 let base = Instant::now();
                 let motion = |us, pid, data, points: f64| {
@@ -1517,6 +1434,8 @@ mod entry_policy {
                     })
                 };
                 motion(0, 0, 0, 6. / scale as f64);
+                assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
+                desktop.held.lock().unwrap().buttons.push(MouseButton::Left);
                 // Discard the previous displacement, cancel jitter, then
                 // interleave two origins that must not advance the window.
                 motion(250_000, 0, 0, -1.);
@@ -1575,25 +1494,48 @@ mod entry_policy {
     }
 
     #[tokio::test]
-    async fn quartz_floor_blocks_text_and_both_paste_chords_even_with_optional_evidence_policy() {
-        for (entry, reason) in [
-            (TextEntryEvidence::Unavailable, "entry_evidence_required"),
-            (unknown_focus(), "entry_evidence_required"),
-            (TextEntryEvidence::Protected, "protected_entry"),
-        ] {
-            let (desktop, control) = start(entry, support::config(), true).await;
-            for update in text_actions() {
-                let result = submit(&control, update).await;
-                assert!(
-                    matches!(result, ResultMsg::Failed(ref value) if value == reason),
-                    "{result:?}"
-                );
-                assert_eq!(control.status().await.unwrap().review_id, None);
-                if reason == "protected_entry" {
-                    assert!(control.resume().await.is_err());
-                    control.resume_local().await.unwrap();
-                }
-            }
+    async fn unknown_editability_admits_text_and_paste_only_for_the_observed_window() {
+        for update in text_actions() {
+            let (desktop, control) = start(unknown_focus(), support::config()).await;
+            let result = submit(&control, update).await;
+            assert!(
+                matches!(
+                    result,
+                    ResultMsg::Executed { .. }
+                        | ResultMsg::Verified(_)
+                        | ResultMsg::AppliedUnverified { .. }
+                ),
+                "{result:?}"
+            );
+            assert!(!desktop.io.applied.lock().unwrap().is_empty());
+            assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+            control.stop().await.unwrap();
+        }
+        let (desktop, control) = start(unknown_focus(), support::config()).await;
+        desktop.io.window.store(43, Ordering::Relaxed);
+        assert!(
+            matches!(submit(&control, chord(&["a"])).await, ResultMsg::Failed(ref reason) if reason == "stale_target")
+        );
+        assert!(desktop.io.applied.lock().unwrap().is_empty());
+        control.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn secure_entry_requires_private_handoff_for_text_and_paste() {
+        for update in text_actions() {
+            let (desktop, control) = start(TextEntryEvidence::Protected, support::config()).await;
+            let result = submit(&control, update).await;
+            assert!(
+                matches!(result, ResultMsg::Failed(ref reason) if reason == "protected_entry"),
+                "{result:?}"
+            );
+            let status = control.status().await.unwrap();
+            assert_eq!(status.state, SessionState::Paused);
+            let handoff = status.supervision.unwrap().handoff.unwrap();
+            assert!(handoff.local_resume_required);
+            assert_eq!(handoff.handoff_ready, Some(true));
+            assert!(control.resume().await.is_err());
+            control.resume_local().await.unwrap();
             assert!(desktop.io.applied.lock().unwrap().is_empty());
             control.stop().await.unwrap();
         }
@@ -1601,7 +1543,7 @@ mod entry_policy {
 
     #[tokio::test]
     async fn protected_finding_survives_a_timeout_for_the_same_quartz_target() {
-        let (desktop, control) = start(TextEntryEvidence::Protected, support::config(), true).await;
+        let (desktop, control) = start(TextEntryEvidence::Protected, support::config()).await;
         // The simulated probe supplies no AX window identity. Establish it before entry.
         control.observe(Default::default()).await.unwrap();
         assert!(matches!(
@@ -1619,6 +1561,12 @@ mod entry_policy {
             );
             control.resume_local().await.unwrap();
         }
+        *desktop.entry.lock().unwrap() = unknown_focus();
+        assert!(matches!(
+            submit(&control, chord(&["a"])).await,
+            ResultMsg::Failed(ref reason) if reason == "protected_entry"
+        ));
+        control.resume_local().await.unwrap();
         assert!(desktop.io.applied.lock().unwrap().is_empty());
         // A newer matching clear sample can actually admit input again.
         *desktop.entry.lock().unwrap() = TextEntryEvidence::Clear;
@@ -1637,56 +1585,6 @@ mod entry_policy {
             desktop.io.applied.lock().unwrap().as_slice(),
             [(_, Primitive::Key { chord })] if chord == &["b"]
         ));
-        control.stop().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn unknown_focus_review_requires_opt_in_trusted_presentation_and_nonstrict_policy() {
-        let mut config = support::config();
-        config.unknown_text_focus = UnknownTextFocus::Confirm;
-        for (entry, reason) in [
-            (TextEntryEvidence::Unavailable, "entry_evidence_required"),
-            (TextEntryEvidence::Protected, "protected_entry"),
-        ] {
-            let (desktop, control) = start(entry, config.clone(), true).await;
-            let result = submit(&control, chord(&["a"])).await;
-            assert!(
-                matches!(result, ResultMsg::Failed(ref value) if value == reason),
-                "{result:?}"
-            );
-            assert_eq!(control.status().await.unwrap().review_id, None);
-            assert!(desktop.io.applied.lock().unwrap().is_empty());
-            control.stop().await.unwrap();
-        }
-        let (desktop, control) = start(unknown_focus(), config.clone(), true).await;
-        let result = submit(&control, chord(&["a"])).await;
-        assert!(matches!(result, ResultMsg::Nack { .. }), "{result:?}");
-        let status = control.status().await.unwrap();
-        assert_eq!(status.state, SessionState::Reviewing);
-        assert!(status.review_id.is_some());
-        assert_eq!(
-            desktop.io.last_review().details.application.as_deref(),
-            Some("Editor")
-        );
-        assert!(desktop.io.applied.lock().unwrap().is_empty());
-        control.stop().await.unwrap();
-
-        let (desktop, control) = start(unknown_focus(), config.clone(), false).await;
-        let result = submit(&control, chord(&["a"])).await;
-        assert_eq!(result.wire_payload()["code"], "confirmation_unavailable");
-        assert_eq!(control.status().await.unwrap().review_id, None);
-        assert!(desktop.io.applied.lock().unwrap().is_empty());
-        control.stop().await.unwrap();
-
-        config.policy.require_verified_non_protected_entry = true;
-        let (desktop, control) = start(unknown_focus(), config, true).await;
-        let result = submit(&control, chord(&["a"])).await;
-        assert!(
-            matches!(result, ResultMsg::Failed(ref reason) if reason == "entry_evidence_required"),
-            "{result:?}"
-        );
-        assert_eq!(control.status().await.unwrap().review_id, None);
-        assert!(desktop.io.applied.lock().unwrap().is_empty());
         control.stop().await.unwrap();
     }
 }
@@ -1998,9 +1896,9 @@ fn exclusion_proof_uses_all_native_windows_and_full_source_before_publication() 
     assert!(coverage.contains("intersects.is_none()"));
     assert!(coverage.contains("_ => AppCoverage::Uncertain"));
     let observe = function_body(DRIVER, "fn capture_frame(");
-    let (first, second) = observe.split_once("coverage()?;").unwrap();
+    let (first, second) = observe.split_once("coverage(&before)?;").unwrap();
     assert!(!first.contains("driver.capture(bounds)") && !first.contains("driver.capture_scaled("));
-    let (capture, _) = second.split_once("coverage()?;").unwrap();
+    let (capture, _) = second.split_once("coverage(&after)?;").unwrap();
     assert!(capture.contains("driver.capture_scaled(bounds, output)"));
     assert!(
         capture.contains("driver.active_window(apps)") || capture.contains(".active_window(apps)")
@@ -2065,6 +1963,124 @@ fn mixed_dpi_sources_and_application_ids_preserve_exclusion_boundaries() {
     assert_eq!(
         CheckResult::from(AppCoverage::Covered),
         CheckResult::Matched
+    );
+}
+
+#[tokio::test]
+async fn foreground_overlap_and_password_manager_coverage_use_the_selected_display() {
+    use deskdive::config::{BoundariesConfig, PrivacyConfig};
+    use deskdive::desktop::{
+        CaptureRequest, DesktopBackend, FakeDesktop, MonitorInfo, VisibleWindow, WindowInfo,
+    };
+    let left = r(-100, 0, 100, 60);
+    let right = r(0, 0, 100, 60);
+    let monitor = |id: &str, bounds, primary| MonitorInfo {
+        id: id.into(),
+        bounds,
+        primary,
+        scale_factor: 1.,
+        work_area: None,
+    };
+    let desktop = FakeDesktop::with_monitors(vec![
+        monitor("right", right, true),
+        monitor("left", left, false),
+    ])
+    .unwrap();
+    let manager = "com.apple.Passwords";
+    let window = |app: &str, bounds| WindowInfo {
+        app: Some(app.into()),
+        title: manager.into(),
+        id: "10".into(),
+        editable: None,
+        bounds: Some(bounds),
+    };
+    desktop.set_active_window(Some(window("org.example.Editor", r(-40, 0, 50, 50))));
+    let initial = desktop.observe(Default::default()).await.unwrap();
+    assert_eq!(initial.bounds, left);
+    let revision = desktop.visibility_revision();
+    desktop.set_active_window(Some(window(manager, r(-40, 0, 40, 50))));
+    let other = CaptureRequest {
+        monitor_id: Some("right".into()),
+        ..Default::default()
+    };
+    let clear = desktop.observe(other).await.unwrap();
+    assert_eq!(clear.bounds, right);
+    assert!(clear.active_window.is_none());
+    assert_ne!(
+        desktop.source_revision(initial.observation_id),
+        desktop.source_revision(clear.observation_id)
+    );
+    assert!(desktop.observe(Default::default()).await.is_err());
+    assert!(
+        desktop
+            .observe_passive(CaptureRequest {
+                full_desktop: true,
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(desktop.visibility_revision(), revision);
+    desktop.configure_boundaries(&BoundariesConfig {
+        protect_password_managers: false,
+        ..Default::default()
+    });
+    assert_ne!(desktop.visibility_revision(), revision);
+    assert!(desktop.observation_metadata().is_empty());
+    assert_eq!(
+        desktop.observe(Default::default()).await.unwrap().bounds,
+        left
+    );
+    desktop.set_windows(Some(vec![]));
+    desktop
+        .configure_visibility(&PrivacyConfig {
+            allowed_apps: vec![manager.into()],
+            excluded_apps: vec![manager.into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(desktop.observe(Default::default()).await.is_err());
+    let visible = VisibleWindow {
+        app: manager,
+        bounds: Some(left),
+        visible: true,
+        minimized: false,
+        cloaked: false,
+    };
+    assert!(visible.protects(left));
+    assert!(!visible.protects(right));
+    for window in [
+        VisibleWindow {
+            visible: false,
+            ..visible
+        },
+        VisibleWindow {
+            minimized: true,
+            ..visible
+        },
+        VisibleWindow {
+            cloaked: true,
+            ..visible
+        },
+        VisibleWindow {
+            app: "com.apple.Passwords.editor",
+            ..visible
+        },
+    ] {
+        assert!(!window.protects(left));
+    }
+    let constructor = function_body(MAC_DRIVER, "pub fn with_settings(");
+    assert!(constructor.contains("DesktopCore::with_source(settings.default_capture_source)"));
+    let scan = function_body(MAC_SCREEN, "fn password_manager_visible(");
+    assert!(scan.contains("kCGWindowListOptionOnScreenOnly"));
+    assert!(scan.contains("is_password_manager"));
+    let coverage = function_body(MAC_SCREEN, "fn manager_in_list(");
+    assert!(coverage.contains("kCGWindowIsOnscreen"));
+    assert!(coverage.contains("VisibleWindow"));
+    assert!(!coverage.contains("excluded_apps"));
+    assert!(
+        function_body(MAC_DRIVER, "fn password_manager_visible(")
+            .contains("screen::password_manager_visible")
     );
 }
 
@@ -2206,7 +2222,8 @@ int main(int argc, const char **argv) {
             initWithContentRect:NSMakeRect(0, 0, 320, 220)
                       styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                         backing:NSBackingStoreBuffered defer:NO screen:screen];
-        [window setFrameOrigin:NSMakePoint(floor(visible.origin.x + 40),
+        CGFloat offset = strcmp(argv[2], "offset") == 0 ? 400 : 40;
+        [window setFrameOrigin:NSMakePoint(floor(visible.origin.x + offset),
                                           floor(visible.origin.y + 40))];
         window.title = @"";
         NSView *field;
@@ -2413,6 +2430,7 @@ int main(int argc, const char **argv) {
         CaptureRequest {
             monitor_id: display.map(str::to_owned),
             max_size: Some((320, 240)),
+            full_desktop: false,
         }
     }
 
@@ -2973,8 +2991,14 @@ int main(int argc, const char **argv) {
     #[tokio::test]
     #[ignore = "Stage 9: Aqua, Screen Recording and AX; exercises every attached display"]
     async fn native_app_exclusion_rejects_untitled_and_unidentified_windows() {
+        use deskdive::config::{ControlSettings, DefaultCaptureSource};
         let fixture = Fixture::new();
-        let initial = desktop().observe(request(None)).await.unwrap();
+        let full = MacDesktop::with_settings(&ControlSettings {
+            default_capture_source: DefaultCaptureSource::FullDesktop,
+            ..Default::default()
+        })
+        .unwrap();
+        let initial = full.observe(request(None)).await.unwrap();
         eprintln!(
             "Native display coverage {:?}",
             initial
@@ -2989,6 +3013,34 @@ int main(int argc, const char **argv) {
             let native = desktop();
             let frame = focused_frame(&native, &window.id, &window.display).await;
             let identity = native.window_identity(&frame).unwrap();
+            let automatic = native.observe(request(None)).await.unwrap();
+            assert_eq!(automatic.bounds, display.bounds);
+            assert_eq!(
+                native
+                    .capture_bounds(&request(None))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                (Some(display.id.clone()), display.bounds)
+            );
+            assert_eq!(
+                native
+                    .observe(CaptureRequest {
+                        full_desktop: true,
+                        ..request(None)
+                    })
+                    .await
+                    .unwrap()
+                    .bounds,
+                initial.bounds
+            );
+            assert_eq!(
+                full.observe(request(Some(&display.id)))
+                    .await
+                    .unwrap()
+                    .bounds,
+                display.bounds
+            );
             assert_eq!(identity.app.as_deref(), Some(BUNDLE_ID));
             assert_eq!(frame.active_window.as_ref().unwrap().app, identity.app);
             let ax = coordinator();
@@ -3009,7 +3061,9 @@ int main(int argc, const char **argv) {
             let apps = [BUNDLE_ID.to_uppercase()];
             // Fresh driver policy, with the actual untitled fixture visible.
             let excluded = desktop();
+            let before = excluded.visibility_revision();
             excluded.configure_exclusions(&apps).unwrap();
+            assert!(excluded.visibility_revision() > before);
             assert_eq!(
                 excluded.app_coverage(display.bounds, &apps),
                 AppCoverage::Excluded
@@ -3034,6 +3088,7 @@ int main(int argc, const char **argv) {
             assert!(matches!(
                 ax.snapshot(binding, 1, &apps, LIMITS).await,
                 Err(DesktopError::Unavailable(reason)) if reason.contains("Application excluded")
+                    || reason.contains("AX focused window unavailable")
             ));
             for other in initial
                 .monitors
@@ -3065,14 +3120,12 @@ int main(int argc, const char **argv) {
         let frame = focused_frame(&native, &window.id, &window.display).await;
         let identity = native.window_identity(&frame).unwrap();
         assert_eq!(identity.app, None);
-        assert_eq!(
+        assert!(matches!(
             coordinator()
                 .snapshot(native.binding().reference, 1, &[], LIMITS)
-                .await
-                .unwrap()
-                .window,
-            identity
-        );
+                .await,
+            Err(DesktopError::Unavailable(_))
+        ));
         let apps = ["com.deskdive.w38.absent".into()];
         assert_eq!(native.app_coverage(frame.bounds, &[]), AppCoverage::Covered);
         native.configure_exclusions(&apps).unwrap();
@@ -3471,6 +3524,75 @@ int main(int argc, const char **argv) {
         assert!(elapsed <= bound, "{sample}: {elapsed:?} > {bound:?}");
     }
 
+    async fn native_control(desktop: Arc<MacDesktop>) -> deskdive::control::ControlHandle {
+        let io = Arc::new(support::Harness::default());
+        start_control(
+            support::config(),
+            desktop,
+            Arc::new(NoopOverlay::default()),
+            None,
+            ModelBundle {
+                decider: Arc::new(NoopDecider),
+                speech: io.clone(),
+                brain: io.clone(),
+                motor: io.clone(),
+                verify: io.clone(),
+                capabilities: io.capabilities,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires isolated Aqua with two visible documents, Screen Recording, Accessibility and Input Monitoring"]
+    async fn native_first_click_requires_a_fresh_observation_before_another_down() {
+        use deskdive::{control::ResultMsg, models::Target};
+        let fixture = Fixture::new();
+        let desktop = Arc::new(desktop());
+        let _cleanup = ReleaseInputs(desktop.as_ref().clone());
+        let back = fixture.primary(false);
+        let frame = focused_frame(&desktop, &back.id, &back.display).await;
+        let bounds = frame.active_window.unwrap().bounds.unwrap();
+        let point = (bounds.x + 60, bounds.y + 90);
+        let front = fixture.launch_mode(&back.display, true, "offset");
+        let frame = focused_frame(&desktop, &front.id, &front.display).await;
+        let mut pin = target(&desktop, &frame);
+        pin.anchor = Some(point);
+        pin.evidence.hit = desktop.hit_window(point, pin.evidence.foreground.as_ref().unwrap());
+        assert_eq!(pin.evidence.hit.as_ref().unwrap().id, back.id);
+        assert_eq!(desktop.preflight(&pin).await, CheckResult::Matched);
+        let control = native_control(desktop.clone()).await;
+        let trace = Trace::install();
+        let click = Update::Ready(Action::Click {
+            target: Target::Point(NormPoint::from_pixel(frame.bounds, point.0, point.1).unwrap()),
+            button: MouseButton::Left,
+            count: 2,
+        });
+        let result = control
+            .submit(support::envelope(&control.status().await.unwrap()), click)
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, ResultMsg::AppliedUnverified { .. }),
+            "{result:?}"
+        );
+        trace.button(Event::LeftMouseDown);
+        trace.button(Event::LeftMouseUp);
+        assert!(desktop.held_inputs().unwrap().clear());
+        assert_ne!(desktop.preflight(&pin).await, CheckResult::Matched);
+        let fresh = focused_frame(&desktop, &back.id, &back.display).await;
+        assert_eq!(
+            desktop.preflight(&target(&desktop, &fresh)).await,
+            CheckResult::Matched
+        );
+        assert!(matches!(
+            trace.received.recv_timeout(Duration::from_millis(350)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        control.stop().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "Stage 9: physical Escape during held modifier/drag, real Aqua session"]
     async fn native_physical_takeover_measures_last_quartz_release() {
@@ -3480,23 +3602,7 @@ int main(int argc, const char **argv) {
             let desktop = Arc::new(desktop());
             let _cleanup = ReleaseInputs(desktop.as_ref().clone());
             let frame = focused_frame(&desktop, &window.id, &window.display).await;
-            let io = Arc::new(support::Harness::default());
-            let control = start_control(
-                support::config(),
-                desktop.clone(),
-                Arc::new(NoopOverlay::default()),
-                None,
-                ModelBundle {
-                    decider: Arc::new(NoopDecider),
-                    speech: io.clone(),
-                    brain: io.clone(),
-                    motor: io.clone(),
-                    verify: io.clone(),
-                    capabilities: io.capabilities,
-                },
-            )
-            .await
-            .unwrap();
+            let control = native_control(desktop.clone()).await;
             let trace = Trace::install();
             hold_arrows(&desktop, &frame, &trace).await;
             if drag {
@@ -3641,13 +3747,15 @@ int main(int argc, const char **argv) {
         const MIB: u64 = 1024 * 1024;
         const ARM64_V051: u64 = 15_055_504;
         const INTEL_V051: u64 = 16_177_272;
+        const ARM64_V052: u64 = 15_519_360;
+        const INTEL_V052: u64 = 16_646_736;
         const HARD_CEILING: u64 = 26_214_400; // 25 MiB
-        let baseline = if cfg!(target_arch = "aarch64") {
-            Some(ARM64_V051)
+        let (baseline, v052) = if cfg!(target_arch = "aarch64") {
+            (Some(ARM64_V051), Some(ARM64_V052))
         } else if cfg!(target_arch = "x86_64") {
-            Some(INTEL_V051)
+            (Some(INTEL_V051), Some(INTEL_V052))
         } else {
-            None
+            (None, None)
         };
         let attribution = bytes > 22 * MIB || baseline.is_some_and(|b| bytes > b + 2 * MIB);
         eprintln!(
@@ -3658,6 +3766,12 @@ int main(int argc, const char **argv) {
         if let Some(b) = baseline {
             eprintln!(
                 "Delta from v0.5.1 macOS baseline: {} B",
+                bytes as i64 - b as i64
+            );
+        }
+        if let Some(b) = v052 {
+            eprintln!(
+                "Delta from v0.5.2 macOS baseline: {} B",
                 bytes as i64 - b as i64
             );
         }

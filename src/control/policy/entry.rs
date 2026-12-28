@@ -1,8 +1,8 @@
 //! Focused-entry evidence is independent of editability and target preflight.
-use super::{PolicyDecision, PolicyReason, PolicyRequest, PolicyState, UnknownTextFocus};
+use super::{BoundaryDecision, PolicyReason, PolicyRequest, PolicyState};
 use crate::{
     control::SurfaceBindingRef,
-    desktop::{EntryReason, EntrySource, EntryState, WindowIdentity, index::INDEX_CAPACITY},
+    desktop::{EntrySource, EntryState, WindowIdentity},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,7 +33,6 @@ struct ProtectedTarget {
 #[derive(Default)]
 pub(super) struct ProtectedEntries {
     targets: Vec<ProtectedTarget>,
-    overflow: bool,
 }
 
 impl PolicyState {
@@ -49,31 +48,27 @@ impl PolicyState {
             .find(|t| t.binding == binding && t.window == window)
         {
             target.sampled_mono_us = target.sampled_mono_us.max(sampled_mono_us);
-        } else if targets.len() < INDEX_CAPACITY {
+        } else {
             targets.push(ProtectedTarget {
                 binding,
                 window,
                 sampled_mono_us,
             });
-        } else {
-            // Never evict a positive and then accept a timeout for it.
-            self.protected.overflow = true;
         }
     }
 
     pub(super) fn check_entry(
         &mut self,
         request: &PolicyRequest,
-        strict: bool,
-    ) -> Result<PolicyDecision, PolicyReason> {
-        use PolicyDecision::{Pass, RequireReview};
-        use PolicyReason::{EntryEvidenceRequired, ProtectedEntry};
+    ) -> Result<BoundaryDecision, PolicyReason> {
+        use BoundaryDecision::Allow;
+        use PolicyReason::ProtectedEntry;
         let entry = request.entry.as_ref();
         let sample = entry.map(|e| e.sample);
         let positive = sample.filter(|s| s.state == EntryState::Protected);
         let requires_entry = request.action.requires_entry_check();
         if !requires_entry && positive.is_none() {
-            return Ok(Pass);
+            return Ok(Allow);
         }
 
         // Focus may have moved since the observation. Protection on either
@@ -88,7 +83,7 @@ impl PolicyState {
             return if requires_entry {
                 Err(ProtectedEntry)
             } else {
-                Ok(Pass)
+                Ok(Allow)
             };
         }
 
@@ -116,32 +111,11 @@ impl PolicyState {
                 }
                 targets.swap_remove(i);
             }
-            return Ok(Pass);
+            return Ok(Allow);
         }
         if prior.is_some() {
             return Err(ProtectedEntry);
         }
-        if strict || self.protected.overflow {
-            return Err(EntryEvidenceRequired);
-        }
-        if self.platform == EntryPlatform::MacOs {
-            // Only AX can report genuine dual-source NoValue, with a stable
-            // application and window for the trusted local confirmation card.
-            if self.unknown_text_focus == UnknownTextFocus::Confirm
-                && matching.is_some_and(|e| {
-                    e.sample.state == EntryState::UnknownFocus
-                        && e.sample.reason == Some(EntryReason::NoValue)
-                })
-                && request.app().is_some()
-            {
-                return Ok(RequireReview {
-                    source: super::ReviewSource::EntryEvidence,
-                    reason: super::ReviewReason::UnknownFocus,
-                });
-            }
-        } else if sample.is_none_or(|s| s.state == EntryState::Unavailable) {
-            return Ok(Pass);
-        }
-        Err(EntryEvidenceRequired)
+        Ok(Allow)
     }
 }

@@ -158,7 +158,10 @@ impl Grounder {
         };
         // Publish a drag only after both endpoints have been resolved on the same frame.
         let mut events = Vec::with_capacity(targets.len() + 1);
+        let drag = targets.len() == 2;
+        let mut prepared = None;
         for target in targets {
+            check_context(ctx)?;
             let event = if let Some((point, bounds)) = resolve_explicit(&target, obs.bounds)? {
                 MotorEvent::Target {
                     observation_id: obs.observation_id,
@@ -166,9 +169,21 @@ impl Grounder {
                     bounds,
                 }
             } else if let (Some(client), Target::Query(query)) = (&self.0, target) {
-                let Some(location) = grounding::locate(ctx, client, &obs, &query).await? else {
+                let Some(location) = grounding::locate(
+                    ctx,
+                    client,
+                    &obs,
+                    &query,
+                    &mut prepared,
+                    drag && events.is_empty(),
+                )
+                .await?
+                else {
                     return Ok(missing());
                 };
+                if drag && !matches!(location, MotorEvent::Target { .. }) {
+                    return Ok(missing());
+                }
                 location
             } else {
                 return Ok(missing());

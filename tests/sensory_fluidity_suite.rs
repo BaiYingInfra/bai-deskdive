@@ -7,7 +7,7 @@ pub mod support;
 mod xvfb;
 
 use deskdive::session_events::{SessionEventStream, SessionFact};
-use deskdive::{control::*, desktop::*, models::*, overlay::*, ui_copy::ERR_DRIFT_CANCELLED};
+use deskdive::{control::*, desktop::*, models::*, overlay::*};
 use fixture::ws;
 use futures::{FutureExt, StreamExt, TryStreamExt, future::pending, poll, stream};
 use serde_json::json;
@@ -43,7 +43,14 @@ fn monitor(x: i32, width: u32) -> MonitorInfo {
 
 async fn screen(monitors: Vec<MonitorInfo>) -> (FakeDesktop, u64) {
     let d = FakeDesktop::with_monitors(monitors).unwrap();
-    let id = d.observe(Default::default()).await.unwrap().observation_id;
+    let id = d
+        .observe(CaptureRequest {
+            full_desktop: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .observation_id;
     (d, id)
 }
 
@@ -1040,87 +1047,6 @@ async fn slow_warmup_does_not_evict_initial_observation() {
     );
 }
 
-struct SlowPresentOverlay(Arc<Harness>);
-
-impl Overlay for SlowPresentOverlay {
-    fn presentation_slot(&self) -> &PresentationSlot {
-        self.0.presentation_slot()
-    }
-
-    fn supports_confirmation(&self) -> bool {
-        true
-    }
-
-    fn present(&self, scene: Scene) -> futures::future::BoxFuture<'_, Result<(), OverlayError>> {
-        let io = self.0.clone();
-        let is_running = matches!(scene.pill, PillState::Running);
-        Box::pin(async move {
-            let fut = io.present(scene);
-            if is_running {
-                // Delay past FRAME_PERIOD after the HUD confirmation's recheck so drive_fresh re-captures,
-                // then change the frame pixel before drive_fresh captures.
-                tokio::time::sleep(Duration::from_millis(45)).await;
-                io.pixel.store(40, Ordering::Relaxed);
-            }
-            fut.await
-        })
-    }
-
-    fn events(&self) -> futures::stream::BoxStream<'static, Result<OverlayEvent, OverlayError>> {
-        Overlay::events(&*self.0)
-    }
-
-    fn hide_for_capture(&self) -> futures::future::BoxFuture<'_, Result<(), OverlayError>> {
-        self.0.hide_for_capture()
-    }
-
-    fn restore_after_capture(&self) -> futures::future::BoxFuture<'_, Result<(), OverlayError>> {
-        self.0.restore_after_capture()
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn reviewed_continuous_action_aborts_if_refreshed_frame_drifts() {
-    let io = harness(vec![samples(vec![row(0, 0.1, true), row(5, 0.1, false)])]);
-    let control = start_control(
-        support::config(),
-        io.clone(),
-        Arc::new(SlowPresentOverlay(io.clone())),
-        Some(io.clone()),
-        ModelBundle {
-            decider: Arc::new(NoopDecider),
-            speech: io.clone(),
-            brain: io.clone(),
-            motor: io.clone(),
-            verify: io.clone(),
-            capabilities: io.capabilities,
-        },
-    )
-    .await
-    .unwrap();
-    let status = control.status().await.unwrap();
-    let submitted = control
-        .submit(
-            envelope(&status),
-            Update::Ready(Action::Click {
-                target: Target::Query("Delete item".into()),
-                button: MouseButton::Left,
-                count: 1,
-            }),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(submitted, ResultMsg::Nack { .. }));
-    let review_id = control.status().await.unwrap().review_id.unwrap();
-    let mut outcomes = control.review_outcomes();
-    io.confirm(review_id);
-    let (attempt, result) = outcomes.recv().await.unwrap();
-    assert_eq!(attempt, review_id);
-    let result = result.unwrap();
-    assert_eq!(result, ResultMsg::Failed(ERR_DRIFT_CANCELLED.into()));
-    assert!(io.applied.lock().unwrap().is_empty());
-}
-
 #[tokio::test(start_paused = true)]
 async fn aggregate_target_and_incomplete_drag_and_last_observation_are_preserved() {
     // 1. Aggregate-style Target response on a query Move still executes cleanly.
@@ -2070,9 +1996,9 @@ async fn sampled_press_preflights_the_intended_anchor_without_probing_motion_tic
         width: 640,
         height: 480,
     };
-    let move0 = row(0, 0.2, false).state.point.to_pixel(bounds).unwrap();
     let press = row(20, 0.7, true).state.point.to_pixel(bounds).unwrap();
-    assert_eq!(*io.probes.lock().unwrap(), [Some(move0), Some(press)]);
+    // Pre-approach click binding probes the press anchor before emitting moves.
+    assert_eq!(*io.probes.lock().unwrap(), [Some(press), Some(press)]);
     {
         let applied = io.applied.lock().unwrap();
         assert!(matches!(

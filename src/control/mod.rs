@@ -14,7 +14,6 @@ mod canvas;
 pub mod claim;
 mod execution;
 mod gate;
-pub(crate) use gate::TextFieldContext;
 mod hold;
 mod instant;
 mod lineage;
@@ -41,10 +40,9 @@ pub(crate) use owner::authority::EpochRef;
 pub use owner::{
     admission::AdmissionDecision,
     authority::{Authority, ExecutionEpoch, GrantId, GrantLease, GrantOwner, ProposalOrigin},
-    review::{ReviewApproval, ReviewOrigin},
     session::ProvisionalOrigin,
 };
-pub use policy::{PolicyDecision, PolicyReason};
+pub use policy::{BoundaryDecision, PolicyReason};
 pub use validation::ControlValidation;
 
 use crate::audio::{AudioBackend, AudioError};
@@ -54,63 +52,69 @@ use crate::desktop::{
 };
 use crate::host::{PostAction, SubmitOptions};
 use crate::models::{ModelBundle, ModelError, Target, Verdict};
-use crate::overlay::{ConfirmPreview, HudTarget, Overlay, OverlayError, OverlayShape};
+use crate::overlay::{HudTarget, Overlay, OverlayError, OverlayShape, PlanPreview};
 
 pub(crate) const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Larger values are more cautious. Combining restrictions uses `max`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ExecutionMode {
+pub enum TaskKind {
     #[default]
-    Standard,
-    #[serde(alias = "step-confirm")]
-    StepConfirm,
-    #[serde(alias = "dry-run")]
-    DryRun,
+    Run,
+    Plan,
     Guide,
 }
 
-impl ExecutionMode {
+impl TaskKind {
+    pub fn requires_local_change(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Guide, Self::Plan | Self::Run) | (Self::Plan, Self::Run)
+        )
+    }
+
     pub fn label(self) -> crate::i18n::MsgKey {
         use crate::i18n::MsgKey::*;
         match self {
+            Self::Run => ModeStandard,
+            Self::Plan => ModeDryRun,
             Self::Guide => ModeGuide,
-            Self::DryRun => ModeDryRun,
-            Self::StepConfirm => ModeStepConfirm,
-            Self::Standard => ModeStandard,
         }
-    }
-
-    pub fn is_stricter_than(self, current: Self) -> bool {
-        self > current
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ReviewPolicy {
-    #[default]
-    Standard,
-    Reduced,
-    Unattended,
+pub enum FinishDisposition {
+    Completed,
+    Blocked,
 }
 
-impl ReviewPolicy {
-    pub fn label(self) -> crate::i18n::MsgKey {
-        use crate::i18n::MsgKey::*;
-        match self {
-            Self::Standard => ReviewPolicyStandard,
-            Self::Reduced => ReviewPolicyReduced,
-            Self::Unattended => ReviewPolicyUnattended,
-        }
-    }
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskFinish {
+    pub status: FinishDisposition,
+    pub summary: String,
+}
 
-    pub const fn restrict(self, ceiling: Self) -> Self {
-        match (self, ceiling) {
-            (Self::Standard, _) | (_, Self::Standard) => Self::Standard,
-            (Self::Reduced, _) | (_, Self::Reduced) => Self::Reduced,
-            _ => Self::Unattended,
+/// Absolute deadlines. Starting a response, action or wait never extends the task.
+#[derive(Clone, Copy, Debug)]
+pub struct TaskDeadlines {
+    pub task_end: Instant,
+    pub responses_left: u32,
+    pub response_end: Option<Instant>,
+    pub action_end: Option<Instant>,
+    pub wait_end: Option<Instant>,
+}
+
+impl Default for TaskDeadlines {
+    fn default() -> Self {
+        Self {
+            task_end: Instant::now() + Duration::from_secs(15 * 60),
+            responses_left: 128,
+            response_end: None,
+            action_end: None,
+            wait_end: None,
         }
     }
 }
@@ -145,63 +149,22 @@ impl AppScope {
     }
 }
 
+/// State of the protected-entry handoff, independent of task kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewStatus {
-    pub review_policy: ReviewPolicy,
+#[serde(from = "crate::host::HandoffV2", into = "crate::host::HandoffV2")]
+pub struct HandoffStatus {
     pub app_scope: AppScope,
-    pub require_verified_non_protected_entry: bool,
     pub local_resume_required: bool,
     pub handoff_ready: Option<bool>,
 }
 
-impl ReviewStatus {
-    pub fn posture_labels(self) -> [crate::i18n::MsgKey; 4] {
-        use crate::i18n::MsgKey::*;
-        [
-            self.review_policy.label(),
-            self.app_scope.label(),
-            ReviewStrictEntry,
-            if self.require_verified_non_protected_entry {
-                TuiOn
-            } else {
-                TuiOff
-            },
-        ]
-    }
-
-    pub fn messages(
-        review: Option<Self>,
-        stop_failed: bool,
-    ) -> impl Iterator<Item = crate::i18n::MsgKey> {
-        use crate::i18n::MsgKey::*;
-        let (badge, scope) = match review {
-            None => (Some(ReviewStatusUnknown), None),
-            Some(status) => match status.review_policy {
-                ReviewPolicy::Standard if status.app_scope == AppScope::Unrestricted => (
-                    status
-                        .require_verified_non_protected_entry
-                        .then_some(ReviewPolicyStandard),
-                    None,
-                ),
-                ReviewPolicy::Standard => {
-                    (Some(ReviewPolicyStandard), Some(status.app_scope.label()))
-                }
-                ReviewPolicy::Reduced => (Some(ReviewBadgeReduced), Some(status.app_scope.label())),
-                ReviewPolicy::Unattended if status.app_scope == AppScope::Unrestricted => {
-                    (Some(ReviewBadgeUnattendedUnrestricted), None)
-                }
-                ReviewPolicy::Unattended => (Some(ReviewBadgeUnattendedScoped), None),
-            },
-        };
-        Self::notices(review, stop_failed).chain(badge).chain(scope)
-    }
-
+impl HandoffStatus {
     pub fn notices(
-        review: Option<Self>,
+        status: Option<Self>,
         stop_failed: bool,
     ) -> impl Iterator<Item = crate::i18n::MsgKey> {
         use crate::i18n::MsgKey::*;
-        let handoff = review.and_then(|s| s.handoff_ready).map(|ready| {
+        let handoff = status.and_then(|s| s.handoff_ready).map(|ready| {
             if ready {
                 HandoffReadyNotice
             } else if stop_failed {
@@ -212,7 +175,7 @@ impl ReviewStatus {
         });
         [
             handoff,
-            review
+            status
                 .is_some_and(|s| s.local_resume_required)
                 .then_some(ReviewLocalResumeRequired),
         ]
@@ -222,14 +185,10 @@ impl ReviewStatus {
 
     fn from_config(config: &ControlConfig, gate: ResumeGate) -> Self {
         Self {
-            review_policy: config.review_policy,
             app_scope: AppScope::from_lists(
-                &config.policy.allowed_apps,
-                &config.policy.denied_apps,
+                &config.boundaries.only_apps,
+                &config.boundaries.blocked_apps,
             ),
-            require_verified_non_protected_entry: config
-                .policy
-                .require_verified_non_protected_entry,
             local_resume_required: gate != ResumeGate::Ordinary,
             handoff_ready: match gate {
                 ResumeGate::HandoffPending => Some(false),
@@ -244,7 +203,6 @@ impl ReviewStatus {
 pub(crate) enum ResumeGate {
     #[default]
     Ordinary,
-    LocalOnly,
     HandoffPending,
     HandoffReady,
 }
@@ -262,14 +220,6 @@ pub enum ActionPacing {
     #[default]
     Standard,
     Fast,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UnknownTextFocus {
-    #[default]
-    Block,
-    Confirm,
 }
 
 /// Stamped at ingress, never deserialized from a tool call or IPC payload.
@@ -294,10 +244,12 @@ impl CommandOrigin {
     }
 }
 
-/// Terminal results only. Admission and pending reviews retain the execution grant.
+/// A task may end with uncertainty about the effects of its actions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CommandOutcome {
+pub enum TaskOutcome {
+    Incomplete,
+    Blocked,
     /// Verified successful completion, eligible for the companion's Done state.
     Completed,
     Planned,
@@ -399,17 +351,19 @@ pub(crate) struct CommandReport {
     pub text: Option<String>,
 }
 
-impl Default for CommandReport {
-    fn default() -> Self {
+impl CommandReport {
+    fn new(outcome: TaskOutcome) -> Self {
         Self {
-            outcome: CommandOutcome::Completed,
+            outcome,
             failure: None,
             text: None,
         }
     }
 }
 
-impl CommandOutcome {
+pub use TaskOutcome as CommandOutcome;
+
+impl TaskOutcome {
     pub fn is_success(self) -> bool {
         self == Self::Completed
     }
@@ -587,7 +541,7 @@ impl std::fmt::Debug for Action {
 pub type ResolvedTarget = HudTarget;
 
 /// Targets are pinned in virtual desktop pixels on one authoritative capture.
-/// No variant can send a query back to the motor after confirmation.
+/// Resolved steps carry no further motor queries.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedAction {
     pub observation_id: u64,
@@ -649,12 +603,12 @@ impl std::fmt::Debug for ResolvedStep {
 }
 
 impl ResolvedAction {
-    pub fn preview(&self) -> Option<ConfirmPreview> {
+    pub fn preview(&self) -> Option<PlanPreview> {
         match self.step {
             ResolvedStep::Move(target)
             | ResolvedStep::Click { target, .. }
-            | ResolvedStep::Scroll { target, .. } => Some(ConfirmPreview::target(target)),
-            ResolvedStep::Drag { from, to } => Some(ConfirmPreview::drag(from.point, to.point)),
+            | ResolvedStep::Scroll { target, .. } => Some(PlanPreview::target(target)),
+            ResolvedStep::Drag { from, to } => Some(PlanPreview::drag(from.point, to.point)),
             _ => None,
         }
     }
@@ -671,17 +625,6 @@ impl ResolvedAction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Gate {
-    Allow,
-    /// Expiry cancels the pending action. Only the matching HUD review can confirm.
-    Review {
-        deadline: Instant,
-        review_id: u64,
-    },
-    Block(Reason),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResultMsg {
     StillExported {
         observation_id: u64,
@@ -689,7 +632,7 @@ pub enum ResultMsg {
     Block(BlockOutcome),
     Planned {
         observation_id: u64,
-        preview: Option<ConfirmPreview>,
+        preview: Option<PlanPreview>,
     },
     /// Input already occurred. A failed follow-up capture must not trigger a retry.
     AppliedUnverified {
@@ -895,14 +838,14 @@ pub struct SupervisionStatus {
     pub companion_connected: bool,
     pub speech_gate: Option<crate::models::VoiceGateState>,
     pub policy_reason: Option<PolicyRestriction>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review: Option<ReviewStatus>,
+    #[serde(rename = "review", default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HandoffStatus>,
 }
 
 impl SupervisionStatus {
     pub fn messages(&self) -> impl Iterator<Item = crate::i18n::MsgKey> {
         self.operational_messages()
-            .chain(ReviewStatus::messages(self.review, false))
+            .chain(HandoffStatus::notices(self.handoff, false))
     }
 
     fn operational_messages(&self) -> impl Iterator<Item = crate::i18n::MsgKey> {
@@ -929,8 +872,6 @@ impl SupervisionStatus {
             },
             if !self.hud_visible {
                 Some(HudAutoHidden)
-            } else if !self.confirmation_available {
-                Some(ConfirmationUnavailable)
             } else {
                 None
             },
@@ -989,24 +930,17 @@ pub struct ControlConfig {
     pub prompt_target: crate::config::PromptTarget,
     pub shell: crate::config::ShellSettings,
     pub shells: std::collections::BTreeMap<String, crate::config::ShellProfile>,
-    pub max_hold_ms: u16,
-    pub policy: crate::config::PolicySettings,
-    pub privacy: crate::config::PrivacySettings,
+    pub boundaries: crate::config::BoundariesConfig,
+    pub privacy: crate::config::PrivacyConfig,
     pub session_events: crate::config::SessionEventSettings,
     pub frame_tap: crate::config::FrameTapSettings,
     pub companion: crate::config::CompanionSettings,
     pub surface: crate::config::SurfaceSettings,
     pub screenshots: crate::config::ScreenshotSettings,
-    pub interrupt_on_external_input: bool,
-    pub unknown_text_focus: UnknownTextFocus,
     pub conversational_pointing: bool,
     pub memory: crate::config::MemoryConfig,
-    pub execution_mode: ExecutionMode,
-    /// Restrictions imposed by the bound routes for this Owner's lifetime.
-    pub min_execution_mode: ExecutionMode,
-    pub review_policy: ReviewPolicy,
+    pub task_kind: TaskKind,
     pub pacing: ActionPacing,
-    pub action_block_enabled: bool,
     pub motion_trail: bool,
     pub wake_enabled: bool,
     pub wake_words: Vec<String>,
@@ -1017,10 +951,14 @@ pub struct ControlConfig {
     pub deadband_px: f64,
     /// Retained for source compatibility. Physical stop always uses 350 ms.
     pub double_escape_window: Duration,
-    pub review_timeout: Duration,
     pub model_timeout: Duration,
     pub capture: CaptureRequest,
-    pub background_actions: crate::config::BackgroundActionsConfig,
+    pub background: crate::config::BackgroundConfig,
+    pub audio_topology: crate::config::AudioTopologyConfig,
+    pub default_capture_source: crate::config::DefaultCaptureSource,
+    pub visual_history: crate::config::VisualHistoryFormat,
+    pub color_change_detection: bool,
+    pub visible_reply_bytes: usize,
 }
 
 const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(350);
@@ -1040,7 +978,8 @@ impl From<&crate::config::AppConfig> for ControlConfig {
             prompt_target: app.routing.prompt_target,
             shell: app.shell.clone(),
             shells: app.shells.clone(),
-            policy: app.policy.clone(),
+            boundaries: app.boundaries.clone(),
+            background: app.background.clone(),
             privacy: app.privacy.clone(),
             session_events: app.session_events.clone(),
             frame_tap: app.frame_tap.clone(),
@@ -1063,8 +1002,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             prompt_target: Default::default(),
             shell: Default::default(),
             shells: Default::default(),
-            max_hold_ms: settings.max_hold_ms,
-            policy: Default::default(),
+            boundaries: Default::default(),
             privacy: Default::default(),
             session_events: Default::default(),
             frame_tap: Default::default(),
@@ -1072,14 +1010,9 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             surface: Default::default(),
             screenshots: Default::default(),
             memory: Default::default(),
-            interrupt_on_external_input: settings.interrupt_on_external_input,
-            unknown_text_focus: settings.unknown_text_focus,
             conversational_pointing: settings.conversational_pointing,
-            execution_mode: settings.execution_mode,
-            min_execution_mode: ExecutionMode::Standard,
-            review_policy: settings.review_policy,
+            task_kind: settings.task_kind,
             pacing: settings.pacing,
-            action_block_enabled: settings.action_block_enabled,
             motion_trail: false,
             wake_enabled: settings.wake_enabled,
             wake_words: settings.wake_words.clone(),
@@ -1089,13 +1022,19 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             max_session_micro_usd: settings.max_session_micro_usd,
             deadband_px: 6.,
             double_escape_window: DOUBLE_ESCAPE_WINDOW,
-            review_timeout: Duration::from_secs(10),
             model_timeout: Duration::from_secs(settings.model_timeout_secs.unwrap_or(60)),
             capture: CaptureRequest {
                 monitor_id: settings.monitor_id.clone(),
                 ..Default::default()
             },
-            background_actions: settings.background_actions.clone(),
+            background: Default::default(),
+            audio_topology: settings.audio_topology.clone(),
+            default_capture_source: settings.default_capture_source,
+            visual_history: settings.visual_history,
+            color_change_detection: settings.color_change_detection,
+            visible_reply_bytes: settings
+                .visible_reply_bytes
+                .unwrap_or(crate::config::DEFAULT_VISIBLE_REPLY_BYTES),
         }
     }
 }
@@ -1104,6 +1043,25 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
 pub struct PointingCue {
     pub observation_id: u64,
     pub point: Option<NormPoint>,
+    pub region: Option<Rect>,
+}
+
+impl PointingCue {
+    pub const fn point(observation_id: u64, point: Option<NormPoint>) -> Self {
+        Self {
+            observation_id,
+            point,
+            region: None,
+        }
+    }
+
+    pub const fn region(observation_id: u64, region: Rect) -> Self {
+        Self {
+            observation_id,
+            point: None,
+            region: Some(region),
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -1205,14 +1163,13 @@ enum Control {
     Command(CommandOrigin, String, CommandReply),
     ResetSession(SessionResetReason, Reply<SessionResetOutcome>),
     Pause(PauseCause, Reply<()>),
-    SetExecutionMode(ExecutionMode, Reply<()>),
+    SetTaskKind(TaskKind, Reply<()>),
     SetPacing(ActionPacing, Reply<()>),
     SetMotionTrail(bool, Reply<()>),
     SetMuted(bool, Reply<()>),
     ReloadMemory(Reply<()>),
     Stop(Reply<()>),
     Interrupt(Envelope, Update, Reply<Submission>),
-    Cancel(u64, Reply<()>),
     BeginEdit(Reply<()>),
     Resume(ResumeOrigin, Reply<()>),
     SetHandoffReady(bool, Reply<()>),
@@ -1237,9 +1194,6 @@ enum Request {
     ),
 }
 
-/// Read-only outcome of a physical confirmation attempt.
-pub type ReviewOutcome = (u64, Result<ResultMsg, Arc<ControlError>>);
-
 /// Ephemeral speech for the standalone terminal only. Never a session event.
 pub enum TranscriptEntry<'a> {
     Partial(&'a str),
@@ -1248,6 +1202,53 @@ pub enum TranscriptEntry<'a> {
 }
 
 pub type TranscriptSink = Arc<dyn Fn(TranscriptEntry<'_>) + Send + Sync>;
+
+/// Monotonic control-loop timeline events consumed by `bench.rs` and probes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlTimelineEvent {
+    UtteranceEnded {
+        at_ns: u64,
+    },
+    FirstPlayback {
+        at_ns: u64,
+        precision: crate::models::PlaybackPrecision,
+    },
+    ObservationCaptured {
+        observation_id: u64,
+        started_ns: u64,
+    },
+    FrameCounters {
+        interval_ns: u64,
+        captured: u64,
+        uploaded: u64,
+        coalesced: u64,
+        congestion_drops: u64,
+        echo_suppressed: u64,
+    },
+    ActionDispatched {
+        step: StepRef,
+        observation_id: u64,
+        at_ns: u64,
+    },
+    FirstEffect {
+        step: StepRef,
+        observation_id: u64,
+        at_ns: u64,
+    },
+    RedirectionCommitted {
+        at_ns: u64,
+        old_effect_ended_ns: Option<u64>,
+        replacement_effect_ns: Option<u64>,
+        stale_effects: u64,
+    },
+    TakeoverReleased {
+        input_at_ns: u64,
+        released_at_ns: u64,
+        held_after: usize,
+    },
+}
+
+pub type ControlTimelineSink = Arc<dyn Fn(ControlTimelineEvent) + Send + Sync>;
 
 /// Optional process-level adapters injected by the executable or daemon host.
 #[derive(Clone, Default)]
@@ -1258,25 +1259,24 @@ pub struct ControlRuntime {
     pub session_meter: Option<crate::models::SessionMeter>,
     pub telemetry: Option<(Arc<dyn crate::telemetry::TelemetrySink>, String, String)>,
     pub tray: Option<Arc<dyn crate::tray::TrayHost>>,
+    pub timeline: Option<ControlTimelineSink>,
     pub handle_panel_locally: bool,
 }
 
 /// Clones address the same owner. Only start_control creates a session.
 #[derive(Clone, Debug)]
 pub struct ControlHandle {
-    pub(crate) min_execution_mode: ExecutionMode,
     brain_disabled: bool,
     pub(crate) native_ocr: bool,
     aliases: Arc<crate::config::aliases::Aliases>,
     listener: Arc<std::sync::OnceLock<(std::path::PathBuf, uuid::Uuid)>>,
     controls: mpsc::Sender<Control>,
     requests: mpsc::Sender<Request>,
-    outcomes: broadcast::Sender<ReviewOutcome>,
     handoff_isolation: tokio::sync::watch::Receiver<bool>,
     pub(crate) active_tap: tokio::sync::watch::Receiver<Option<u64>>,
     handoff_managed: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) image_responses: Arc<tokio::sync::RwLock<()>>,
-    pub(crate) review_updates: tokio::sync::watch::Receiver<(ReviewStatus, bool)>,
+    pub(crate) handoff_updates: tokio::sync::watch::Receiver<(HandoffStatus, bool)>,
 }
 
 pub async fn start_control(
@@ -1299,7 +1299,7 @@ pub async fn start_control(
 
 impl ControlHandle {
     pub async fn start_with_runtime(
-        mut config: ControlConfig,
+        config: ControlConfig,
         desktop: Arc<dyn DesktopBackend>,
         overlay: Arc<dyn Overlay>,
         audio: Option<Arc<dyn AudioBackend>>,
@@ -1314,11 +1314,6 @@ impl ControlHandle {
         }) {
             return Err(ControlError::InvalidRequest(
                 "Memory exceeds the durable reference budget".into(),
-            ));
-        }
-        if !(1..=crate::config::HARD_MAX_HOLD_MS).contains(&config.max_hold_ms) {
-            return Err(ControlError::InvalidRequest(
-                "control.max_hold_ms must be between 1 and 1000".into(),
             ));
         }
         if !config.deadband_px.is_finite() || config.deadband_px < 0. {
@@ -1342,7 +1337,7 @@ impl ControlHandle {
         {
             return Err(ControlError::InvalidRequest("adapter_unavailable".into()));
         }
-        desktop.configure_exclusions(&config.privacy.excluded_apps)?;
+        desktop.configure_visibility(&config.privacy)?;
         #[cfg(target_os = "macos")]
         desktop.configure_macos_stream(config.screenshots.macos_stream_idle_secs);
         let (controls, control_rx) = mpsc::channel(32);
@@ -1351,37 +1346,32 @@ impl ControlHandle {
         // between handle delivery and the first poll of the owner task.
         let inputs = desktop.events();
         let hud = overlay.events();
-        let min_execution_mode = config.min_execution_mode;
-        config.restrict_execution_mode(min_execution_mode);
         let brain_disabled = crate::models::brain::is_disabled(&models.brain);
         let native_ocr = config.native_ocr;
         let aliases = config.aliases.clone();
         let mut owner = owner::Owner::new(config, desktop, overlay, audio, models, runtime);
         let listener = owner.shell.listener.clone();
-        let outcomes = owner.outcomes.clone();
         let handoff_isolation = owner.handoff_isolation.subscribe();
         let active_tap = owner.active_tap.subscribe();
         let handoff_managed = owner.handoff_managed.clone();
         let image_responses = owner.image_responses.clone();
-        let review_updates = owner.review_updates.subscribe();
+        let handoff_updates = owner.handoff_updates.subscribe();
         owner.listen();
         owner.present().await?;
         owner.refresh_local_panel();
         tokio::spawn(owner.run(control_rx, request_rx, inputs, hud));
         Ok(Self {
-            min_execution_mode,
             brain_disabled,
             native_ocr,
             aliases,
             listener,
             controls,
             requests,
-            outcomes,
             handoff_isolation,
             active_tap,
             handoff_managed,
             image_responses,
-            review_updates,
+            handoff_updates,
         })
     }
 }
@@ -1480,7 +1470,7 @@ impl ControlHandle {
         .await
     }
 
-    /// A grant holder waits through review, tool feedback and playback.
+    /// A grant holder waits through tool feedback and playback.
     pub async fn command_with_origin(
         &self,
         origin: CommandOrigin,
@@ -1507,12 +1497,6 @@ impl ControlHandle {
         ask(&self.controls, |tx| Control::ResetSession(reason, tx)).await
     }
 
-    /// A proposal requiring review returns a Nack without applying it. Only a
-    /// matching local confirmation can resume that specific proposal. When the
-    /// active overlay does not support local confirmation
-    /// (`!supports_confirmation()`), confirmation-gated proposals return
-    /// [`ResultMsg::Failed`] immediately without entering
-    /// [`SessionState::Reviewing`] or applying input.
     pub async fn submit(
         &self,
         envelope: Envelope,
@@ -1523,8 +1507,7 @@ impl ControlHandle {
             .map(|(msg, _)| msg)
     }
 
-    /// Acquires `owner` inside [`Authority`] for the duration of the submission (including
-    /// pending desktop review if one opens) and releases it once settled.
+    /// Acquires the grant for this submission and releases it once settled.
     pub async fn submit_with_owner(
         &self,
         owner: GrantOwner,
@@ -1584,27 +1567,11 @@ impl ControlHandle {
         }
     }
 
-    /// Observing review results grants no authority to approve a proposal.
-    ///
-    /// ```compile_fail
-    /// async fn forge(handle: &deskdive::control::ControlHandle) {
-    ///     handle.confirm_review(1).await.unwrap();
-    /// }
-    /// ```
-    pub fn review_outcomes(&self) -> broadcast::Receiver<ReviewOutcome> {
-        self.outcomes.subscribe()
-    }
-
-    pub async fn cancel_review(&self, review_id: u64) -> Result<(), ControlError> {
-        ask(&self.controls, |tx| Control::Cancel(review_id, tx)).await
-    }
-
     pub async fn begin_edit(&self) -> Result<(), ControlError> {
         ask(&self.controls, Control::BeginEdit).await
     }
 
-    /// Reopen a failed backend stream. Resuming still requires a physical
-    /// event from the replacement monitor and a separate resume request.
+    /// Reopen a failed backend stream before resuming.
     pub async fn reconnect_monitor(&self) -> Result<(), ControlError> {
         ask(&self.controls, Control::ReconnectMonitor).await
     }
@@ -1622,7 +1589,7 @@ impl ControlHandle {
     }
 
     pub fn handoff_stop_failed(&self) -> bool {
-        self.review_updates.borrow().1
+        self.handoff_updates.borrow().1
     }
 
     pub(crate) fn manage_handoff(&self) {
@@ -1646,8 +1613,8 @@ impl ControlHandle {
         ask(&self.controls, |tx| Control::Pause(cause, tx)).await
     }
 
-    pub async fn set_execution_mode(&self, mode: ExecutionMode) -> Result<(), ControlError> {
-        ask(&self.controls, |tx| Control::SetExecutionMode(mode, tx)).await
+    pub async fn set_task_kind(&self, mode: TaskKind) -> Result<(), ControlError> {
+        ask(&self.controls, |tx| Control::SetTaskKind(mode, tx)).await
     }
 
     pub async fn set_pacing(&self, pacing: ActionPacing) -> Result<(), ControlError> {

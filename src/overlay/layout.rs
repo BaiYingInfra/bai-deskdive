@@ -2,7 +2,6 @@ use super::*;
 use crate::config::HudAnchor;
 use crate::i18n::{I18nCatalog, Locale, MsgKey};
 use crate::recording::{RecordingState, RecordingStatus};
-use crate::ui_copy::*;
 use cosmic_text::{FontSystem, Weight};
 
 // Keep AppKit's bottom-left point coordinates out of the pixel layout.
@@ -32,172 +31,16 @@ pub(super) mod appkit_geometry {
 
 impl PillState {
     pub fn status(&self) -> &'static str {
-        match self {
-            Self::Ready => STATUS_READY,
-            Self::Listening => STATUS_LISTENING,
-            Self::Running => STATUS_RUNNING,
-            Self::Paused => STATUS_PAUSED,
-            Self::Editing => STATUS_EDITING,
-            Self::Reviewing(_) => STATUS_REVIEWING,
-            Self::Terminated => STATUS_TERMINATED,
-        }
-    }
-
-    pub fn countdown(&self, now: Instant) -> Option<String> {
-        self.review_timer(now, false)
-    }
-
-    pub(super) fn review_timer(&self, now: Instant, compact: bool) -> Option<String> {
-        let seconds = self.review_seconds(now)?;
-        Some(if compact {
-            format!("{seconds}s")
-        } else {
-            FMT_AUTO_CANCEL.replace("{}", &seconds.to_string())
+        use MsgKey::*;
+        I18nCatalog::new(Locale::En).text(match self {
+            Self::Ready => StatusReady,
+            Self::Listening => StatusListening,
+            Self::Running | Self::Reviewing(_) => StatusRunning,
+            Self::Paused => StatusPaused,
+            Self::Editing => StatusEditing,
+            Self::Terminated => StatusStopped,
         })
     }
-
-    pub(super) fn review_seconds(&self, now: Instant) -> Option<u64> {
-        let Self::Reviewing(prompt) = self else {
-            return None;
-        };
-        let remaining = prompt.deadline.saturating_duration_since(now);
-        Some(remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0))
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct CardLayout {
-    pub title: String,
-    pub timer: Option<Rect>,
-    pub detail: String,
-    pub summary: Rect,
-    recording_summary: Rect,
-    pub accept: &'static str,
-    pub decline: &'static str,
-    pub scroll: u32,
-    pub overflow: u32,
-}
-
-impl CardLayout {
-    /// The same clipped detail rectangle used for drawing, in client pixels.
-    pub(super) fn detail_viewport(&self, scale: f32) -> Rect {
-        let mut viewport = self.summary;
-        let bottom = self
-            .summary
-            .y
-            .saturating_add_unsigned(self.summary.height)
-            .saturating_sub_unsigned(self.overflow);
-        if bottom < self.summary.y + render::line_height(scale) as i32 {
-            viewport.y = self
-                .summary
-                .y
-                .saturating_sub_unsigned(self.scroll)
-                .max((14. * scale).round() as i32);
-        }
-        viewport.height = bottom.saturating_sub(viewport.y).max(0) as u32;
-        viewport
-    }
-
-    pub fn scroll_by(&mut self, rows: i32, scale: f32) -> bool {
-        let next = self
-            .scroll
-            .saturating_add_signed(rows.saturating_mul(render::line_height(scale) as i32))
-            .min(self.overflow);
-        let changed = self.scroll != next;
-        self.scroll = next;
-        changed
-    }
-}
-
-fn line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn review_text(
-    c: I18nCatalog,
-    d: &ReviewDetails,
-    preview: Option<&ConfirmPreview>,
-) -> (String, String) {
-    use crate::desktop::MouseButton;
-    use MsgKey::*;
-    use ReviewAction::*;
-    let mut title = match &d.action {
-        StillExport => c.text(ReviewStillExport).into(),
-        Move => c.text(ReviewMove).into(),
-        Click { button, count } => c
-            .text(ReviewClick)
-            .replace(
-                "{button}",
-                c.text(match button {
-                    MouseButton::Left => ReviewLeftButton,
-                    MouseButton::Middle => ReviewMiddleButton,
-                    MouseButton::Right => ReviewRightButton,
-                }),
-            )
-            .replace("{count}", &count.to_string()),
-        Drag => c.text(ReviewDrag).into(),
-        Scroll { delta } => c.text(ReviewScroll).replace("{delta}", &delta.to_string()),
-        Key { chord } => c
-            .text(ReviewKey)
-            .replace("{chord}", &line(&chord.join("+"))),
-        Text { characters } => c
-            .text(ReviewText)
-            .replace("{count}", &characters.to_string()),
-        Paste { characters: None } => c.text(ReviewPaste).into(),
-        Paste {
-            characters: Some(n),
-        } => c.text(ReviewPasteText).replace("{count}", &n.to_string()),
-        Wait { ms } => c.text(ReviewWait).replace("{ms}", &ms.to_string()),
-        LaunchApp => c.text(ReviewLaunchApp).into(),
-        OpenUrl => c.text(ReviewOpenUrl).into(),
-        FocusWindow => c.text(ReviewFocusWindow).into(),
-        Block { steps } => c.text(ReviewBlock).replace("{count}", &steps.to_string()),
-    };
-    if let Some(target) = d.target.as_deref().map(line).filter(|s| !s.is_empty()) {
-        let target = if matches!(d.action, OpenUrl) {
-            target.split(['?', '#']).next().unwrap_or_default()
-        } else {
-            &target
-        };
-        title.push_str(&format!("  {target}"));
-    }
-    let mut context = Vec::new();
-    if let Some(app) = d.application.as_deref().map(line).filter(|s| !s.is_empty()) {
-        if matches!(d.action, LaunchApp) {
-            context.push(app);
-        } else {
-            context.push(c.text(ReviewUnknownFocus).replace("{application}", &app));
-        }
-    }
-    if let Some(index) = d.display {
-        context.push(
-            c.text(ReviewDisplay)
-                .replace("{number}", &index.saturating_add(1).to_string()),
-        );
-    }
-    if let Some(preview) = preview {
-        let point = |(x, y): (i32, i32)| {
-            c.text(ReviewPoint)
-                .replace("{x}", &x.to_string())
-                .replace("{y}", &y.to_string())
-        };
-        context.push(match preview.geometry {
-            PreviewGeometry::Target(target) => point(target.point),
-            PreviewGeometry::Drag { from, to } => c
-                .text(ReviewVector)
-                .replace("{from}", &point(from))
-                .replace("{to}", &point(to)),
-        });
-    }
-    let mut lines = Vec::new();
-    if !context.is_empty() {
-        lines.push(context.join("  ·  "));
-    }
-    if let Some(effect) = d.effect.as_deref().map(line).filter(|s| !s.is_empty()) {
-        lines.push(c.text(ReviewEffect).replace("{effect}", &effect));
-    }
-    lines.push(c.text(ReviewClickHint).to_owned());
-    (title, lines.join("\n"))
 }
 
 /// Global face, local controls. Layout, paint and native input use the same pixels.
@@ -209,13 +52,9 @@ pub struct PillLayout {
     pub editor: Option<Rect>,
     pub stop: Option<Rect>,
     pub resume: Option<Rect>,
-    pub confirm: Option<Rect>,
-    pub cancel: Option<Rect>,
-    pub(super) card: Option<CardLayout>,
     pub(super) status: Rect,
     pub(super) notice: Option<MsgKey>,
-    pub(super) review: Option<(Rect, String)>,
-    pub(super) review_unknown: bool,
+    pub(super) details: Option<(Rect, String)>,
     pub(super) host: Rect,
     pub(super) locale: Locale,
     pub(super) muted: bool,
@@ -269,9 +108,6 @@ pub(super) struct InteractiveLayout {
     resume: Option<Rect>,
     orb: Rect,
     pub stop: Option<(Rect, Rect)>,
-    pub confirm: Option<(Rect, Rect)>,
-    cancel: Option<Rect>,
-    pub review: Option<(u64, u64)>,
 }
 
 pub const DEFAULT_TOP_OFFSET: u32 = 18;
@@ -302,55 +138,27 @@ impl PillLayout {
     }
 
     pub fn with_options(scene: &Scene, host: Rect, options: HudOptions) -> Self {
-        Self::live(scene, host, options, &HudPresentation::None)
-    }
-
-    pub(super) fn live(
-        scene: &Scene,
-        host: Rect,
-        options: HudOptions,
-        presentation: &HudPresentation,
-    ) -> Self {
-        Self::live_with_fonts(
-            scene,
-            host,
-            options,
-            presentation,
-            &mut render::font_system(),
-        )
-    }
-
-    pub(super) fn live_with_fonts(
-        scene: &Scene,
-        host: Rect,
-        options: HudOptions,
-        presentation: &HudPresentation,
-        fonts: &mut FontSystem,
-    ) -> Self {
-        Self::layout(scene, host, options, presentation, fonts, true, None)
+        Self::layout(scene, host, options, &mut render::font_system(), true, None)
     }
 
     pub(super) fn layout(
         scene: &Scene,
         host: Rect,
         options: HudOptions,
-        presentation: &HudPresentation,
         fonts: &mut FontSystem,
         can_edit: bool,
         notice: Option<MsgKey>,
     ) -> Self {
         let c = I18nCatalog::new(options.locale);
         let state = &scene.pill;
-        let trusted = matches!(presentation, HudPresentation::Trusted(_))
-            || matches!(state, PillState::Reviewing(_));
         let requested = options
             .scale
             .filter(|s| s.is_finite())
             .unwrap_or(1.)
             .clamp(0.5, 3.);
         let s = requested
-            .min(host.width.max(1) as f32 / if trusted { 280. } else { 204. })
-            .min(host.height.max(1) as f32 / if trusted { 200. } else { 44. });
+            .min(host.width.max(1) as f32 / 204.)
+            .min(host.height.max(1) as f32 / 44.);
         let px = |n: u32| (s * n as f32).round() as u32;
         let empty = rect(0, 0, 0, 0);
         let mut l = Self {
@@ -360,14 +168,10 @@ impl PillLayout {
             orb: empty,
             status: empty,
             notice,
-            review: None,
-            review_unknown: false,
+            details: None,
             editor: None,
             stop: None,
             resume: None,
-            confirm: None,
-            cancel: None,
-            card: None,
             locale: options.locale,
             muted: false,
             sharing: false,
@@ -380,118 +184,83 @@ impl PillLayout {
                 / s))
             .ceil() as u32;
         let stop_w = stop_w.max(68);
-        if trusted {
-            l.trusted_card(state, presentation, fonts, px(stop_w));
+        use MsgKey::*;
+        let label_width = |fonts: &mut FontSystem, key| {
+            (render::measure_text(fonts, c.text(key), None, s, Weight::SEMIBOLD).0 as f32 / s)
+                .ceil() as u32
+        };
+        let stopped = *state == PillState::Terminated;
+        let editing = *state == PillState::Editing;
+        let paused = *state == PillState::Paused;
+        let mut labels = [
+            StatusReady,
+            StatusListening,
+            StatusMicMuted,
+            StatusRunning,
+            StatusPausedShort,
+            PhaseThinking,
+            PhaseLocating,
+            PhaseMoving,
+            PhaseClicking,
+            PhaseDragging,
+            PhaseScrolling,
+            PhaseTyping,
+            PhaseChecking,
+        ];
+        if let Some(key) = notice {
+            labels.fill(key);
+        } else if stopped {
+            labels.fill(StatusStopped);
+        }
+        let longest = labels
+            .iter()
+            .map(|&k| label_width(fonts, k))
+            .max()
+            .unwrap()
+            .max(72);
+        let available = (host.width as f32 / s).floor() as u32;
+        let secondary = !stopped && (can_edit || paused) && 94 + longest + stop_w <= available;
+        let reserved = if stopped {
+            54
+        } else if secondary {
+            94 + stop_w
         } else {
-            use MsgKey::*;
-            let label_width = |fonts: &mut FontSystem, key| {
-                (render::measure_text(fonts, c.text(key), None, s, Weight::SEMIBOLD).0 as f32 / s)
-                    .ceil() as u32
-            };
-            let stopped = *state == PillState::Terminated;
-            let editing = *state == PillState::Editing;
-            let paused = *state == PillState::Paused;
-            let mut labels = [
-                StatusReady,
-                StatusListening,
-                StatusMicMuted,
-                StatusRunning,
-                StatusPausedShort,
-                PhaseThinking,
-                PhaseLocating,
-                PhaseMoving,
-                PhaseClicking,
-                PhaseDragging,
-                PhaseScrolling,
-                PhaseTyping,
-                PhaseChecking,
-            ];
-            if let Some(key) = notice {
-                labels.fill(key);
-            } else if stopped {
-                labels.fill(StatusStopped);
-            }
-            let longest = labels
-                .iter()
-                .map(|&k| label_width(fonts, k))
-                .max()
-                .unwrap()
-                .max(72);
-            let available = (host.width as f32 / s).floor() as u32;
-            let secondary = !stopped && (can_edit || paused) && 94 + longest + stop_w <= available;
-            let reserved = if stopped {
-                54
+            54 + stop_w
+        };
+        let live_w = (reserved + longest).min(available);
+        let w = if editing { 448.min(available) } else { live_w };
+        let h = if !editing && live_w < reserved + longest && host.height >= px(64) {
+            64
+        } else {
+            44
+        };
+        l.bounds = rect(0, 0, px(w), px(h));
+        l.live_width = px(live_w);
+        let control = |x: u32, width: u32| {
+            rect(
+                px(x),
+                px((h - 32) / 2),
+                px(x + width) - px(x),
+                px((h + 32) / 2) - px((h - 32) / 2),
+            )
+        };
+        l.orb = control(5, 32);
+        l.status = rect(px(36), 0, px(w - reserved + 36) - px(36), px(h));
+        if !stopped {
+            let x = w - 6 - stop_w;
+            l.stop = Some(control(x, stop_w));
+            if editing {
+                l.editor = Some(control(36, x - 48));
             } else if secondary {
-                94 + stop_w
-            } else {
-                54 + stop_w
-            };
-            let live_w = (reserved + longest).min(available);
-            let w = if editing { 448.min(available) } else { live_w };
-            let h = if !editing && live_w < reserved + longest && host.height >= px(64) {
-                64
-            } else {
-                44
-            };
-            l.bounds = rect(0, 0, px(w), px(h));
-            l.live_width = px(live_w);
-            let control = |x: u32, width: u32| {
-                rect(
-                    px(x),
-                    px((h - 32) / 2),
-                    px(x + width) - px(x),
-                    px((h + 32) / 2) - px((h - 32) / 2),
-                )
-            };
-            l.orb = control(5, 32);
-            l.status = rect(px(36), 0, px(w - reserved + 36) - px(36), px(h));
-            if !stopped {
-                let x = w - 6 - stop_w;
-                l.stop = Some(control(x, stop_w));
-                if editing {
-                    l.editor = Some(control(36, x - 48));
-                } else if secondary {
-                    let action = control(x - 40, 32);
-                    if paused {
-                        l.resume = Some(action);
-                    } else {
-                        l.editor = Some(action);
-                    }
+                let action = control(x - 40, 32);
+                if paused {
+                    l.resume = Some(action);
+                } else {
+                    l.editor = Some(action);
                 }
             }
-            l.place_pill(options.top_offset, None, None);
-            return l;
         }
-        let room = host.height.saturating_sub(l.bounds.height);
-        let left = host.width.saturating_sub(l.bounds.width) / 2;
-        l.bounds.x = host.x.saturating_add_unsigned(left);
-        let clear_y = px(8);
-        // Only a height-capped card needs to override a zero top offset.
-        let min_top = if room == 2 * clear_y { clear_y } else { 0 };
-        let max_top = if room >= 2 * clear_y {
-            room - clear_y
-        } else {
-            room
-        };
-        let top = options.top_offset.clamp(min_top, max_top);
-        l.bounds.y = host.y.saturating_add_unsigned(top);
-        if let HudPresentation::Trusted(TrustedPresentation::DesktopReview {
-            preview: Some(preview),
-            ..
-        }) = presentation
-        {
-            let covered = |(x, y)| l.bounds.contains(x, y);
-            if match preview.geometry {
-                PreviewGeometry::Target(t) => covered(t.point),
-                PreviewGeometry::Drag { from, to } => covered(from) || covered(to),
-            } {
-                l.bounds.y = host.y.saturating_add_unsigned(if top < room / 2 {
-                    room.saturating_sub(top).min(max_top)
-                } else {
-                    min_top
-                });
-            }
-        }
+        l.place_pill(options.top_offset, None, None);
         l
     }
 
@@ -544,30 +313,28 @@ impl PillLayout {
         width < cap
     }
 
-    /// Keep posture on a separate baseline from controls, live speech and recording.
-    pub(super) fn reserve_review(&mut self, context: &HudContext, fonts: &mut FontSystem) {
-        if context.review.is_none() && self.card.is_none() {
-            self.review_unknown = true;
-            return;
-        }
+    /// Keep task and handoff details clear of Stop, speech and recording.
+    pub(super) fn reserve_status(
+        &mut self,
+        panel: &panel::QuickPanel,
+        context: &HudContext,
+        fonts: &mut FontSystem,
+    ) {
         let catalog = I18nCatalog::new(self.locale);
-        let mut text = context
-            .review_messages()
-            .map(|key| catalog.text(key))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if context
-            .review
-            .is_some_and(|r| r.require_verified_non_protected_entry)
-        {
-            text.push_str(" · ");
-            text.push_str(catalog.text(MsgKey::ReviewStrictEntry));
+        let handoff = context.handoff.or(panel.handoff);
+        let mut text = panel.task_summary(catalog, handoff);
+        for key in crate::control::HandoffStatus::notices(
+            handoff,
+            context.handoff_stop_failed || panel.handoff_stop_failed,
+        ) {
+            text.push('\n');
+            text.push_str(catalog.text(key));
         }
         if text.is_empty() {
             return;
         }
         let px = |n: f32| (self.scale * n).round() as u32;
-        if self.card.is_none() && context.review.is_some_and(|r| r.local_resume_required) {
+        if handoff.is_some_and(|r| r.local_resume_required) {
             let extra = px(480.)
                 .min(self.host.width)
                 .saturating_sub(self.bounds.width);
@@ -585,7 +352,7 @@ impl PillLayout {
         let room = self.host.height.saturating_sub(self.bounds.height);
         let extra = (height + px(8.)).min(room);
         let area = rect(margin, self.bounds.height, width, height.min(extra));
-        self.review = Some((area, text));
+        self.details = Some((area, text));
         self.bounds.height += extra;
         self.bounds.y = self.bounds.y.min(
             self.host
@@ -595,7 +362,7 @@ impl PillLayout {
     }
 
     pub(super) fn face_height(&self) -> u32 {
-        self.review
+        self.details
             .as_ref()
             .map_or(self.bounds.height, |(row, _)| row.y as u32)
     }
@@ -609,16 +376,6 @@ impl PillLayout {
 
     pub(super) fn reserve_recording(&mut self, state: &PillState) {
         let px = |n: f32| (self.scale * n).round() as u32;
-        if let Some(card) = &mut self.card {
-            // Keep the original viewport and footer. Additional wrapped lines
-            // are reachable through the card's existing scroll region.
-            card.overflow += card
-                .recording_summary
-                .height
-                .saturating_sub(card.summary.height);
-            card.summary = card.recording_summary;
-            return;
-        }
         // Use a second baseline in the leading zone. Neither the desktop
         // bounds nor the local action targets depend on the elapsed digits.
         self.status.height = self.bounds.height.saturating_sub(px(16.));
@@ -640,7 +397,7 @@ impl PillLayout {
     }
 
     pub(super) fn radius(&self) -> u32 {
-        (if self.card.is_some() { 18. } else { 22. } * self.scale).round() as u32
+        (22. * self.scale).round() as u32
     }
 
     pub(super) fn local_point(&self, (x, y): (i32, i32)) -> (i32, i32) {
@@ -657,125 +414,6 @@ impl PillLayout {
         }
         .contains(x, y)
     }
-    fn trusted_card(
-        &mut self,
-        state: &PillState,
-        presentation: &HudPresentation,
-        fonts: &mut FontSystem,
-        stop_w: u32,
-    ) {
-        use MsgKey::*;
-        let c = I18nCatalog::new(self.locale);
-        let s = self.scale;
-        let px = |n: u32| (s * n as f32).round() as u32;
-        let (prompt, preview) = match presentation {
-            HudPresentation::Trusted(TrustedPresentation::DesktopReview { prompt, preview }) => {
-                (prompt, preview.as_ref())
-            }
-            _ => {
-                let PillState::Reviewing(prompt) = state else {
-                    unreachable!()
-                };
-                (prompt, None)
-            }
-        };
-        let (title, detail) = review_text(c, &prompt.details, preview);
-        let (accept, decline) = (c.text(BtnConfirm), c.text(BtnCancel));
-        let margin = px(18);
-        let gap = px(8);
-        let header_scale = s * 16. / 14.;
-        let natural = render::measure_text(fonts, &title, None, header_scale, Weight::SEMIBOLD).0;
-        let w = (natural + 2 * margin + stop_w + px(12))
-            .clamp(px(432), px(504))
-            .min(self.host.width);
-        let inner = w.saturating_sub(2 * margin);
-        let right = w - margin;
-        let title_w = inner.saturating_sub(stop_w + px(12));
-        let title_h =
-            render::measure_text(fonts, &title, Some(title_w), header_scale, Weight::SEMIBOLD).1;
-        let head_h = title_h.max(px(32));
-        let mut button_w =
-            |t| (render::measure_text(fonts, t, None, s, Weight::SEMIBOLD).0 + px(28)).max(px(80));
-        let (yes, no) = (button_w(accept), button_w(decline));
-        let stack = yes + gap + no > inner;
-        let buttons = yes + gap + no;
-        let row_h = px(36);
-        let timer_w = {
-            let seconds = state
-                .review_seconds(Instant::now())
-                .unwrap_or_default()
-                .max(99);
-            render::measure_text(
-                fonts,
-                &c.format_auto_cancel(seconds),
-                None,
-                s * 13. / 14.,
-                Weight::MEDIUM,
-            )
-            .0 + px(4)
-        };
-        let separate = timer_w > 0 && buttons + px(12) + timer_w > inner;
-        let footer =
-            row_h + if stack { row_h + gap } else { 0 } + if separate { px(26) } else { 0 };
-        let body = px(14) + head_h + px(4);
-        let mut summary = |width| {
-            let height = render::measure_text(fonts, &detail, Some(width), s, Weight::NORMAL).1;
-            rect(margin, body, width, height)
-        };
-        let full_summary = summary(inner);
-        // Leave space for the dot, HH:MM:SS and a gap, even in the first minute.
-        let recording_summary = summary(inner.saturating_sub(px(84)));
-        let detail_h = full_summary.height;
-        let max_height = if self.host.height > px(200) + 2 * gap {
-            self.host.height - 2 * gap
-        } else {
-            self.host.height
-        };
-        let height = (body + detail_h + 2 * px(14) + footer).min(max_height);
-        let bottom = height.saturating_sub(px(14) + row_h);
-        let start = height.saturating_sub(px(14) + footer);
-        let viewport = start.saturating_sub(px(14));
-        let line_h = render::line_height(s);
-        let mut scroll_bottom = viewport;
-        if body + detail_h > viewport && viewport >= body + line_h {
-            scroll_bottom = body + (viewport - body) / line_h * line_h;
-        }
-        self.bounds = rect(0, 0, w, height);
-        self.status = rect(margin, px(14) + (head_h - title_h) / 2, title_w, title_h);
-        self.stop = Some(rect(right - stop_w, px(14), stop_w, px(32)));
-        self.confirm = Some({
-            if stack {
-                rect(margin, bottom, inner, row_h)
-            } else {
-                rect(right - yes, bottom, yes, row_h)
-            }
-        });
-        self.cancel = Some(if stack {
-            rect(margin, bottom - row_h - gap, inner, row_h)
-        } else {
-            rect(right - buttons, bottom, no, row_h)
-        });
-        let timer = (timer_w > 0).then(|| {
-            rect(
-                margin,
-                if separate { start } else { bottom + px(8) },
-                timer_w,
-                px(20),
-            )
-        });
-        self.card = Some(CardLayout {
-            title,
-            detail,
-            summary: full_summary,
-            recording_summary,
-            timer,
-            accept,
-            decline,
-            scroll: 0,
-            overflow: (body + detail_h).saturating_sub(scroll_bottom),
-        });
-    }
-
     pub(super) fn badge(&self, fonts: &mut FontSystem, text: &str) -> Rect {
         let scale = self.scale;
         let gap = (10. * scale).round() as i32;
@@ -810,7 +448,7 @@ impl PillLayout {
         }
     }
 
-    pub(super) fn interactive(&self, state: &PillState) -> InteractiveLayout {
+    pub(super) fn interactive(&self) -> InteractiveLayout {
         let local_and_screen = |r: Rect| {
             (
                 r,
@@ -827,12 +465,6 @@ impl PillLayout {
             resume: self.resume,
             orb: self.orb,
             stop: self.stop.map(local_and_screen),
-            confirm: self.confirm.map(local_and_screen),
-            cancel: self.cancel,
-            review: match state {
-                PillState::Reviewing(p) => Some((p.review_id, p.presentation_id)),
-                _ => None,
-            },
         }
     }
 
@@ -841,7 +473,7 @@ impl PillLayout {
         state: &PillState,
         x: i32,
         y: i32,
-        now: Instant,
+        _now: Instant,
         source: crate::desktop::InputSource,
     ) -> Option<OverlayEvent> {
         use OverlayEvent::*;
@@ -851,21 +483,6 @@ impl PillLayout {
         let hit = |r: Option<Rect>| r.is_some_and(|rect| rect.contains(x, y));
         if hit(self.stop) {
             return Some(StopClicked);
-        }
-        if let PillState::Reviewing(p) = state {
-            if hit(self.cancel) || (hit(self.confirm) && p.deadline <= now) {
-                return (source == crate::desktop::InputSource::Physical)
-                    .then_some(CancelClicked(p.review_id));
-            }
-            if hit(self.confirm) {
-                return Some(ConfirmClicked(ReviewActivation {
-                    review_id: p.review_id,
-                    presentation_id: p.presentation_id,
-                    released_at: now,
-                    verified_origin: source == crate::desktop::InputSource::Physical,
-                }));
-            }
-            return None;
         }
         // The compact surface routes its only hit through the Quick Panel.
         // It has no editor, resume control or standalone Stop button.
@@ -885,25 +502,6 @@ impl PillLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn unknown_focus_review_names_the_application_in_the_localized_warning() {
-        let details = ReviewDetails {
-            action: ReviewAction::Text { characters: 6 },
-            application: Some("Editor".into()),
-            target: None,
-            display: None,
-            effect: None,
-        };
-        let c = I18nCatalog::new(crate::i18n::Locale::De);
-        let (_, body) = review_text(c, &details, None);
-        assert!(
-            body.contains(
-                &c.text(MsgKey::ReviewUnknownFocus)
-                    .replace("{application}", "Editor")
-            )
-        );
-    }
 
     fn scene() -> Scene {
         Scene {
@@ -982,17 +580,7 @@ mod tests {
                     scale: Some(scale),
                     ..Default::default()
                 };
-                for pill in [
-                    PillState::Running,
-                    PillState::Editing,
-                    PillState::Paused,
-                    PillState::Reviewing(ReviewPrompt {
-                        review_id: 1,
-                        presentation_id: 2,
-                        details: ReviewDetails::from_summary(""),
-                        deadline: now,
-                    }),
-                ] {
+                for pill in [PillState::Running, PillState::Editing, PillState::Paused] {
                     let s = Scene { pill, ..scene() };
                     let l = PillLayout::with_options(&s, host, options.clone());
                     assert_eq!(l.bounds.y, 524);
@@ -1001,10 +589,7 @@ mod tests {
                             && l.bounds.x + l.bounds.width as i32 <= host.x + width as i32
                     );
                     let mut regions = Vec::new();
-                    for r in [l.editor, l.resume, l.confirm, l.cancel, l.stop]
-                        .into_iter()
-                        .flatten()
-                    {
+                    for r in [l.editor, l.resume, l.stop].into_iter().flatten() {
                         assert!(r.x >= 0 && r.width > 0 && r.x as u32 + r.width <= l.bounds.width);
                         assert!(
                             regions
@@ -1068,14 +653,8 @@ mod tests {
     }
 
     #[test]
-    fn narrow_review_uses_seconds_and_badge_moves_above_bottom_dock() {
-        let now = Instant::now();
-        let pill = PillState::Reviewing(ReviewPrompt {
-            review_id: 1,
-            presentation_id: 2,
-            details: ReviewDetails::from_summary(""),
-            deadline: now + std::time::Duration::from_millis(4200),
-        });
+    fn badge_moves_above_bottom_dock() {
+        let pill = PillState::Running;
         let host = Rect {
             x: -470,
             y: 200,
@@ -1083,7 +662,7 @@ mod tests {
             height: 460,
         };
         let s = Scene { pill, ..scene() };
-        let layout = PillLayout::live(
+        let layout = PillLayout::with_options(
             &s,
             host,
             HudOptions {
@@ -1091,10 +670,7 @@ mod tests {
                 scale: Some(1.),
                 ..Default::default()
             },
-            &HudPresentation::None,
         );
-        assert_eq!(layout.bounds.width, 280);
-        assert_eq!(s.pill.review_timer(now, true).as_deref(), Some("5s"));
         let b = layout.badge(
             &mut render::font_system(),
             "Ctrl+Alt+Shift+VeryLongShortcut",
@@ -1116,7 +692,7 @@ mod tests {
             bounds: host,
             ..scene()
         };
-        let layout = PillLayout::live(
+        let layout = PillLayout::with_options(
             &s,
             host,
             HudOptions {
@@ -1124,7 +700,6 @@ mod tests {
                 scale: Some(3.),
                 ..Default::default()
             },
-            &HudPresentation::None,
         );
         let b = layout.badge(&mut render::font_system(), "Ctrl+A");
         assert!(b.x >= host.x && b.x + b.width as i32 <= host.x + host.width as i32);

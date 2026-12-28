@@ -65,6 +65,47 @@ async fn cancelled_and_expired_launch_skip_the_program() {
 mod unix {
     use super::*;
 
+    // Inheritable descriptors and the supervisor registry are process-wide.
+    // Run each helper case in a fresh test process, including on parallel runs.
+    struct Isolated;
+
+    impl Drop for Isolated {
+        fn drop(&mut self) {
+            shutdown();
+        }
+    }
+
+    fn isolate() -> Option<Isolated> {
+        let thread = std::thread::current();
+        let test = thread.name().unwrap();
+        const CHILD: &str = "DESKDIVE_HELPER_TEST";
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            assert_eq!(
+                std::env::current_dir().unwrap(),
+                std::fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap()
+            );
+            return Some(Isolated);
+        }
+        let home = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--test-threads=1"])
+            .current_dir(home.path())
+            .env_clear()
+            .env(CHILD, test)
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_RUNTIME_DIR", home.path())
+            .env("DESKDIVE_TEST_PROVIDER_SECRET", "test-value")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        None
+    }
+
     fn shell(script: &str) -> HelperConfig {
         let mut config = HelperConfig::new(HelperKind::PolicyEvaluator, "/bin/sh".into(), 64, 64);
         config.args = vec!["-c".into(), script.into()];
@@ -91,6 +132,7 @@ mod unix {
 
     #[test]
     fn shell_input_limits_exclude_only_a_framing_lf_and_never_wait_for_a_full_pipe() {
+        let Some(_isolation) = isolate() else { return };
         let pipes = agent("exec sleep 10");
         let mut record = vec![b'x'; 256 * 1024 + 1];
         assert_eq!(
@@ -112,6 +154,7 @@ mod unix {
 
     #[test]
     fn shell_diagnostic_is_ephemeral_single_line_ascii_and_capped_at_four_kib() {
+        let Some(_isolation) = isolate() else { return };
         let mut pipes = agent(
             r"printf 'A\n\t\377' >&2; dd if=/dev/zero bs=4096 count=64 >&2 2>/dev/null; printf done",
         );
@@ -138,22 +181,7 @@ mod unix {
 
     #[tokio::test]
     async fn explicit_arguments_and_no_inherited_secrets() {
-        // Run the test binary in a child with a synthetic key so this test never
-        // mutates the multithreaded test runner's environment.
-        const KEY: &str = "DESKDIVE_TEST_PROVIDER_SECRET";
-        if std::env::var_os(KEY).is_none() {
-            let status = Command::new(std::env::current_exe().unwrap())
-                .env_clear()
-                .env(KEY, "test-value")
-                .args([
-                    "--exact",
-                    "subprocess::tests::unix::explicit_arguments_and_no_inherited_secrets",
-                ])
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
+        let Some(_isolation) = isolate() else { return };
         let mut config = shell(r#"printf '%s\n' "${DESKDIVE_TEST_PROVIDER_SECRET-unset} $1""#);
         config.args.extend(["sh".into(), "$(echo expanded)".into()]);
         assert_eq!(
@@ -165,6 +193,7 @@ mod unix {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn even_inheritable_descriptors_are_closed_at_exec() {
+        let Some(_isolation) = isolate() else { return };
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
         let file = std::fs::File::open("/dev/null").unwrap();
@@ -180,6 +209,7 @@ mod unix {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn pipewire_transfers_only_fd3_and_preserves_binary_framing() {
+        let Some(_isolation) = isolate() else { return };
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
         let (remote, mut peer) = io::pipe().unwrap();
@@ -218,6 +248,7 @@ mod unix {
 
     #[tokio::test]
     async fn single_line_round_trip_and_limits() {
+        let Some(_isolation) = isolate() else { return };
         let mut config = shell("cat");
         config.max_input_bytes = 4;
         config.max_output_bytes = 4;
@@ -238,6 +269,7 @@ mod unix {
 
     #[tokio::test]
     async fn evaluator_rejects_trailing_records() {
+        let Some(_isolation) = isolate() else { return };
         for script in [
             "printf 'allow\ndeny\n'",
             "echo allow; sleep 0.02; echo deny",
@@ -249,6 +281,7 @@ mod unix {
 
     #[tokio::test]
     async fn stalled_read_and_full_stdin_time_out() {
+        let Some(_isolation) = isolate() else { return };
         let mut config = shell("exec sleep 10");
         config.timeout = Duration::from_millis(70);
         config.max_input_bytes = 2 * 1024 * 1024;
@@ -263,6 +296,7 @@ mod unix {
 
     #[tokio::test]
     async fn cancellation_discards_a_queued_reply_without_waiting_for_grace() {
+        let Some(_isolation) = isolate() else { return };
         let token = CancellationToken::new();
         let helper = OsSupervisor
             .spawn(shell("echo late"), token.clone())
@@ -275,6 +309,7 @@ mod unix {
 
     #[tokio::test]
     async fn parent_exit_with_stdout_held_by_descendant() {
+        let Some(_isolation) = isolate() else { return };
         // A length-prefixed startup reply reports both PIDs. The parent
         // exits on our next frame while the descendant ignores TERM.
         let mut config = shell(
@@ -306,12 +341,14 @@ mod unix {
 
     #[tokio::test]
     async fn stateless_exit_rejects_late_descendant_output() {
+        let Some(_isolation) = isolate() else { return };
         let helper = launch(shell("(trap '' TERM; sleep 0.05; echo late) & exit 0")).await;
         assert_eq!(helper.receive().await, Err(HelperError::Exited));
     }
 
     #[tokio::test]
     async fn adapter_echoes_binary_frames_and_rejects_oversized_header() {
+        let Some(_isolation) = isolate() else { return };
         let mut config = shell("exec cat");
         config.kind = HelperKind::ExternalSurface;
         let helper = launch(config).await;

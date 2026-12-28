@@ -1,8 +1,4 @@
-use crate::{
-    control::{Action, ActionBlockStep, TextFieldContext},
-    frame::FrameSignature,
-    models::Target,
-};
+use crate::frame::FrameSignature;
 
 use futures::future::ready;
 
@@ -21,10 +17,6 @@ impl Decider for NoopDecider {
         Box::pin(ready(Ok(Verdict::Uncertain {
             reason: "Decider disabled".into(),
         })))
-    }
-
-    fn risk_escalation(&self, _: Ctx, _: RiskInput) -> Decision<RiskEscalation> {
-        Box::pin(ready(Ok(RiskEscalation::Allow)))
     }
 
     fn rerank_candidates(&self, _: Ctx, _: RerankInput) -> Decision<RerankVerdict> {
@@ -48,19 +40,16 @@ fn normalized(text: &str) -> String {
 impl LocalDecider {
     fn classify(&self, transcript: &str, lines: &[String]) -> AddressabilityVerdict {
         use AddressabilityVerdict::*;
-        let text = normalized(transcript);
-        let mut phrase = text.as_str();
-        if !self.wake_words.is_empty() {
-            let Some(rest) = self.wake_words.iter().find_map(|word| {
-                let word = normalized(word);
-                let rest = text.strip_prefix(&word)?;
-                (!word.is_empty() && (rest.is_empty() || rest.starts_with(' ') || !word.is_ascii()))
-                    .then_some(rest.trim_start())
-            }) else {
+        let command = if self.wake_words.is_empty() {
+            transcript
+        } else {
+            let Some((_, rest)) = Self::strip_wake_word(transcript, &self.wake_words) else {
                 return Ignore;
             };
-            phrase = rest;
-        }
+            rest
+        };
+        let text = normalized(command);
+        let mut phrase = text.as_str();
         for prefix in [
             "could you ",
             "can you ",
@@ -223,19 +212,6 @@ impl Decider for LocalDecider {
             .await
         })
     }
-    fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation> {
-        Box::pin(async move {
-            cancellable(&ctx, async {
-                ctx.check_budget()?;
-                Ok(if risky(&input) {
-                    RiskEscalation::Review
-                } else {
-                    RiskEscalation::Allow
-                })
-            })
-            .await
-        })
-    }
     fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict> {
         Box::pin(async move { cancellable(&ctx, async { Ok(rank(&input)) }).await })
     }
@@ -300,124 +276,37 @@ fn compare(before: &RgbaImage, after: &RgbaImage) -> Verdict {
     }
 }
 
-fn sensitive(text: &str, context: TextFieldContext) -> bool {
-    let text = normalized(text);
-    let terms = [
-        "delete",
-        "erase",
-        "remove",
-        "wipe",
-        "format",
-        "send",
-        "submit",
-        "transfer",
-        "pay",
-        "purchase",
-        "buy",
-        "confirm",
-        "password",
-        "overwrite",
-        "uninstall",
-        "shutdown",
-        "unknown",
-        "rm",
-        "payment",
-        "checkout",
-        "authorize",
-        "discard",
-        "destroy",
-        "publish",
-        "trash",
-        "reset",
-        "удалить",
-        "отправить",
-        "оплатить",
-        "очистить",
-        "купить",
-        "подтвердить",
-        "разрешить",
-        "перевести",
-        "опубликовать",
-        "перезаписать",
-    ];
-    text.split_whitespace()
-        .any(|word| context.is_del(word) || terms.contains(&word))
-        || [
-            "删除", "清空", "支付", "转账", "发送", "确认", "提交", "覆盖",
-        ]
-        .iter()
-        .any(|word| text.contains(word))
-}
-
-// The general sensitivity list already covers rm, erase and remove-item.
-// Expected effects can also describe the result of a shell command.
-fn shell_effect(effect: &str) -> bool {
-    const VERBS: &[&str] = &[
-        "rmdir", "shred", "unlink", "mkfs", "dd", "wipefs", "truncate", "chmod", "chown", "chgrp",
-        "setfacl", "diskpart", "icacls", "revoke", "grant",
-    ];
-    effect
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-        .any(|word| VERBS.iter().any(|verb| word.eq_ignore_ascii_case(verb)))
-}
-
-fn risky(input: &RiskInput) -> bool {
-    use TextFieldContext::{CommandOrKey, Prose};
-    let command = |text: &str| sensitive(text, CommandOrKey);
-    let target_risk = |target: &Target| match target {
-        Target::Node(_) => false, // Owner checks the protected flag and label before admission.
-        Target::Query(q) => q.trim().is_empty() || command(q),
-        Target::Point(p) => !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y),
-    };
-    let blank = || {
-        input.frame.as_ref().is_some_and(|frame| {
-            let luma = FrameSignature::new(frame).luma;
-            luma.iter().all(|v| *v == luma[0])
-        })
-    };
-    match &input.update {
-        Update::SemanticAction {
-            intent,
-            target,
-            expected_effect,
-        } => {
-            let launch = ["open_url", "launch_app", "focus_window"]
-                .iter()
-                .any(|kind| intent.eq_ignore_ascii_case(kind));
-            let target_context = if launch { Prose } else { CommandOrKey };
-            let effect_context = if launch || intent.eq_ignore_ascii_case("clipboard_paste") {
-                Prose
-            } else {
-                CommandOrKey
-            };
-            target.trim().is_empty()
-                || command(intent)
-                || sensitive(target, target_context)
-                || sensitive(expected_effect, effect_context)
-                || shell_effect(expected_effect)
-                || blank()
-        }
-        Update::Ready(action @ (Action::Move { target } | Action::Scroll { target, .. })) => {
-            target_risk(target) || crate::control::ControlValidation::action(action).is_err()
-        }
-        Update::Ready(Action::Click { target, .. }) => target_risk(target) || blank(),
-        Update::Ready(Action::Drag { from, to }) => target_risk(from) || target_risk(to) || blank(),
-        Update::Ready(Action::Key { chord }) => chord.iter().any(|key| command(key)),
-        Update::Ready(Action::Text(text)) => command(text),
-        Update::Block(block) => match block.steps() {
-            [ActionBlockStep::Click { target, .. }] => target_risk(target) || blank(),
-            [ActionBlockStep::PressKey { chord }] => chord.iter().any(|key| command(key)),
-            [ActionBlockStep::TypeText { text }] => command(text),
-            [_] => false,
-            _ => true,
-        },
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_strips_the_longest_wake_word_once() {
+        use AddressabilityVerdict::*;
+
+        let mut decider = LocalDecider {
+            wake_words: vec![
+                "Hey".into(),
+                "Hey Dive".into(),
+                "Desk".into(),
+                "小助手".into(),
+            ],
+        };
+        for _ in 0..2 {
+            for (text, expected) in [
+                ("  HEY   Dive，click Save!", Command),
+                ("Hey, Hey Dive, click Save!", Uncertain),
+                ("Desktop click Save", Ignore),
+                ("say Desk, click Save", Ignore),
+                ("Desk: click Save", Command),
+                ("小助手点击保存", Command),
+                ("小助手！", Ignore),
+            ] {
+                assert_eq!(decider.classify(text, &[]), expected, "{text}");
+            }
+            decider.wake_words.reverse();
+        }
+    }
 
     #[test]
     fn equal_luminance_distinguishes_one_rgb_level_from_alpha_only() {

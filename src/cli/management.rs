@@ -2,35 +2,10 @@ use super::*;
 use crate::config::{
     CredentialsStore, EnvFileStore, ModelEdit, ProviderConfig, RoleRoute, SecretValue,
     migrate::{apply_migration, preview_legacy_toml},
-    persist::save_model_edit,
+    persist::{BoundaryEdit, edit_boundary, save_model_edit},
 };
 use crate::models::ModelError;
 use serde_json::{Value, json, to_value};
-
-impl Cli {
-    /// Resolve review only after establishing that this invocation owns the session.
-    pub fn activate_review(&self, app: &mut AppConfig) -> Result<(), ModelError> {
-        use crate::control::ReviewPolicy;
-        if let Some(requested) = self.review_policy {
-            app.control.review_policy = requested;
-        } else if app.control.review_policy == ReviewPolicy::Unattended {
-            let ui = I18nCatalog::new(Locale::En);
-            return Err(ModelError::Config(
-                ui.text(MsgKey::ReviewUnattendedStartupError).into(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn review_argument(&self) -> Option<&'static str> {
-        use crate::control::ReviewPolicy::*;
-        Some(match self.review_policy? {
-            Standard => "standard",
-            Reduced => "reduced",
-            Unattended => "unattended",
-        })
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagementError {
@@ -240,6 +215,7 @@ pub async fn dispatch_management(
                 Err(MemoryError::Local(error)) => return Err(io_error_exit(error.kind()).into()),
             }
         }
+        Command::Stop => ipc_management_output(ipc.request(IpcRequest::Stop).await)?,
         Command::Session(action) => ipc_management_output(dispatch_session(ipc, action).await)?,
         Command::Record { action } => ipc_management_output(dispatch_record(ipc, action).await)?,
         Command::Usage { days } => {
@@ -288,11 +264,44 @@ pub async fn dispatch_management(
 }
 
 pub fn dispatch_config(path: &Path, action: ConfigCommand) -> Result<Value, ModelError> {
+    let boundary =
+        |edit| -> Result<Value, ModelError> { Ok(json!({"changed":edit_boundary(path, edit)?})) };
     match action {
-        ConfigCommand::Show => Ok(json!(AppConfig::from_file(path)?)),
+        ConfigCommand::Show { effective } => {
+            let app = if effective {
+                let loaded = match path.symlink_metadata() {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        crate::config::LoadedConfig::default()
+                    }
+                    _ => crate::config::LoadedConfig::read(path)?,
+                };
+                loaded.interactive(false)?
+            } else {
+                AppConfig::from_file(path)?
+            };
+            let mut result = json!(app);
+            if effective {
+                result["boundaries"] = json!(app.boundaries);
+                result["background"] = json!(app.background);
+                result["privacy"] = json!({
+                    "allowed_apps":app.privacy.allowed_apps,
+                    "excluded_apps":app.privacy.excluded_apps,
+                    "allow_desktop":app.privacy.allow_desktop,
+                    "allow_primary_taskbar":app.privacy.allow_primary_taskbar,
+                });
+            }
+            Ok(result)
+        }
+        ConfigCommand::BlockApp { app } => boundary(BoundaryEdit::BlockApp(app)),
+        ConfigCommand::UnblockApp { app } => boundary(BoundaryEdit::UnblockApp(app)),
+        ConfigCommand::PrivateApp { app } => boundary(BoundaryEdit::PrivateApp(app)),
+        ConfigCommand::BlockRegion(region) => boundary(BoundaryEdit::BlockRegion(region.into())),
+        ConfigCommand::UnblockRegion(region) => {
+            boundary(BoundaryEdit::UnblockRegion(region.into()))
+        }
         ConfigCommand::Migrate { apply, .. } => {
             let source =
-                std::fs::read_to_string(path).map_err(|e| ModelError::Config(e.to_string()))?;
+                crate::config::read_source(path).map_err(|e| ModelError::Config(e.to_string()))?;
             let preview = preview_legacy_toml(&source)?;
             if apply {
                 let backup = apply_migration(path, &preview)?;
@@ -379,7 +388,7 @@ pub async fn dispatch_provider(path: &Path, action: ProviderCommand) -> Result<V
                 app.providers.get(&name).cloned()
             }
             .ok_or_else(|| ModelError::Config("Provider does not exist".into()))?;
-            let mut url = provider.profile().probe_url()?;
+            let mut url = diagnostics::public_probe_url(&provider.profile())?;
             url.set_query(None);
             let ws = matches!(url.scheme(), "ws" | "wss");
             let start = std::time::Instant::now();

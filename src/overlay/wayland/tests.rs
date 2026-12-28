@@ -44,7 +44,7 @@ fn only_an_opted_in_interactive_pill_can_request_layer_keyboard_focus() {
 }
 
 #[test]
-fn text_input_commits_only_to_the_focused_editor_and_never_emits_review_edges() {
+fn text_input_commits_only_to_the_focused_editor() {
     use display::State;
     use wayland_client::{
         Dispatch, Proxy,
@@ -255,7 +255,6 @@ fn display_only_hud_sleeps_until_woken() -> ResultOf<()> {
     }
     assert_eq!(has_layer_shell(), Some(true));
     let mut hud = Windows::new()?;
-    assert!(!hud.supports_confirmation());
     assert_eq!(hud.poll_interval(), None);
     assert_eq!(
         hud.capture_strategy()?,
@@ -289,7 +288,6 @@ async fn niri_keeps_the_hud_and_observation_on_the_same_output() -> ResultOf<()>
         .map_err(backend)?;
     assert_eq!(frame.active_window.as_ref().unwrap().title, title);
     let mut hud = Windows::from_connection(Connection::connect_to_env().unwrap(), true)?;
-    assert!(!hud.supports_confirmation());
     let screen = &hud.displays()?[0];
     let workspace = hud.workspace()?;
     assert_eq!(workspace, frame.bounds);

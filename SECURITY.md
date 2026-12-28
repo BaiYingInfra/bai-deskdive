@@ -20,7 +20,7 @@ Please do not open public issues, pull requests, or discussions for undisclosed 
 
 What counts as a security report:
 
-- an action executes when it should require local `Confirm`, or continues after physical takeover, `Esc` twice, or `Stop`,
+- an action executes when it should be blocked by explicit `[boundaries]` or `[privacy]`, enters a confirmed protected field, or continues after physical takeover, `Esc` twice, `deskdive stop`, `SIGUSR1`, or `Stop`,
 - an excluded application or protected text field is captured, traversed, or acted on contrary to the documented boundary,
 - an API key, typed text, prompt, screenshot, or window title enters operational logs or leaves for an unintended endpoint,
 - another local user or unauthenticated process can drive DeskDive over its IPC socket or named pipe,
@@ -34,32 +34,22 @@ If a model simply chooses a poor step inside allowed boundaries, file a normal b
 
 **To end the service**, run `deskdive daemon stop` from the owning account. For a standalone session, quit the local process. An ordinary pause can leave Watch or recording running. Use `deskdive record stop` for a daemon recording and check that sharing has stopped before typing private information.
 
-The [options reference](./docs/configuration.md#options-reference) lists defaults and valid settings. The Owner is the local process controlling the desktop. Only a [local launch choice](./docs/cli-and-tui.md#choosing-review-at-owner-startup) can enable Unattended. A client that joins later cannot change that choice.
+The [options reference](./docs/configuration.md#options-reference) lists defaults and valid settings. The Owner is the local process controlling the desktop. A client that joins later cannot weaken its configured `[boundaries]` or `[privacy]` rules.
 
 ### Desktop actions and text entry
 
 | Setting | What is allowed? | What remains blocked? | What could go wrong? | How to stop immediately |
 | --- | --- | --- | --- | --- |
-| `execution_mode` | Standard can act. StepConfirm asks for each step. DryRun plans and Guide shows hints. | DryRun and Guide cannot send input, launch apps or save stills. | Planning can still send screenshots to a provider. | Use Stop. Quit the Owner to end capture. |
-| `review_policy` | Standard prompts for risky steps. Reduced skips prompts for routine edits. Unattended also skips built-in high-impact prompts. | Explicit reviews, denied actions and protected entry still apply. | Enter can send a message. An unattended click can confirm a purchase. | Take over or use Stop. A pause disarms Unattended and requires local Resume into Standard. |
-| `unknown_text_focus` | On macOS, `confirm` can offer one local decision when both focus queries report no value for the same stable window. | Secure fields, query errors and strict entry block that exception. | The wrong field could receive the text you approve. | Cancel the card with Esc and inspect focus. |
-| `action_block_enabled` | Up to three steps can run in sequence. | Each step must pass its own checks. | A later failure can leave earlier changes in place. | Use Stop and check what already ran before retrying. |
-| `max_hold_ms` | Hold a key group or button for a bounded time. | Over-limit requests cannot press. Release needs no approval. | A short hold can still repeat a key or drag an item. | Take over or press Esc twice to release input. |
+| `task_kind` | `run` executes autonomously within explicit boundaries. `plan` returns a plan without dispatch. `guide` observes and annotates without desktop input. | `plan` and `guide` cannot send input, launch apps or save stills. | Planning can still send screenshots to a provider. | Use `Stop`, `deskdive stop`, or `SIGUSR1`. Quit the Owner to end capture. |
+| `protect_password_managers` | Defaults to `true` under `[boundaries]` independently of `[privacy] excluded_apps`. | Blocks capture or actuation on displays showing an unminimized, uncloaked recognized password manager when safe coverage cannot be proven. | Browser extensions may share the browser's app identity. | Hide or minimize the password manager, or use manual handoff. |
+| `private_apps` / `blocked_apps` | Hide or refuse matching exact app identifiers. | Matching apps fail closed before capture or actuation. | Unlisted apps remain accessible unless `only_apps` is set. | Use `deskdive config block-app` or `private-app`. |
+| `blocked_regions` | Defines display-local `{display, x, y, width, height}` rectangles off-limits to pointer moves, clicks, drag segments, scrolls, holds, and continuous motor points. | Invalidated display topology marks `boundary_unresolved` and fails closed. `Release` and `Stop` remain exempt. | Unlocated background buttons are blocked when regions are configured. | Re-check display layout or clear with `deskdive config unblock-region`. |
+| `only_apps` | When non-empty, restricts actuation to listed exact app IDs. | Unknown or unlisted targets fail under an active allowlist. | An allowed IDE may include a terminal. Explicit URL opens check `open_url_hosts` instead. | Use `Stop` and cancel any terminal job in the IDE. |
+| `open_url_hosts` | When non-empty, permits explicit `open_url` only for listed hostnames. | Unlisted hosts fail that check. | Links, redirects and typed addresses can lead elsewhere. | Use `Stop` and cancel navigation in the browser. |
+| `blocked_actions` | Lists public action classes refused before dispatch. | A listed effect cannot run. | Blocking `text` alone leaves keyboard shortcuts available. | Use `Stop` and check which input reached the app. |
 | `max_session_micro_usd` | Metered requests can start below the limit. Zero allows free local routes only. | A configured limit blocks unpriced cloud calls and new billable requests at the limit. | A request in progress may exceed the estimate. The MCP host has its own costs. | Stop DeskDive and cancel the host's job separately. |
 | `monitor_id` | Choose the default display for capture. Clients may still select another display per request. | Capture fails if the selected display disappears. | A notification can appear on that display. Other apps may still receive keys. | Use Stop and quit the Owner before rearranging displays. |
 | `conversational_pointing` | Hold F8 to show the assistant a location. | A pointing cue cannot click or approve. | The cue may draw attention to private content. | Release F8 and stop the turn. |
-| `require_verified_non_protected_entry` | When enabled, typing needs evidence that the field is unprotected. | Confirmed protected entry is always blocked. Missing evidence blocks strict entry. | A custom editor may supply no evidence. An ordinary text field can still contain secrets. | Stop. For a protected field, wait for [manual handoff](./docs/configuration.md#d-manual-credential-handoff). |
-
-### App, action and URL rules
-
-| Setting | What is allowed? | What remains blocked? | What could go wrong? | How to stop immediately |
-| --- | --- | --- | --- | --- |
-| `allowed_apps` | With a list, only matching app targets qualify. An empty list adds no limit. | Unknown or unlisted targets fail under an active allowlist. | An allowed IDE may include a terminal. Explicit URL opens ignore app lists. | Use Stop and cancel any terminal job in the IDE. |
-| `denied_apps` | Other apps remain eligible. | A matching app is refused even if also allowed. | The denied app can still appear in screenshots. | Stop capture by quitting the Owner. Hide the app. |
-| `allowed_url_hosts` | A nonempty list permits explicit `open_url` only for listed hostnames. | Unlisted hosts fail that check. | Links, redirects and typed addresses can lead elsewhere. | Use Stop and cancel navigation in the browser. |
-| `denied_actions` | Other classes still pass through normal checks. | A listed effect cannot run, even after review. | Blocking `text` alone leaves keyboard shortcuts available. | Use Stop and check which input reached the app. |
-| `review_actions` | A physical click can approve one reviewed effect. | A denial still wins. Without trusted Confirm the step fails. | You could approve the wrong target. | Press Esc to cancel or twice to stop. |
-| `policy.external` | A local helper can keep the decision, add review or refuse. | The helper cannot grant authority. Failure blocks the step. | A helper can see app and host metadata or delay an action. | Use Stop. Release never waits for the helper. |
 
 ### Observation, sharing and diagnostics
 
@@ -67,7 +57,7 @@ The [options reference](./docs/configuration.md#options-reference) lists default
 | --- | --- | --- | --- | --- |
 | `privacy.excluded_apps` | Observe sources with verified coverage when the list is active. | Excluded or unidentified apps prevent publication, even before cropping. | Another app may display a copy of the same information. | Stop and quit the Owner. Close sensitive views. |
 | `session_events.enabled` | Authorized readers can follow recent session facts. | The stream cannot control the session or approve actions. | Timing and action patterns can reveal activity. A reader can save a copy. | Stop the reader and shut down the daemon to end publication. |
-| `frame_tap.enabled` | A local subscriber can see clean screen frames with a visible indicator. | Review, pause, protected entry or loss of exclusion stops sharing. | A recipient can retain frames already delivered. | Pause or stop immediately and disconnect the subscriber. |
+| `frame_tap.enabled` | A local subscriber can see clean screen frames with a visible indicator. | Pause, protected entry or loss of exclusion stops sharing. | A recipient can retain frames already delivered. | Pause or stop immediately and disconnect the subscriber. |
 | `surface.source` / `surface.external.allow_control` | Choose native capture or an external adapter. Control and literal text need separate opt-ins. | Capture alone cannot act. No automatic fallback to native input. | The adapter can send the wrong scene or apply an action before a disconnect. | Use Stop and the adapter's own stop control. Check for partial actions. |
 | `logging.level` / `logging.max_file_bytes` | Record filtered, size-limited operational diagnostics. | Zero size disables log file writes. Operational records omit raw prompts and images. | Existing files remain. History, recordings and redirected stderr are separate. | Quit the writing process and stop any output collection. |
 
@@ -75,14 +65,14 @@ The [options reference](./docs/configuration.md#options-reference) lists default
 
 | Recipe | What is allowed? | What remains blocked? | What could go wrong? | How to stop immediately |
 | --- | --- | --- | --- | --- |
-| [A. Attended daily dev](./docs/configuration.md#a-attended-daily-dev) | Routine editor actions can run directly. | Explicit launches and URL opens need a local click. | Switching to Reduced lets plain Enter submit and Delete remove a file without asking. | Cancel a pending card or press Esc twice. |
+| [A. Autonomous daily dev](./docs/configuration.md#a-attended-daily-dev) | Routine editor actions and commands run directly within explicit boundaries. | `private_apps`, `blocked_apps`, `blocked_regions`, `only_apps`, `open_url_hosts`, and `blocked_actions` apply before dispatch. | Unblocked apps or terminals remain reachable by design. | Take over, press Esc twice, or run `deskdive stop`. |
 | [B. Trusted local sandbox](./docs/configuration.md#b-trusted-local-sandbox) | An autonomous agent can act in any reachable app when `app_scope` is `unrestricted`. | The example denies explicit launches, URL opens and still export. Strict entry remains on. | An IDE terminal can execute commands with the sandbox user's permissions. | Use Stop or MCP `session_stop`. Stop the agent and its terminal jobs too. |
 | [C. Shell and password manager](./docs/configuration.md#c-shell-and-password-manager) | Other apps can be used when the screen passes exclusion checks. | Matching targets are denied and observations containing excluded apps are withheld. | A browser extension or embedded terminal can share another app's identity. | Stop and close the sensitive view before resuming. |
 | [D. Manual credential handoff](./docs/configuration.md#d-manual-credential-handoff) | You can type directly once `handoff_ready` is `true`. | Automated entry and remote Resume stay blocked. | Typing while capture or recording is shutting down may expose a secret. | Stay paused. If readiness is uncertain, stop recording and quit the Owner before typing. |
-| [E. WSL2 and containers](./docs/configuration.md#e-wsl2-wslg-and-read-only-containers) | Use an authorized local display or chat without one. | No display means no desktop input. A hidden HUD cannot confirm. | A working `DISPLAY` still exposes that desktop in headless mode. | Quit the standalone session or stop the daemon. |
+| [E. WSL2 and containers](./docs/configuration.md#e-wsl2-wslg-and-read-only-containers) | Use an authorized local display or chat without one. | No display means no desktop input. | A working `DISPLAY` still exposes that desktop in headless mode. | Quit the standalone session or run `deskdive stop`. |
 | [F. Windows AppContainer and UAC](./docs/configuration.md#f-windows-appcontainer-and-uac) | A regular client can reach its own daemon and work with accessible windows. | The pipe can reject sandboxed clients. Input to higher-integrity windows is refused. | A denied client may be unable to send Stop to a running daemon. | Use physical Esc twice or the HUD, then stop the daemon from its owning session. |
 | [G. Air-gapped local LAN](./docs/configuration.md#g-air-gapped-local-lan) | Free local routes can receive prompts and images. | Zero budget blocks other metered calls. | A LAN service or proxy can forward data. A `Local` label cannot verify network isolation. | Quit the Owner and disconnect the affected host from the network. |
-| [DSH Connectors / Cordis patch](./docs/cli-and-tui.md#dsh-official-manual-recipes) | DeepSeek Harness can discover DeskDive MCP tools over stdio (`deskdive mcp`) and act under the Owner's active policy. | An attached daemon keeps its review policy, denied lists and `StepConfirm` floor. MCP requests cannot relax review, pass local-only Resume or write to stdout outside JSON-RPC. | A plugin or misconfigured patch can point at a different command, pass unintended arguments or forward screenshots already returned over stdio. End-to-end verification across all three desktop operating systems is still pending. | Use physical Esc twice or HUD `Stop`, call `session_stop`, and remove the DSH connector or launch without `./deskdive.cordis.yml`. |
+| [DSH Connectors / Cordis patch](./docs/cli-and-tui.md#dsh-official-manual-recipes) | DeepSeek Harness can discover DeskDive MCP tools over stdio (`deskdive mcp`) and act under the Owner's active boundaries. | An attached daemon keeps its `[boundaries]` and `[privacy]` rules. MCP requests cannot weaken boundaries or write to stdout outside JSON-RPC. | A plugin or misconfigured patch can point at a different command, pass unintended arguments or forward screenshots already returned over stdio. End-to-end verification across all three desktop operating systems is still pending. | Use physical Esc twice, HUD `Stop`, `deskdive stop`, `SIGUSR1`, or `session_stop`, and remove the DSH connector or launch without `./deskdive.cordis.yml`. |
 
 ## Three separate privacy statements
 
@@ -107,8 +97,8 @@ Ordinary configuration defaults are `speech = "disabled"`, `brain = "disabled"`,
 | `deskdive mcp` (attached) | Uses the running daemon's active config and forwards requested observations to the MCP host. | Disconnecting an MCP client does not cancel an already-admitted operation. |
 | `deskdive ui` / bare launch | Local console, config, ledger, and daemon IPC. Setup wizard only contacts providers when you run checks or save and start a session. | Provider probes and daemon startup are separate actions. |
 | `daemon run` / `daemon start` | Resident session; configured speech can listen immediately on start. Optional Watch and external agents have independent lifetimes. | Session `Stop` leaves the daemon resident; `daemon stop` shuts it down. |
-| `--headless` | Suppresses the HUD. Capture still runs if a display is available. | Local `Confirm` is unavailable, so confirmation-gated actions refuse immediately. |
-| `standard`, `step_confirm`, `dry_run`, `guide` | Execution modes restrict actuation, not necessarily planning or visual inference. | `dry_run` plans without input; `guide` limits actions to annotation and observation. |
+| `--headless` | Suppresses the HUD. Capture and actuation still run if a display is available. | HUD buttons are absent; use `deskdive stop`, `SIGUSR1`, or physical `Esc` twice. |
+| `run`, `plan`, `guide` | Task kinds bound desktop effects. | `plan` plans without input; `guide` limits actions to annotation and observation. |
 
 ### Outbound data by role and optional feature
 
@@ -116,7 +106,7 @@ Ordinary configuration defaults are `speech = "disabled"`, `brain = "disabled"`,
 | --- | --- | --- |
 | **Brain (HTTP)** | Commands, conversation items, tool schemas/results, optional profile memory, and the current JPEG capture. | Turn-based. Prior screenshots are pruned from replay history, though retries can resend current pixels. `store: false` on OpenAI Responses is a request parameter, not proof of vendor retention. |
 | **Brain (Realtime)** | Session config, instructions, model, tools, text, eligible JPEG frames, microphone PCM when enabled, tool responses, and playback events. | Connections may stay dormant between turns. Pause, physical takeover, or Stop cancels active work and drops microphone capture. |
-| **Decide** | Transcript/context, action summaries, candidate labels/coordinates, optional PNG frames, and visual conditions. | Local-first Decide consults a configured remote secondary only when needed. Standard review can escalate failed risk advice. Reduced and Unattended skip optional risk advice. Other Decide tasks can still make calls. |
+| **Decide** | Transcript/context, action summaries, candidate labels/coordinates, optional PNG frames, and visual conditions. | Local-first Decide consults a configured remote secondary only when explicitly routed. Legacy risk escalation tables have been removed. |
 | **Motor (`direct` / grounding / Dexter)** | `direct` makes zero network calls. Grounding sends target query and PNG. Dexter (`vla-msgpack`) sends geometry, warm-up/successive JPEGs, instruction, pointer state, and session IDs. | Dexter connections may stay warm for subsequent goals. |
 | **Verify (`os` / visual)** | `os` makes zero network calls (focus, title, clipboard digest, pixel diff stay local). Visual verifier sends before/after images and expected effect. | Hybrid verification can escalate to full before/after frames when local evidence is inconclusive. |
 | **Aggregate gateway** | Role payload plus session/generation/model, JPEG, monitor geometry, active-window metadata, and pointer. | Clipboard digest predicates are deliberately omitted from aggregate requests. |
@@ -124,7 +114,7 @@ Ordinary configuration defaults are `speech = "disabled"`, `brain = "disabled"`,
 | **Wake words (`wake_enabled = true`)** | Transcript matching runs locally, but controlled transcription and optional `speech_eot` are restricted strictly to loopback hosts (`127.0.0.1`, `::1`, `localhost`). | Remote speech endpoints are rejected when wake words are enabled. |
 | **Optional `speech_eot` / voice output** | `speech_eot` sends an 8-second PCM16 window without a model credential. Voice output (`/v1/audio/speech`) sends committed final replies without an API key and is disabled by default. | EOT failure accepts normal pause timing; TTS failure keeps the text reply. |
 | **Watch (default off)** | Changed passive frames and configured condition to the selected visual Decider. | Non-loopback routes require `allow_remote = true` and `max_calls`. Watch can keep running during session pause until daemon cancellation. |
-| **Frame Tap (default off)** | Clean RGB frames and geometry to a local authenticated subscriber. | Requires opt-in, visible indicator, clear entry evidence, and app coverage. Review or lost evidence stops sharing. |
+| **Frame Tap (default off)** | Clean RGB frames and geometry to a local authenticated subscriber. | Requires opt-in, visible indicator, clear entry evidence, and app coverage. Pause, protected entry, or lost evidence stops sharing. |
 | **CLI diagnostics** | `self-check` is strictly local. `doctor` sends DNS/TCP/TLS/HTTP GET or WS probes (query stripped, no credentials; 404/405 may probe sibling `/models` or `/healthz` on the same origin). `doctor --auth` performs authenticated HTTP catalog requests and realtime handshakes with no user media. `provider test` uses the same unauthenticated probe. **`bench` and `bench --gui` can send real desktop captures to configured routes.** | Note: `provider test` without `--role` on an `opencode` profile without an explicit endpoint currently falls back to the legacy loopback URL instead of the hosted catalog default; pass `--role` or an explicit endpoint until fixed. |
 | **MCP, foreground agent shells, external surface, policy evaluator** | MCP sends requested JPEG/geometry/window metadata (or requested semantic snapshot) to the MCP host. Foreground agent shells (ACP/NDJSON/text) send prompts and working directory to configured local executables (`uplink` was removed). External policy evaluator receives step classification, app, and URL hostname (omits full payload and full URL). | External hosts and executables enforce their own network behavior. |
 
@@ -181,14 +171,14 @@ No LLM-based desktop agent can guarantee complete immunity to indirect prompt st
 | **ASI06 Memory & Context Poisoning** | Profile-scoped memory, trusted write origins, content checks, revision-checked writes, and reference-only prompt framing. Filters cannot judge semantic trustworthiness. | `src/config/memory.rs`, `src/control/owner/dialogue/turn.rs` · `tests/memory_suite.rs`, `tests/reset_session_suite.rs` |
 | **ASI07 Insecure Inter-Agent Comm** | Closed IPC request enum, version checks, bounded frames, daemon nonce validation on extensions. External MCP hosts and agents remain outside DeskDive's control. | `src/daemon/ipc.rs`, `src/surface/local.rs` · `tests/daemon_suite.rs` |
 | **ASI08 Cascading Failures** | Cancellation, deadlines, bounded recovery, session spend limits, and preservation of uncertain action outcomes without blind retry. | `src/models/brain/transport.rs`, `src/control/owner/session.rs` · `tests/fault_matrix_suite.rs`, `tests/host_suite.rs` |
-| **ASI09 Human-Agent Trust Exploitation** | Private `ReviewApproval` type constructible only by control code, verified physical origin, matching presentation ID, refreshed evidence, and deadlines. No MCP confirm tool exists. | `src/control/owner/review.rs`, `src/mcp.rs` · `tests/mcp_suite.rs`, `tests/control_suite.rs` |
+| **ASI09 Human-Agent Trust Exploitation** | Explicit `[boundaries]` enforcement, protected-entry isolation, manual credential handoff, and verified local takeover/`Stop` authority. MCP callers cannot bypass boundaries or resume protected handoff. | `src/control/policy.rs`, `src/mcp.rs` · `tests/mcp_suite.rs`, `tests/control_suite.rs` |
 | **ASI10 Rogue Agents** | Physical takeover, `Esc` twice (`350 ms` window), HUD `Stop`, epoch revocation, hold release, and late-edge reconciliation. Depends on OS monitor and input backend. | `src/control/owner/intervention.rs`, `src/control/hold.rs` · `tests/authority_suite.rs`, `tests/safety_v04_suite.rs` |
 
 Key precision notes:
 
-- **Local Confirm**: All four inspected native desktop backends advertise `keyboard_confirmation = false`; confirmation requires a physically verified HUD click on the local desktop.
-- **Protected text entry**: `UnknownFocus` defaults to Block. On macOS, explicit Confirm eligibility requires stable identity and dual AX `NoValue` evidence. Positive protection persists for the same target until fresh clear evidence arrives.
-- **App exclusions**: Native capture checks full-source coverage before capture and publication, and excludes matching or unidentified apps from semantic traversal. On native Wayland compositors lacking coverage, nonempty `excluded_apps` fails closed.
+- **Emergency stop and boundaries**: All native desktop backends preserve physical takeover during active actuation plus `deskdive stop`, Unix `SIGUSR1`, HUD `Stop`, and double-Escape emergency stops. Explicit `[boundaries]` rules apply before dispatch.
+- **Protected text entry**: Confirmed protected or secure text fields always block automated entry and require manual handoff; ordinary text fields whose editability cannot be verified remain usable. Positive protection persists for the same target until fresh clear evidence arrives.
+- **App exclusions and observation allowlists**: Native capture checks full-source coverage before capture and publication, and excludes matching or unidentified apps from semantic traversal. On native Wayland compositors lacking coverage, nonempty `[privacy]` exclusions or allowlists fail closed.
 - **Physical takeover**: The release chain revokes authority, cancels queued work and holds, releases native/adapter inputs, and reconciles late native events. Unconditional latency across every possible OS stall is never claimed.
 
 ## Verify it yourself
@@ -205,7 +195,7 @@ cargo test --locked --test config_v04_suite
 cargo test --locked --test memory_suite
 cargo test --locked --test recording_suite
 
-# Authority, local Confirm isolation, MCP boundary, supervision, and faults
+# Authority, boundary enforcement, MCP boundary, supervision, and faults
 cargo test --locked --test authority_suite
 cargo test --locked --test safety_v04_suite
 cargo test --locked --test block_suite

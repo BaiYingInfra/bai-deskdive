@@ -28,6 +28,7 @@ struct PendingCall {
 pub(in crate::models) struct Reply {
     text: String,
     text_index: Option<u64>,
+    reasoning_bytes: usize,
     items: Vec<(u64, Value)>,
     saw_refusal_delta: bool,
     calls: BTreeMap<u64, PendingCall>,
@@ -341,6 +342,10 @@ impl Codec for ResponsesCodec {
 
     fn absorb(&self, reply: &mut Reply, mut record: Value) -> Result<bool, AttemptError> {
         match record["type"].as_str() {
+            Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
+                reply.reasoning_bytes +=
+                    record["delta"].as_str().ok_or_else(invalid_response)?.len();
+            }
             Some("response.output_text.delta" | "response.refusal.delta") => {
                 if record["delta"] == "" {
                     return Ok(false);
@@ -405,6 +410,9 @@ impl Codec for ResponsesCodec {
     }
     fn text(reply: &Reply) -> &str {
         &reply.text
+    }
+    fn reasoning_bytes(reply: &Reply) -> usize {
+        reply.reasoning_bytes
     }
     fn tool_bytes(reply: &Reply) -> usize {
         reply

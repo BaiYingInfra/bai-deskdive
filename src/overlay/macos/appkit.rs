@@ -1,11 +1,11 @@
 //! The application, three panels and their views stay on the main run loop.
 use super::*;
+use crate::desktop::InputSource;
 use crate::desktop::macos::{
     Hud, capture_capabilities, marker,
     objc::{Id, class, msg, rgba_bitmap, sel_registerName},
-    review_edge, valid_hud,
+    valid_hud,
 };
-use crate::desktop::{InputSource, NativeEventOrder};
 use crate::overlay::layout::appkit_geometry;
 use core_graphics::{
     display::{
@@ -271,10 +271,8 @@ impl Application {
                     w.events.push(UiInput::FocusLost);
                 }
                 if REDRAW.swap(false, Ordering::AcqRel) {
-                    HUD.lock().unwrap().review.present(None);
                     w.events.push(UiInput::Redraw);
                 }
-                w.collect_review_edges();
                 if w.events.len() != before {
                     if let Some(wake) = &w.wake {
                         wake();
@@ -677,7 +675,6 @@ pub(super) struct Windows {
     panel: Surface,
     pointer: Pointer,
     panel_drag: bool,
-    face: FaceKind,
     visible: bool,
     editing: bool,
     editor: Rc<RefCell<Editor>>,
@@ -702,7 +699,6 @@ impl Windows {
             panel: Surface::new(false)?,
             pointer: Pointer::default(),
             panel_drag: false,
-            face: FaceKind::Pill,
             visible: false,
             editing: false,
             excluded: capture_capabilities().1,
@@ -821,7 +817,6 @@ impl Windows {
             );
             unsafe { deskdive_input_anchor(self.pill.window.0, rect(x, y, width, height)) };
         }
-        self.face = f.face;
         self.pointer.region = f.pill_input.map(|s| s.rect);
         if let Some((pixels, bounds)) = f.panel {
             self.panel.draw(
@@ -870,9 +865,6 @@ impl Windows {
             ids,
             ids_complete: valid_hud(ids, self.pill.ordered, self.panel.ordered),
             pill: self.pill.interactive_cg(self.pointer.region),
-            trusted_pill: self.face == FaceKind::Trusted
-                && self.pill.ordered
-                && !self.pill.ignoring,
             // The event tap watches one pass-through surface at a time.
             // While over a clear sheet corner it must wake the main loop
             // on re-entry, even with no visible Pill in tray-only mode.
@@ -989,26 +981,6 @@ impl Windows {
         (batch, self.editor.borrow().caret)
     }
 
-    fn collect_review_edges(&mut self) {
-        if !self.visible || self.face != FaceKind::Trusted || !self.pill.ordered {
-            return;
-        }
-        let mut hud = HUD.lock().unwrap();
-        while let Some(hit) = hud.review.take() {
-            self.events.push(UiInput::ReviewEdge {
-                presentation_id: hit.presentation_id,
-                local: hit.local,
-                pressed: hit.edge.pressed,
-                source: InputSource::Physical,
-                received_at: hit.received_at,
-                order: NativeEventOrder::MacOs {
-                    timestamp_ns: hit.edge.timestamp_ns,
-                    source_id: hit.edge.source_id,
-                },
-            });
-        }
-    }
-
     fn handle(&mut self, event: Id) -> bool {
         unsafe {
             if !self.visible {
@@ -1052,13 +1024,9 @@ impl Windows {
                     let inside = surface.input.is_some_and(|s| s.contains(lx, ly));
                     if kind == 22 {
                         let delta = msg!(event, c"scrollingDeltaY", f64);
-                        if physical && inside && delta != 0. {
-                            let rows = -delta.signum() as i32;
-                            if panel {
-                                self.events.push(UiInput::PanelScroll(rows));
-                            } else if self.face == FaceKind::Trusted {
-                                self.events.push(UiInput::CardScroll(rows));
-                            }
+                        if panel && physical && inside && delta != 0. {
+                            self.events
+                                .push(UiInput::PanelScroll(-delta.signum() as i32));
                         }
                         return true;
                     }
@@ -1096,29 +1064,10 @@ impl Windows {
                                 msg!(process, c"systemUptime", f64),
                                 seconds,
                             );
-                            if inside
-                                && self.face == FaceKind::Trusted
-                                && let Some(edge) = review_edge(
-                                    msg!(event, c"CGEvent", CGEventRef),
-                                    kind == 1,
-                                    InputSource::Physical,
-                                )
-                                && edge.matches_appkit(
-                                    msg!(event, c"eventNumber", isize) as i64,
-                                    seconds,
-                                )
-                            {
-                                HUD.lock()
-                                    .unwrap()
-                                    .review
-                                    .appkit(edge, (lx, ly), captured_at);
-                            }
                             if kind == 2 {
                                 self.events.push(UiInput::Release(gx, gy));
                                 return true;
                             }
-                            // Ordinary down handling preserves Stop and Cancel.
-                            // confirms_on_release suppresses down-only approval.
                             self.events.push(UiInput::Press(gx, gy));
                             UiInput::Click(lx, ly, InputSource::Physical, captured_at)
                         }

@@ -1332,11 +1332,17 @@ esac"#,
             }
             let first = first.unwrap();
             if kde {
-                let proof = desktop.wayland_evidence().unwrap();
-                assert_eq!(proof.supports_pointer(true), scenario == "kde-pointer");
-                assert_eq!(proof.supports_keyboard(true), scenario == "kde-keyboard");
-                assert!(!proof.supports_capture_exclusion());
-                assert!(!desktop.supports_hold() && !desktop.capabilities().keyboard_confirmation);
+                if matches!(scenario.as_str(), "kde-no-devices" | "kde-unverified") {
+                    assert!(desktop.input_driver().is_none());
+                } else {
+                    let proof = desktop.input_driver().unwrap().remote.evidence();
+                    assert_eq!(proof.supports_pointer(true), scenario == "kde-pointer");
+                    assert_eq!(proof.supports_keyboard(true), scenario == "kde-keyboard");
+                    assert!(!proof.supports_capture_exclusion());
+                }
+                let gestures = desktop.wayland_evidence().unwrap();
+                assert!(!gestures.supports_pointer(true) && !gestures.supports_keyboard(true));
+                assert!(!desktop.supports_hold() && !desktop.capabilities().input_injection);
                 desktop.monitor.send_replace(MonitorHealth::Lost);
                 assert!(!desktop.capabilities().input_injection);
             }

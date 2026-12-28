@@ -1,4 +1,4 @@
-//! Resolve the user's application name once, before review or policy evaluation.
+//! Resolve the user's application name once, before policy evaluation.
 use super::{
     DesktopError,
     objc::{Id, Pool, class, msg},

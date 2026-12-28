@@ -59,7 +59,10 @@ pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelErr
     if let Some(text) = delta["content"].as_str() {
         reply.text.push_str(text);
     }
-    if let Some(raw) = delta["reasoning_content"].as_str() {
+    if let Some(raw) = delta["reasoning_content"]
+        .as_str()
+        .or_else(|| delta["reasoning"].as_str())
+    {
         reply.reasoning.get_or_insert_default().push_str(raw);
     }
     if let Some(calls) = delta["tool_calls"].as_array() {
@@ -176,6 +179,6 @@ async fn explicit_cache_opt_out_survives_live_frame_replacement() {
     .await;
     assert_eq!(body["id_slot"], 3);
     assert_eq!(body["cache_prompt"], false);
-    assert_eq!(body["messages"][0]["content"], "first");
-    assert_eq!(body["messages"][2]["content"][1]["type"], "image_url");
+    assert_eq!(body["messages"][1]["content"], "first");
+    assert_eq!(body["messages"][3]["content"][1]["type"], "image_url");
 }

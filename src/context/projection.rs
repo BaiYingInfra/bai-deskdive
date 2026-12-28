@@ -2,15 +2,16 @@
 use super::{BudgetAction, SessionContext};
 use crate::{
     config::EpochSnapshot,
-    control::{DispatchDisposition, Effect, ExecutionMode, RefusalCode, VerificationDisposition},
+    control::{DispatchDisposition, Effect, RefusalCode, TaskKind, VerificationDisposition},
     models::{
         CapabilityRole,
         brain::history::{EpochId, PinnedAnchors, SessionMemory},
     },
 };
+use serde_json::json;
 
 /// Only the outcome crosses exchanges. StepRef includes execution lineage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct TaskOutcome {
     pub effect: Effect,
     pub dispatch: Option<DispatchDisposition>,
@@ -47,6 +48,26 @@ pub struct LiveContext {
     pub screen_truth: Option<ScreenTruthFact>,
 }
 
+impl LiveContext {
+    /// Quote user text and expose only dispositions, never step identifiers,
+    /// tool arguments or evidence. HTTP may already carry the objective.
+    pub(crate) fn task_lines(&self, prompt: Option<&str>) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(objective) = &self.objective
+            && Some(objective.as_str()) != prompt
+        {
+            lines.push(format!("Current objective: {}", json!(objective)));
+        }
+        for (kind, text) in self.pins.entries() {
+            lines.push(format!("{kind:?}: {}", json!(text)));
+        }
+        for task in &self.tasks {
+            lines.push(format!("Task outcome: {}", json!(task)));
+        }
+        lines
+    }
+}
+
 #[derive(Clone)]
 pub struct ContextHandover {
     pub context_revision: u64,
@@ -69,8 +90,8 @@ pub struct HttpProjection {
 
 impl HttpProjection {
     /// Check at a drained request boundary, before adding the live tail.
-    pub fn prepare(&mut self, context: &SessionContext, mode: ExecutionMode) {
-        if self.snapshot.execution_mode != mode || self.prefix_revision != context.prefix_revision {
+    pub fn prepare(&mut self, context: &SessionContext, mode: TaskKind) {
+        if self.snapshot.task_kind != mode || self.prefix_revision != context.prefix_revision {
             self.rebuild(context, mode);
         }
     }
@@ -92,14 +113,14 @@ impl HttpProjection {
     pub fn append_turn(&mut self, context: &SessionContext, turn: Vec<u8>) {
         let bytes = self.replay_bytes + turn.len();
         if BudgetAction::per_request(bytes, self.high_water) == BudgetAction::RebuildPrompt {
-            self.rebuild(context, self.snapshot.execution_mode);
+            self.rebuild(context, self.snapshot.task_kind);
         } else if !turn.is_empty() {
             self.committed.push(turn);
             self.replay_bytes = bytes;
         }
     }
 
-    fn rebuild(&mut self, context: &SessionContext, mode: ExecutionMode) {
+    fn rebuild(&mut self, context: &SessionContext, mode: TaskKind) {
         self.prompt_epoch = EpochId(self.prompt_epoch.0 + 1);
         self.prefix_revision = context.prefix_revision;
         self.snapshot = context.http_snapshot(mode, self.low_water);
@@ -111,7 +132,7 @@ impl HttpProjection {
 impl SessionContext {
     // Retain whole lines only. Replay bytes exclude static instructions,
     // durable reference data and the live tail.
-    fn http_snapshot(&self, mode: ExecutionMode, low_water: usize) -> EpochSnapshot {
+    fn http_snapshot(&self, mode: TaskKind, low_water: usize) -> EpochSnapshot {
         let mut snapshot = self.snapshot(CapabilityRole::Brain, mode);
         let mut tail = snapshot.summary.as_str();
         while tail.len() > low_water {
@@ -124,7 +145,7 @@ impl SessionContext {
 
     pub fn http_projection(
         &self,
-        mode: ExecutionMode,
+        mode: TaskKind,
         low_water: usize,
         high_water: usize,
     ) -> Result<HttpProjection, &'static str> {
@@ -155,21 +176,29 @@ impl SessionContext {
                 break;
             }
         }
-        let tasks = &self.tasks[self.tasks.len().saturating_sub(SessionMemory::FOLD_EVENTS)..];
+        let mut tasks: Vec<_> = self
+            .tasks
+            .iter()
+            .rev()
+            .filter(|task| task.settled())
+            .take(SessionMemory::FOLD_EVENTS)
+            .map(TaskOutcome::from)
+            .collect();
+        tasks.reverse();
         LiveContext {
             objective: self
                 .objective
                 .as_ref()
                 .map(|o| o.text.chars().take(SessionMemory::MAX_CHARS).collect()),
             pins,
-            tasks: tasks.iter().map(TaskOutcome::from).collect(),
+            tasks,
             screen_truth: self.screen_truth.as_ref().map(|(_, fact)| fact.clone()),
         }
     }
 
-    fn snapshot(&self, role: CapabilityRole, execution_mode: ExecutionMode) -> EpochSnapshot {
+    fn snapshot(&self, role: CapabilityRole, task_kind: TaskKind) -> EpochSnapshot {
         let mut snapshot = EpochSnapshot {
-            execution_mode,
+            task_kind,
             anchors: Default::default(),
             summary: String::new(),
             memory: None,
@@ -185,11 +214,11 @@ impl SessionContext {
         snapshot
     }
 
-    pub fn handover(&self, role: CapabilityRole, execution_mode: ExecutionMode) -> ContextHandover {
+    pub fn handover(&self, role: CapabilityRole, task_kind: TaskKind) -> ContextHandover {
         ContextHandover {
             context_revision: self.context_revision,
             role,
-            snapshot: self.snapshot(role, execution_mode),
+            snapshot: self.snapshot(role, task_kind),
             live: if role == CapabilityRole::Brain {
                 self.interactive_projection()
             } else {
@@ -211,14 +240,63 @@ mod tests {
     };
 
     #[test]
+    fn pending_proposals_never_displace_the_eight_latest_settled_outcomes() {
+        let mut context = SessionContext::default();
+        context.set_objective(1, "active");
+        for _ in 0..8 {
+            context.pin(AnchorKind::Fact, "界".repeat(75)).unwrap();
+        }
+        let mut expected = Vec::new();
+        for id in 1..=12 {
+            let step = StepRef {
+                origin: ProposalOrigin {
+                    session_id: "local".into(),
+                    epoch: ExecutionEpoch(1),
+                    generation_id: 1,
+                    turn_id: 1,
+                },
+                proposal_id: id,
+                step_index: 0,
+            };
+            let mut task = TaskRecord::new(step, Effect::DesktopInput);
+            if id <= 10 {
+                task.dispatch = Some(if id <= 3 {
+                    DispatchDisposition::Partial
+                } else {
+                    DispatchDisposition::Dispatched
+                });
+                task.verification = Some(if id == 10 {
+                    VerificationDisposition::Confirmed
+                } else {
+                    VerificationDisposition::Uncertain
+                });
+                expected.push(TaskOutcome::from(&task));
+            }
+            context.record_task(task);
+        }
+        let handover = context.handover(CapabilityRole::Brain, TaskKind::Run);
+        assert_eq!(handover.context_revision, context.context_revision);
+        assert!(handover.snapshot.reference_prefix().is_empty());
+        assert_eq!(handover.live.tasks, expected[2..]);
+        assert_eq!(handover.live.pins.entries().len(), 8);
+        assert_eq!(
+            handover
+                .live
+                .task_lines(None)
+                .join("\n")
+                .matches('界')
+                .count(),
+            600
+        );
+    }
+
+    #[test]
     fn http_prefix_and_ordered_turns_are_immutable_until_a_lower_replay_is_installed() {
         let mut context = SessionContext::default();
         context.commit_turn(1, "seed", "");
         context.pin(AnchorKind::Constraint, "stay local").unwrap();
         context.set_objective(2, "find files");
-        let mut http = context
-            .http_projection(ExecutionMode::Standard, 16, 80)
-            .unwrap();
+        let mut http = context.http_projection(TaskKind::Run, 16, 80).unwrap();
         let epoch = http.prompt_epoch();
         let prefix = http.snapshot().reference_prefix();
         assert_eq!(prefix, r#"Session history: "user: seed""#);
@@ -249,13 +327,13 @@ mod tests {
     fn http_rebuilds_on_memory_mode_and_replacement_but_not_local_eviction() {
         let mut context = SessionContext::default();
         let mut http = context
-            .http_projection(ExecutionMode::Standard, 2_000, 4_000)
+            .http_projection(TaskKind::Run, 2_000, 4_000)
             .unwrap();
         let first = http.prompt_epoch().0;
         context.commit_turn(1, &"界".repeat(1_100), "");
         context.commit_turn(2, &"a".repeat(1_000), "");
         assert!(context.local_evictions > 0);
-        http.prepare(&context, ExecutionMode::Standard);
+        http.prepare(&context, TaskKind::Run);
         assert_eq!(http.prompt_epoch().0, first);
         context
             .reload_memory(Some(MemorySnapshot {
@@ -264,19 +342,19 @@ mod tests {
                 text: "reference".into(),
             }))
             .unwrap();
-        http.prepare(&context, ExecutionMode::Standard);
-        http.prepare(&context, ExecutionMode::Standard);
+        http.prepare(&context, TaskKind::Run);
+        http.prepare(&context, TaskKind::Run);
         assert_eq!(http.prompt_epoch().0, first + 1);
         assert!(http.snapshot().reference_prefix().contains("reference"));
-        http.prepare(&context, ExecutionMode::Guide);
+        http.prepare(&context, TaskKind::Guide);
         assert_eq!(http.prompt_epoch().0, first + 2);
         context.begin_flush();
         context.finish_flush("replaced");
-        http.prepare(&context, ExecutionMode::Guide);
+        http.prepare(&context, TaskKind::Guide);
         assert_eq!(http.prompt_epoch().0, first + 3);
         assert_eq!(http.snapshot().summary, "replaced");
         context.reset();
-        http.prepare(&context, ExecutionMode::Guide);
+        http.prepare(&context, TaskKind::Guide);
         assert_eq!(http.prompt_epoch().0, first + 4);
         assert!(http.snapshot().summary.is_empty());
     }
@@ -295,7 +373,7 @@ mod tests {
         for id in 1..=11 {
             context.commit_turn(id, &id.to_string(), "");
         }
-        let decider = context.handover(CapabilityRole::Decide, ExecutionMode::Guide);
+        let decider = context.handover(CapabilityRole::Decide, TaskKind::Guide);
         let lines = context.decider_projection();
         assert_eq!(lines.len(), 8);
         assert_eq!(lines[0], "user: 4");
@@ -307,7 +385,7 @@ mod tests {
             CapabilityRole::Verify,
             CapabilityRole::Speech,
         ] {
-            let projection = context.handover(role, ExecutionMode::Guide);
+            let projection = context.handover(role, TaskKind::Guide);
             assert!(projection.snapshot.reference_prefix().is_empty());
             assert!(projection.live == LiveContext::default());
         }
@@ -343,16 +421,16 @@ mod tests {
             role,
             snapshot,
             live,
-        } = context.handover(CapabilityRole::Brain, ExecutionMode::Guide);
+        } = context.handover(CapabilityRole::Brain, TaskKind::Guide);
         assert_eq!(context_revision, context.context_revision);
         assert_eq!(role, CapabilityRole::Brain);
         let EpochSnapshot {
-            execution_mode,
+            task_kind,
             anchors,
             summary,
             memory,
         } = snapshot;
-        assert_eq!(execution_mode, ExecutionMode::Guide);
+        assert_eq!(task_kind, TaskKind::Guide);
         assert!(anchors.entries().is_empty() && memory.is_none());
         assert_eq!(summary, "user: visible");
         let LiveContext {

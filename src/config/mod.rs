@@ -1,9 +1,9 @@
 //! Versioned provider settings. Runtime v0.3 routing remains in `models`.
 
 use crate::{
-    control::{ActionPacing, ControlConfig, ControlValidation, ExecutionMode, UnknownTextFocus},
+    control::{ActionPacing, ControlConfig, ControlValidation, TaskKind},
     desktop::Rect,
-    models::{ModelError, ProfileConfig, RoutingConfig},
+    models::{ModelError, ProfileConfig},
     private_fs,
 };
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ pub use extensions::*;
 pub use memory::{
     EpochSnapshot, MemoryConfig, MemoryProfileId, MemoryRevision, MemorySnapshot, MemoryStore,
 };
-pub use policy::{ExternalPolicy, PolicySettings};
+pub use policy::{BlockedRegion, BoundariesConfig};
 
 pub fn default_config_dir() -> Option<PathBuf> {
     std::env::home_dir().as_deref().map(config_dir)
@@ -43,15 +43,51 @@ fn config_dir(home: &Path) -> PathBuf {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigOriginTrust {
     AccountDefault,
-    /// Settings from a redirected home require separate authorization to reduce review.
     RedirectedDefault,
     ExplicitPath,
 }
 
-/// Load the requested settings and report their origin separately from the requested review policy.
+/// File metadata needed by startup, kept out of the runtime and serialized settings.
+#[derive(Default)]
+pub struct LoadedConfig {
+    pub app: AppConfig,
+    pub explicit_routes: bool,
+    pub migrated: bool,
+}
+
+impl LoadedConfig {
+    pub fn interactive(mut self, text_only: bool) -> Result<AppConfig, ModelError> {
+        if !self.explicit_routes {
+            let auto =
+                legacy::normalize_v03(&crate::models::RoutingConfig::interactive(text_only))?;
+            self.app.providers = auto.providers;
+            self.app.routing = auto.routing;
+        }
+        if text_only {
+            self.app.routing.speech = "disabled".into();
+        }
+        Ok(self.app)
+    }
+
+    pub(crate) fn read(path: &Path) -> Result<Self, ModelError> {
+        let source = read_source(path).map_err(read_error)?;
+        let (doc, app, migrated) = migrate::parse(&source, false)?;
+        let explicit_routes = doc.contains_key("routing") || doc.contains_key("providers");
+        Ok(Self {
+            app,
+            explicit_routes,
+            migrated,
+        })
+    }
+}
+
 pub fn load_with_trust(path: Option<&Path>) -> Result<(AppConfig, ConfigOriginTrust), ModelError> {
+    load(path).map(|(loaded, origin)| (loaded.app, origin))
+}
+
+pub fn load(path: Option<&Path>) -> Result<(LoadedConfig, ConfigOriginTrust), ModelError> {
     if let Some(path) = path {
-        return Ok((AppConfig::from_file(path)?, ConfigOriginTrust::ExplicitPath));
+        return Ok((LoadedConfig::read(path)?, ConfigOriginTrust::ExplicitPath));
     }
     let account = private_fs::account_home()
         .map_err(|_| invalid("Cannot resolve the account home directory"))?;
@@ -61,7 +97,7 @@ pub fn load_with_trust(path: Option<&Path>) -> Result<(AppConfig, ConfigOriginTr
 fn load_default(
     home: Option<&Path>,
     account: &Path,
-) -> Result<(AppConfig, ConfigOriginTrust), ModelError> {
+) -> Result<(LoadedConfig, ConfigOriginTrust), ModelError> {
     let (home, origin) = match home {
         Some(home) if home != account => (home, ConfigOriginTrust::RedirectedDefault),
         _ => (account, ConfigOriginTrust::AccountDefault),
@@ -71,10 +107,14 @@ fn load_default(
     private_fs::reject_link(&dir).map_err(read_error)?;
     let path = dir.join("deskdive.toml");
     let config = match private_fs::reject_link(&path).map_err(read_error)? {
-        Some(_) => AppConfig::from_file(path)?,
-        None => AppConfig::default(),
+        Some(_) => LoadedConfig::read(&path)?,
+        None => LoadedConfig::default(),
     };
     Ok((config, origin))
+}
+
+pub(crate) fn read_source(path: &Path) -> io::Result<String> {
+    private_fs::open_owned(path).and_then(io::read_to_string)
 }
 
 fn read_error(error: io::Error) -> ModelError {
@@ -156,9 +196,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub watch: WatchConfig,
     #[serde(default)]
-    pub privacy: PrivacySettings,
+    pub privacy: PrivacyConfig,
     #[serde(default)]
-    pub policy: PolicySettings,
+    pub boundaries: BoundariesConfig,
+    #[serde(default)]
+    pub background: BackgroundConfig,
     #[serde(default)]
     pub session_events: SessionEventSettings,
     #[serde(default)]
@@ -185,7 +227,7 @@ impl std::fmt::Debug for AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            version: Some(1),
+            version: Some(2),
             providers: BTreeMap::new(),
             routing: RoleRoutes::default(),
             shell: Default::default(),
@@ -197,8 +239,9 @@ impl Default for AppConfig {
             recording: RecordingSettings::default(),
             screenshots: ScreenshotSettings::default(),
             watch: WatchConfig::default(),
-            privacy: PrivacySettings::default(),
-            policy: PolicySettings::default(),
+            privacy: PrivacyConfig::default(),
+            boundaries: BoundariesConfig::default(),
+            background: BackgroundConfig::default(),
             session_events: SessionEventSettings::default(),
             logging: Default::default(),
             companion: CompanionSettings::default(),
@@ -470,17 +513,11 @@ pub enum GroundingSpace {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ControlSettings {
-    #[serde(skip_serializing_if = "default_hold_limit")]
-    pub max_hold_ms: u16,
-    pub interrupt_on_external_input: bool,
-    pub unknown_text_focus: UnknownTextFocus,
     pub conversational_pointing: bool,
     pub wayland_monitor: bool,
     pub wayland_restore_token: bool,
     pub wayland_input: bool,
-    pub execution_mode: ExecutionMode,
-    #[serde(default, skip_serializing_if = "is_standard_review_policy")]
-    pub review_policy: crate::control::ReviewPolicy,
+    pub task_kind: TaskKind,
     pub pacing: ActionPacing,
     pub wake_enabled: bool,
     pub wake_words: Vec<String>,
@@ -491,7 +528,6 @@ pub struct ControlSettings {
     pub model_timeout_secs: Option<u64>,
     pub monitor_id: Option<String>,
     pub verify_roi: Option<Rect>,
-    pub action_block_enabled: bool,
     pub x11_repeat_key_gap_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech_eot: Option<SpeechEotConfig>,
@@ -507,33 +543,31 @@ pub struct ControlSettings {
     pub grounding_format: Option<GroundingReplyFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grounding_refine: Option<GroundingRefineMode>,
-    #[serde(default, skip_serializing_if = "BackgroundActionsConfig::is_default")]
-    pub background_actions: BackgroundActionsConfig,
+    #[serde(default, skip_serializing_if = "AudioTopologyConfig::is_default")]
+    pub audio_topology: AudioTopologyConfig,
+    #[serde(default, skip_serializing_if = "DefaultCaptureSource::is_default")]
+    pub default_capture_source: DefaultCaptureSource,
+    #[serde(default, skip_serializing_if = "VisualHistoryFormat::is_default")]
+    pub visual_history: VisualHistoryFormat,
+    #[serde(default, skip_serializing_if = "crate::control::is_false")]
+    pub color_change_detection: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_reply_bytes: Option<usize>,
 }
 
-pub const DEFAULT_MAX_HOLD_MS: u16 = 250;
 pub const HARD_MAX_HOLD_MS: u16 = 1_000;
-
-fn default_hold_limit(limit: &u16) -> bool {
-    *limit == DEFAULT_MAX_HOLD_MS
-}
-
-fn is_standard_review_policy(policy: &crate::control::ReviewPolicy) -> bool {
-    *policy == crate::control::ReviewPolicy::Standard
-}
+pub const DEFAULT_VISIBLE_REPLY_BYTES: usize = 32 * 1024;
+pub const MIN_VISIBLE_REPLY_BYTES: usize = 2_000;
+pub const MAX_VISIBLE_REPLY_BYTES: usize = 262_144;
 
 impl Default for ControlSettings {
     fn default() -> Self {
         Self {
-            max_hold_ms: DEFAULT_MAX_HOLD_MS,
-            interrupt_on_external_input: false,
-            unknown_text_focus: UnknownTextFocus::Block,
             conversational_pointing: false,
             wayland_monitor: false,
             wayland_restore_token: false,
             wayland_input: false,
-            execution_mode: ExecutionMode::default(),
-            review_policy: crate::control::ReviewPolicy::Standard,
+            task_kind: TaskKind::default(),
             pacing: ActionPacing::default(),
             wake_enabled: false,
             wake_words: Vec::new(),
@@ -544,7 +578,6 @@ impl Default for ControlSettings {
             model_timeout_secs: None,
             monitor_id: None,
             verify_roi: None,
-            action_block_enabled: false,
             x11_repeat_key_gap_ms: None,
             speech_eot: None,
             microphone: None,
@@ -553,7 +586,11 @@ impl Default for ControlSettings {
             vision_format: None,
             grounding_format: None,
             grounding_refine: None,
-            background_actions: BackgroundActionsConfig::default(),
+            audio_topology: AudioTopologyConfig::default(),
+            default_capture_source: DefaultCaptureSource::default(),
+            visual_history: VisualHistoryFormat::default(),
+            color_change_detection: false,
+            visible_reply_bytes: None,
         }
     }
 }
@@ -1076,89 +1113,30 @@ pub struct ResolvedRole {
     pub timeout: Duration,
 }
 
-/// Keep unversioned v0.3 profiles and v1-only sections on the same parser
-/// regardless of whether the caller needs the full app or only the routes.
+/// The routing adapter and model editor still distinguish v0.3 profiles.
 pub(crate) fn is_v1(doc: &toml_edit::DocumentMut) -> bool {
-    !doc.contains_key("profiles")
-        && !doc.contains_key("verify_roi")
-        && ([
-            "version",
-            "providers",
-            "control",
-            "ui",
-            "memory",
-            "recording",
-            "screenshots",
-            "watch",
-            "uplinks",
-            "shell",
-            "shells",
-            "aliases",
-            "privacy",
-            "policy",
-            "session_events",
-            "logging",
-            "companion",
-            "surface",
-            "frame_tap",
-            "voice_output",
-        ]
-        .iter()
-        .any(|key| doc.contains_key(key))
-            || doc
-                .get("routing")
-                .and_then(toml_edit::Item::as_table_like)
-                .is_some_and(|routing| {
-                    routing.contains_key("decide") || routing.contains_key("prompt_target")
-                }))
+    !doc.contains_key("profiles") && !doc.contains_key("verify_roi")
 }
 
 impl AppConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ModelError> {
-        let source = private_fs::open_owned(path.as_ref())
-            .and_then(io::read_to_string)
-            .map_err(read_error)?;
-        Self::from_toml_str(&source)
+        LoadedConfig::read(path.as_ref()).map(|loaded| loaded.app)
     }
 
     pub fn from_toml_str(source: &str) -> Result<Self, ModelError> {
-        let mut doc = source
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|e| parse_error(source, "Invalid configuration TOML", e.span()))?;
-        let v1 = is_v1(&doc);
-        let migrated;
-        let source = if migrate::remove_empty_uplinks(&mut doc)? {
-            tracing::warn!(
-                "Empty [uplinks] will be omitted on save. Use [shell] and [shells.<name>] for agent profiles."
-            );
-            migrated = doc.to_string();
-            &migrated
-        } else {
-            source
-        };
-        if !v1 {
-            return legacy::normalize_v03(&RoutingConfig::from_toml_str(source)?);
-        }
-        let mut config: Self = toml::from_str(source)
-            .map_err(|e| parse_error(source, "Invalid configuration fields", e.span()))?;
-        config.version.get_or_insert(1);
-        config.validate()?;
-        Ok(config)
+        migrate::parse(source, false).map(|(_, app, _)| app)
     }
 
     pub fn validate(&self) -> Result<(), ModelError> {
         self.logging
             .validate()
             .map_err(|e| invalid(&e.to_string()))?;
-        if self.version.is_some_and(|v| v != 1) {
+        if self.version.is_some_and(|v| v != 2) {
             return Err(invalid("Unsupported configuration version"));
         }
-        self.policy.validate()?;
+        self.boundaries.validate()?;
         shell::validate(&self.shell, &self.shells, self.routing.prompt_target)
             .map_err(|e| invalid(&e))?;
-        if !(1..=HARD_MAX_HOLD_MS).contains(&self.control.max_hold_ms) {
-            return Err(invalid("control.max_hold_ms must be between 1 and 1000"));
-        }
         if self
             .control
             .microphone
@@ -1166,6 +1144,34 @@ impl AppConfig {
             .is_some_and(|id| id.is_empty() || id.trim() != id || id.contains(char::is_control))
         {
             return Err(invalid("Invalid control.microphone device ID"));
+        }
+        for id in self
+            .control
+            .audio_topology
+            .verified_input_id
+            .iter()
+            .chain(&self.control.audio_topology.verified_output_id)
+        {
+            if id.is_empty() || id.trim() != id || id.contains(char::is_control) || looks_secret(id)
+            {
+                return Err(invalid("Invalid control.audio_topology device ID"));
+            }
+        }
+        if self.control.visible_reply_bytes.is_some_and(|bytes| {
+            !(MIN_VISIBLE_REPLY_BYTES..=MAX_VISIBLE_REPLY_BYTES).contains(&bytes)
+        }) {
+            return Err(invalid(
+                "control.visible_reply_bytes must be between 2000 and 262144",
+            ));
+        }
+        for id in self
+            .privacy
+            .allowed_apps
+            .iter()
+            .chain(&self.privacy.excluded_apps)
+            .chain(&self.background.apps)
+        {
+            policy::validate_app_id(id)?;
         }
         if !(1..=crate::surface::frame::MAX_FPS).contains(&self.frame_tap.max_fps) {
             return Err(invalid("frame_tap.max_fps must be between 1 and 30"));
@@ -1175,13 +1181,7 @@ impl AppConfig {
                 "External surface requires surface.external.program",
             ));
         }
-        for (program, args) in self
-            .policy
-            .external
-            .iter()
-            .map(|p| (&p.program, &p.args))
-            .chain(self.surface.external.iter().map(|s| (&s.program, &s.args)))
-        {
+        for (program, args) in self.surface.external.iter().map(|s| (&s.program, &s.args)) {
             if program.trim().is_empty()
                 || std::iter::once(program)
                     .chain(args)
@@ -1191,10 +1191,9 @@ impl AppConfig {
             }
         }
         if self
-            .privacy
-            .excluded_apps
+            .boundaries
+            .open_url_hosts
             .iter()
-            .chain(&self.policy.allowed_url_hosts)
             .chain(&self.ui.hud_monitor)
             .any(|s| s.trim().is_empty() || s.contains('\0') || looks_secret(s))
         {
@@ -1401,7 +1400,7 @@ impl Serialize for AppConfig {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::{ser::Error, ser::SerializeStruct};
         self.validate().map_err(S::Error::custom)?;
-        // Omit inactive extensions so legacy files retain their original v1 shape.
+        // Omit inactive extensions from default settings.
         macro_rules! fields {
             ($($required:ident),+ ; $($optional:ident),+) => {{
                 $(let $optional = self.$optional != Default::default();)+
@@ -1417,7 +1416,7 @@ impl Serialize for AppConfig {
         }
         fields!(
             version, providers, routing, control, ui, memory, recording, screenshots, watch;
-            shell, shells, aliases, privacy, policy, session_events, logging, companion, surface, frame_tap, voice_output
+            shell, shells, aliases, privacy, boundaries, background, session_events, logging, companion, surface, frame_tap, voice_output
         )
     }
 }

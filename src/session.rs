@@ -134,6 +134,15 @@ pub fn x11_display() -> Option<&'static str> {
     display_target().name.as_deref()
 }
 
+/// Only a pinned local transport can be used for XTEST.
+pub(crate) fn local_x11_display() -> Option<&'static str> {
+    let target = display_target();
+    match target.address {
+        RuntimeScope::X11 { .. } => target.name.as_deref(),
+        RuntimeScope::Global => None,
+    }
+}
+
 pub(crate) fn connect_x11() -> Result<(RustConnection, usize), ConnectError> {
     let name = x11_display().ok_or(DisplayParsingError::DisplayNotSet)?;
     x11rb::connect(Some(name))
@@ -310,12 +319,15 @@ impl fmt::Display for How {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Control {
     pub backend: Session,
-    /// Why `backend` differs from the detected session, for `doctor` and logs.
+    /// Backend scope and capability limits for diagnostics and startup logs.
     pub note: Option<&'static str>,
 }
 
 const XWAYLAND_NOTE: &str = "Wayland desktop, driving its XWayland windows. \
     Select native Wayland with --session wayland.";
+
+const WAYLAND_NOTE: &str = "Native Wayland capture depends on the compositor and screen sharing permission. \
+    Focus and pointer ownership cannot be verified for supervised actions.";
 
 pub(crate) const NO_WAYLAND_BUILD: &str = "this build has no Wayland support. Rebuild with \
     --features wayland, or use --session x11 to drive XWayland windows only";
@@ -369,7 +381,7 @@ pub fn control_with(
             } else if wayland_built {
                 Ok(Control {
                     backend: Session::Wayland,
-                    note: None,
+                    note: Some(WAYLAND_NOTE),
                 })
             } else {
                 Err(NO_WAYLAND_BUILD.into())
@@ -877,7 +889,7 @@ mod tests {
             (session, control.backend),
             (Session::Wayland, Session::Wayland)
         );
-        assert_eq!(control.note, None);
+        assert_eq!(control.note, Some(WAYLAND_NOTE));
         let Outcome::Unsupported {
             session, reason, ..
         } = resolve_with(&pure, None, None, false)
@@ -912,7 +924,7 @@ mod tests {
             let (session, control) = ready(outcome);
             assert_eq!(
                 (session, control.backend, control.note),
-                (Session::Wayland, Session::Wayland, None)
+                (Session::Wayland, Session::Wayland, Some(WAYLAND_NOTE))
             );
         }
         // Without the feature, choosing it is an error that says how to fix it.

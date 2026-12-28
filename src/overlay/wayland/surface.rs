@@ -593,7 +593,7 @@ impl Surface {
     }
 
     fn region(&mut self, shell: &Shell, input: Option<InputShape>) {
-        // The initial all-edges probe, trusted presentations and canvases
+        // The initial all-edges probe and canvases
         // have empty input regions and must never gain keyboard focus.
         self.layer.set_keyboard_interactivity(keyboard_mode(
             shell.keyboard,

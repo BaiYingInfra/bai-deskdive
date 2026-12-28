@@ -7,7 +7,7 @@ use deskdive::{
         migrate::{apply_migration, preview_legacy_toml},
         persist::{save_model_edit, save_runtime_settings_patch},
     },
-    control::{ControlConfig, ReviewPolicy, policy::ActionClass},
+    control::{ControlConfig, TaskKind, policy::ActionClass},
     daemon::RuntimeSettingsPatch,
     models::{ModelError, ProfileConfig, RoutingConfig},
 };
@@ -59,16 +59,12 @@ version = 1
 excluded_apps = ['com.example.vault', 'org.example.private'] # private applications
 
 [policy]
-require_verified_non_protected_entry = true
+require_verified_non_protected_entry = false
 allowed_apps = ['org.example.editor']
 denied_apps = ['org.example.private']
 denied_actions = ['launch_app']
-review_actions = ['still_export']
+review_actions = []
 allowed_url_hosts = ['example.test']
-
-[policy.external]
-program = 'policy-helper' # explicit program
-args = ['--stdio', 'argument with spaces']
 
 [session_events]
 enabled = true # local stream
@@ -158,14 +154,12 @@ fn v05_extensions_default_off_and_unversioned_sections_select_v1() {
         AppConfig::from_toml_str("version = 1").unwrap(),
         AppConfig::from_toml_str(LEGACY).unwrap(),
     ] {
-        assert_eq!(app.control.review_policy, ReviewPolicy::Standard);
         assert!(app.privacy.excluded_apps.is_empty());
-        assert_eq!(app.policy, Default::default());
+        assert_eq!(app.boundaries, Default::default());
         assert!(!app.session_events.enabled);
         assert_eq!(app.companion, Default::default());
         assert_eq!(app.surface.source, SurfaceSource::Native);
         assert!(app.surface.external.is_none());
-        assert_eq!(app.control.max_hold_ms, 250);
         assert!(!app.frame_tap.enabled);
         assert_eq!(app.frame_tap.max_fps, 15);
         assert_eq!(app.voice_output, Default::default());
@@ -217,87 +211,17 @@ fn v05_extensions_default_off_and_unversioned_sections_select_v1() {
 }
 
 #[test]
-fn review_policy_and_public_rules_round_trip_into_control() {
-    for (name, review) in [
-        ("standard", ReviewPolicy::Standard),
-        ("reduced", ReviewPolicy::Reduced),
-        ("unattended", ReviewPolicy::Unattended),
-    ] {
-        let app = AppConfig::from_toml_str(&format!(
-            "version = 1
-            [control]
-            review_policy = '{name}'
-            [policy]
-            allowed_apps = ['  org.example.Editor  ']
-            denied_apps = ['　Private App.exe ', 'org.example.vault']
-            denied_actions = ['move', 'click', 'drag', 'scroll', 'key', 'text', 'hold']
-            review_actions = ['focus_window', 'launch_app', 'open_url', 'still_export']"
-        ))
-        .unwrap();
-        assert_eq!(app.control.review_policy, review);
-        assert_eq!(ControlConfig::from(&app.control).review_policy, review);
-        let control = ControlConfig::from(&app);
-        assert_eq!(control.review_policy, review);
-        assert_eq!(control.policy, app.policy);
-        assert_eq!(app.policy.allowed_apps, ["org.example.Editor"]);
-        assert_eq!(
-            app.policy.denied_apps,
-            ["Private App.exe", "org.example.vault"]
-        );
-        assert_eq!(
-            app.policy.denied_actions,
-            [
-                ActionClass::Move,
-                ActionClass::Click,
-                ActionClass::Drag,
-                ActionClass::Scroll,
-                ActionClass::Key,
-                ActionClass::Text,
-                ActionClass::Hold,
-            ]
-        );
-        assert_eq!(
-            app.policy.review_actions,
-            [
-                ActionClass::FocusWindow,
-                ActionClass::LaunchApp,
-                ActionClass::OpenUrl,
-                ActionClass::StillExport,
-            ]
-        );
-        let saved = toml::to_string(&app).unwrap();
-        assert_eq!(
-            saved.contains("review_policy"),
-            review != ReviewPolicy::Standard
-        );
-        assert_eq!(AppConfig::from_toml_str(&saved).unwrap(), app);
+fn task_kind_and_boundaries_reach_control() {
+    for kind in [TaskKind::Run, TaskKind::Guide, TaskKind::Plan] {
+        let mut app = AppConfig::default();
+        app.control.task_kind = kind;
+        app.boundaries.only_apps.push("editor".into());
+        app.boundaries.blocked_actions.push(ActionClass::Key);
+        let parsed = AppConfig::from_toml_str(&toml::to_string(&app).unwrap()).unwrap();
+        let control = ControlConfig::from(&parsed);
+        assert_eq!(control.task_kind, kind);
+        assert_eq!(control.boundaries, app.boundaries);
     }
-}
-
-#[test]
-fn policy_omits_empty_lists_even_when_active() {
-    let app = AppConfig::from_toml_str(
-        "[control]
-        review_policy = 'standard'
-        [policy]
-        require_verified_non_protected_entry = true
-        allowed_apps = []
-        denied_apps = []
-        denied_actions = []
-        review_actions = []
-        allowed_url_hosts = []",
-    )
-    .unwrap();
-    let saved = toml::to_string(&app).unwrap();
-    let parsed: toml::Value = toml::from_str(&saved).unwrap();
-    assert!(parsed["control"].get("review_policy").is_none());
-    let policy = parsed["policy"].as_table().unwrap();
-    assert_eq!(policy.len(), 1);
-    assert_eq!(
-        policy["require_verified_non_protected_entry"].as_bool(),
-        Some(true)
-    );
-    assert_eq!(AppConfig::from_toml_str(&saved).unwrap(), app);
 }
 
 #[test]
@@ -321,16 +245,10 @@ fn review_rules_reject_invalid_values_and_internal_actions() {
         );
         assert!(RoutingConfig::from_toml_str(source).is_err(), "{source}");
     }
-    for deny in [true, false] {
-        let mut app = AppConfig::default();
-        if deny {
-            app.policy.denied_actions.push(ActionClass::ReadOnly);
-        } else {
-            app.policy.review_actions.push(ActionClass::ReadOnly);
-        }
-        assert!(app.validate().is_err());
-        assert!(toml::to_string(&app).is_err());
-    }
+    let mut app = AppConfig::default();
+    app.boundaries.blocked_actions.push(ActionClass::ReadOnly);
+    assert!(app.validate().is_err());
+    assert!(toml::to_string(&app).is_err());
 }
 
 #[test]
@@ -368,9 +286,9 @@ fn app_rules_reject_empty_control_bidi_and_pattern_ids() {
             assert!(AppConfig::from_toml_str(&source).is_err(), "{field} {id:?}");
             let mut app = AppConfig::default();
             if field == "allowed_apps" {
-                app.policy.allowed_apps.push(id.into());
+                app.boundaries.only_apps.push(id.into());
             } else {
-                app.policy.denied_apps.push(id.into());
+                app.boundaries.blocked_apps.push(id.into());
             }
             assert!(toml::to_string(&app).is_err(), "{field} {id:?}");
         }
@@ -391,12 +309,7 @@ fn redirected_home_keeps_settings_and_reports_origin() {
             assert_eq!(app, AppConfig::default());
         } else {
             assert_eq!(app.ui.locale.as_deref(), Some("de"));
-            let review = if case == "standard" {
-                ReviewPolicy::Standard
-            } else {
-                ReviewPolicy::Reduced
-            };
-            assert_eq!(app.control.review_policy, review);
+            assert_eq!(serde_json::to_value(app.control.task_kind).unwrap(), case);
         }
         return;
     }
@@ -404,11 +317,11 @@ fn redirected_home_keeps_settings_and_reports_origin() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".config/deskdive");
     fs::create_dir_all(&dir).unwrap();
-    for case in ["absent", "standard", "reduced"] {
+    for case in ["absent", "run", "plan", "guide"] {
         if case != "absent" {
             fs::write(
                 dir.join("deskdive.toml"),
-                format!("[ui]\nlocale = 'de'\n[control]\nreview_policy = '{case}'"),
+                format!("[ui]\nlocale = 'de'\n[control]\ntask_kind = '{case}'"),
             )
             .unwrap();
         }
@@ -432,7 +345,7 @@ fn explicit_config_requires_a_readable_file_and_preserves_permissions() {
     let path = dir.path().join("settings.toml");
     assert!(load_with_trust(Some(&path)).is_err());
     assert!(load_with_trust(Some(dir.path())).is_err());
-    fs::write(&path, "[control]\nreview_policy = 'reduced'").unwrap();
+    fs::write(&path, "[control]\ntask_kind = 'plan'").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -441,9 +354,9 @@ fn explicit_config_requires_a_readable_file_and_preserves_permissions() {
     let permissions = path.metadata().unwrap().permissions();
     let (app, origin) = load_with_trust(Some(&path)).unwrap();
     assert_eq!(origin, ConfigOriginTrust::ExplicitPath);
-    assert_eq!(app.control.review_policy, ReviewPolicy::Reduced);
+    assert_eq!(app.control.task_kind, TaskKind::Plan);
     assert_eq!(path.metadata().unwrap().permissions(), permissions);
-    fs::write(&path, "version = 2").unwrap();
+    fs::write(&path, "version = 3").unwrap();
     assert!(load_with_trust(Some(&path)).is_err());
 }
 
@@ -512,17 +425,13 @@ fn v05_settings_round_trip_and_reach_control_config() {
     use deskdive::config::SurfaceSource;
 
     let app = AppConfig::from_toml_str(V05_SETTINGS).unwrap();
-    assert_eq!(app.version, Some(1));
+    assert_eq!(app.version, Some(2));
     assert_eq!(
         app.privacy.excluded_apps,
         ["com.example.vault", "org.example.private"]
     );
-    assert!(app.policy.require_verified_non_protected_entry);
-    assert_eq!(app.policy.allowed_apps, ["org.example.editor"]);
-    assert_eq!(app.policy.allowed_url_hosts, ["example.test"]);
-    let policy = app.policy.external.as_ref().unwrap();
-    assert_eq!(policy.program, "policy-helper");
-    assert_eq!(policy.args, ["--stdio", "argument with spaces"]);
+    assert_eq!(app.boundaries.only_apps, ["org.example.editor"]);
+    assert_eq!(app.boundaries.open_url_hosts, ["example.test"]);
     assert!(app.session_events.enabled);
     assert!(app.companion.enabled);
     assert!(app.companion.allow_prompts);
@@ -533,7 +442,6 @@ fn v05_settings_round_trip_and_reach_control_config() {
     assert_eq!(surface.program, "surface-helper");
     assert_eq!(surface.args, ["--stdio"]);
     assert!(surface.allow_control && surface.allow_text);
-    assert_eq!(app.control.max_hold_ms, 1000);
     assert_eq!(app.control.monitor_id.as_deref(), Some("capture-display"));
     assert!(app.frame_tap.enabled);
     assert_eq!(app.frame_tap.max_fps, 30);
@@ -555,11 +463,10 @@ fn v05_settings_round_trip_and_reach_control_config() {
     );
     let control = ControlConfig::from(&app);
     assert_eq!(control.privacy, app.privacy);
-    assert_eq!(control.policy, app.policy);
+    assert_eq!(control.boundaries, app.boundaries);
     assert_eq!(control.session_events, app.session_events);
     assert_eq!(control.companion, app.companion);
     assert_eq!(control.surface, app.surface);
-    assert_eq!(control.max_hold_ms, app.control.max_hold_ms);
     assert_eq!(control.frame_tap, app.frame_tap);
     assert_eq!(control.capture.monitor_id, app.control.monitor_id);
 }
@@ -625,15 +532,11 @@ fn v05_settings_reject_unknown_fields_and_invalid_values() {
         );
     }
     let mut app = AppConfig::from_toml_str(V05_SETTINGS).unwrap();
-    app.control.max_hold_ms = 1;
     app.frame_tap.max_fps = 1;
     assert_eq!(
         AppConfig::from_toml_str(&toml::to_string(&app).unwrap()).unwrap(),
         app
     );
-    app.control.max_hold_ms = 1001;
-    assert!(toml::to_string(&app).is_err());
-    app.control.max_hold_ms = 250;
     app.privacy.excluded_apps.push(String::new());
     assert!(toml::to_string(&app).is_err());
 }
@@ -655,12 +558,14 @@ fn runtime_edits_preserve_all_v05_sections_and_comments() {
     expected.control.pacing = ActionPacing::Calm;
     expected.ui.locale = Some("de".into());
     assert_eq!(AppConfig::from_file(&path).unwrap(), expected);
-    let edited = V05_SETTINGS
+    let edited = preview_legacy_toml(V05_SETTINGS)
+        .unwrap()
+        .toml
         .replace("pacing = 'fast'", "pacing = \"calm\"")
         .replace("locale = 'en'", "locale = \"de\"");
     assert_eq!(fs::read_to_string(&path).unwrap(), edited);
 
-    let invalid = edited.replace("max_hold_ms = 1000", "max_hold_ms = 1001");
+    let invalid = edited.replace("monitor_id =", "max_hold_ms = 1001\nmonitor_id =");
     fs::write(&path, &invalid).unwrap();
     assert!(save_runtime_settings_patch(&path, &patch).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
@@ -674,7 +579,7 @@ fn v1_settings_without_routing_use_all_five_defaults() {
         "[control]\nwake_enabled = false",
     ] {
         let app = AppConfig::from_toml_str(source).unwrap();
-        assert_eq!(app.version, Some(1));
+        assert_eq!(app.version, Some(2));
         assert_eq!(app.routing.speech, "disabled".into());
         assert_eq!(app.routing.brain, "disabled".into());
         assert_eq!(app.routing.decide, "local".into());
@@ -715,7 +620,7 @@ fn screenshots_only_v1_preserves_the_directory_across_serialization_and_edits() 
     let source = "[screenshots]\ndir = 'stills' # local only\n";
     fs::write(&path, source).unwrap();
     let mut app = AppConfig::from_file(&path).unwrap();
-    assert_eq!(app.version, Some(1));
+    assert_eq!(app.version, Some(2));
     assert_eq!(app.routing, Default::default());
     assert_eq!(app.screenshots.dir, Some("stills".into()));
     let saved = serde_json::to_value(&app).unwrap();
@@ -1045,8 +950,8 @@ monitor_id = "secondary"
 "#
         );
         let preview = preview_legacy_toml(&source).unwrap();
-        assert_eq!(preview.toml, source);
-        assert!(preview.diff.is_empty());
+        assert_eq!(preview.toml, source.replace("version = 1", "version = 2"));
+        assert!(preview_legacy_toml(&preview.toml).unwrap().diff.is_empty());
         let config = AppConfig::from_toml_str(&preview.toml).unwrap();
         let resolved = config
             .active_provider("decide", &config.routing.decide)
@@ -1058,15 +963,14 @@ monitor_id = "secondary"
 
 #[test]
 fn intervention_and_pointing_settings_are_independent_and_opt_in() {
-    use deskdive::control::{ControlConfig, UnknownTextFocus};
+    use deskdive::control::ControlConfig;
     for app in [
         AppConfig::default(),
         AppConfig::from_toml_str("version = 1").unwrap(),
         AppConfig::from_toml_str(LEGACY).unwrap(),
     ] {
         let control = ControlConfig::from(&app);
-        assert!(!control.interrupt_on_external_input && !control.conversational_pointing);
-        assert_eq!(control.unknown_text_focus, UnknownTextFocus::Block);
+        assert!(!control.conversational_pointing);
         assert!(!app.control.wayland_monitor);
         assert!(!app.control.wayland_input);
         assert!(!app.control.wayland_restore_token);
@@ -1083,11 +987,7 @@ fn intervention_and_pointing_settings_are_independent_and_opt_in() {
     .unwrap();
     assert!(ControlConfig::from(&app).conversational_pointing);
     assert!(app.control.wayland_restore_token);
-    assert!(
-        !app.control.wayland_monitor
-            && !app.control.wayland_input
-            && !app.control.interrupt_on_external_input
-    );
+    assert!(!app.control.wayland_monitor && !app.control.wayland_input);
 }
 
 #[test]
@@ -1240,7 +1140,7 @@ transcription_language = 'fr'
     edit(provider.clone()).unwrap();
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
-        source.replace("'fr'", "\"fr-CA\"")
+        format!("version = 2\n{}", source.replace("'fr'", "\"fr-CA\""))
     );
     provider.transcription_language = None;
     provider.http_headers = Default::default();
@@ -1394,7 +1294,7 @@ fn config_parse_errors_report_only_category_and_one_based_line() {
 #[test]
 fn reject_bad_references_and_never_serialize_literals() {
     for input in [
-        "version=2\n[routing]",
+        "version=3\n[routing]",
         "[routing]\nbrain='absent'",
         "[routing]\n[control]\nmodel_timeout_secs=0",
         "[routing]\n[providers.a]\nkind='openai'\napi_key='literal'",
@@ -1954,4 +1854,157 @@ fn populated_uplinks_require_manual_migration_before_normalization_or_save() {
         assert!(save_runtime_settings_patch(&path, &RuntimeSettingsPatch::default()).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), source);
     }
+}
+
+#[test]
+fn document_first_migration_preserves_boundaries_and_wayland_backend_options() {
+    let empty = AppConfig::from_toml_str("").unwrap();
+    assert_eq!(empty, AppConfig::default());
+    assert_eq!(empty.version, Some(2));
+    assert_eq!(empty.control.task_kind, TaskKind::Run);
+    assert!(empty.boundaries.protect_password_managers);
+    for mode in ["standard", "reduced", "unattended"] {
+        let source = format!(
+            r#"version = 1 # custom
+[control]
+execution_mode = "standard"
+review_policy = "{mode}"
+unknown_text_focus = "block"
+action_block_enabled = true
+interrupt_on_external_input = true
+mcp_ignore_pure_pointer_motion = false
+max_hold_ms = 350
+wayland_restore_token = true
+wayland_monitor = true
+wayland_input = true
+[control.background_actions]
+enabled = false
+confirm = "always"
+allowed_apps = ["player"]
+[policy]
+allowed_apps = ["editor"] # keep
+denied_apps = ["chat"]
+allowed_url_hosts = ["example.org"]
+denied_actions = ["open_url"]
+review_actions = []
+require_verified_non_protected_entry = false
+[privacy]
+excluded_apps = ["chat"]
+allowed_apps = ["editor"]
+"#
+        );
+        let app = AppConfig::from_toml_str(&source).unwrap();
+        assert_eq!(app.version, Some(2));
+        assert_eq!(app.control.task_kind, TaskKind::Run);
+        assert!(
+            app.control.wayland_restore_token
+                && app.control.wayland_monitor
+                && app.control.wayland_input
+        );
+        assert_eq!(app.boundaries.only_apps, ["editor"]);
+        assert_eq!(app.boundaries.blocked_apps, ["chat"]);
+        assert_eq!(app.boundaries.open_url_hosts, ["example.org"]);
+        assert_eq!(app.boundaries.blocked_actions, [ActionClass::OpenUrl]);
+        assert_eq!(app.privacy.excluded_apps, ["chat"]);
+        assert_eq!(app.privacy.allowed_apps, ["editor"]);
+        assert!(app.background.apps.is_empty());
+        let preview = preview_legacy_toml(&source).unwrap();
+        assert!(preview.toml.contains("# custom") && preview.toml.contains("# keep"));
+        for old in [
+            "review_policy",
+            "unknown_text_focus",
+            "max_hold_ms",
+            "background_actions",
+            "[policy]",
+            "execution_mode",
+        ] {
+            assert!(!preview.toml.contains(old), "{}", preview.toml);
+        }
+        assert_eq!(AppConfig::from_toml_str(&preview.toml).unwrap(), app);
+        assert!(preview_legacy_toml(&preview.toml).unwrap().diff.is_empty());
+    }
+    let inline = "version=1\ncontrol={execution_mode='dry-run', background_actions={ enabled=true, allowed_apps=['player'] }}";
+    let app = AppConfig::from_toml_str(inline).unwrap();
+    assert_eq!(app.control.task_kind, TaskKind::Plan);
+    assert_eq!(app.background.apps, ["player"]);
+}
+
+#[test]
+fn legacy_motor_fields_move_to_control_once_and_preserve_shared_provider() {
+    let source = r#"[routing]
+speech = "disabled"
+brain = "disabled"
+motor = "shared"
+verify = "shared"
+[profiles.shared]
+adapter = "sglang-omni"
+model = "local"
+grounding_space = "normalized"
+grounding_max_tokens = 96 # keep motor
+vision_format = "jpeg"
+grounding_format = "bare_pair"
+grounding_refine = "auto"
+"#;
+    for source in [
+        source.to_owned(),
+        format!(
+            "version=1\n{}",
+            source
+                .replace("[profiles.", "[providers.")
+                .replace("adapter =", "kind =")
+        ),
+    ] {
+        let app = AppConfig::from_toml_str(&source).unwrap();
+        let preview = preview_legacy_toml(&source).unwrap();
+        assert!(preview.toml.contains("# keep motor"));
+        let document: toml::Value = toml::from_str(&preview.toml).unwrap();
+        for name in [
+            "grounding_space",
+            "grounding_max_tokens",
+            "vision_format",
+            "grounding_format",
+            "grounding_refine",
+        ] {
+            assert!(document["providers"]["shared"].get(name).is_none());
+            assert!(document["control"].get(name).is_some(), "{name}");
+        }
+        assert_eq!(app.control.grounding_max_tokens, Some(96));
+        assert_eq!(AppConfig::from_toml_str(&preview.toml).unwrap(), app);
+        assert_eq!(
+            to_routing_config(&app, None).unwrap().routing.verify,
+            "shared"
+        );
+    }
+}
+
+#[test]
+fn strict_v2_rejects_legacy_dials_and_invalid_regions_without_rewriting() {
+    for settings in [
+        "[control]\nexecution_mode='standard'",
+        "[policy]\nreview_actions=[]",
+        "[control]\nmax_hold_ms=250",
+        "[control]\nbackground_actions={enabled=false}",
+        "[control]\ntask_kind='dry_run'",
+        "[privacy]\nallowed_apps=['*']",
+        "[boundaries]\nblocked_regions=[{display='primary', x=0, y=1, width=2, height=0}]",
+        "[boundaries]\nblocked_regions=[{display='primary', x=4294967295, y=1, width=1, height=2}]",
+    ] {
+        let input = format!("version=2\n{settings}");
+        assert!(AppConfig::from_toml_str(&input).is_err(), "{input}");
+        assert!(preview_legacy_toml(&input).is_err(), "{input}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let input = "version=1\n[control]\nexecution_mode='step-confirm'";
+    fs::write(&path, input).unwrap();
+    assert!(save_runtime_settings_patch(&path, &Default::default()).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), input);
+    let preview = preview_legacy_toml(input).unwrap();
+    assert_eq!(
+        AppConfig::from_toml_str(&preview.toml)
+            .unwrap()
+            .control
+            .task_kind,
+        TaskKind::Plan
+    );
 }

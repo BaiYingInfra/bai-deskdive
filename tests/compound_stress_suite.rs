@@ -1,5 +1,9 @@
 //! Exercise real Owner, IPC, MCP, inference, logging and daemon boundaries.
 //! The desktop and the event clock are synthetic except in the X11 kill queue.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "fixtures/fault/mod.rs"]
+mod fault;
 #[path = "fixtures/surface/mod.rs"]
 pub mod fixtures;
 #[path = "models_motor_fixtures.rs"]
@@ -27,10 +31,18 @@ fn motion(io: &Harness, at: Instant, server_time_ms: Option<u32>, dx: f64) {
     });
 }
 
-async fn watching() -> (Arc<Harness>, ControlHandle) {
+async fn actuating() -> (Arc<Harness>, ControlHandle) {
     let io = Arc::new(Harness::default());
     let owner = io.start().await;
-    owner.command("watch".into()).await.unwrap();
+    let active = owner.clone();
+    let source = support::envelope(&owner.status().await.unwrap());
+    tokio::spawn(async move {
+        use deskdive::control::{Action, Update};
+        active
+            .submit(source, Update::Ready(Action::Text("slow".into())))
+            .await
+    });
+    fixtures::until(|| io.trace.lock().unwrap().contains(&"holding")).await;
     (io, owner)
 }
 
@@ -41,7 +53,7 @@ async fn slow_motion_259b() {
     let base = Instant::now();
     for speed in [45_u64, 50, 55, 89] {
         for khz in [1, 2, 4, 8] {
-            let (io, owner) = watching().await;
+            let (io, owner) = actuating().await;
             let onset = Instant::now();
             let hz = khz * 1000;
             let period = Duration::from_micros(1_000_000 / hz);
@@ -79,7 +91,7 @@ async fn slow_motion_259b() {
 
 #[tokio::test(start_paused = true)]
 async fn jitter_opposition_expiry_wrap_and_backlog() {
-    let (io, owner) = watching().await;
+    let (io, owner) = actuating().await;
     let base = Instant::now();
     for i in 1..=1500 {
         motion(
@@ -110,7 +122,7 @@ async fn jitter_opposition_expiry_wrap_and_backlog() {
         ([0, 0, 0], [Some(u32::MAX - 10), Some(5), Some(8)], true),
         ([0, 0, 0], [Some(u32::MAX - 10), Some(5), Some(239)], false),
     ] {
-        let (io, owner) = watching().await;
+        let (io, owner) = actuating().await;
         let start = Instant::now();
         for ((offset, t), dx) in us.into_iter().zip(server).zip([3., 3., 1.]) {
             motion(&io, start + Duration::from_micros(offset), t, dx);
@@ -128,7 +140,7 @@ async fn jitter_opposition_expiry_wrap_and_backlog() {
         );
         owner.stop().await.unwrap();
     }
-    let (io, owner) = watching().await;
+    let (io, owner) = actuating().await;
     let start = Instant::now();
     for index in 1..=1100 {
         motion(
@@ -226,251 +238,9 @@ async fn motion_resets_on_pause_resume_and_physical_f8() {
     edge(6.);
     assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
     edge(1.);
-    assert_eq!(
-        owner.status().await.unwrap().pause_cause,
-        Some(PauseCause::PhysicalTakeover)
-    );
+    assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
+    assert!(desktop.recorded().is_empty());
     owner.stop().await.unwrap();
-}
-
-async fn stall_review_recheck(io: &Harness, id: u64, capture: usize) {
-    use std::sync::atomic::Ordering;
-    io.stall_capture.store(true, Ordering::Relaxed);
-    io.confirm(id);
-    for n in 1..=capture {
-        fixtures::until(|| {
-            io.trace
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|&&s| s == "capturing")
-                .count()
-                == n
-        })
-        .await;
-        if n < capture {
-            io.resume_capture.notify_one();
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_allows_motion_until_acceptance_then_both_rechecks_relinquish() {
-    use deskdive::control::{Action, GrantOwner, Update};
-    use std::sync::atomic::Ordering;
-    for capture in 1..=2 {
-        let io = Arc::new(Harness::default());
-        let owner = io.start().await;
-        let before = owner.status().await.unwrap();
-        owner
-            .submit_with_owner(
-                GrantOwner::Mcp,
-                support::envelope(&before),
-                Update::Ready(Action::Key {
-                    chord: vec!["Shift".into(), "Delete".into()],
-                }),
-            )
-            .await
-            .unwrap();
-        let review = owner.status().await.unwrap();
-        io.retain_card.store(true, Ordering::Relaxed);
-        let edge = |dx| io.physical(InputKind::Motion { dx, dy: 0. });
-        edge(20.);
-        assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
-        let mut results = owner.review_outcomes();
-        stall_review_recheck(&io, review.review_id.unwrap(), capture).await;
-        edge(6.);
-        assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
-        edge(1.);
-        let paused = owner.status().await.unwrap();
-        assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
-        assert!(paused.execution_epoch > review.execution_epoch && paused.grant_owner.is_none());
-        io.resume_capture.notify_one();
-        let (id, _) = tokio::time::timeout(fixtures::WAIT, results.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(Some(id), review.review_id);
-        assert!(io.applied.lock().unwrap().is_empty());
-        owner.stop().await.unwrap();
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mid_review_interruptions_settle_once_without_dispatch() {
-    use deskdive::{
-        control::{
-            Action, ControlError, DispatchDisposition, ExecutionMode, GrantOwner, HeldInputs,
-            PolicyDecision, RefusalCode, ResolvedStep, Update,
-            policy::{PolicyAction, PolicyGate, PolicyRequest, PolicyState},
-        },
-        desktop::{DesktopBackend, SurfaceEvidence, TargetBinding, WindowIdentity},
-        session_events::{ReviewDisposition, SessionEventStream, SessionFact},
-    };
-    use std::sync::atomic::Ordering;
-    use tokio_util::sync::CancellationToken;
-
-    let mut worst = Duration::ZERO;
-    for recheck in [1, 2].into_iter().cycle().take(16) {
-        let io = Arc::new(Harness::default());
-        let mut cfg = support::config();
-        cfg.session_events.enabled = true;
-        let owner = io.start_with_config(cfg.clone()).await;
-        let events = owner.session_events().await.unwrap();
-        let mut outcomes = owner.review_outcomes();
-        let chord = vec!["Shift".into(), "Delete".into()];
-        owner
-            .submit_with_owner(
-                GrantOwner::Mcp,
-                support::envelope(&owner.status().await.unwrap()),
-                Update::Ready(Action::Key {
-                    chord: chord.clone(),
-                }),
-            )
-            .await
-            .unwrap();
-        let review = owner.status().await.unwrap();
-        assert_eq!(review.state, SessionState::Reviewing);
-        let id = review.review_id.unwrap();
-
-        // Bind the independent gate to the actual pending step. Owner policy
-        // settings are fixed at launch, so forward expiry as a review cancel.
-        let facts = events.read_after(0);
-        let (step, revision) = facts
-            .iter()
-            .find_map(|e| match &e.fact {
-                SessionFact::PolicyEvaluated {
-                    step,
-                    policy_revision,
-                    decision: PolicyDecision::Pass,
-                } => Some((step.clone(), *policy_revision)),
-                _ => None,
-            })
-            .expect("policy decision before confirmation");
-        let observation = facts
-            .iter()
-            .rev()
-            .find_map(|e| match e.fact {
-                SessionFact::ObservationPublished { observation, .. } => Some(observation),
-                _ => None,
-            })
-            .expect("review capture");
-        let request = PolicyRequest {
-            step: step.clone(),
-            action: PolicyAction::Native(ResolvedStep::Key { chord }),
-            target: TargetBinding {
-                observation,
-                evidence: SurfaceEvidence {
-                    binding: io.binding().reference,
-                    topology_revision: 1,
-                    layout_revision: 1,
-                    source_revision: io.source_revision(observation.observation_id.get()),
-                    foreground: Some(WindowIdentity {
-                        id: io.window.load(Ordering::Relaxed).to_string(),
-                        app: Some("Editor".into()),
-                        process_id: None,
-                        lifetime: None,
-                    }),
-                    geometry: None,
-                    hit: None,
-                },
-                anchor: None,
-            },
-            destination: None,
-            entry: None,
-            expires_at: io.last_review().deadline,
-        };
-        let mut gate = PolicyGate {
-            settings: cfg.policy,
-            revision,
-        };
-        let mut state = PolicyState::default();
-        let bound = gate
-            .evaluate(&mut state, request.clone(), None, CancellationToken::new())
-            .await;
-        assert_eq!(
-            gate.recheck(&mut state, &bound, &request),
-            Ok(PolicyDecision::Pass)
-        );
-
-        stall_review_recheck(&io, id, recheck).await;
-        io.trace.lock().unwrap().clear();
-        let started = Wall::now();
-        let (cancel, (), tighten, expired, outcome) = tokio::time::timeout(fixtures::WAIT, async {
-            tokio::join!(
-                owner.cancel_review(id),
-                async { io.physical(fixtures::key("a")) },
-                owner.set_execution_mode(ExecutionMode::Guide),
-                async {
-                    gate.revision += 1;
-                    assert_eq!(
-                        gate.recheck(&mut state, &bound, &request),
-                        Err(RefusalCode::StaleContext)
-                    );
-                    owner.cancel_review(id).await
-                },
-                outcomes.recv(),
-            )
-        })
-        .await
-        .expect("interruption waited for the stalled recheck");
-        let paused = owner.status().await.unwrap();
-        let elapsed = started.elapsed();
-        worst = worst.max(elapsed);
-        assert!(elapsed <= Duration::from_millis(100), "T100 {elapsed:?}");
-        assert!(io.trace.lock().unwrap().contains(&"release"));
-        assert_eq!(paused.state, SessionState::Paused);
-        assert!(paused.execution_epoch > review.execution_epoch);
-        assert!(paused.grant_owner.is_none() && paused.review_id.is_none());
-        tighten.unwrap();
-        assert!(!(cancel.is_ok() && expired.is_ok()));
-        for error in [cancel, expired].into_iter().filter_map(Result::err) {
-            assert!(
-                matches!(error, ControlError::InvalidRequest(reason) if reason == "No matching review")
-            );
-        }
-        let (settled, result) = outcome.unwrap();
-        assert_eq!(settled, id);
-        assert!(result.is_err());
-        io.resume_capture.notify_one();
-        owner.stop().await.unwrap();
-        assert!(outcomes.is_empty());
-        assert!(io.applied.lock().unwrap().is_empty());
-
-        let (mut reviews, mut actions) = (0, 0);
-        for event in events.read_after(0) {
-            match event.fact {
-                SessionFact::ReviewSettled {
-                    step: reviewed,
-                    review_id,
-                    disposition,
-                    ..
-                } => {
-                    assert_eq!(reviewed, step);
-                    assert_eq!(review_id, id);
-                    assert!(matches!(disposition, ReviewDisposition::Rejected(_)));
-                    reviews += 1;
-                }
-                SessionFact::ActuationSettled {
-                    step: action,
-                    dispatch,
-                    held_inputs,
-                    evidence,
-                    ..
-                } => {
-                    assert_eq!(action, step);
-                    assert_eq!(dispatch, DispatchDisposition::NotDispatched);
-                    assert!(evidence.dispatched_against.is_none());
-                    assert_eq!(held_inputs, (&HeldInputs::default()).into());
-                    actions += 1;
-                }
-                SessionFact::Gap(_) => panic!("missing settlement evidence"),
-                _ => {}
-            }
-        }
-        assert_eq!((reviews, actions), (1, 1));
-    }
-    println!("mid-review relinquishment max_us={}", worst.as_micros());
 }
 
 #[path = "fixtures/stress/mod.rs"]
@@ -513,7 +283,7 @@ async fn log_write_limit_during_physical_takeover() {
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("active");
-    let (io, owner) = watching().await;
+    let (io, owner) = actuating().await;
     let before = owner.status().await.unwrap();
     assert_eq!(before.state, SessionState::Running);
     io.trace.lock().unwrap().clear();
@@ -590,11 +360,7 @@ async fn sigkill_recovery_queue() {
         },
         process::Stdio,
     };
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-        process::Command,
-        time::timeout,
-    };
+    use tokio::{io::AsyncReadExt, process::Command, time::timeout};
     use x11rb::{
         connection::Connection,
         protocol::{
@@ -607,35 +373,11 @@ async fn sigkill_recovery_queue() {
         wrapper::ConnectionExt as _,
     };
 
-    // -displayfd lets Xvfb claim an unused display atomically. Keep an
-    // independent client connected across death so an X reset cannot hide a down.
-    let mut server = Command::new("Xvfb")
-        .args([
-            "-displayfd",
-            "1",
-            "-terminate",
-            "-nolisten",
-            "tcp",
-            "-screen",
-            "0",
-            "640x480x24",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    timeout(
-        fixtures::WAIT,
-        BufReader::new(server.stdout.take().unwrap()).read_line(&mut line),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let display = format!(":{}", line.trim().parse::<u32>().unwrap());
-    let (x, screen) = x11rb::connect(Some(&display)).unwrap();
-    let root = x.setup().roots[screen].root;
+    // Keep an authenticated client connected across death so an X reset cannot hide a down.
+    let server = fault::process::linux::Display::start().await;
+    let display = &server.name;
+    let x = server.connect();
+    let root = x.setup().roots[0].root;
     let window = x.generate_id().unwrap();
     x.create_window(
         0,
@@ -685,7 +427,7 @@ async fn sigkill_recovery_queue() {
                 .unwrap()
                 .root
                 .clone(),
-            deskdive::runtime_scope::RuntimeScope::from_display(&display),
+            deskdive::runtime_scope::RuntimeScope::from_display(display),
         );
         let socket = paths.endpoint;
         let client = Arc::new(LocalIpcClient::new(&socket));
@@ -695,11 +437,11 @@ async fn sigkill_recovery_queue() {
                 .env("PATH", std::env::var_os("PATH").unwrap())
                 .env("HOME", home.path())
                 .env("XDG_RUNTIME_DIR", home.path())
-                .env("DISPLAY", &display)
                 .args(["daemon", "run", "--session", "x11", "--json"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .kill_on_drop(true);
+            server.attach(&mut cmd);
             cmd
         };
         let start = || async {
@@ -889,10 +631,7 @@ async fn sigkill_recovery_queue() {
     }
     println!("SIGKILL rounds=5 fallback_required={leaks}");
     drop(x);
-    timeout(fixtures::WAIT, server.wait())
-        .await
-        .unwrap()
-        .unwrap();
+    drop(server);
 }
 
 #[tokio::test]
@@ -907,17 +646,9 @@ async fn compound_stress_matrix() {
 
 mod compound {
     use super::*;
-    use deskdive::{
-        config::AppConfig,
-        control::{
-            Action, ExecutionMode, ReviewPolicy, ReviewRejection, Update, policy::ActionClass,
-        },
-        desktop::FakeDesktop,
-        host::{ExternalAction, ExternalReply, RequestState, SubmissionOutcome},
-    };
+    use deskdive::{config::AppConfig, control::TaskKind, desktop::FakeDesktop};
     use fixtures::{Path, Rig, WAIT, app, until};
     use serde_json::{Value, json};
-    use std::sync::atomic::Ordering::SeqCst;
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         time::timeout,
@@ -957,10 +688,9 @@ mod compound {
         )
     }
 
-    async fn queue_hold_wait_cancel_takeover(mut config: AppConfig, load: Load) {
+    async fn queue_hold_wait_cancel_takeover(config: AppConfig, load: Load) {
         use deskdive::{control::start_control, mcp::serve_rw};
 
-        config.control.max_hold_ms = 1000;
         let io = Arc::new(Harness::default());
         let desktop = desktop();
         let owner = start_control(
@@ -973,10 +703,6 @@ mod compound {
         .await
         .unwrap();
         let before = owner.status().await.unwrap();
-        assert_eq!(
-            before.supervision.unwrap().review.unwrap().review_policy,
-            config.control.review_policy
-        );
 
         let (client, server) = tokio::io::duplex(65536);
         let (reader, writer) = tokio::io::split(server);
@@ -1049,17 +775,8 @@ mod compound {
         assert!(paused.execution_epoch > before.execution_epoch && paused.grant_owner.is_none());
         assert!(desktop.held_keys().is_empty());
         assert!(start.elapsed() <= Duration::from_millis(100));
-        let review = paused.supervision.unwrap().review.unwrap();
-        let unattended = config.control.review_policy == ReviewPolicy::Unattended;
-        assert_eq!(review.local_resume_required, unattended);
-        assert_eq!(
-            review.review_policy,
-            if unattended {
-                ReviewPolicy::Standard
-            } else {
-                config.control.review_policy
-            }
-        );
+        let review = paused.supervision.unwrap().handoff.unwrap();
+        assert!(!review.local_resume_required);
         let mut replies_by_id = std::collections::BTreeMap::new();
         for _ in 0..load.count() + 2 {
             let reply: Value =
@@ -1081,169 +798,13 @@ mod compound {
         owner.stop().await.unwrap();
     }
 
-    async fn review_drift_tighten_replay(mut config: AppConfig, load: Load) {
-        use deskdive::{control::ResultMsg, session_events::SessionFact};
-
-        // Require review even in Unattended, then change only the focused window.
-        config.policy.review_actions.push(ActionClass::Key);
-        let tier = config.control.review_policy;
-        let rig = Rig::native(Path::Local, config).await;
-        let caps = rig.register().await;
-        assert!(caps.action_admission);
-        assert_eq!(caps.review.unwrap().review_policy, tier);
-        let client = caps.client_scope;
-        let view = rig.observe(client).await;
-        let request = fixtures::act(
-            client,
-            1,
-            view.source,
-            ExternalAction::Update(Update::Ready(Action::Key {
-                chord: vec!["Left".into()],
-            })),
-        );
-        let ExternalReply::Result(RequestState::Submitted(reply)) =
-            rig.request(request.clone()).await
-        else {
-            panic!("expected local review")
-        };
-        let SubmissionOutcome::Reviewing(id) = reply.outcome else {
-            panic!("{reply:?}")
-        };
-        let before = rig.owner.status().await.unwrap();
-        rig.io.window.fetch_add(1, SeqCst);
-        assert!(matches!(rig.confirm(id.0).await, ResultMsg::Failed(_)));
-        let paused = rig.owner.status().await.unwrap();
-        assert_eq!(
-            paused.pause_cause,
-            Some(PauseCause::Review(ReviewRejection::FocusChanged))
-        );
-        assert!(paused.execution_epoch > before.execution_epoch && paused.grant_owner.is_none());
-        let terminal = fixtures::settled(&rig, client, 1).await;
-        assert!(matches!(terminal, RequestState::Refused(_)), "{terminal:?}");
-        rig.owner
-            .set_execution_mode(ExecutionMode::Guide)
-            .await
-            .unwrap();
-        rig.owner.resume_local().await.unwrap();
-        assert!(!rig.register().await.action_admission);
-        let replays =
-            futures::future::join_all((0..load.count()).map(|_| rig.request(request.clone())))
-                .await;
-        assert!(
-            replays
-                .iter()
-                .all(|reply| reply == &ExternalReply::Result(terminal.clone()))
-        );
-        let facts = rig.facts(client).await;
-        assert_eq!(
-            facts
-                .iter()
-                .filter(|f| matches!(f, SessionFact::ReviewSettled { .. }))
-                .count(),
-            1
-        );
-        assert_eq!(
-            facts
-                .iter()
-                .filter(|f| matches!(f, SessionFact::ActuationSettled { .. }))
-                .count(),
-            1
-        );
-        assert!(rig.owner.status().await.unwrap().review_id.is_none());
-        assert!(rig.io.applied.lock().unwrap().is_empty());
-        rig.close().await;
-    }
-
-    async fn capture_exclusion_tap_hung_helper(mut config: AppConfig, load: Load) {
-        use deskdive::{
-            config::ExternalPolicy,
-            desktop::{DesktopBackend, FocusCandidate},
-            overlay::FrameTapState,
-            surface::ConnectionScope,
-        };
-        use fixtures::adapter;
-        use tokio::io::AsyncReadExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let (program, args) = adapter::worker_command(dir.path(), "hang");
-        config.policy.external = Some(ExternalPolicy { program, args });
-        config.privacy.excluded_apps.push("Private".into());
-        config.frame_tap.enabled = true;
-        let tier = config.control.review_policy;
-        let io = Arc::new(Harness::default());
-        let desktop = desktop();
-        desktop.set_windows(Some(vec![]));
-        let rig = Rig::start(
-            Path::Ipc,
-            config,
-            desktop.clone(),
-            io.clone(),
-            io.clone(),
-            fixtures::models(&io),
-        )
-        .await;
-        let caps = rig.register().await;
-        assert_eq!(caps.review.unwrap().review_policy, tier);
-        let client = caps.client_scope;
-        let mut tap =
-            fixtures::tap::connect(rig.client.endpoint(), ConnectionScope::FrameTap).await;
-        let bytes = tap.read_u32().await.unwrap() as usize;
-        assert!((1..=deskdive::surface::frame::MAX_PAYLOAD_BYTES).contains(&bytes));
-        tap.read_exact(&mut vec![0; bytes]).await.unwrap();
-        // Leave the ACK outstanding while foreground captures continue.
-        for _ in 0..load.count() {
-            rig.observe(client).await;
-        }
-        let hud = rig.tap_hud.as_ref().unwrap();
-        assert_eq!(*hud.state.lock().unwrap(), FrameTapState::Sharing);
-        let host = rig.host.clone();
-        let head = support::envelope(&host.status().await.unwrap());
-        let job = tokio::spawn(async move {
-            host.submit(
-                Some(deskdive::control::GrantOwner::Mcp),
-                head,
-                Update::Ready(Action::Key {
-                    chord: vec!["Left".into()],
-                }),
-            )
-            .await
-        });
-        until(|| {
-            adapter::entries(dir.path())
-                .iter()
-                .any(|e| e.event == "helper_entered")
-        })
-        .await;
-        assert!(!job.is_finished());
-        desktop.set_windows(Some(vec![FocusCandidate {
-            id: "private".into(),
-            title: "Hidden".into(),
-            app: Some("Private".into()),
-            class: None,
-        }]));
-        assert!(desktop.observe_passive(Default::default()).await.is_err());
-        assert!(
-            matches!(tap.read(&mut [0]).await, Ok(0) | Err(_)),
-            "tap sent pixels after exclusion failed"
-        );
-        until(|| *hud.state.lock().unwrap() == FrameTapState::Revoked).await;
-        assert!(matches!(
-            job.await.unwrap().unwrap(),
-            SubmissionOutcome::Rejected(_)
-        ));
-        assert!(desktop.recorded().is_empty());
-        assert!(rig.owner.status().await.unwrap().grant_owner.is_none());
-        rig.close().await;
-    }
-
-    async fn voice_stream_log_fault_exit(tier: ReviewPolicy, load: Load) {
+    async fn voice_stream_log_fault_exit(load: Load) {
         use fixtures::inference::{Dialect, Peer, read, send};
 
         let dir = tempfile::tempdir().unwrap();
         let guard = stress::metrics::install("warn", &dir.path().join("active"), 0);
         let peer = Peer::new(Dialect::OpenAi, false).await;
-        let mut config = peer.app.clone();
-        config.control.review_policy = tier;
+        let config = peer.app.clone();
         let io = Arc::new(Harness::default());
         let mut models = peer.models();
         models.capabilities.speech_input = false;
@@ -1256,7 +817,7 @@ mod compound {
             models,
         )
         .await;
-        assert_eq!(rig.register().await.review.unwrap().review_policy, tier);
+        rig.register().await;
         let (command, (mut ws, _)) = tokio::join!(
             rig.owner.command("describe the screen".into()),
             peer.accept()
@@ -1282,20 +843,24 @@ mod compound {
         })
         .await;
         io.trace.lock().unwrap().clear();
-        // Hold the real stderr sink across the abrupt peer loss and shutdown.
+        // Hold the real stderr sink across transport loss and shutdown.
         let blocked = std::io::stderr().lock();
         for n in 0..load.count() * 32 {
             tracing::warn!(name:"stream_drop",target:"deskdive::logging",index=n);
         }
         drop(ws);
-        let paused = loop {
-            let status = rig.owner.status().await.unwrap();
-            if status.state == SessionState::Paused {
-                break status;
+        let ready = tokio::time::timeout(fixtures::WAIT, async {
+            loop {
+                let status = rig.owner.status().await.unwrap();
+                if status.state == SessionState::Ready {
+                    break status;
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
-        };
-        assert!(paused.error_pause && paused.grant_owner.is_none());
+        })
+        .await
+        .unwrap();
+        assert!(!ready.error_pause && ready.grant_owner.is_none());
         assert!(io.trace.lock().unwrap().contains(&"flush"));
         assert!(io.applied.lock().unwrap().is_empty());
         rig.close().await;
@@ -1310,47 +875,32 @@ mod compound {
     }
 
     #[tokio::test]
-    async fn review_policy_fault_matrix() {
+    async fn task_fault_matrix() {
         use stress::metrics;
 
-        // A fresh process gives each fourth pack its own real logging worker
+        // A fresh process gives each load its own logging worker
         // and makes its successful process exit observable to the parent.
         if let Some(role) = metrics::worker() {
-            let (tier, load) = serde_json::from_str(&role).unwrap();
-            return voice_stream_log_fault_exit(tier, load).await;
+            let load = serde_json::from_str(&role).unwrap();
+            return voice_stream_log_fault_exit(load).await;
         }
         let mut rounds = 0;
-        for tier in [
-            ReviewPolicy::Standard,
-            ReviewPolicy::Reduced,
-            ReviewPolicy::Unattended,
-        ] {
-            for load in [Load::Light, Load::Burst] {
-                let mut config = app(ExecutionMode::Standard);
-                config.control.review_policy = tier;
-                timeout(WAIT, queue_hold_wait_cancel_takeover(config.clone(), load))
-                    .await
-                    .expect("queue/Hold");
-                rounds += 1;
-                timeout(WAIT, review_drift_tighten_replay(config.clone(), load))
-                    .await
-                    .expect("review/replay");
-                rounds += 1;
-                timeout(WAIT, capture_exclusion_tap_hung_helper(config, load))
-                    .await
-                    .expect("capture/Tap");
-                rounds += 1;
-                metrics::child(
-                    "compound::review_policy_fault_matrix",
-                    &serde_json::to_string(&(tier, load)).unwrap(),
-                    WAIT,
-                )
-                .await;
-                rounds += 1;
-                println!("stress {tier:?} {load:?}: {rounds}/24");
-            }
+        for load in [Load::Light, Load::Burst] {
+            let config = app(TaskKind::Run);
+            timeout(WAIT, queue_hold_wait_cancel_takeover(config, load))
+                .await
+                .expect("queue/Hold");
+            rounds += 1;
+            metrics::child(
+                "compound::task_fault_matrix",
+                &serde_json::to_string(&load).unwrap(),
+                WAIT,
+            )
+            .await;
+            rounds += 1;
+            println!("stress {load:?}: {rounds}/4");
         }
-        assert_eq!(rounds, 24);
+        assert_eq!(rounds, 4);
     }
 }
 
@@ -1358,7 +908,7 @@ mod v052_compound {
     use super::*;
     use deskdive::{
         audio::{AudioBackend, PlaybackPosition},
-        config::{AppConfig, BackgroundActionsConfig, BackgroundConfirmMode, EnvFileStore},
+        config::{AppConfig, BackgroundConfig, EnvFileStore},
         control::*,
         desktop::{DesktopError, EntryEvidence, SemanticSnapshot, semantic::*},
         mcp::serve_rw,
@@ -1495,11 +1045,8 @@ mod v052_compound {
         let io = Arc::new(Harness::default());
         let buttons = Arc::new(HangingButtons::default());
         let mut cfg = support::config();
-        cfg.review_policy = ReviewPolicy::Unattended;
-        cfg.background_actions = BackgroundActionsConfig {
-            enabled: true,
-            allowed_apps: vec!["Player".into()],
-            confirm: BackgroundConfirmMode::Destructive,
+        cfg.background = BackgroundConfig {
+            apps: vec!["Player".into()],
         };
         cfg.session_events.enabled = true;
         let owner = ControlHandle::start_with_background_provider(
@@ -1902,7 +1449,7 @@ mod v052_compound {
             Ctx {
                 budget: None,
                 memory: Default::default(),
-                execution_mode: ExecutionMode::Standard,
+                task_kind: TaskKind::Run,
                 command_origin: None,
                 session_id: "compound-stall".into(),
                 generation_id: 1,

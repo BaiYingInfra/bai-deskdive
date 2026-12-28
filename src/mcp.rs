@@ -629,7 +629,7 @@ fn review_argument_error(request: &Value) -> Option<Value> {
     if request["method"] != "tools/call" || !contains_override(&request["params"]["arguments"]) {
         return None;
     }
-    Some(error(-32602, "Review policy is read-only"))
+    Some(error(-32602, "Unsupported action policy override"))
 }
 
 /// One transport with a legacy client and bounded, Owner-issued state handles.
@@ -642,6 +642,11 @@ pub struct Dispatcher<'a> {
     handles: Mutex<HashMap<ClientId, Arc<ClientSession<'a>>>>,
     binding: Binding,
     image_budget: Arc<Semaphore>,
+}
+
+#[derive(Clone, Copy)]
+struct ReplyOptions {
+    require_owned_view: bool,
 }
 
 enum Binding {
@@ -661,6 +666,8 @@ struct ClientSession<'a> {
     host: &'a dyn Host,
     registration: tokio::sync::OnceCell<Option<HostCapabilities>>,
     read_caps: Mutex<Option<(control::ExecutionEpoch, ClientId, HostOperations)>>,
+    // A traversal cannot replace this client's node IDs during submission.
+    semantic: tokio::sync::Mutex<Option<SemanticSelection>>,
     last_activity: Mutex<Instant>,
     views: Arc<Mutex<ClientViews>>,
     image_budget: Arc<Semaphore>,
@@ -788,6 +795,7 @@ impl<'a> ClientSession<'a> {
             image_budget,
             registration: Default::default(),
             read_caps: Default::default(),
+            semantic: Default::default(),
             last_activity: Mutex::new(Instant::now()),
             views: Default::default(),
         }
@@ -876,6 +884,17 @@ impl<'a> ClientSession<'a> {
             {
                 let mut last = self.last_activity.lock().unwrap();
                 *last = (*last).max(sent);
+                if let Some(revision) = caps.operations.visibility_revision {
+                    let mut views = self.views.lock().unwrap();
+                    if views
+                        .last
+                        .as_ref()
+                        .and_then(|v| v.token.as_ref())
+                        .is_some_and(|t| t.visibility_revision != revision)
+                    {
+                        views.last = None;
+                    }
+                }
                 Ok(Some(caps))
             }
             Err(HostError::ProtocolMismatch(reason))
@@ -1062,9 +1081,10 @@ impl Dispatcher<'_> {
                     .as_str()
                     .filter(|v| matches!(*v, "2024-11-05" | "2025-03-26" | "2025-06-18"))
                     .unwrap_or(protocol::LEGACY);
+                let capabilities = json!({"tools":{"listChanged":false}});
                 Ok(Outbound::from(json!({
                     "protocolVersion":version,
-                    "capabilities":{"tools":{"listChanged":false}},
+                    "capabilities":capabilities,
                     "serverInfo":protocol::server_info()
                 })))
             }
@@ -1149,7 +1169,7 @@ fn tool_schemas() -> Value {
             "begin_turn":empty,
             "finish":{"type":"object","required":["turn_id"],"properties":{"turn_id":id}},
             "hold":{"type":"object","required":["inputs","duration_ms"],"properties":{
-                "duration_ms":positive,"inputs":{"type":"object","properties":{
+                "duration_ms":{"type":"integer","minimum":1,"maximum":crate::config::HARD_MAX_HOLD_MS},"inputs":{"type":"object","properties":{
                     "keys":{"type":"object","required":["keys"],"properties":{"keys":{"type":"array","items":text,"minItems":1,"maxItems":2},"modifier":text}},
                     "button":{"type":"object","required":["button","anchor"],"properties":{"button":text,"anchor":point}}
                 }}}},
@@ -1174,6 +1194,17 @@ fn tool_schemas() -> Value {
         json!({"type":"integer","minimum":-20,"maximum":20,"not":{"const":0}});
     let legacy =
         json!({"type":"array","items":elementary,"minItems":1,"maxItems":ActionBlock::MAX_STEPS});
+    let block = json!({"oneOf":[legacy, {
+        "type":"object","required":["steps","timing"],"additionalProperties":false,
+        "properties":{
+            "steps":legacy,
+            "timing":{"type":"array","minItems":1,"maxItems":ActionBlock::MAX_STEPS,
+                "description":"One entry per step. Offsets and exclusive expiries are in milliseconds from the same block start. Offsets cannot decrease.",
+                "items":{"type":"object","required":["expiry_ms"],"additionalProperties":false,
+                    "properties":{"offset_ms":{"type":"integer","minimum":0,"default":0},
+                        "expiry_ms":{"type":"integer","minimum":1,"maximum":12000}}}}
+        }
+    }]});
     let variants = &mut elementary["properties"];
     variants["click"]["properties"]["count"]["maximum"] = json!(MAX_WORKFLOW_CLICK_COUNT);
     variants["press_key"]["properties"]["chord"]["maxItems"] = json!(MAX_WORKFLOW_CHORD_KEYS);
@@ -1188,30 +1219,33 @@ fn tool_schemas() -> Value {
             "description":"Increasing 1-based step numbers before the last step. Images are delivered once, independently of the final observation."}
     }});
     let update = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
-        "properties":{"ready":action,"block":legacy,"semantic_action":{"type":"object","required":["intent","target","expected_effect"],
+        "properties":{"ready":action,"block":block,"semantic_action":{"type":"object","required":["intent","target","expected_effect"],
             "properties":{"intent":{"type":"string","description":"Use open_url, launch_app, focus_window or clipboard_paste for native operations."},"target":text,"expected_effect":text}}}});
     let mut schemas = json!([
         {"name":"desktop_observe","description":"Capture a HUD-free JPEG. Optional roi crops virtual desktop pixels before max_size scaling. Keep using full source bounds for normalized desktop_act points.","inputSchema":{
             "type":"object","additionalProperties":false,"properties":{
                 "monitor_id":{"type":"string","minLength":1},
                 "include_image":{"type":"boolean","default":true,"description":"False reads semantics without pixels. Matching view_correlation hints link separate samples and confer no action authority."},
+                "task_reference":{"type":"string","minLength":1,"description":"With include_image=false, find controls whose names contain this text, ignoring case. Returns up to 12 candidates. Clarify ambiguous matches before acting."},
                 "source":source,
                 "max_size":{"type":"array","items":positive,"minItems":2,"maxItems":2},
                 "roi":rect,
                 "since_observation_id":{"type":"integer","minimum":0,"description":"Pass the latest observation ID from this connection to omit unchanged images."}
             }}},
-        {"name":"desktop_act","description":"Submit one action, update or guarded workflow using the latest delivered observation. Guide blocks desktop input. DryRun returns a plan. Destructive actions require local confirmation unless the local Owner explicitly selects Unattended. StepConfirm and explicit policy reviews always require local confirmation.","inputSchema":{
+        {"name":"desktop_act","description":"Submit one action, update or guarded workflow using the latest delivered observation. Run performs actions within configured boundaries. Plan previews actions. Guide blocks desktop input.","inputSchema":{
             "type":"object","oneOf":[
                 {"required":["action"]},{"required":["update"]},{"required":["workflow"]}
             ],"allOf":[
                 {"if":{"required":["workflow"]},"then":{"required":["request_id"],"properties":{"coordinates":{"const":"source_normalized"},"post_action":{"const":"automatic"}}}}
             ],"properties":{
                 "envelope":envelope,"action":action,"update":update,"workflow":workflow,"coordinates":coordinates,
+                "view_correlation":{"type":"string","format":"uuid","description":"For node targets, echo the link between the current image and semantic read."},
+                "sampled_mono_us":{"type":"string","pattern":"^[0-9]+$","description":"For node targets, echo the sampling time of that semantic read."},
                 "request_id":{"type":"string","pattern":"^[0-9]+$","description":"Increasing ID for correlated actions, required for turn and hold controls."},
-                "post_action":{"type":"string","enum":["automatic","client_managed"],"default":"automatic","description":"For point moves, clicks and scrolls, client_managed skips optional verification. Local review and progress checks still apply."},
+                "post_action":{"type":"string","enum":["automatic","client_managed"],"default":"automatic","description":"For point moves, clicks and scrolls, client_managed skips optional verification. Configured boundaries still apply."},
                 "return_observation":{"type":"boolean","default":false,"description":"Return a fresh final JPEG for move, click, scroll, drag, text, key or an actuating block or workflow. A missing image does not undo the action."}
             },"additionalProperties":false}},
-        {"name":"overlay_annotate","description":"Append shapes on the captured desktop, including in Guide. An empty list clears the canvas. Unavailable during review.","inputSchema":{
+        {"name":"overlay_annotate","description":"Append shapes on the captured desktop, including in Guide. An empty list clears the canvas.","inputSchema":{
             "type":"object","properties":{"envelope":envelope,"base_revision":number,"request_id":id,"shapes":{"type":"array","items":shape}},"required":["shapes"],"additionalProperties":false}},
         {"name":"session_status","description":"Read session state, look up a result, or take a HUD command addressed to this client.","inputSchema":{
             "type":"object","dependentRequired":{"wait_ms":["get_result"]},"properties":{
@@ -1220,10 +1254,15 @@ fn tool_schemas() -> Value {
                 "take_command":{"type":"boolean","const":true,"description":"Consume one command. Supply request_id and omit get_result."},
                 "request_id":{"type":"string","pattern":"^[0-9]+$","description":"Increasing request ID for take_command, shared with correlated actions."}
             },"additionalProperties":false}},
-        {"name":"session_resume","description":"Check whether local control has resumed. This read-only check cannot clear a pause, stop, edit or pending review.","inputSchema":empty},
+        {"name":"session_resume","description":"Check whether local control has resumed. This read-only check cannot clear a pause, stop or edit.","inputSchema":empty},
         {"name":"session_stop","description":"Stop automation, release held input and flush audio.","inputSchema":empty}
     ]);
     fn close(schema: &mut Value) {
+        if let Some(variants) = schema.get_mut("oneOf").and_then(Value::as_array_mut) {
+            for variant in variants {
+                close(variant);
+            }
+        }
         if schema["properties"].is_object() {
             schema["additionalProperties"] = false.into();
             for property in schema["properties"].as_object_mut().unwrap().values_mut() {
@@ -1242,6 +1281,11 @@ fn tool_schemas() -> Value {
 // and tolerate extra fields there. Apply the MCP field set before deserialization.
 fn act_params(args: Value) -> Result<Act, Value> {
     fn known_fields(value: &Value, schema: &Value) -> bool {
+        if !schema["properties"].is_object()
+            && let Some(variants) = schema["oneOf"].as_array()
+        {
+            return variants.iter().any(|variant| known_fields(value, variant));
+        }
         match value {
             Value::Object(fields) => fields.iter().all(|(key, value)| {
                 schema["properties"]
@@ -1301,6 +1345,9 @@ struct Act {
     update: Option<Update>,
     workflow: Option<Box<control::Workflow>>,
     request_id: Option<RequestId>,
+    view_correlation: Option<uuid::Uuid>,
+    #[serde(default, with = "crate::decimal::optional")]
+    sampled_mono_us: Option<u64>,
     #[serde(default)]
     coordinates: CoordinateSpace,
     #[serde(default)]
@@ -1358,6 +1405,7 @@ fn params<T: DeserializeOwned>(value: Value) -> Result<T, Value> {
 #[serde(deny_unknown_fields)]
 struct Observe {
     include_image: Option<bool>,
+    task_reference: Option<String>,
     source: Option<ObservationRef>,
     monitor_id: Option<String>,
     max_size: Option<(u32, u32)>,
@@ -1374,6 +1422,7 @@ impl Observe {
             roi: self.roi,
             max_size: self.max_size,
             since_observation_id: self.since_observation_id,
+            full_desktop: false,
         }
     }
 }
@@ -1390,6 +1439,14 @@ fn capture_params(args: Value) -> Result<Observe, Value> {
         ));
     }
     let request: Observe = params(args)?;
+    if let Some(reference) = &request.task_reference
+        && (request.include_image != Some(false) || reference.trim().is_empty())
+    {
+        return Err(error(
+            -32602,
+            "A nonblank task_reference requires include_image=false",
+        ));
+    }
     if request.source.is_some()
         && (request.roi.is_none()
             || request.monitor_id.is_some()
@@ -1494,8 +1551,15 @@ impl Dispatcher<'_> {
                 ));
             }
         }
+        // Stateless clients share this transport. Their capabilities apply
+        // to this request only and cannot opt another handle into a receipt.
+        let options = ReplyOptions {
+            require_owned_view: self.requires_owned_view(scope),
+        };
         match name {
-            "session_status" if is_lookup(&args) => self.lookup(lookup_params(args)?, scope).await,
+            "session_status" if is_lookup(&args) => {
+                self.lookup(lookup_params(args)?, scope, options).await
+            }
             "session_status" if args.get("take_command").is_some() => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -1517,7 +1581,7 @@ impl Dispatcher<'_> {
                         ExternalRequest::TakeCommand { client, request_id },
                         request_id,
                         false,
-                        self.requires_owned_view(scope),
+                        options,
                     )
                     .await
             }
@@ -1546,14 +1610,14 @@ impl Dispatcher<'_> {
                 }
                 let mut data = json!(status);
                 if name == "session_status" {
-                    let mut review = status.supervision.as_ref().and_then(|s| s.review);
+                    let mut review = status.supervision.as_ref().and_then(|s| s.handoff);
                     if let Some(mut caps) =
                         session.status_capabilities().await.map_err(host_error)?
                     {
                         // Supervision describes this status even if a peer reports
                         // its original review policy on subsequent registrations.
-                        review = review.or(caps.review);
-                        caps.review = review;
+                        review = review.or(caps.handoff);
+                        caps.handoff = review;
                         // A blocked Owner cannot negotiate crop or semantic access.
                         *session.read_caps.lock().unwrap() = (!control::blocked(status.state))
                             .then_some((
@@ -1561,6 +1625,7 @@ impl Dispatcher<'_> {
                                 caps.client_scope,
                                 caps.operations,
                             ));
+                        caps.operations.review_receipt_v1 = false;
                         data["host_capabilities"] = json!(caps);
                     }
                     if let Some(review) = review {
@@ -1570,13 +1635,18 @@ impl Dispatcher<'_> {
                 Ok(tool_result(data, false))
             }
             "desktop_observe" => self.observe(capture_params(args)?, scope).await,
-            "desktop_act" => self.act(act_params(args)?, scope).await,
-            "overlay_annotate" => self.annotate(params(args)?, scope).await,
+            "desktop_act" => self.act(act_params(args)?, scope, options).await,
+            "overlay_annotate" => self.annotate(params(args)?, scope, options).await,
             _ => Err(error(-32602, "Unknown tool")),
         }
     }
 
-    async fn lookup(&self, lookup: Lookup, scope: Scope) -> Result<Outbound, Value> {
+    async fn lookup(
+        &self,
+        lookup: Lookup,
+        scope: Scope,
+        options: ReplyOptions,
+    ) -> Result<Outbound, Value> {
         let request_id = lookup.get_result;
         let mut last = None;
         let poll = async {
@@ -1594,7 +1664,7 @@ impl Dispatcher<'_> {
                     .await?;
                 if lookup.wait_ms == 0 || !state.is_pending() {
                     return session
-                        .result_reply(state, request_id, false, self.requires_owned_view(scope))
+                        .result_reply(state, request_id, false, options)
                         .await;
                 }
                 last = Some(state);
@@ -1614,7 +1684,7 @@ impl Dispatcher<'_> {
                 let mut data = if let RequestState::Submitted(reply) = &state
                     && let SubmissionOutcome::Reviewing(id) = reply.outcome
                 {
-                    reviewing(id, reply.review_progress)
+                    legacy_review(id, reply)
                 } else {
                     json!({"request_id":request_id,"state":state})
                 };
@@ -1776,18 +1846,53 @@ impl Dispatcher<'_> {
             let (client, _) = caps.filter(|(_, ops)| ops.semantic_only).ok_or_else(|| {
                 host_error(HostError::Unavailable("semantic_only unavailable".into()))
             })?;
+            let mut selection = session
+                .semantic
+                .try_lock()
+                .map_err(|_| error(-32000, "Semantic read busy"))?;
+            *selection = None;
             return match session.external(request.operation(client)).await? {
-                ExternalReply::Semantic(snapshot) => {
-                    let mut data = json!({"semantic":snapshot});
-                    add_handle(&mut data);
+                ExternalReply::Semantic(mut snapshot) => {
                     // A semantic traversal can span a scene change. Only check
                     // status again when there is a candidate link to publish.
-                    if let Some(hint) = session.view_hint(client, &status, &snapshot)
+                    let link = if let Some(hint) = session.view_hint(client, &status, &snapshot)
                         && let Ok(current) = self.host.status().await
                         && session.view_hint(client, &current, &snapshot) == Some(hint)
                     {
-                        data["view_correlation"] = json!(hint);
-                    }
+                        Some(hint)
+                    } else {
+                        None
+                    };
+                    let mut data = if let Some(reference) = &request.task_reference {
+                        // The handle shares this object with the candidates.
+                        // Its opening brace becomes a comma in the merged JSON.
+                        let extra = handle.map_or(0, |client| {
+                            json!({"state_handle": client}).to_string().len() - 1
+                        });
+                        let view = snapshot.candidate_view_reserving(reference, link, extra);
+                        if !view.ambiguous && !view.truncated {
+                            *selection = link.map(|hint| SemanticSelection {
+                                hint,
+                                sampled_mono_us: view.sampled_mono_us,
+                                ids: view.candidates.iter().map(|node| node.id).collect(),
+                            });
+                        }
+                        json!(view)
+                    } else {
+                        let visible = snapshot.unprotected_ids();
+                        snapshot.nodes.retain(|node| visible.contains(&node.id));
+                        *selection = link.map(|hint| SemanticSelection {
+                            hint,
+                            sampled_mono_us: snapshot.sampled_mono_us,
+                            ids: visible.into_iter().collect(),
+                        });
+                        let mut data = json!({"semantic": snapshot});
+                        if let Some(hint) = link {
+                            data["view_correlation"] = json!(hint);
+                        }
+                        data
+                    };
+                    add_handle(&mut data);
                     Ok(tool_result(data, false))
                 }
                 _ => Err(error(-32000, "Expected a semantic snapshot")),
@@ -1820,6 +1925,7 @@ impl Dispatcher<'_> {
             let capture = CaptureRequest {
                 monitor_id: request.monitor_id.clone(),
                 max_size: request.max_size,
+                full_desktop: false,
             };
             let since = session
                 .views
@@ -1872,6 +1978,15 @@ impl Dispatcher<'_> {
                 let bounds = obs.bounds;
                 let cropped = request.roi.is_some_and(|roi| roi != obs.bounds);
                 let token = obs.take_observe_token();
+                if let Some(token) = &token
+                    && let Some(revision) = caps.and_then(|(_, ops)| ops.visibility_revision)
+                    && revision != token.visibility_revision
+                {
+                    // Owner supplied a fresh image after a policy change. Retire
+                    // capability and node selections tied to the old pixels.
+                    *session.read_caps.lock().unwrap() = None;
+                    *session.semantic.lock().await = None;
+                }
                 let monitor_id = token
                     .as_ref()
                     .and_then(|t| t.monitor_id.clone())
@@ -1931,6 +2046,58 @@ impl Dispatcher<'_> {
 }
 
 impl ClientSession<'_> {
+    fn check_node_targets(
+        &self,
+        action: &ExternalAction,
+        status: &ControlStatus,
+        hint: Option<uuid::Uuid>,
+        sampled_mono_us: Option<u64>,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, Option<SemanticSelection>>>, Value> {
+        use control::ActionBlockStep::{Click, Move, Scroll};
+        let (update, steps) = match action {
+            ExternalAction::Workflow(workflow) => (None, workflow.steps.as_slice()),
+            ExternalAction::Update(Update::Block(block)) => (None, block.steps()),
+            ExternalAction::Update(update) => (Some(update), &[][..]),
+            ExternalAction::Hold(_) => (None, &[][..]),
+        };
+        let mut ids = update
+            .into_iter()
+            .flat_map(Update::node_ids)
+            .chain(steps.iter().filter_map(|step| match step {
+                Move { target } | Click { target, .. } | Scroll { target, .. } => match target {
+                    crate::models::Target::Node(id) => Some(*id),
+                    _ => None,
+                },
+                _ => None,
+            }))
+            .peekable();
+        if ids.peek().is_none() {
+            return if hint.is_some() || sampled_mono_us.is_some() {
+                Err(error(-32602, "Unexpected semantic reference"))
+            } else {
+                Ok(None)
+            };
+        }
+        let stale = || error(-32602, "stale_context");
+        let guard = self.semantic.try_lock().map_err(|_| stale())?;
+        let selection = guard.as_ref().ok_or_else(stale)?;
+        let views = self.views.lock().unwrap();
+        let view = views.last.as_ref().ok_or_else(stale)?;
+        let link = view.correlation.as_ref().ok_or_else(stale)?;
+        if hint != Some(selection.hint)
+            || sampled_mono_us != Some(selection.sampled_mono_us)
+            || selection.hint != link.hint
+            || status.session_id != self.id
+            || status.observation_id != Some(view.id)
+            || status.generation_id != link.generation
+            || status.scene_revision != link.scene
+            || !ids.all(|id| selection.ids.iter().any(|&n| u64::from(n) == id))
+        {
+            return Err(stale());
+        }
+        Ok(Some(guard))
+    }
+
     // The immutable registration pins this session's client and host instance.
     // Match only native window identifiers shared by both samples, never titles.
     fn view_hint(
@@ -1944,6 +2111,7 @@ impl ClientSession<'_> {
         let view = views.last.as_ref()?;
         let link = view.correlation.as_ref()?;
         (client == registration.client_scope
+            && !control::blocked(status.state)
             && self.id == status.session_id
             && status.observation_id == Some(view.id)
             && link.generation == status.generation_id
@@ -2017,7 +2185,12 @@ impl ClientSession<'_> {
 }
 
 impl Dispatcher<'_> {
-    async fn act(&self, act: Act, scope: Scope) -> Result<Outbound, Value> {
+    async fn act(
+        &self,
+        act: Act,
+        scope: Scope,
+        mut receipt: ReplyOptions,
+    ) -> Result<Outbound, Value> {
         let options = SubmitOptions {
             post_action: act.post_action,
             return_observation: act.return_observation,
@@ -2048,6 +2221,9 @@ impl Dispatcher<'_> {
                     ),
                 ) => ExternalAction::Update(update),
                 (Some(McpAction::Scoped(command)), None) if options == SubmitOptions::default() => {
+                    if act.view_correlation.is_some() || act.sampled_mono_us.is_some() {
+                        return Err(error(-32602, "Unexpected semantic reference"));
+                    }
                     if let ScopedAction::Hold(hold) = command {
                         ExternalAction::Hold(hold)
                     } else {
@@ -2077,9 +2253,7 @@ impl Dispatcher<'_> {
                             },
                             ScopedAction::Hold(_) => unreachable!(),
                         };
-                        return session
-                            .result(request, request_id, false, self.requires_owned_view(scope))
-                            .await;
+                        return session.result(request, request_id, false, receipt).await;
                     }
                 }
                 _ => return Err(error(-32602, "Provide one action, update or workflow")),
@@ -2092,6 +2266,12 @@ impl Dispatcher<'_> {
                 .map_err(host_error)?;
         }
         let (status, session) = self.status(scope).await?;
+        let selection = session.check_node_targets(
+            &action,
+            &status,
+            act.view_correlation,
+            act.sampled_mono_us,
+        )?;
         let workflow = matches!(action, ExternalAction::Workflow(_));
         if (act.return_observation || workflow)
             && session
@@ -2102,10 +2282,7 @@ impl Dispatcher<'_> {
                 .as_ref()
                 .is_some_and(|v| v.cropped)
         {
-            return Err(error(
-                -32602,
-                "After a crop, omit return_observation and use desktop_observe with roi.",
-            ));
+            return Err(error(-32602, crate::host::crop_guidance(workflow)));
         }
         let expanded = match &action {
             ExternalAction::Workflow(_) => options.return_observation,
@@ -2125,6 +2302,11 @@ impl Dispatcher<'_> {
         }
         if let Some(request_id) = act.request_id {
             let observation = session.source(request_id, act.envelope.as_ref(), &status)?;
+            if selection.is_some()
+                && Some(observation.observation_id.get()) != status.observation_id
+            {
+                return Err(error(-32602, "stale_context"));
+            }
             let client = session.client().await?;
             let action = ActRequest {
                 observation,
@@ -2146,7 +2328,7 @@ impl Dispatcher<'_> {
                     },
                     request_id,
                     options.return_observation,
-                    self.requires_owned_view(scope),
+                    receipt,
                 )
                 .await;
         }
@@ -2156,14 +2338,20 @@ impl Dispatcher<'_> {
         if act.coordinates != CoordinateSpace::SourceNormalized {
             return Err(error(-32602, "View coordinates require request_id"));
         }
-        let require_owned_view = self.requires_owned_view(scope);
-        let header = session.submission_header(require_owned_view, act.envelope, &status)?;
+        receipt.require_owned_view |= selection.is_some();
+        let header =
+            session.submission_header(receipt.require_owned_view, act.envelope, &status)?;
         session
-            .legacy_submit(header, update, options, require_owned_view)
+            .legacy_submit(header, update, options, receipt)
             .await
     }
 
-    async fn annotate(&self, annotation: Annotate, scope: Scope) -> Result<Outbound, Value> {
+    async fn annotate(
+        &self,
+        annotation: Annotate,
+        scope: Scope,
+        receipt: ReplyOptions,
+    ) -> Result<Outbound, Value> {
         let (status, session) = self.status(scope).await?;
         let base_revision = annotation.base_revision.unwrap_or_else(|| {
             annotation
@@ -2222,16 +2410,16 @@ impl Dispatcher<'_> {
                     },
                     request_id,
                     false,
-                    self.requires_owned_view(scope),
+                    receipt,
                 )
                 .await;
         }
         // Legacy scene deltas retain Session ownership across MCP connections.
         // Owner treats them as read-only and never acquires an execution grant.
-        let require_owned_view = self.requires_owned_view(scope);
-        let header = session.submission_header(require_owned_view, annotation.envelope, &status)?;
+        let header =
+            session.submission_header(receipt.require_owned_view, annotation.envelope, &status)?;
         session
-            .legacy_submit(header, update, SubmitOptions::default(), require_owned_view)
+            .legacy_submit(header, update, SubmitOptions::default(), receipt)
             .await
     }
 }
@@ -2242,7 +2430,7 @@ impl ClientSession<'_> {
         envelope: Envelope,
         update: Update,
         options: SubmitOptions,
-        require_owned_view: bool,
+        receipt: ReplyOptions,
     ) -> Result<Outbound, Value> {
         let reply = if let Some(caps) = self.register().await.map_err(host_error)?.0 {
             // Only Owner allocates the internal ordinal. No public request ID
@@ -2270,14 +2458,7 @@ impl ClientSession<'_> {
                 .await
                 .map_err(host_error)?
         };
-        submission_result(
-            reply,
-            options.return_observation,
-            self,
-            require_owned_view,
-            Vec::new(),
-        )
-        .await
+        submission_result(reply, options.return_observation, self, receipt, Vec::new()).await
     }
 
     async fn request_state(&self, request: ExternalRequest) -> Result<RequestState, Value> {
@@ -2292,17 +2473,16 @@ impl ClientSession<'_> {
         request: ExternalRequest,
         request_id: RequestId,
         inline: bool,
-        require_owned_view: bool,
+        receipt: ReplyOptions,
     ) -> Result<Outbound, Value> {
         let mut response = self.external(request).await?;
         response.check_workflow_images();
         match response {
             ExternalReply::Workflow { reply, checkpoints } => {
-                submission_result(*reply, inline, self, require_owned_view, checkpoints).await
+                submission_result(*reply, inline, self, receipt, checkpoints).await
             }
             ExternalReply::Result(state) => {
-                self.result_reply(state, request_id, inline, require_owned_view)
-                    .await
+                self.result_reply(state, request_id, inline, receipt).await
             }
             _ => Err(error(-32000, "Expected a request result")),
         }
@@ -2313,11 +2493,11 @@ impl ClientSession<'_> {
         state: RequestState,
         request_id: RequestId,
         inline: bool,
-        require_owned_view: bool,
+        receipt: ReplyOptions,
     ) -> Result<Outbound, Value> {
         match state {
             RequestState::Submitted(reply) => {
-                submission_result(*reply, inline, self, require_owned_view, Vec::new()).await
+                submission_result(*reply, inline, self, receipt, Vec::new()).await
             }
             RequestState::Refused(code @ control::RefusalCode::ConfirmationUnavailable) => {
                 let mut data = control::ResultMsg::Failed(code.label().into()).wire_payload();
@@ -2338,9 +2518,10 @@ fn unavailable_result(request_id: RequestId) -> Outbound {
     tool_result(json!({"request_id":request_id,"state":state}), true)
 }
 
-fn reviewing(ReviewId(id): ReviewId, progress: Option<crate::host::ReviewProgress>) -> Value {
+// A legacy daemon can still report that it is waiting on the desktop.
+fn legacy_review(id: ReviewId, reply: &SubmitReply) -> Value {
     let mut data = json!({"status":"reviewing","review_id":id,"reason":"Awaiting confirmation on the desktop"});
-    if let Some(progress) = progress {
+    if let Some(progress) = reply.review_progress {
         data["review_progress"] = json!(progress);
     }
     data
@@ -2350,9 +2531,15 @@ async fn submission_result(
     reply: SubmitReply,
     return_observation: bool,
     session: &ClientSession<'_>,
-    require_owned_view: bool,
+    options: ReplyOptions,
     checkpoints: Vec<(u8, HostObservation)>,
 ) -> Result<Outbound, Value> {
+    let image_error = |data: &mut Value| {
+        if let Some(error) = &reply.observation_error {
+            data["observation_error"] = json!(error.message);
+            data["retryable"] = json!(false);
+        }
+    };
     let data = match reply.outcome {
         SubmissionOutcome::Applied {
             receipt,
@@ -2367,7 +2554,7 @@ async fn submission_result(
                     json!({"status":"applied_unverified","reason":reason,"retryable":false})
                 }
             };
-            if !require_owned_view
+            if !options.require_owned_view
                 || session.views.lock().unwrap().last.as_ref().map(|v| v.id)
                     == Some(receipt.observation_id)
             {
@@ -2379,6 +2566,7 @@ async fn submission_result(
                 "execution_ms":receipt.execution_ms
             });
             if return_observation {
+                image_error(&mut data);
                 let mut output = session
                     .mutation_images(
                         data,
@@ -2389,9 +2577,8 @@ async fn submission_result(
                         verification == Assessment::NotRequested,
                     )
                     .await;
-                // Single actions have always advanced the implicit legacy
-                // envelope before the next pipelined request. A blocked writer
-                // must not prevent that request from triggering handoff.
+                // A single action is already settled by its Owner. A following
+                // protected-entry check must remain live behind a stalled writer.
                 output.delivered();
                 return Ok(output);
             }
@@ -2412,6 +2599,7 @@ async fn submission_result(
                 return Ok(tool_result(data, false));
             }
             if return_observation || !checkpoints.is_empty() {
+                image_error(&mut data);
                 return Ok(session
                     .mutation_images(
                         data,
@@ -2427,7 +2615,7 @@ async fn submission_result(
         }
         SubmissionOutcome::Reviewing(id) => {
             session.views.lock().unwrap().review_id = Some(id.0);
-            reviewing(id, reply.review_progress)
+            legacy_review(id, &reply)
         }
         SubmissionOutcome::Rejected(rejection) => {
             return match rejection {
@@ -2506,7 +2694,11 @@ impl ClientSession<'_> {
             if unverified {
                 data = receipt.clone();
             }
-            data["observation_error"] = json!("Post-action observation unavailable");
+            if data.get("observation_error").is_none() {
+                data["observation_error"] = json!(
+                    "Post-action observation unavailable. Call desktop_observe again without repeating the action."
+                );
+            }
             data["retryable"] = json!(false);
         }
         if images.is_empty() {
@@ -2532,6 +2724,12 @@ struct ClientViews {
     last: Option<SentView>,
     review_id: Option<u64>,
     sources: VecDeque<(RequestId, ObservationRef)>,
+}
+
+struct SemanticSelection {
+    hint: uuid::Uuid,
+    sampled_mono_us: u64,
+    ids: Vec<u32>,
 }
 
 struct SentView {
@@ -2612,10 +2810,223 @@ fn image_content(meta: &Value, images: impl IntoIterator<Item = String>, failed:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::local::test_host;
+    use crate::host::{ExternalHost, local::test_host};
 
     fn tool(id: u64, name: &str, args: Value) -> Value {
         json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":name, "arguments":args}})
+    }
+
+    fn editor() -> crate::desktop::WindowInfo {
+        crate::desktop::WindowInfo {
+            id: "draft".into(),
+            title: "Multiline editor".into(),
+            app: Some("Editor".into()),
+            editable: Some(true),
+            bounds: Some(Rect {
+                x: -40,
+                y: -10,
+                width: 80,
+                height: 60,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn candidate_read_is_pixel_free_and_a_reused_id_needs_the_current_view_and_sample() {
+        use crate::desktop::semantic::{
+            EntryEvidence, SemanticNode, SemanticProvider, SnapshotLimits,
+        };
+        struct Tree(Instant);
+        impl SemanticProvider for Tree {
+            fn snapshot<'a>(
+                &'a self,
+                binding: crate::surface::SurfaceBindingRef,
+                topology_revision: u64,
+                _: &'a [String],
+                _: SnapshotLimits,
+            ) -> BoxFuture<'a, Result<SemanticSnapshot, DesktopError>> {
+                Box::pin(async move {
+                    let button = |id, name: &str| SemanticNode {
+                        id,
+                        role: "button".into(),
+                        parent: None,
+                        name: Some(name.into()),
+                        protected: false,
+                        bounds: Some(Rect {
+                            x: -25,
+                            y: 3,
+                            width: 12,
+                            height: 6,
+                        }),
+                    };
+                    Ok(SemanticSnapshot {
+                        binding,
+                        sampled_mono_us: self.0.elapsed().as_micros() as u64,
+                        topology_revision,
+                        window: WindowIdentity::from(&editor()),
+                        nodes: vec![
+                            SemanticNode {
+                                protected: true,
+                                ..button(1, "private")
+                            },
+                            SemanticNode {
+                                parent: Some(1),
+                                ..button(2, "Save child")
+                            },
+                            button(7, "Save"),
+                            button(14, "Save as"),
+                        ],
+                        truncated: false,
+                    })
+                })
+            }
+            fn focused_entry(&self) -> BoxFuture<'_, Result<EntryEvidence, DesktopError>> {
+                unreachable!()
+            }
+        }
+        let (host, desktop) = test_host().await;
+        desktop.set_active_window(Some(editor()));
+        let ExternalReply::Registered(caps) =
+            host.request(ExternalRequest::RegisterClient).await.unwrap()
+        else {
+            panic!("registration");
+        };
+        let access = host
+            .control()
+            .observation_access(caps.client_scope)
+            .await
+            .unwrap();
+        let host = host.with_semantic_provider(Arc::new(Tree(access.clock_origin)));
+        let dispatcher = Dispatcher::new(&host);
+        let image = dispatcher
+            .dispatch(tool(1, "desktop_observe", json!({})))
+            .await
+            .unwrap();
+        let meta: Value =
+            serde_json::from_str(image["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let read = |name| {
+            dispatcher.dispatch(tool(
+                2,
+                "desktop_observe",
+                json!({
+                    "include_image":false, "task_reference":name
+                }),
+            ))
+        };
+        let propose = |hint: Value, time: Value, id: u32| {
+            dispatcher.dispatch(tool(3, "desktop_act", json!({
+            "view_correlation":hint, "sampled_mono_us":time, "action":{"move":{"target":{"node":id}}}
+        })))
+        };
+        let first = read("Save").await.unwrap();
+        let data = &first["result"]["structuredContent"];
+        let hint = data["view_correlation"].clone();
+        assert!(hint.is_string());
+        assert_eq!(hint, meta["view_correlation"]);
+        assert_eq!(data["ambiguous"], true);
+        assert_eq!(data["candidates"].as_array().unwrap().len(), 2);
+        assert!(!first.to_string().contains("private"));
+        let old = data["sampled_mono_us"].clone();
+        assert_eq!(
+            propose(hint.clone(), old.clone(), 14).await.unwrap()["error"]["code"],
+            -32602
+        );
+        let second = read("Save as").await.unwrap();
+        let data = &second["result"]["structuredContent"];
+        assert_eq!(data["ambiguous"], false);
+        assert_eq!(data["candidates"][0]["id"], 14);
+        let sample = data["sampled_mono_us"].clone();
+        for (link, time, id) in [
+            (hint.clone(), old, 14),
+            (json!(uuid::Uuid::new_v4()), sample.clone(), 14),
+            (hint.clone(), sample.clone(), 7),
+        ] {
+            assert_eq!(
+                propose(link, time, id).await.unwrap()["error"]["code"],
+                -32602
+            );
+        }
+        assert_eq!(desktop.observations().len(), 1);
+        assert_eq!(host.jpeg_encodes(), 1);
+        assert!(desktop.recorded().is_empty());
+        let result = propose(hint, sample, 14).await.unwrap();
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        assert_eq!(desktop.recorded().len(), 1);
+        dispatcher.retire().await;
+        host.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retired_receipt_option_does_not_enable_approvals() {
+        let (host, desktop) = test_host().await;
+        desktop.set_active_window(Some(editor()));
+        let dispatcher = Dispatcher::new(&host);
+        let hello = dispatcher
+            .dispatch(
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                    "capabilities":{"experimental":{"review_receipt_v1":true}}
+                }}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            hello["result"]["capabilities"]
+                .get("experimental")
+                .is_none()
+        );
+        dispatcher
+            .dispatch(tool(2, "desktop_observe", json!({})))
+            .await
+            .unwrap();
+        for request in [
+            tool(
+                3,
+                "desktop_act",
+                json!({"request_id":"1","action":{"key":{"chord":["Enter"]}}}),
+            ),
+            tool(4, "session_status", json!({"get_result":"1"})),
+        ] {
+            let result = dispatcher.dispatch(request).await.unwrap();
+            assert_eq!(result["result"]["isError"], false, "{result}");
+            assert!(!contains_key(&result, "review_metadata"));
+        }
+        assert_eq!(desktop.recorded().len(), 1);
+        dispatcher.retire().await;
+        host.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn headless_enter_in_an_editable_window_dispatches_once() {
+        use crate::models::routing::{RoutingConfig, build_models};
+        let desktop = Arc::new(crate::desktop::FakeDesktop::new());
+        desktop.set_active_window(Some(editor()));
+        let control = control::start_control(
+            control::ControlConfig::default(),
+            desktop.clone(),
+            Arc::new(crate::overlay::NoopOverlay::new()),
+            None,
+            build_models(&RoutingConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let host = LocalHost::new(control);
+        let dispatcher = Dispatcher::new(&host);
+        let result = dispatcher
+            .dispatch(tool(
+                1,
+                "desktop_act",
+                json!({
+                    "action":{"key":{"chord":["Enter"]}}
+                }),
+            ))
+            .await
+            .unwrap();
+        let receipt = &result["result"]["structuredContent"];
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        assert!(receipt.get("review_metadata").is_none());
+        assert_eq!(desktop.recorded().len(), 1);
+        dispatcher.retire().await;
+        host.stop().await.unwrap();
     }
 
     #[cfg(unix)]
@@ -2691,6 +3102,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn uncertain_workflow_returns_only_its_terminating_frame_once() {
+        let (host, desktop) = test_host().await;
+        desktop.set_active_window(Some(crate::desktop::WindowInfo {
+            id: "editor".into(),
+            app: Some("Editor".into()),
+            title: String::new(),
+            editable: None,
+            bounds: Some(Rect {
+                x: -40,
+                y: -10,
+                width: 80,
+                height: 60,
+            }),
+        }));
+        let dispatcher = Dispatcher::new(&host);
+        dispatcher
+            .dispatch(tool(1, "desktop_observe", json!({})))
+            .await
+            .unwrap();
+        let args = json!({
+            "request_id":"1","workflow":{"steps":[
+                {"wait":{"ms":0}},
+                {"click":{"target":{"point":{"x":0.25,"y":0.5}},"button":"left","count":1}},
+                {"type_text":{"text":"tail"}}
+            ], "checkpoints":[1]}, "return_observation":true
+        });
+        let result = dispatcher
+            .dispatch(tool(2, "desktop_act", args.clone()))
+            .await
+            .unwrap();
+        let data: Value = serde_json::from_str(
+            result["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{result}")),
+        )
+        .unwrap();
+        assert_eq!(data["outcome"]["status"], "aborted", "{data}");
+        assert_eq!(data["outcome"]["completed_steps"], 2, "{data}");
+        assert_eq!(
+            result["result"]["content"].as_array().unwrap().len(),
+            2,
+            "{data}"
+        );
+        let frames = desktop.observations();
+        let terminal = frames.last().unwrap();
+        assert_eq!(
+            data["observation"]["observation_id"], terminal.observation_id,
+            "{data}"
+        );
+        assert!(terminal.pointer.unwrap().point.x > 0.2);
+        assert!(data.get("checkpoints").is_none());
+        let retry = dispatcher
+            .dispatch(tool(3, "desktop_act", args))
+            .await
+            .unwrap();
+        assert_eq!(retry["result"]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(desktop.observations().len(), frames.len());
+        assert_eq!(desktop.recorded().len(), 1);
+        dispatcher.retire().await;
+        host.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_point_click_owns_its_post_frame_in_both_modes() {
+        for mode in ["automatic", "client_managed"] {
+            let (host, desktop) = test_host().await;
+            let dispatcher = Dispatcher::new(&host);
+            let reply = dispatcher.dispatch(tool(1, "desktop_act", json!({
+                "action":{"click":{"target":{"point":{"x":0.25,"y":0.5}},"button":"left","count":1}},
+                "return_observation":true,"post_action":mode
+            }))).await.unwrap();
+            assert_eq!(reply["result"]["content"][1]["type"], "image", "{reply}");
+            let data: Value =
+                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            let id = data["observation"]["observation_id"].as_u64().unwrap();
+            assert_eq!(desktop.observations().len(), 2);
+            assert_eq!(host.status().await.unwrap().observation_id, Some(id));
+            let session = dispatcher.current(Scope::Legacy).await.unwrap();
+            assert_eq!(session.views.lock().unwrap().last.as_ref().unwrap().id, id);
+            let ExternalReply::Registered(other) =
+                host.request(ExternalRequest::RegisterClient).await.unwrap()
+            else {
+                panic!()
+            };
+            assert!(
+                host.control()
+                    .delivered_view(other.client_scope, id, None)
+                    .await
+                    .is_err()
+            );
+            dispatcher.retire().await;
+            host.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn semantic_selectors_reject_before_ipc_and_unsupported_reads_preserve_the_crop() {
         struct NoRequests;
         impl DaemonIpc for NoRequests {
@@ -2743,6 +3251,25 @@ mod tests {
             "action":{"move":{"target":{"point":{"x":0.1,"y":0.1}}}}, "return_observation":true
         }))).await.unwrap();
         assert_eq!(act["error"]["code"], -32602);
+        let guidance = act["error"]["message"].as_str().unwrap();
+        assert!(guidance.contains("desktop_observe without roi"));
+        assert!(guidance.contains("omit return_observation"));
+        assert!(guidance.contains("desktop_observe with roi"));
+        let workflow = dispatcher
+            .dispatch(tool(
+                5,
+                "desktop_act",
+                json!({
+                    "workflow":{"steps":[{"move":{"target":{"point":{"x":0.1,"y":0.1}}}}]},
+                    "request_id":"5","return_observation":false
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(workflow["error"]["code"], -32602);
+        let guidance = workflow["error"]["message"].as_str().unwrap();
+        assert!(guidance.contains("desktop_observe without roi"));
+        assert!(guidance.contains("Another crop"));
         assert_eq!(driver.observations().len(), 1);
         assert!(driver.recorded().is_empty());
         dispatcher.retire().await;
@@ -2845,6 +3372,24 @@ mod tests {
             Value::Array(items) => items.iter().any(|entry| contains_key(entry, needle)),
             _ => false,
         }
+    }
+
+    #[test]
+    fn immediate_and_timed_blocks_share_strict_step_fields() {
+        let steps = json!([{"type_text":{"text":"first"}},{"wait":{"ms":10}}]);
+        let timed = json!({"steps":steps, "timing":[
+            {"expiry_ms":60}, {"offset_ms":40, "expiry_ms":80}
+        ]});
+        assert!(act_params(json!({"update":{"block":steps}})).is_ok());
+        assert!(act_params(json!({"update":{"block":timed}})).is_ok());
+        let invalid = json!([{"move":{"target":{"point":{"x":0.2,"y":0.4,"unknown":1}}}}]);
+        assert!(act_params(json!({"update":{"block":invalid}})).is_err());
+        assert!(
+            act_params(json!({"update":{"block":{
+                "steps":invalid, "timing":[{"expiry_ms":60}]
+            }}}))
+            .is_err()
+        );
     }
 
     #[test]

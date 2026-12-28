@@ -15,7 +15,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
     config::{AppConfig, EnvFileStore},
     control::{
-        ExecutionEpoch, ExecutionMode, PointingCue, ProposalOrigin, RefusalCode, ResultMsg, StepRef,
+        ExecutionEpoch, PointingCue, ProposalOrigin, RefusalCode, ResultMsg, StepRef, TaskKind,
     },
     desktop::{NormPoint, Observation, ObservationRef, Rect},
     frame::FrameDelivery,
@@ -47,11 +47,11 @@ use tokio_tungstenite::{
 type Socket = WebSocketStream<TcpStream>;
 const WAIT: Duration = Duration::from_secs(4);
 
-fn context(mode: ExecutionMode) -> Ctx {
+fn context(mode: TaskKind) -> Ctx {
     Ctx {
         budget: None,
         memory: Default::default(),
-        execution_mode: mode,
+        task_kind: mode,
         command_origin: None,
         session_id: "realtime".into(),
         generation_id: 42,
@@ -132,7 +132,7 @@ impl Client {
     }
 
     async fn standard(listener: &TcpListener) -> (Self, Socket) {
-        Self::with_context(listener, context(ExecutionMode::Standard)).await
+        Self::with_context(listener, context(TaskKind::Run)).await
     }
 
     async fn with_context(listener: &TcpListener, ctx: Ctx) -> (Self, Socket) {
@@ -226,7 +226,7 @@ async fn run_model_routes(endpoint: &str) {
     let store = EnvFileStore::new("unused");
     assert!(routing::authenticate_realtime(&app.providers["live"], &store).await);
     let models = routing::build_models_for_app(&app, &store).unwrap();
-    let ctx = context(ExecutionMode::Standard);
+    let ctx = context(TaskKind::Run);
     let mut brain = models.brain.open(ctx.clone(), stream::pending().boxed());
     assert!(matches!(
         brain.try_next().await.unwrap(),
@@ -360,7 +360,7 @@ async fn standard_realtime_uses_one_wire_for_local_and_authenticated_presets() {
             r#"brain="peer""#,
             &SessionMeter::new(None),
         );
-        let mut client = Client::open(models, context(ExecutionMode::Guide));
+        let mut client = Client::open(models, context(TaskKind::Guide));
         client
             .input
             .unbounded_send(BrainInput::Text("status".into()))
@@ -419,7 +419,7 @@ async fn standard_realtime_uses_one_wire_for_local_and_authenticated_presets() {
         )
         .await;
         assert_eq!(client.next().await, BrainEvent::TextDelta("ok".into()));
-        assert_eq!(client.next().await, BrainEvent::Finished);
+        assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     }
 }
 
@@ -457,7 +457,6 @@ async fn three_protocols_share_warm_turns_pricing_and_the_next_dispatch_limit() 
             api_key_env="CARGO_PKG_NAME"
             cache={{id_slot=3,prompt_cache_key="fixed"}}
             [control]
-            action_block_enabled=true
         "#
         );
         let models = models(
@@ -469,7 +468,7 @@ async fn three_protocols_share_warm_turns_pricing_and_the_next_dispatch_limit() 
             r#"brain="peer""#,
             &meter,
         );
-        let mut client = Client::open(models, context(ExecutionMode::Standard));
+        let mut client = Client::open(models, context(TaskKind::Run));
         let mut ws = accept(
             &listener,
             path,
@@ -516,7 +515,7 @@ async fn three_protocols_share_warm_turns_pricing_and_the_next_dispatch_limit() 
                 assert_eq!(read(&mut ws).await["type"], "response.create");
                 send(&mut ws,json!({"type":"response.done","response":{"id":id,"status":"completed","usage":{"input_tokens":10,"output_tokens":1}}})).await;
             }
-            assert_eq!(client.next().await, BrainEvent::Finished);
+            assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
             assert_eq!(meter.known_micro_usd(), index * unit_cost);
         }
         assert_eq!(client.brain.usage().input_tokens, 20);
@@ -543,7 +542,7 @@ async fn gemini_with_early_turn_complete() -> (Client, Socket) {
         r#"brain="peer""#,
         &SessionMeter::new(None),
     );
-    let mut client = Client::open(models, context(ExecutionMode::Standard));
+    let mut client = Client::open(models, context(TaskKind::Run));
     let mut ws = accept(
         &listener,
         "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
@@ -629,7 +628,7 @@ async fn gemini_early_turn_complete_keeps_audio_and_the_next_tool_in_the_same_tu
     ));
     answer(&client, &mut ws, "second").await;
     send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     client.input.close_channel();
     assert!(timeout(WAIT, client.events.next()).await.unwrap().is_none());
 }
@@ -640,13 +639,146 @@ async fn gemini_early_turn_complete_finishes_on_eof_with_an_unanswered_tool() {
     drop(client.input);
     assert!(matches!(
         timeout(WAIT, client.events.next()).await.unwrap(),
-        Some(Ok(BrainEvent::Finished))
+        Some(Ok(BrainEvent::UtteranceComplete))
     ));
     assert!(timeout(WAIT, client.events.next()).await.unwrap().is_none());
     assert!(matches!(
         timeout(WAIT, ws.next()).await.unwrap(),
         Some(Ok(Message::Close(_)))
     ));
+}
+
+#[tokio::test]
+async fn gemini_fast_tool_response_before_trailing_turn_complete_keeps_turn_open() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let models = models(
+        &listener,
+        "gemini",
+        "gemini-live",
+        "",
+        "model='gemini-4-live'\napi_key_env='CARGO_PKG_NAME'",
+        r#"brain="peer""#,
+        &SessionMeter::new(None),
+    );
+    let mut client = Client::open(models, context(TaskKind::Run));
+    let mut ws = accept(
+        &listener,
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        Some("google"),
+    )
+    .await;
+    assert_eq!(
+        read(&mut ws).await["setup"]["model"],
+        "models/gemini-4-live"
+    );
+    send(&mut ws, json!({"setupComplete":{}})).await;
+    assert!(matches!(
+        client.next().await,
+        BrainEvent::EpochStarted { .. }
+    ));
+    client
+        .input
+        .unbounded_send(BrainInput::Text("go".into()))
+        .unwrap();
+    assert_eq!(read(&mut ws).await["realtimeInput"]["text"], "go");
+
+    // Server sends toolCall; client answers immediately before trailing generationComplete/turnComplete.
+    send(
+        &mut ws,
+        json!({"toolCall":{"functionCalls":[{"id":"first","name":"inspect","args":{}}]}}),
+    )
+    .await;
+    assert!(matches!(
+        client.next().await,
+        BrainEvent::Update { envelope, .. } if envelope.command_id == "first"
+    ));
+    client
+        .input
+        .unbounded_send(BrainInput::ToolResult {
+            command_id: "first".into(),
+            result: ResultMsg::Planned {
+                observation_id: 8,
+                preview: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        read(&mut ws).await["toolResponse"]["functionResponses"][0]["id"],
+        "first"
+    );
+    send(
+        &mut ws,
+        json!({"serverContent":{"generationComplete":true}}),
+    )
+    .await;
+    send(
+        &mut ws,
+        json!({"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":12,"responseTokenCount":4}}),
+    )
+    .await;
+    ws.send(Message::Ping(Default::default())).await.unwrap();
+    assert!(matches!(
+        timeout(WAIT, ws.next()).await.unwrap(),
+        Some(Ok(Message::Pong(_)))
+    ));
+    let early = futures::poll!(client.events.next());
+    assert!(
+        early.is_pending(),
+        "unexpected event on trailing tool turnComplete: {early:?}"
+    );
+
+    // Follow-up click arrives in the same turn and is answered.
+    send(
+        &mut ws,
+        json!({"toolCall":{"functionCalls":[{"id":"second","name":"click","args":{"target":{"point":{"x":0.5,"y":0.5}}}}]}}),
+    )
+    .await;
+    assert!(matches!(
+        client.next().await,
+        BrainEvent::Update { envelope, .. } if envelope.command_id == "second"
+    ));
+    client
+        .input
+        .unbounded_send(BrainInput::ToolResult {
+            command_id: "second".into(),
+            result: ResultMsg::Planned {
+                observation_id: 9,
+                preview: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        read(&mut ws).await["toolResponse"]["functionResponses"][0]["id"],
+        "second"
+    );
+    send(
+        &mut ws,
+        json!({"serverContent":{"generationComplete":true,"turnComplete":true}}),
+    )
+    .await;
+    // Follow-up spoken turn finishes cleanly.
+    send(
+        &mut ws,
+        json!({"serverContent":{
+            "modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AQD//w=="}}]},
+            "outputTranscription":{"text":"All done."}
+        }}),
+    )
+    .await;
+    send(
+        &mut ws,
+        json!({"serverContent":{"generationComplete":true}}),
+    )
+    .await;
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(client.next().await, BrainEvent::Audio(vec![1, -1]));
+    assert_eq!(
+        client.next().await,
+        BrainEvent::TextDelta("All done.".into())
+    );
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
+    client.input.close_channel();
+    assert!(timeout(WAIT, client.events.next()).await.unwrap().is_none());
 }
 
 fn observation() -> Observation {
@@ -908,6 +1040,7 @@ async fn pointing_sends_two_real_items_and_never_aliases_a_mark_as_clean() {
                 cue: PointingCue {
                     observation_id: 20,
                     point: position,
+                    region: None,
                 },
             })
             .unwrap();
@@ -1002,6 +1135,7 @@ fn cancellation_discards_a_blocked_pointing_encode_and_queued_release() {
                     cue: PointingCue {
                         observation_id: 19,
                         point,
+                        region: None,
                     },
                 })
                 .unwrap()
@@ -1100,7 +1234,7 @@ async fn image_is_a_conversation_item_without_pcm_and_microphone_keeps_its_rate_
         json!({"type":"response.done","response":{"id":"text","status":"completed"}}),
     )
     .await;
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     let mut bytes = Vec::new();
     for samples in [vec![1], vec![5, 10, 14]] {
         client
@@ -1132,7 +1266,7 @@ async fn image_is_a_conversation_item_without_pcm_and_microphone_keeps_its_rate_
     send(&mut ws,json!({"type":"response.done","response":{"id":"spoken","status":"completed","usage":{"input_tokens":9,"input_tokens_details":{"audio_tokens":4,"image_tokens":5}}}})).await;
     assert_eq!(client.next().await, BrainEvent::Audio(vec![1, -1]));
     assert_eq!(client.next().await, BrainEvent::TextDelta("ready".into()));
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     assert!(timeout(WAIT, client.events.next()).await.unwrap().is_none());
     let usage = client.brain.usage();
     assert_eq!(
@@ -1160,9 +1294,7 @@ async fn local_interruption_is_delivered_before_the_upstream_cancel_write() {
     let (_input, rx) = unbounded();
     // Poll the real adapter directly. Between output polls its producer is
     // suspended, so no server-side socket-buffer timing assumption is needed.
-    let mut events = bundle
-        .brain
-        .open(context(ExecutionMode::Standard), rx.boxed());
+    let mut events = bundle.brain.open(context(TaskKind::Run), rx.boxed());
     let (mut ws, event) = tokio::join!(
         async {
             let mut ws = accept(&listener, "/v1/realtime?model=vision", None).await;
@@ -1471,7 +1603,7 @@ async fn silent_local_response_ignores_traffic_and_expires_without_replay() {
 
 #[tokio::test]
 async fn owner_releases_inputs_on_local_model_stall_without_replaying_the_turn() {
-    use deskdive::control::{PauseCause, SessionState, start_control};
+    use deskdive::control::{SessionState, start_control};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bundle = models(
@@ -1506,8 +1638,8 @@ async fn owner_releases_inputs_on_local_model_stall_without_replaying_the_turn()
     timeout(WAIT, async {
         loop {
             let status = owner.status().await.unwrap();
-            if status.state == SessionState::Paused {
-                assert_eq!(status.pause_cause, Some(PauseCause::NoProgress));
+            if status.state == SessionState::Ready {
+                assert_eq!(status.pause_cause, None);
                 break;
             }
             tokio::task::yield_now().await;
@@ -1528,7 +1660,7 @@ async fn owner_releases_inputs_on_local_model_stall_without_replaying_the_turn()
 #[tokio::test]
 async fn progress_rearms_wait_but_passive_audio_and_pending_review_stay_quiet() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut ctx = context(ExecutionMode::Standard);
+    let mut ctx = context(TaskKind::Run);
     ctx.deadline = Instant::now() + Duration::from_secs(60);
     let (mut client, mut ws) = Client::with_context(&listener, ctx).await;
     client
@@ -1581,7 +1713,7 @@ async fn progress_rearms_wait_but_passive_audio_and_pending_review_stay_quiet() 
         json!({"type":"response.done","response":{"id":"two","status":"completed"}}),
     )
     .await;
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
 }
 
 #[tokio::test]
@@ -1623,8 +1755,48 @@ async fn interrupted_response_is_cancelled_once_and_late_payloads_cannot_run_too
         send(&mut ws, packet).await;
     }
     assert_eq!(client.next().await, BrainEvent::TextDelta("ok".into()));
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     assert_eq!(client.brain.usage().input_tokens, 11);
+}
+
+#[tokio::test]
+async fn task_seam_realtime_caption_backfills_only_the_missing_suffix_before_done() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut client, mut ws) = Client::standard(&listener).await;
+    for (id, prefix) in [("a", ""), ("b", "Ready"), ("c", "Ready now")] {
+        send(
+            &mut ws,
+            json!({"type":"response.created","response":{"id":id}}),
+        )
+        .await;
+        if !prefix.is_empty() {
+            send(&mut ws,json!({"type":"response.output_audio_transcript.delta","response_id":id,"delta":prefix})).await;
+        }
+        send(&mut ws,json!({"type":"response.output_audio_transcript.completed","response_id":id,"transcript":"Ready now"})).await;
+        send(
+            &mut ws,
+            json!({"type":"response.done","response":{"id":id,"status":"completed","output":[
+                {"type":"message","content":[{"type":"audio","transcript":"Ready now"}]}
+            ]}}),
+        )
+        .await;
+        let mut text = String::new();
+        loop {
+            match client.next().await {
+                BrainEvent::TextDelta(delta) => text.push_str(&delta),
+                BrainEvent::UtteranceComplete => break,
+                other => panic!("Unexpected event {other:?}"),
+            }
+        }
+        assert_eq!(text, "Ready now");
+    }
+    client.input.unbounded_send(BrainInput::Continue).unwrap();
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    send(&mut ws,json!({"type":"response.done","response":{"id":"last","status":"completed","output":[
+        {"type":"function_call","call_id":"f","name":"finish","arguments":r#"{"status":"completed","summary":"done"}"#}
+    ]}})).await;
+    assert!(matches!(client.next().await, BrainEvent::TaskFinish(f) if f.summary=="done"));
+    assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
 }
 
 #[tokio::test]
@@ -1632,7 +1804,7 @@ async fn standard_tool_batch_waits_for_success_returns_every_result_and_retries_
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (mut client, mut ws) = Client::standard(&listener).await;
     let first = json!({"type":"function_call","name":"inspect","call_id":"a","arguments":"{}"});
-    let bad = json!({"type":"function_call","name":"action_block","call_id":"b","arguments":r#"{"steps":[{"wait":{"ms":1}}]}"#});
+    let bad = json!({"type":"function_call","name":"action_block","call_id":"b","arguments":r#"{"steps":[]}"#});
     send(&mut ws,json!({"type":"response.done","response":{"id":"bad","status":"completed","output":[first,bad]}})).await;
     for (id, status) in [("a", "skipped"), ("b", "failed")] {
         let message = read(&mut ws).await;
@@ -1678,7 +1850,7 @@ async fn standard_tool_batch_waits_for_success_returns_every_result_and_retries_
         json!({"type":"response.done","response":{"id":"final","status":"completed"}}),
     )
     .await;
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
 }
 
 #[tokio::test]
@@ -1769,7 +1941,7 @@ async fn standard_click_continuation_waits_for_new_or_unchanged_post_action_fram
             json!({"type":"response.done","response":{"id":"after-click","status":"completed"}}),
         )
         .await;
-        assert_eq!(client.next().await, BrainEvent::Finished);
+        assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
         assert_eq!(
             client.brain.usage().images_sent,
             if changed { 2 } else { 1 }
@@ -1795,7 +1967,7 @@ async fn realtime_peer_close_is_clean_only_after_turn_completion() {
                 json!({"type":"response.done","response":{"id":"one","status":"completed"}}),
             )
             .await;
-            assert_eq!(client.next().await, BrainEvent::Finished);
+            assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
         }
         ws.close(None).await.unwrap();
         if !completed {
@@ -1808,7 +1980,7 @@ async fn realtime_peer_close_is_clean_only_after_turn_completion() {
 
 #[tokio::test]
 async fn aggregate_interrupted_http_array_does_not_retry_a_rejected_call() {
-    let ctx = context(ExecutionMode::Guide);
+    let ctx = context(TaskKind::Guide);
     let rejected = json!({
         "type":"update",
         "envelope":{"session_id":ctx.session_id,"generation_id":ctx.generation_id,
@@ -1854,7 +2026,7 @@ async fn aggregate_installs_and_retires_a_snapshot_only_after_matching_ack_and_g
     .unwrap();
     assert!(bundle.brain.check_memory_reload().is_ok());
     assert!(bundle.brain.supports_pointing());
-    let mut client = Client::open(bundle, context(ExecutionMode::Standard));
+    let mut client = Client::open(bundle, context(TaskKind::Run));
     client
         .input
         .unbounded_send(BrainInput::Text("initial".into()))
@@ -1890,7 +2062,7 @@ async fn aggregate_installs_and_retires_a_snapshot_only_after_matching_ack_and_g
         .unbounded_send(BrainInput::FlushEpoch {
             rotation,
             replacement: Arc::new(EpochSnapshot {
-                execution_mode: ExecutionMode::Guide,
+                task_kind: TaskKind::Guide,
                 anchors: Default::default(),
                 summary: "retained commit".into(),
                 memory: None,
@@ -1909,7 +2081,7 @@ async fn aggregate_installs_and_retires_a_snapshot_only_after_matching_ack_and_g
     );
     assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
     send(&mut ws, json!({"type":"finished"})).await;
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     send(&mut ws, json!({"type":"drained","epoch":initial["epoch"]})).await;
     assert_eq!(client.next().await, BrainEvent::BarrierReady(rotation));
     let mut stale = rotation;
@@ -1931,7 +2103,7 @@ async fn aggregate_installs_and_retires_a_snapshot_only_after_matching_ack_and_g
         initial["epoch"]["connection_id"]
     );
     assert_eq!(snapshot["epoch"]["prompt_epoch"], "2");
-    assert_eq!(snapshot["execution_mode"], "guide");
+    assert_eq!(snapshot["task_kind"], "guide");
     assert_eq!(
         snapshot["reference_prefix"],
         r#"Session history: "retained commit""#
@@ -1994,7 +2166,7 @@ async fn aggregate_legacy_gateway_returns_typed_unsupported_without_lifecycle_up
             BrainInput::FlushEpoch {
                 rotation,
                 replacement: Arc::new(EpochSnapshot {
-                    execution_mode: ExecutionMode::Standard,
+                    task_kind: TaskKind::Run,
                     anchors: Default::default(),
                     summary: String::new(),
                     memory: None,
@@ -2011,6 +2183,7 @@ async fn aggregate_legacy_gateway_returns_typed_unsupported_without_lifecycle_up
                 cue: PointingCue {
                     observation_id: 19,
                     point: Some(NormPoint { x: 0.5, y: 0.5 }),
+                    region: None,
                 },
             },
             LifecycleOperation::Pointing,
@@ -2031,7 +2204,7 @@ async fn aggregate_legacy_gateway_returns_typed_unsupported_without_lifecycle_up
             bundle.brain.check_memory_reload(),
             Err(ModelError::Unsupported(LifecycleOperation::InstallSnapshot))
         ));
-        let mut client = Client::open(bundle, context(ExecutionMode::Standard));
+        let mut client = Client::open(bundle, context(TaskKind::Run));
         let mut ws = tokio_tungstenite::accept_async(
             timeout(WAIT, listener.accept()).await.unwrap().unwrap().0,
         )
@@ -2065,7 +2238,7 @@ async fn standalone_realtime_speech_commits_once_without_creating_a_model_respon
         &SessionMeter::new(None),
     );
     let input = stream::iter([vec![5, 10]]).boxed();
-    let events = models.speech.open(context(ExecutionMode::Standard), input);
+    let events = models.speech.open(context(TaskKind::Run), input);
     let server = async {
         let mut ws = accept(&listener, "/v1/realtime?intent=transcription", None).await;
         let session = configure(&mut ws).await;

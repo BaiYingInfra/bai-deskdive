@@ -4,7 +4,7 @@ use super::{
     local::{ConnectionBinding, ConnectionScope},
 };
 use crate::{
-    config::PrivacySettings,
+    config::PrivacyConfig,
     control::SessionState,
     desktop::{CheckResult, EntryState, Rect},
     models::FrameView,
@@ -41,12 +41,12 @@ impl TapEvidence {
         source: Rect,
         capture_exclusion: CheckResult,
         entry: EntryState,
-        privacy: &PrivacySettings,
+        privacy: &PrivacyConfig,
         check_app_exclusion: impl FnOnce(Rect, &[String]) -> CheckResult,
     ) -> Self {
         let clear = capture_exclusion == CheckResult::Matched
             && entry == EntryState::Clear
-            && (privacy.excluded_apps.is_empty()
+            && (privacy.is_default()
                 || check_app_exclusion(source, &privacy.excluded_apps) == CheckResult::Matched);
         Self { source, clear }
     }
@@ -231,7 +231,7 @@ mod tests {
             SOURCE,
             CheckResult::Matched,
             EntryState::Clear,
-            &PrivacySettings::default(),
+            &PrivacyConfig::default(),
             |_, _| panic!("no probe with an empty exclusion list"),
         )
     }
@@ -418,10 +418,32 @@ mod tests {
     }
 
     #[test]
+    fn an_observation_allowlist_requires_coverage_even_without_exclusions() {
+        let privacy = PrivacyConfig {
+            allowed_apps: vec!["Editor".into()],
+            ..Default::default()
+        };
+        let evidence = TapEvidence::check(
+            SOURCE,
+            CheckResult::Matched,
+            EntryState::Clear,
+            &privacy,
+            |_, apps| {
+                assert!(apps.is_empty());
+                CheckResult::Changed
+            },
+        );
+        assert!(!evidence.clear);
+    }
+
+    #[test]
     fn pre_send_loss_drops_queued_pixels_in_flight_credit_and_base() {
         use CheckResult::{Changed, Matched, Unavailable};
-        let privacy = PrivacySettings {
+        let privacy = PrivacyConfig {
             excluded_apps: vec!["private".into()],
+            allow_desktop: false,
+            allow_primary_taskbar: false,
+            allowed_apps: Vec::new(),
         };
         for (capture, entry, coverage) in [
             (Unavailable, EntryState::Clear, Matched),
@@ -478,8 +500,11 @@ mod tests {
             SOURCE,
             CheckResult::Matched,
             EntryState::Clear,
-            &PrivacySettings {
+            &PrivacyConfig {
                 excluded_apps: vec!["private".into()],
+                allow_desktop: false,
+                allow_primary_taskbar: false,
+                allowed_apps: Vec::new(),
             },
             |_, _| CheckResult::Unavailable,
         );

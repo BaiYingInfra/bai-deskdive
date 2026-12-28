@@ -1,4 +1,5 @@
 mod composite;
+pub(super) use composite::{contributing_shape, subtract};
 mod scale;
 
 use std::{

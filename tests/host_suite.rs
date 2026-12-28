@@ -6,9 +6,8 @@ pub mod support;
 use deskdive::{
     config::AppConfig,
     control::{
-        Action, ActionBlock, ActionBlockStep, BlockOutcome, ClaimError, DesktopClaim,
-        ExecutionMode, GrantOwner, RefusalCode, ResultMsg, SessionResetOutcome, SessionState,
-        Update,
+        Action, ActionBlock, ActionBlockStep, BlockOutcome, ClaimError, DesktopClaim, GrantOwner,
+        RefusalCode, SessionResetOutcome, SessionState, TaskKind, Update,
     },
     daemon::{DaemonIpc, DaemonServer, IpcRequest, IpcResponse, LocalIpcClient, spawn_ipc_server},
     desktop::{CoordinateSpace, ObservationViewport, Rect},
@@ -38,10 +37,9 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn start(remote: bool, mode: ExecutionMode) -> Self {
+    async fn start(remote: bool, mode: TaskKind) -> Self {
         let mut app = AppConfig::default();
-        app.control.execution_mode = mode;
-        app.control.action_block_enabled = true;
+        app.control.task_kind = mode;
         Self::start_with_config(remote, tempfile::tempdir().unwrap(), &app).await
     }
 
@@ -108,21 +106,6 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn confirm(&self, review_id: u64) -> ResultMsg {
-        self.confirm_within(review_id, Duration::from_secs(3)).await
-    }
-
-    async fn confirm_within(&self, review_id: u64, timeout: Duration) -> ResultMsg {
-        let mut outcomes = self.server.control().review_outcomes();
-        self.io.confirm(review_id);
-        let (id, result) = tokio::time::timeout(timeout, outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(id, review_id);
-        result.unwrap()
-    }
-
     async fn close(self) {
         if let Some(task) = self.listener {
             self.server.cancellation_token().cancel();
@@ -175,6 +158,7 @@ async fn observe_view(
             roi: None,
             max_size: None,
             since_observation_id: None,
+            full_desktop: false,
         })
         .await
         .unwrap()
@@ -191,7 +175,7 @@ async fn host_capabilities_negotiate_effective_operations_per_registered_client(
     use deskdive::surface::{GestureSet, SurfaceKind, frame::FrameFormat};
 
     for remote in [false, true] {
-        let f = Fixture::start(remote, ExecutionMode::Standard).await;
+        let f = Fixture::start(remote, TaskKind::Run).await;
         let external = f.host.external().unwrap();
         let caps = register(external).await;
         let other = register(external).await;
@@ -229,17 +213,17 @@ async fn host_capabilities_negotiate_effective_operations_per_registered_client(
         assert!(caps.operations.observe && caps.operations.crop && caps.operations.annotate);
         assert!(caps.operations.act && caps.operations.release && caps.operations.get_result);
         assert!(caps.operations.external_turn);
-        assert!(caps.intervention && caps.confirmation && caps.preflight);
+        assert!(caps.intervention && !caps.confirmation && caps.preflight);
         assert!(caps.action_admission && caps.text_entry);
         f.server
             .control()
-            .set_execution_mode(ExecutionMode::Guide)
+            .set_task_kind(TaskKind::Guide)
             .await
             .unwrap();
         assert!(!register(external).await.action_admission);
         f.server
             .control()
-            .set_execution_mode(ExecutionMode::Standard)
+            .set_task_kind(TaskKind::Run)
             .await
             .unwrap();
         assert!(register(external).await.action_admission);
@@ -326,7 +310,7 @@ async fn ipc_status_limits_only_legacy_replies_to_six_locales() {
 #[tokio::test]
 async fn observations_rejections_and_lifecycle_share_one_session() {
     for remote in [false, true] {
-        let f = Fixture::start(remote, ExecutionMode::Standard).await;
+        let f = Fixture::start(remote, TaskKind::Run).await;
         let view = f.host.observe(Default::default(), None).await.unwrap();
         assert_eq!(image::load_from_memory(&view.image).unwrap().width(), 64);
         let invalid = Rect {
@@ -385,8 +369,8 @@ async fn observations_rejections_and_lifecycle_share_one_session() {
 async fn ipc_prompts_preserve_terminal_outcomes() {
     use deskdive::control::CommandOutcome;
     for (mode, expected) in [
-        (ExecutionMode::DryRun, CommandOutcome::Planned),
-        (ExecutionMode::Standard, CommandOutcome::Completed),
+        (TaskKind::Plan, CommandOutcome::Planned),
+        (TaskKind::Run, CommandOutcome::Completed),
     ] {
         let f = Fixture::start(true, mode).await;
         let host = IpcHost::new(f.client.clone());
@@ -404,7 +388,7 @@ async fn ipc_prompts_preserve_terminal_outcomes() {
 #[tokio::test]
 async fn ipc_prompt_preserves_applied_unverified_after_lost_capture() {
     use deskdive::{control::CommandOutcome, models::BrainEvent};
-    let f = Fixture::start(true, ExecutionMode::Standard).await;
+    let f = Fixture::start(true, TaskKind::Run).await;
     let host = IpcHost::new(f.client.clone());
     let prompt = host.command(IpcRequest::Prompt {
         text: "write once".into(),
@@ -424,7 +408,7 @@ async fn ipc_prompt_preserves_applied_unverified_after_lost_capture() {
         while f.io.brain_inputs.lock().unwrap().len() < 3 {
             tokio::task::yield_now().await;
         }
-        brain.unbounded_send(BrainEvent::Finished).unwrap();
+        brain.unbounded_send(BrainEvent::UtteranceComplete).unwrap();
     };
     let (outcome, ()) =
         tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(prompt, turn) })
@@ -438,7 +422,7 @@ async fn ipc_prompt_preserves_applied_unverified_after_lost_capture() {
 #[tokio::test]
 async fn applied_receipts_distinguish_verification_and_lost_post_capture() {
     for remote in [false, true] {
-        let f = Fixture::start(remote, ExecutionMode::Standard).await;
+        let f = Fixture::start(remote, TaskKind::Run).await;
         assert!(matches!(f.submit(type_once()).await,
             SubmissionOutcome::Applied { receipt, verification: Assessment::Unavailable(reason) }
                 if receipt.observation_id > 0 && reason == "No confirmed target change"));
@@ -462,7 +446,7 @@ async fn applied_receipts_distinguish_verification_and_lost_post_capture() {
 #[tokio::test]
 async fn mode_ceiling_distinguishes_plan_block_failure_and_real_steps() {
     for remote in [false, true] {
-        let f = Fixture::start(remote, ExecutionMode::Guide).await;
+        let f = Fixture::start(remote, TaskKind::Guide).await;
         let caps = register(f.host.external().unwrap()).await;
         assert!(caps.operations.annotate);
         assert!(!caps.action_admission);
@@ -472,7 +456,7 @@ async fn mode_ceiling_distinguishes_plan_block_failure_and_real_steps() {
         ));
         assert!(f.io.applied.lock().unwrap().is_empty());
         f.close().await;
-        let f = Fixture::start(remote, ExecutionMode::DryRun).await;
+        let f = Fixture::start(remote, TaskKind::Plan).await;
         assert!(!register(f.host.external().unwrap()).await.action_admission);
         assert!(
             matches!(f.submit(type_once()).await, SubmissionOutcome::Planned(plan) if plan.observation_id.is_some())
@@ -483,7 +467,7 @@ async fn mode_ceiling_distinguishes_plan_block_failure_and_real_steps() {
         );
         assert!(f.io.applied.lock().unwrap().is_empty());
         f.close().await;
-        let f = Fixture::start(remote, ExecutionMode::Standard).await;
+        let f = Fixture::start(remote, TaskKind::Run).await;
         assert_eq!(
             f.submit(block()).await,
             SubmissionOutcome::Block(BlockOutcome::Completed { completed_steps: 2 })
@@ -491,136 +475,6 @@ async fn mode_ceiling_distinguishes_plan_block_failure_and_real_steps() {
         assert_eq!(f.io.applied.lock().unwrap().len(), 2);
         f.close().await;
     }
-}
-
-#[tokio::test]
-async fn review_holds_the_grant_until_physical_resolution() {
-    for remote in [false, true] {
-        let f = Fixture::start(remote, ExecutionMode::StepConfirm).await;
-        let SubmissionOutcome::Reviewing(review) = f.submit(type_once()).await else {
-            panic!("expected local review")
-        };
-        assert_eq!(
-            f.host.status().await.unwrap().grant_owner,
-            Some(GrantOwner::Mcp)
-        );
-        assert!(f.io.applied.lock().unwrap().is_empty());
-        f.confirm(review.0).await;
-        assert_eq!(f.io.applied.lock().unwrap().len(), 1);
-        assert_eq!(f.host.status().await.unwrap().grant_owner, None);
-        f.close().await;
-    }
-}
-
-#[tokio::test]
-async fn ipc_still_notice_follows_the_review_and_actual_save_without_exporting_media() {
-    use deskdive::models::BrainEvent;
-    for success in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let stills = dir.path().canonicalize().unwrap().join("private-stills");
-        std::fs::create_dir(&stills).unwrap();
-        let mut app = AppConfig::default();
-        app.control.execution_mode = ExecutionMode::StepConfirm;
-        app.screenshots.dir = Some(stills.clone());
-        let f = Fixture::start_with_config(true, dir, &app).await;
-        let snapshot = || async {
-            let IpcResponse::Status(status) = f.client.status().await.unwrap() else {
-                panic!()
-            };
-            let wire = serde_json::to_value(status).unwrap();
-            assert!(!wire.to_string().contains("private-stills"));
-            assert!(wire.get("image").is_none());
-            wire
-        };
-        assert!(snapshot().await.get("still_export").is_none());
-        let control = f.server.control();
-        control
-            .command("describe this window".into())
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while f.io.brain_inputs.lock().unwrap().len() < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        let header = envelope(&control.status().await.unwrap());
-        f.io.brains.lock().unwrap()[0]
-            .1
-            .unbounded_send(BrainEvent::Update {
-                envelope: header,
-                update: Update::StillExport,
-            })
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !f
-                .io
-                .scenes
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|s| matches!(s.pill, deskdive::overlay::PillState::Reviewing(_)))
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(snapshot().await["still_export"], "reviewing");
-        let IpcResponse::Status(legacy) = f.client.request(IpcRequest::Status).await.unwrap()
-        else {
-            panic!()
-        };
-        assert!(
-            serde_json::to_value(legacy)
-                .unwrap()
-                .get("still_export")
-                .is_none()
-        );
-        if !success {
-            std::fs::remove_dir(&stills).unwrap();
-        }
-        // This path includes a real PNG write and fsync, unlike fake input
-        // dispatch. Allow the IPC deadline for the disk-backed outcome.
-        let result = f
-            .confirm_within(f.io.last_review().review_id, Duration::from_secs(15))
-            .await;
-        assert_eq!(matches!(result, ResultMsg::StillExported { .. }), success);
-        assert_eq!(
-            snapshot().await["still_export"],
-            if success { "saved" } else { "failed" }
-        );
-        f.host.pause().await.unwrap();
-        assert!(snapshot().await.get("still_export").is_none());
-        f.close().await;
-    }
-}
-
-#[tokio::test]
-async fn ipc_status_forwards_review_pause_cause_until_resume() {
-    use deskdive::control::{PauseCause, ReviewRejection};
-
-    let f = Fixture::start(true, ExecutionMode::StepConfirm).await;
-    let SubmissionOutcome::Reviewing(review) = f.submit(type_once()).await else {
-        panic!("expected local review")
-    };
-    f.io.window.store(2, Ordering::Relaxed);
-    assert!(matches!(f.confirm(review.0).await, ResultMsg::Failed(_)));
-    let paused = f.server.host().status().await.unwrap();
-    assert_eq!(paused.state, SessionState::Paused);
-    assert_eq!(
-        paused.pause_cause,
-        Some(PauseCause::Review(ReviewRejection::FocusChanged))
-    );
-    assert_eq!(f.host.status().await.unwrap(), paused);
-    let IpcResponse::Status(current) = f.client.status().await.unwrap() else {
-        panic!("expected current status")
-    };
-    assert_eq!(current.session, paused);
-    f.host.resume().await.unwrap();
-    assert_eq!(f.host.status().await.unwrap().pause_cause, None);
-    f.close().await;
 }
 
 #[cfg(unix)]
@@ -696,7 +550,7 @@ async fn only_current_status_falls_back_once_on_old_peer_errors() {
 async fn version_one_cannot_mutate_a_live_v2_session() {
     use deskdive::daemon::ipc::IpcWireRequest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let f = Fixture::start(true, ExecutionMode::Standard).await;
+    let f = Fixture::start(true, TaskKind::Run).await;
     let before = f.host.status().await.unwrap();
     let frame = rmp_serde::to_vec_named(&IpcWireRequest {
         jpeg_bin_v1: None,
@@ -726,7 +580,7 @@ async fn version_one_cannot_mutate_a_live_v2_session() {
 
 #[tokio::test]
 async fn timeout_leaves_execution_uncertain_without_retrying_or_starting_an_owner() {
-    let f = Fixture::start(true, ExecutionMode::Standard).await;
+    let f = Fixture::start(true, TaskKind::Run).await;
     let client = f
         .client
         .as_ref()
@@ -776,7 +630,7 @@ async fn timeout_leaves_execution_uncertain_without_retrying_or_starting_an_owne
 #[tokio::test]
 async fn concurrent_duplicate_mutations_share_one_dispatch_and_conflicts_preserve_the_result() {
     for remote in [false, true] {
-        let f = Fixture::start(remote, ExecutionMode::Standard).await;
+        let f = Fixture::start(remote, TaskKind::Run).await;
         let external = f.host.external().unwrap();
         let client = register(external).await.client_scope;
         let begin = ExternalRequest::BeginTurn {
@@ -913,7 +767,7 @@ async fn lost_correlated_ipc_reply_is_recovered_by_get_result_without_recapture_
         }
     }
 
-    let f = Fixture::start(true, ExecutionMode::Standard).await;
+    let f = Fixture::start(true, TaskKind::Run).await;
     let peer = Arc::new(DropActReply {
         client: f.client.clone(),
         submissions: AtomicUsize::new(0),
@@ -991,8 +845,7 @@ async fn release_all_needs_no_client_registration_and_settles_an_active_hold_ear
     };
 
     for remote in [false, true] {
-        let mut app = AppConfig::default();
-        app.control.max_hold_ms = 1000;
+        let app = AppConfig::default();
         let io = Arc::new(Harness::default());
         let desktop = Arc::new(FakeDesktop::new());
         let control = start_control(
@@ -1150,38 +1003,6 @@ fn acting_launch_modes_cannot_bypass_a_live_claim() {
     DesktopClaim::try_acquire(&runtime).unwrap();
 }
 
-#[tokio::test]
-async fn reviewing_a_block_retains_the_aborted_counts_and_excludes_competing_owners() {
-    for remote in [false, true] {
-        let f = Fixture::start(remote, ExecutionMode::StepConfirm).await;
-        let outcome = f.submit(block()).await;
-        assert!(
-            matches!(
-                outcome,
-                SubmissionOutcome::Block(BlockOutcome::Aborted {
-                    completed_steps: 0,
-                    planned_steps: 2,
-                    state: SessionState::Reviewing,
-                    ..
-                })
-            ),
-            "{outcome:?}"
-        );
-        let status = f.host.status().await.unwrap();
-        assert_eq!(status.grant_owner, Some(GrantOwner::Mcp));
-        assert!(matches!(
-            f.host
-                .submit(Some(GrantOwner::Cli), envelope(&status), type_once())
-                .await,
-            Err(HostError::Busy(GrantOwner::Mcp))
-        ));
-        f.host.pause().await.unwrap();
-        assert_eq!(f.host.status().await.unwrap().grant_owner, None);
-        assert!(f.io.applied.lock().unwrap().is_empty());
-        f.close().await;
-    }
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn attached_clients_share_the_resident_session_even_headless() {
@@ -1190,7 +1011,9 @@ async fn attached_clients_share_the_resident_session_even_headless() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join(".config/deskdive");
     let _claim = DesktopClaim::try_acquire(&root.join("run")).unwrap();
-    let io = Arc::new(Harness::default());
+    let mut harness = Harness::default();
+    harness.capabilities.declared.structured_tools = deskdive::models::StructuredTools::Declared;
+    let io = Arc::new(harness);
     let server = DaemonServer::new(
         io.start().await,
         Arc::new(FakeOverlay::new()),
@@ -1232,7 +1055,7 @@ async fn attached_clients_share_the_resident_session_even_headless() {
         .spawn()
         .unwrap();
     drop(run.stdin.take());
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(24), async {
         while io.brains.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
@@ -1240,15 +1063,26 @@ async fn attached_clients_share_the_resident_session_even_headless() {
             server.control().status().await.unwrap().grant_owner,
             Some(GrantOwner::Cli)
         );
+        // Keep the real child attached beyond the one-shot IPC deadline.
+        tokio::time::sleep(deskdive::daemon::ipc::IPC_CLIENT_TIMEOUT + Duration::from_secs(1))
+            .await;
+        assert!(run.try_wait().unwrap().is_none());
+        assert_eq!(io.brains.lock().unwrap().len(), 1);
         io.brains.lock().unwrap()[0]
             .1
-            .unbounded_send(deskdive::models::BrainEvent::Finished)
+            .unbounded_send(deskdive::models::BrainEvent::TaskFinish(
+                deskdive::control::TaskFinish {
+                    status: deskdive::control::FinishDisposition::Completed,
+                    summary: "Hello".into(),
+                },
+            ))
             .unwrap();
     })
     .await
     .unwrap();
     let result = run.wait_with_output().await.unwrap();
     assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"Hello\n");
     assert_eq!(
         server.control().status().await.unwrap().state,
         SessionState::Ready
@@ -1268,7 +1102,7 @@ async fn a_generic_acknowledgement_cannot_be_reported_as_execution() {
             Box::pin(async { Ok(IpcResponse::Accepted) })
         }
     }
-    let f = Fixture::start(false, ExecutionMode::Standard).await;
+    let f = Fixture::start(false, TaskKind::Run).await;
     let header = envelope(&f.host.status().await.unwrap());
     let host = IpcHost::new(Arc::new(Untyped));
     assert_eq!(
@@ -1288,7 +1122,7 @@ async fn a_generic_acknowledgement_cannot_be_reported_as_execution() {
 async fn differential_observation_compares_raw_pixels_focus_and_viewport_before_encoding() {
     use deskdive::host::ObserveResult;
     for remote in [false, true] {
-        let f = Fixture::start(remote, ExecutionMode::Standard).await;
+        let f = Fixture::start(remote, TaskKind::Run).await;
         let ObserveResult::Full(mut full) = f
             .host
             .observe_since(Default::default(), None, None)
@@ -1483,6 +1317,7 @@ async fn monitor_roi_ignores_outside_pixels_but_invalidates_on_pointer_or_scale_
             CaptureRequest {
                 monitor_id: None,
                 max_size: Some((20, 20)),
+                full_desktop: false,
             },
             roi,
             token,
@@ -1531,7 +1366,7 @@ async fn retained_crop_after_downscaling_uses_the_original_region_seam() {
     use fixtures::{Path, Rig, adapter, models};
 
     let wire = adapter::WireAdapter::launch(Default::default(), false, false).await;
-    let mut app = fixtures::app(ExecutionMode::Standard);
+    let mut app = fixtures::app(TaskKind::Run);
     app.surface.source = deskdive::config::SurfaceSource::External;
     app.surface.external = Some(wire.settings.clone());
     let io = Arc::new(Harness::default());
@@ -1553,6 +1388,7 @@ async fn retained_crop_after_downscaling_uses_the_original_region_seam() {
             roi: None,
             max_size: Some((360, 180)),
             since_observation_id: None,
+            full_desktop: false,
         })
         .await
     else {
@@ -1606,7 +1442,7 @@ async fn retained_crop_after_downscaling_uses_the_original_region_seam() {
 #[tokio::test]
 async fn derived_view_preserves_prescaled_geometry_and_rejects_foreign_or_stale_handles() {
     for remote in [false, true] {
-        let f = Fixture::start(remote, ExecutionMode::Standard).await;
+        let f = Fixture::start(remote, TaskKind::Run).await;
         let external = f.host.external().unwrap();
         let client = register(external).await.client_scope;
         let other = register(external).await.client_scope;
@@ -1803,6 +1639,7 @@ async fn derived_view_preserves_prescaled_geometry_and_rejects_foreign_or_stale_
                 roi: None,
                 max_size: None,
                 since_observation_id: None,
+                full_desktop: false,
             })
             .await
             .unwrap();
@@ -1843,7 +1680,7 @@ async fn point_options_preserve_assessment_and_return_only_requested_fresh_image
     for remote in [false, true] {
         for post_action in [PostAction::Automatic, PostAction::ClientManaged] {
             for return_observation in [true, false] {
-                let f = Fixture::start(remote, ExecutionMode::Standard).await;
+                let f = Fixture::start(remote, TaskKind::Run).await;
                 let before = f.host.observe(Default::default(), None).await.unwrap();
                 let reply = f
                     .submit_scroll(SubmitOptions {
@@ -1885,59 +1722,6 @@ async fn point_options_preserve_assessment_and_return_only_requested_fresh_image
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn client_managed_review_preserves_the_pin_and_original_deadline() {
-    use deskdive::control::{PauseCause, ReviewRejection};
-    for post_action in [PostAction::Automatic, PostAction::ClientManaged] {
-        for expire in [false, true] {
-            let io = Arc::new(Harness::default());
-            let control = io
-                .start_with_config(deskdive::control::ControlConfig {
-                    execution_mode: ExecutionMode::StepConfirm,
-                    ..support::config()
-                })
-                .await;
-            let host = LocalHost::new(control.clone());
-            let reply = host
-                .submit_with_options(
-                    Some(GrantOwner::Mcp),
-                    envelope(&host.status().await.unwrap()),
-                    point_scroll(),
-                    SubmitOptions {
-                        post_action,
-                        return_observation: true,
-                    },
-                )
-                .await
-                .unwrap();
-            let SubmissionOutcome::Reviewing(id) = reply.outcome else {
-                panic!()
-            };
-            assert!(reply.observation.is_none());
-            assert_eq!(io.last_review().review_id, id.0);
-            let cause = if expire {
-                tokio::time::sleep_until(io.last_review().deadline).await;
-                ReviewRejection::Expired
-            } else {
-                io.window.store(2, Ordering::Relaxed);
-                ReviewRejection::FocusChanged
-            };
-            let mut outcomes = control.review_outcomes();
-            io.confirm(id.0);
-            if !expire {
-                assert!(matches!(
-                    outcomes.recv().await.unwrap().1,
-                    Ok(ResultMsg::Failed(_))
-                ));
-            }
-            let status = host.status().await.unwrap();
-            assert_eq!(status.pause_cause, Some(PauseCause::Review(cause)));
-            assert!(status.grant_owner.is_none());
-            assert!(io.applied.lock().unwrap().is_empty());
-        }
-    }
-}
-
 #[tokio::test]
 async fn deferred_client_scrolls_compare_only_against_their_own_window() {
     check_deferred_scrolls(true).await;
@@ -1950,7 +1734,7 @@ async fn consecutive_client_scrolls_without_observations_never_reuse_an_old_wind
 
 async fn check_deferred_scrolls(observe_between: bool) {
     use deskdive::desktop::DesktopBackend;
-    let f = Fixture::start(false, ExecutionMode::Standard).await;
+    let f = Fixture::start(false, TaskKind::Run).await;
     // The automatic action makes progress, leaving its last frame in window A.
     let before = f.io.observe(Default::default()).await.unwrap();
     f.io.observations.lock().unwrap().push_back(before);
@@ -1982,77 +1766,10 @@ async fn check_deferred_scrolls(observe_between: bool) {
         assert!(matches!(reply.outcome, SubmissionOutcome::Applied { .. }));
     }
     let status = f.host.status().await.unwrap();
-    assert_eq!(status.state, SessionState::Paused);
-    assert_eq!(
-        status.pause_cause,
-        Some(deskdive::control::PauseCause::NoProgress)
-    );
+    assert_eq!(status.state, SessionState::Ready);
+    assert_eq!(status.pause_cause, None);
     assert_eq!(f.io.applied.lock().unwrap().len(), 4);
     f.close().await;
-}
-
-#[tokio::test]
-async fn client_managed_still_stops_at_three_and_cannot_waive_review() {
-    for (remote, mode, return_observation) in [
-        (false, ExecutionMode::Standard, false),
-        (true, ExecutionMode::Standard, false),
-        (false, ExecutionMode::Standard, true),
-        (true, ExecutionMode::Standard, true),
-        (true, ExecutionMode::StepConfirm, false),
-    ] {
-        let options = SubmitOptions {
-            post_action: PostAction::ClientManaged,
-            return_observation,
-        };
-        let f = Fixture::start(remote, mode).await;
-        for count in 1..=3 {
-            let reply = f.submit_scroll(options).await;
-            assert_eq!(reply.observation.is_some(), return_observation);
-            if mode == ExecutionMode::StepConfirm {
-                let SubmissionOutcome::Reviewing(review) = reply.outcome else {
-                    panic!("expected review")
-                };
-                assert_eq!(
-                    f.host.status().await.unwrap().grant_owner,
-                    Some(GrantOwner::Mcp)
-                );
-                assert!(matches!(
-                    f.confirm(review.0).await,
-                    ResultMsg::Executed { .. }
-                ));
-            } else {
-                assert!(matches!(
-                    reply.outcome,
-                    SubmissionOutcome::Applied {
-                        verification: Assessment::NotRequested,
-                        ..
-                    }
-                ));
-                if !return_observation {
-                    // The first two comparisons may use the next pre-frame.
-                    // The third must settle before another action is admitted.
-                    assert_eq!(
-                        f.io.captures.load(Ordering::Relaxed),
-                        if count == 3 { 4 } else { count }
-                    );
-                }
-            }
-        }
-        let status = f.host.status().await.unwrap();
-        assert_eq!(
-            status.pause_cause,
-            Some(deskdive::control::PauseCause::NoProgress)
-        );
-        assert_eq!(status.state, SessionState::Paused);
-        assert_eq!(status.grant_owner, None);
-        assert!(matches!(
-            f.submit_scroll(options).await.outcome,
-            SubmissionOutcome::Rejected(Rejection::Blocked(SessionState::Paused))
-        ));
-        assert!(f.io.checks.lock().unwrap().is_empty());
-        assert_eq!(f.io.applied.lock().unwrap().len(), 3);
-        f.close().await;
-    }
 }
 
 #[tokio::test]
@@ -2062,7 +1779,7 @@ async fn failed_compulsory_capture_does_not_allow_a_fourth_action() {
         return_observation: false,
     };
     for remote in [false, true] {
-        let f = Fixture::start(remote, ExecutionMode::Standard).await;
+        let f = Fixture::start(remote, TaskKind::Run).await;
         for _ in 0..2 {
             assert!(matches!(
                 f.submit_scroll(options).await.outcome,
@@ -2081,24 +1798,29 @@ async fn failed_compulsory_capture_does_not_allow_a_fourth_action() {
             reply.outcome
         );
         let status = f.host.status().await.unwrap();
-        assert_eq!(
-            status.pause_cause,
-            Some(deskdive::control::PauseCause::NoProgress)
+        assert_eq!(status.state, SessionState::Ready);
+        assert_eq!(status.pause_cause, None);
+        let fourth = f
+            .host
+            .submit_with_options(
+                Some(GrantOwner::Mcp),
+                envelope(&status),
+                point_scroll(),
+                options,
+            )
+            .await;
+        assert!(
+            matches!(
+                fourth,
+                Err(HostError::Unavailable(_))
+                    | Ok(deskdive::host::SubmitReply {
+                        outcome: SubmissionOutcome::Rejected(_),
+                        ..
+                    })
+            ),
+            "{fourth:?}"
         );
-        assert!(matches!(
-            f.submit_scroll(options).await.outcome,
-            SubmissionOutcome::Rejected(Rejection::Blocked(SessionState::Paused))
-        ));
         assert_eq!(f.io.applied.lock().unwrap().len(), 3);
-        assert_eq!(
-            f.io.trace
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|&&s| s == "observe")
-                .count(),
-            4
-        );
         assert!(f.io.checks.lock().unwrap().is_empty());
         f.close().await;
     }
@@ -2202,7 +1924,7 @@ async fn expanded_post_images_require_positive_negotiation_even_after_point_opti
         }
     }
     for expanded in [false, true] {
-        let f = Fixture::start(false, ExecutionMode::Standard).await;
+        let f = Fixture::start(false, TaskKind::Run).await;
         let peer = Arc::new(Peer {
             server: f.server.clone(),
             expanded,
@@ -2275,7 +1997,7 @@ async fn options_are_negotiated_once_per_daemon_even_when_an_endpoint_is_reused(
             })
         }
     }
-    let f = Fixture::start(false, ExecutionMode::Standard).await;
+    let f = Fixture::start(false, TaskKind::Run).await;
     let endpoint = Arc::new(Endpoint {
         server: f.server.clone(),
         legacy: false.into(),
@@ -2306,7 +2028,7 @@ async fn options_are_negotiated_once_per_daemon_even_when_an_endpoint_is_reused(
 
 #[tokio::test]
 async fn stop_during_requested_post_capture_keeps_the_applied_receipt() {
-    let f = Fixture::start(false, ExecutionMode::Standard).await;
+    let f = Fixture::start(false, TaskKind::Run).await;
     let before = f.host.observe(Default::default(), None).await.unwrap();
     f.io.stall_capture.store(true, Ordering::Relaxed);
     let submit = f.submit_scroll(SubmitOptions {
@@ -2340,7 +2062,7 @@ async fn stop_during_requested_post_capture_keeps_the_applied_receipt() {
 
 #[tokio::test]
 async fn stop_during_successful_post_capture_restore_keeps_the_applied_receipt() {
-    let f = Fixture::start(false, ExecutionMode::Standard).await;
+    let f = Fixture::start(false, TaskKind::Run).await;
     let before = f.host.observe(Default::default(), None).await.unwrap();
     let gate = f.io.restore_gate.lock().await;
     f.io.trace.lock().unwrap().clear();
@@ -2385,7 +2107,7 @@ async fn missing_requested_image_preserves_the_applied_receipt_without_replay() 
         (false, PostAction::ClientManaged),
         (true, PostAction::ClientManaged),
     ] {
-        let f = Fixture::start(remote, ExecutionMode::Standard).await;
+        let f = Fixture::start(remote, TaskKind::Run).await;
         let before = f.host.observe(Default::default(), None).await.unwrap();
         f.io.fail_capture.store(true, Ordering::Relaxed);
         let reply = f
@@ -2412,102 +2134,8 @@ async fn missing_requested_image_preserves_the_applied_receipt_without_replay() 
 }
 
 #[tokio::test]
-async fn correlated_block_keeps_review_progress_until_confirmation_or_pause() {
-    for remote in [false, true] {
-        for approve in [false, true] {
-            let f = Fixture::start(remote, ExecutionMode::Standard).await;
-            let external = f.host.external().unwrap();
-            let client = register(external).await.client_scope;
-            let ExternalReply::Result(RequestState::Begun(origin)) = external
-                .request(ExternalRequest::BeginTurn {
-                    client,
-                    request_id: RequestId(1),
-                })
-                .await
-                .unwrap()
-            else {
-                panic!("turn not started")
-            };
-            let (_, viewport) = observe_view(external, client).await;
-            let request_id = RequestId(2);
-            let request = ExternalRequest::Act {
-                client,
-                request_id,
-                action: ActRequest {
-                    observation: viewport.source,
-                    coordinates: CoordinateSpace::SourceNormalized,
-                    action: ExternalAction::Update(Update::Block(
-                        ActionBlock::new(vec![
-                            ActionBlockStep::Wait { ms: 1 },
-                            ActionBlockStep::PressKey {
-                                chord: vec!["Enter".into()],
-                            },
-                            ActionBlockStep::TypeText {
-                                text: "tail".into(),
-                            },
-                        ])
-                        .unwrap(),
-                    )),
-                    options: SubmitOptions::default(),
-                },
-            };
-            let lookup = ExternalRequest::GetResult { client, request_id };
-            let reviewing = external.request(request.clone()).await.unwrap();
-            let ExternalReply::Result(RequestState::Submitted(reply)) = &reviewing else {
-                panic!("{reviewing:?}")
-            };
-            let SubmissionOutcome::Reviewing(id) = reply.outcome else {
-                panic!("{reply:?}")
-            };
-            assert_eq!(
-                reply.review_progress,
-                Some(deskdive::host::ReviewProgress {
-                    completed_steps: 1,
-                    planned_steps: 2
-                })
-            );
-            assert!(reply.observation.is_none());
-            assert_eq!(external.request(request).await.unwrap(), reviewing);
-            assert_eq!(external.request(lookup.clone()).await.unwrap(), reviewing);
-            assert_eq!(
-                external
-                    .request(ExternalRequest::Finish {
-                        client,
-                        turn_id: origin.turn_id,
-                        request_id: RequestId(3)
-                    })
-                    .await
-                    .unwrap(),
-                ExternalReply::Result(RequestState::Refused(RefusalCode::InputUnavailable))
-            );
-            if approve {
-                f.confirm(id.0).await;
-            } else {
-                f.host.pause().await.unwrap();
-            }
-            let settled = external.request(lookup.clone()).await.unwrap();
-            let ExternalReply::Result(RequestState::Submitted(reply)) = &settled else {
-                panic!("{settled:?}")
-            };
-            assert!(reply.review_progress.is_none());
-            let count = 1 + usize::from(approve);
-            assert!(
-                matches!(reply.outcome, SubmissionOutcome::Block(BlockOutcome::Aborted {
-                completed_steps, planned_steps, ..
-            }) if completed_steps == count && planned_steps == 3 - count),
-                "{reply:?}"
-            );
-            assert_eq!(external.request(lookup).await.unwrap(), settled);
-            assert_eq!(f.io.applied.lock().unwrap().len(), usize::from(approve));
-            assert_eq!(f.host.status().await.unwrap().grant_owner, None);
-            f.close().await;
-        }
-    }
-}
-
-#[tokio::test]
 async fn dry_run_finish_waits_for_grant_free_preview() {
-    let f = Fixture::start(false, ExecutionMode::DryRun).await;
+    let f = Fixture::start(false, TaskKind::Plan).await;
     let external = f.host.external().unwrap();
     let client = register(external).await.client_scope;
     let ExternalReply::Result(RequestState::Begun(origin)) = external
@@ -2647,28 +2275,20 @@ async fn paused_workflow_retains_the_aborted_receipt_unless_protected() {
 }
 
 #[tokio::test]
-async fn default_workflow_on_both_hosts_obeys_modes_and_does_not_enable_legacy_blocks() {
-    use deskdive::control::{ReviewPolicy, Workflow};
+async fn default_workflow_on_both_hosts_obeys_task_kind() {
+    use deskdive::control::Workflow;
     for remote in [false, true] {
-        for (mode, policy) in [
-            (ExecutionMode::Guide, ReviewPolicy::Standard),
-            (ExecutionMode::DryRun, ReviewPolicy::Standard),
-            (ExecutionMode::Standard, ReviewPolicy::Standard),
-            (ExecutionMode::Standard, ReviewPolicy::Reduced),
-            (ExecutionMode::Standard, ReviewPolicy::Unattended),
-        ] {
+        for mode in [TaskKind::Guide, TaskKind::Plan, TaskKind::Run] {
             let mut app = AppConfig::default();
-            app.control.execution_mode = mode;
+            app.control.task_kind = mode;
             let io = Arc::new(Harness::default());
-            let mut cfg: deskdive::control::ControlConfig = (&app).into();
-            assert!(!cfg.action_block_enabled);
-            cfg.review_policy = policy;
+            let cfg: deskdive::control::ControlConfig = (&app).into();
             let control = io.start_with_config(cfg).await;
             let f = Fixture::with_control(remote, tempfile::tempdir().unwrap(), &app, io, control)
                 .await;
             let external = f.host.external().unwrap();
             let caps = register(external).await;
-            assert_eq!(caps.operations.workflow_v1, mode != ExecutionMode::Guide);
+            assert_eq!(caps.operations.workflow_v1, mode != TaskKind::Guide);
             let client = caps.client_scope;
             let (_, view) = observe_view(external, client).await;
             let steps = vec![
@@ -2690,17 +2310,6 @@ async fn default_workflow_on_both_hosts_obeys_modes_and_does_not_enable_legacy_b
                     },
                 },
             };
-            let legacy = external
-                .request(act(
-                    1,
-                    ExternalAction::Update(Update::Block(ActionBlock::new(steps.clone()).unwrap())),
-                ))
-                .await
-                .unwrap();
-            assert!(
-                matches!(legacy,ExternalReply::Result(RequestState::Submitted(ref reply)) if matches!(reply.outcome,SubmissionOutcome::Rejected(_))),
-                "{legacy:?}"
-            );
             let request = act(
                 2,
                 ExternalAction::Workflow(Box::new(Workflow {
@@ -2709,7 +2318,7 @@ async fn default_workflow_on_both_hosts_obeys_modes_and_does_not_enable_legacy_b
                 })),
             );
             let result = external.request(request.clone()).await;
-            if mode == ExecutionMode::Guide {
+            if mode == TaskKind::Guide {
                 assert!(matches!(result, Err(HostError::Unavailable(_))));
             } else {
                 let ExternalReply::Workflow {
@@ -2719,7 +2328,7 @@ async fn default_workflow_on_both_hosts_obeys_modes_and_does_not_enable_legacy_b
                 else {
                     panic!("Expected workflow receipt")
                 };
-                let plan = mode == ExecutionMode::DryRun;
+                let plan = mode == TaskKind::Plan;
                 if plan {
                     assert_eq!(
                         reply.outcome,
@@ -2754,7 +2363,7 @@ async fn default_workflow_on_both_hosts_obeys_modes_and_does_not_enable_legacy_b
             }
             assert_eq!(
                 f.io.applied.lock().unwrap().len(),
-                usize::from(mode == ExecutionMode::Standard)
+                usize::from(mode == TaskKind::Run)
             );
             f.close().await;
         }
@@ -2771,7 +2380,7 @@ async fn automatic_post_images_cover_keyboard_and_actuating_blocks_on_both_hosts
             }),
             block(),
         ] {
-            let f = Fixture::start(remote, ExecutionMode::Standard).await;
+            let f = Fixture::start(remote, TaskKind::Run).await;
             let reply = f
                 .host
                 .submit_with_options(
@@ -2789,4 +2398,78 @@ async fn automatic_post_images_cover_keyboard_and_actuating_blocks_on_both_hosts
             f.close().await;
         }
     }
+}
+
+#[tokio::test]
+async fn visibility_change_invalidates_the_same_pixels_and_retained_crop() {
+    use deskdive::{
+        config::PrivacyConfig,
+        control::start_control,
+        desktop::{DesktopBackend, FakeDesktop},
+        models::routing::{RoutingConfig, build_models},
+    };
+    let desktop = Arc::new(FakeDesktop::new());
+    desktop.set_windows(Some(vec![]));
+    let control = start_control(
+        support::config(),
+        desktop.clone(),
+        Arc::new(FakeOverlay::new()),
+        None,
+        build_models(&RoutingConfig::default()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let host = LocalHost::new(control.clone());
+    let caps = register(&host).await;
+    let client = caps.client_scope;
+    let (mut image, viewport) = observe_view(&host, client).await;
+    let before = control.observation_access(client).await.unwrap();
+    assert_eq!(
+        image.take_observe_token().unwrap().visibility_revision,
+        before.visibility_revision
+    );
+    let crop = ExternalRequest::Crop {
+        client,
+        source: viewport.source,
+        roi: Rect {
+            x: 0,
+            y: 0,
+            width: 12,
+            height: 12,
+        },
+        max_size: None,
+    };
+    desktop
+        .configure_visibility(&PrivacyConfig {
+            allowed_apps: vec!["Fake".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let after = control.observation_access(client).await.unwrap();
+    assert_ne!(before.visibility_revision, after.visibility_revision);
+    assert!(host.request(crop).await.is_err());
+    let next = host
+        .request(ExternalRequest::Observe {
+            client,
+            include_image: true,
+            monitor_id: None,
+            roi: None,
+            max_size: None,
+            since_observation_id: Some(image.observation_id),
+            full_desktop: false,
+        })
+        .await
+        .unwrap();
+    let ExternalReply::Image {
+        result: ObserveResult::Full(mut frame),
+        ..
+    } = next
+    else {
+        panic!("stale comparison reused")
+    };
+    assert_eq!(
+        frame.take_observe_token().unwrap().visibility_revision,
+        after.visibility_revision
+    );
+    control.stop().await.unwrap();
 }

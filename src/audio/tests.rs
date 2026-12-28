@@ -2,6 +2,125 @@ use super::*;
 use futures::StreamExt;
 
 #[tokio::test]
+async fn delayed_capture_uses_sample_time_on_the_same_clock_as_playback_and_actions() {
+    let audio = MockAudio::new();
+    let session = audio.session().unwrap();
+    let mut playback = session.subscribe_playback();
+    let mut mic = audio.capture_timed_16k();
+    tokio::time::sleep(Duration::from_millis(21)).await;
+    let before = session.clock.now_ns();
+    audio.push_capture(vec![42; 320]).unwrap();
+    let after = session.clock.now_ns();
+    audio.play_24k(vec![123; 480]).await.unwrap();
+    let played = playback.try_recv().unwrap();
+    let dispatch = Instant::now();
+    let completed = Instant::now();
+    let captured = mic.next().await.unwrap().unwrap();
+    assert_eq!(captured.samples, [42; 320]);
+    assert_eq!(captured.interval.sample_rate_hz, 16_000);
+    assert_eq!(
+        captured.interval.end_ns - captured.interval.start_ns,
+        20_000_000
+    );
+    assert!((before..=after).contains(&captured.interval.end_ns));
+    assert!(captured.interval.end_ns <= played.interval.start_ns);
+    assert_eq!(played.interval.sample_rate_hz, 24_000);
+    assert_eq!(
+        played.interval.end_ns - played.interval.start_ns,
+        20_000_000
+    );
+    assert!(played.interval.start_ns <= session.clock.at_ns(dispatch).unwrap());
+    assert!(session.clock.at_ns(dispatch) <= session.clock.at_ns(completed));
+    assert_eq!(played.precision, PlaybackPrecision::Unknown);
+    assert_eq!(played.confirmed_interval(), None);
+}
+
+#[test]
+fn only_confirmed_playback_is_exact_and_unknown_has_no_heard_prefix() {
+    use crate::models::{OutputId, brain::history::EpochId};
+    let key = PlaybackKey {
+        epoch: EpochId(1),
+        output_id: OutputId(2),
+    };
+    let mut cursor = PlaybackCursor::default();
+    for precision in [
+        PlaybackPrecision::Unknown,
+        PlaybackPrecision::Estimated,
+        PlaybackPrecision::Confirmed,
+    ] {
+        let interval = cursor.stamp(0, 1);
+        let timing = PlaybackTiming {
+            key: Some(key),
+            precision,
+            interval,
+        };
+        assert_eq!(
+            timing.confirmed_interval(),
+            (precision == PlaybackPrecision::Confirmed).then_some(interval)
+        );
+        let pos = PlaybackPosition {
+            key,
+            samples: 30,
+            precision,
+        };
+        let heard = heard_prefix(key, 20, Some(pos));
+        assert_eq!(heard.precision, precision);
+        assert_eq!(
+            heard.samples,
+            if precision == PlaybackPrecision::Unknown {
+                0
+            } else {
+                20
+            }
+        );
+    }
+    assert_eq!(cursor.next_ns, 125_000);
+}
+
+#[tokio::test]
+async fn queue_loss_is_scoped_to_the_session_and_does_not_compress_sample_time() {
+    let audio = MockAudio::new();
+    let mut mic = audio.capture_timed_16k();
+    for _ in 0..QUEUE_DEPTH {
+        audio.push_capture(vec![0; 320]).unwrap();
+    }
+    for _ in 0..2 {
+        assert!(audio.push_capture(vec![1; 320]).is_err());
+    }
+    let drops = audio.session().unwrap().drops();
+    assert_eq!(
+        drops.counters(),
+        AudioDropCounters {
+            capture: 2,
+            forward: 0
+        }
+    );
+    let mut end_ns = 0;
+    for _ in 0..QUEUE_DEPTH {
+        end_ns = mic.next().await.unwrap().unwrap().interval.end_ns;
+    }
+    audio.push_capture(vec![7; 320]).unwrap();
+    let next = mic.next().await.unwrap().unwrap();
+    assert!(next.interval.start_ns >= end_ns + 40_000_000);
+    drop(mic);
+    assert!(audio.push_capture(vec![1]).is_err());
+    for _ in 0..3 {
+        drops.record(AudioDropStage::Forward);
+    }
+    assert_eq!(
+        drops.counters(),
+        AudioDropCounters {
+            capture: 2,
+            forward: 3
+        }
+    );
+    assert_eq!(
+        MockAudio::new().session().unwrap().drops().counters(),
+        AudioDropCounters::default()
+    );
+}
+
+#[tokio::test]
 async fn mock_precision_requires_an_explicit_device_position() {
     use crate::models::{OutputId, brain::history::EpochId};
 
@@ -110,6 +229,50 @@ mod linux {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unpolled_capture_drops_two_packets_and_playback_reports_only_pipe_acceptance() {
+        use crate::models::{OutputId, brain::history::EpochId};
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = (QUEUE_DEPTH + 2) * 2 * CAPTURE_SAMPLES;
+        let recorder = program(&dir, "recorder", &format!("head -c {bytes} /dev/zero"));
+        let player = program(&dir, "player", "cat > /dev/null");
+        let audio = LinuxAudio::with_programs(recorder, player);
+        let session = audio.session().unwrap();
+        let mic = audio.capture_timed_16k();
+        wait_until(|| session.drops().counters().capture == 2).await;
+        let mut events = session.subscribe_playback();
+        let key = PlaybackKey {
+            epoch: EpochId(3),
+            output_id: OutputId(1),
+        };
+        audio.play_keyed_24k(key, vec![123; 480]).await.unwrap();
+        let timing = timeout(LIMIT, events.recv()).await.unwrap().unwrap();
+        assert_eq!(timing.key, Some(key));
+        assert_eq!(timing.precision, PlaybackPrecision::Unknown);
+        assert!(timing.confirmed_interval().is_none());
+        assert!(audio.playback_position().is_none());
+        let packets: Vec<_> = mic
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(packets.len(), QUEUE_DEPTH);
+        assert!(
+            packets
+                .windows(2)
+                .all(|pair| pair[0].interval.end_ns <= pair[1].interval.start_ns)
+        );
+        assert_eq!(
+            session.drops().counters(),
+            AudioDropCounters {
+                capture: 2,
+                forward: 0
+            }
+        );
+        audio.flush_playback().await.unwrap();
     }
 
     #[tokio::test]

@@ -73,55 +73,6 @@ pub(super) fn window_coverage(
 }
 
 #[cfg(any(windows, test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CoverageBlock {
-    ProtectedFocus,
-    UnverifiedHud,
-    ProtectedWindowOverlap,
-    EnumerationFailed,
-}
-
-#[cfg(any(windows, test))]
-impl CoverageBlock {
-    pub(crate) const fn message(self) -> &'static str {
-        match self {
-            Self::ProtectedFocus => "Protected input field is focused",
-            Self::UnverifiedHud => "Unverified DeskDive HUD capture exclusion",
-            Self::ProtectedWindowOverlap => {
-                "Protected content window overlaps the selected display"
-            }
-            Self::EnumerationFailed => "Desktop window enumeration failed",
-        }
-    }
-}
-
-/// Classifies a visible, non-minimized top-level window for coverage safety.
-/// Check `is_hud_layer` before `cloaked` so an unverified DeskDive HUD fails
-/// closed even while cloaked. A cloaked non-HUD protected window renders no
-/// pixels on screen. Missing bounds (`None`) fail closed.
-#[cfg(any(windows, test))]
-pub(crate) fn classify_coverage_window(
-    is_hud_layer: bool,
-    hud_proven: bool,
-    has_protected_affinity: bool,
-    cloaked: bool,
-    overlaps_source: Option<bool>,
-) -> Option<CoverageBlock> {
-    if is_hud_layer {
-        return (!hud_proven).then_some(CoverageBlock::UnverifiedHud);
-    }
-    if has_protected_affinity {
-        if cloaked {
-            return None;
-        }
-        if overlaps_source != Some(false) {
-            return Some(CoverageBlock::ProtectedWindowOverlap);
-        }
-    }
-    None
-}
-
-#[cfg(any(windows, test))]
 pub(super) fn web_url(input: &str) -> Result<String, DesktopError> {
     if input.trim() != input
         || input.contains(char::is_control)
@@ -1187,72 +1138,5 @@ mod tests {
         assert_eq!(start_app("EDITOR", &apps), Some("One!App"));
         assert_eq!(start_app("pho", &apps), None);
         assert_eq!(start_app("missing", &apps), None);
-    }
-
-    #[test]
-    fn coverage_classification_skips_cloaked_non_hud_and_keeps_hud_fail_closed() {
-        use CoverageBlock::*;
-        // Unverified DeskDive HUD fails closed even if DWM-cloaked.
-        assert_eq!(
-            classify_coverage_window(true, false, true, true, Some(false)),
-            Some(UnverifiedHud)
-        );
-        assert_eq!(
-            classify_coverage_window(true, false, false, false, None),
-            Some(UnverifiedHud)
-        );
-        assert_eq!(
-            classify_coverage_window(true, true, true, false, Some(true)),
-            None
-        );
-        // Cloaked non-HUD protected windows render no pixels on screen.
-        assert_eq!(
-            classify_coverage_window(false, false, true, true, Some(true)),
-            None
-        );
-        assert_eq!(
-            classify_coverage_window(false, false, true, true, None),
-            None
-        );
-        // Non-cloaked protected windows fail closed on overlap or missing bounds.
-        assert_eq!(
-            classify_coverage_window(false, false, true, false, Some(true)),
-            Some(ProtectedWindowOverlap)
-        );
-        assert_eq!(
-            classify_coverage_window(false, false, true, false, None),
-            Some(ProtectedWindowOverlap)
-        );
-        assert_eq!(
-            classify_coverage_window(false, false, true, false, Some(false)),
-            None
-        );
-        // Unprotected normal windows pass.
-        assert_eq!(
-            classify_coverage_window(false, false, false, false, Some(true)),
-            None
-        );
-        // Privacy-safe messages stay distinct and non-empty.
-        let messages = [
-            ProtectedFocus.message(),
-            UnverifiedHud.message(),
-            ProtectedWindowOverlap.message(),
-            EnumerationFailed.message(),
-        ];
-        for msg in messages {
-            assert!(!msg.is_empty());
-        }
-        assert!(ProtectedFocus.message().contains("Protected input field"));
-        assert!(UnverifiedHud.message().contains("Unverified DeskDive HUD"));
-        assert!(
-            ProtectedWindowOverlap
-                .message()
-                .contains("Protected content window")
-        );
-        assert!(
-            EnumerationFailed
-                .message()
-                .contains("Desktop window enumeration failed")
-        );
     }
 }

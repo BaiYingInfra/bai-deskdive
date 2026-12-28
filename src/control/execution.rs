@@ -1,4 +1,4 @@
-//! One Owner-issued step survives admission, review, dispatch and verification.
+//! A single Owner-issued step spans admission, dispatch and verification.
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -74,6 +74,7 @@ impl ResultMsg {
 
 pub(super) struct Policy {
     pub gate: PolicyGate,
+    pub regions: Arc<crate::desktop::RegionMap>,
     pub background: Option<native::BackgroundActions>,
     state: Mutex<PolicyState>,
     source: EntrySource,
@@ -82,6 +83,7 @@ pub(super) struct Policy {
 
 impl Policy {
     pub fn new(config: &ControlConfig, desktop: &dyn DesktopBackend) -> Self {
+        desktop.configure_boundaries(&config.boundaries);
         let source = match desktop.capabilities().intervention.map(|c| c.source) {
             Some(InterventionSource::QuartzEventTap) => EntrySource::Ax,
             Some(InterventionSource::Win32LowLevelHook) => EntrySource::Uia,
@@ -90,19 +92,18 @@ impl Policy {
             _ => EntrySource::AtSpi,
         };
         Self {
+            regions: Arc::new(crate::desktop::RegionMap::new(
+                &config.boundaries.blocked_regions,
+            )),
             background: native::BackgroundActions::new(config, desktop),
             gate: PolicyGate {
-                settings: config.policy.clone(),
+                settings: config.boundaries.clone(),
                 revision: 1,
             },
-            state: Mutex::new(PolicyState::for_desktop(config.unknown_text_focus, source)),
+            state: Mutex::new(PolicyState::for_desktop(source)),
             source,
             started: Instant::now(),
         }
-    }
-
-    pub fn requires_clear(&self) -> bool {
-        self.source == EntrySource::Ax || self.gate.settings.require_verified_non_protected_entry
     }
 
     pub(super) fn remember_protected(&self, binding: SurfaceBindingRef, window: WindowIdentity) {
@@ -134,7 +135,7 @@ impl Policy {
         .await
     }
 
-    fn has_app_rules(&self) -> bool {
+    pub(super) fn has_app_rules(&self) -> bool {
         self.gate.has_app_rules(&self.state.lock().unwrap())
     }
 
@@ -167,24 +168,12 @@ impl Policy {
             },
         }
     }
-
-    pub fn check_entry(
-        &self,
-        a: &Attempt,
-        live: &TextEntryEvidence,
-    ) -> Result<PolicyDecision, RefusalCode> {
-        let bound = a.bound.get().ok_or(RefusalCode::EntryEvidenceRequired)?;
-        let mut request = bound.request().clone();
-        request.entry = Some(self.entry(live, request.target.evidence.foreground.clone()));
-        self.gate
-            .recheck(&mut self.state.lock().unwrap(), bound, &request)
-    }
 }
 
 pub(super) struct Progress {
     pub evidence: EvidenceRefs,
     pub dispatch: DispatchDisposition,
-    pub decision: Option<PolicyDecision>,
+    pub decision: Option<BoundaryDecision>,
     pub defer_proposal: bool,
     pub refusal: Option<RefusalCode>,
     pub received: Option<bool>,
@@ -255,12 +244,14 @@ impl Attempt {
         let decision = bound.decision();
         self.progress.lock().unwrap().decision = Some(decision);
         match decision {
-            PolicyDecision::Pass => Ok(()),
-            PolicyDecision::Deny(reason) => Err(self.refuse(reason.refusal_code())),
-            PolicyDecision::RequireReview { .. } => {
-                Err(self.refuse(RefusalCode::ConfirmationUnavailable))
-            }
+            BoundaryDecision::Allow => Ok(()),
+            BoundaryDecision::Deny(reason) => Err(self.refuse(reason.refusal_code())),
         }
+    }
+
+    pub(super) fn deny(&self, reason: PolicyReason) -> ControlError {
+        self.progress.lock().unwrap().decision = Some(BoundaryDecision::Deny(reason));
+        self.refuse(reason.refusal_code())
     }
 
     pub(super) fn refuse_probe(&self, code: RefusalCode) -> ControlError {
@@ -313,6 +304,7 @@ impl RefusalCode {
         match self {
             Self::ConfirmationUnavailable => crate::ui_copy::ERR_REVIEW_UNAVAILABLE,
             Self::PolicyDenied => "policy_denied",
+            Self::BoundaryUnresolved => "boundary_unresolved",
             Self::PolicyUnavailable => "policy_unavailable",
             Self::StaleTarget => "stale_target",
             Self::EntryEvidenceRequired => "entry_evidence_required",
@@ -366,7 +358,7 @@ impl DragSample {
     pub fn permitted(&self) -> bool {
         self.bound
             .as_ref()
-            .is_none_or(|bound| bound.decision() == PolicyDecision::Pass)
+            .is_none_or(|bound| bound.decision() == BoundaryDecision::Allow)
     }
 
     pub fn accept(&self, attempt: &Attempt) -> Result<(), ControlError> {
@@ -466,7 +458,7 @@ impl Work {
             target.evidence.geometry = None;
         }
         let destination = if let PolicyAction::Native(ResolvedStep::FocusWindow(query)) = action
-            && (self.policy.has_app_rules() || self.policy.gate.settings.external.is_some())
+            && (self.policy.has_app_rules() || self.policy.gate.settings.protect_password_managers)
             && let Some(windows) = self.wait(self.desktop.list_windows()).await?
             && let crate::desktop::FocusMatch::Unique(w) =
                 crate::desktop::focus::pick_focus_window(&windows, query)
@@ -497,7 +489,7 @@ impl Work {
         &self,
         frame: &Observation,
         pin: &ResolvedAction,
-    ) -> Result<PolicyDecision, ControlError> {
+    ) -> Result<BoundaryDecision, ControlError> {
         let a = self.attempt.as_ref().expect("admitted step");
         if let Some(bound) = a.bound.get() {
             return Ok(bound.decision());
@@ -527,7 +519,7 @@ impl Work {
         frame: &Observation,
         action: PolicyAction,
         anchor: Option<(i32, i32)>,
-    ) -> Result<PolicyDecision, ControlError> {
+    ) -> Result<BoundaryDecision, ControlError> {
         let a = self.attempt.as_ref().expect("admitted step");
         let (target, destination) = self.policy_target(frame, anchor, &action).await?;
         let entry = self
@@ -544,7 +536,7 @@ impl Work {
                 .as_ref()
                 .is_some_and(|w| w.id == *window_id && w.app.as_ref() == Some(application))
         {
-            return Err(ControlError::ReviewRejected(ReviewRejection::FocusChanged));
+            return Err(a.refuse(RefusalCode::StaleTarget));
         }
         {
             let mut p = a.progress.lock().unwrap();
@@ -559,33 +551,28 @@ impl Work {
             entry,
             expires_at: a.deadline,
         };
-        let bound = self.bind_policy(a, request).await?;
+        let bound = self.bind_policy(a, frame, request)?;
         let decision = bound.decision();
         let _ = a.bound.set(bound);
         Ok(decision)
     }
 
-    async fn probe_policy(&self, request: PolicyRequest) -> BoundDecision {
-        let decision = self.policy.gate.evaluate(
+    fn probe_policy(&self, frame: &Observation, request: PolicyRequest) -> BoundDecision {
+        self.policy.gate.evaluate_on(
             &mut self.policy.state.lock().unwrap(),
             request,
-            Some(Arc::new(crate::subprocess::OsSupervisor)),
-            self.ctx.cancellation_token.clone(),
-        );
-        decision.await
+            Some((&self.policy.regions, frame)),
+        )
     }
 
-    async fn bind_policy(
+    fn bind_policy(
         &self,
         a: &Attempt,
+        frame: &Observation,
         request: PolicyRequest,
     ) -> Result<BoundDecision, ControlError> {
-        let bound = self.probe_policy(request).await;
-        let decision = bound.decision();
-        a.progress.lock().unwrap().decision = Some(decision);
-        if let PolicyDecision::Deny(reason) = decision {
-            return Err(a.refuse(reason.refusal_code()));
-        }
+        let bound = self.probe_policy(frame, request);
+        a.accept_sample(&bound)?;
         Ok(bound)
     }
 
@@ -615,15 +602,20 @@ impl Work {
             *end = to;
             let destination = self.probe_target(frame, Some(to.point)).await?;
             request.destination.clone_from(&destination.evidence.hit);
-            let bound = self.probe_policy(request).await;
-            let source = if bound.decision() == PolicyDecision::Pass {
+            let bound = self.probe_policy(frame, request);
+            let source = if bound.decision() == BoundaryDecision::Allow {
                 let source = self.probe_target(frame, pickup.target.anchor).await?;
                 self.check_pins(&source, Some(&destination)).await?;
                 let mut live = bound.request().clone();
                 live.target.evidence.clone_from(&source.evidence);
-                self.policy
-                    .gate
-                    .recheck(&mut self.policy.state.lock().unwrap(), &bound, &live)?;
+                if let BoundaryDecision::Deny(reason) = self.policy.gate.recheck_on(
+                    &mut self.policy.state.lock().unwrap(),
+                    &bound,
+                    &live,
+                    Some((&self.policy.regions, frame)),
+                )? {
+                    return Err(reason.refusal_code());
+                }
                 source
             } else {
                 pickup.target.clone()
@@ -655,6 +647,7 @@ impl Work {
 
     pub(super) fn probe_wheel<'a>(
         &'a self,
+        frame: &'a Observation,
         sample: &'a DragSample,
         target: ResolvedTarget,
         delta: i32,
@@ -662,17 +655,18 @@ impl Work {
     ) -> futures::future::BoxFuture<'a, Result<BoundDecision, RefusalCode>> {
         Box::pin(async move {
             let a = self.attempt.as_ref().expect("admitted drag");
-            let bound = self
-                .probe_policy(PolicyRequest {
+            let bound = self.probe_policy(
+                frame,
+                PolicyRequest {
                     step: a.step.clone(),
                     action: PolicyAction::Native(ResolvedStep::Scroll { target, delta }),
                     target: sample.destination.clone(),
                     destination: None,
                     entry: None,
                     expires_at: a.deadline,
-                })
-                .await;
-            if bound.decision() == PolicyDecision::Pass {
+                },
+            );
+            if bound.decision() == BoundaryDecision::Allow {
                 if Instant::now() < approach {
                     tokio::time::sleep_until(approach).await;
                 }
@@ -741,10 +735,7 @@ impl Work {
             entry: None,
             expires_at: a.deadline,
         };
-        let bound = self.bind_policy(a, request).await?;
-        if bound.decision() != PolicyDecision::Pass {
-            return Err(a.refuse(RefusalCode::ConfirmationUnavailable));
-        }
+        let bound = self.bind_policy(a, frame, request)?;
         if matches!(&drag.request().action,
             PolicyAction::Native(ResolvedStep::Drag { to, .. }) if Some(to.point) == anchor)
         {
@@ -757,35 +748,6 @@ impl Work {
         } else {
             Ok(self.preflight_bound(frame, anchor, &bound).await?.0)
         }
-    }
-
-    pub async fn recheck_policy_target(&self, frame: &Observation) -> Result<(), ControlError> {
-        let Some(a) = &self.attempt else {
-            return Ok(());
-        };
-        let bound = a.bound.get().ok_or(ControlError::ReviewRejected(
-            ReviewRejection::EvidenceUnavailable,
-        ))?;
-        let mut live = bound.request().clone();
-        let (target, destination) = self
-            .policy_target(frame, live.target.anchor, &live.action)
-            .await?;
-        live.target.evidence = target.evidence;
-        live.destination = destination;
-        self.policy
-            .gate
-            .recheck(&mut self.policy.state.lock().unwrap(), bound, &live)
-            .map_err(|code| {
-                a.refuse(code);
-                ControlError::ReviewRejected(match code {
-                    RefusalCode::EntryEvidenceRequired | RefusalCode::ProtectedEntry => {
-                        ReviewRejection::EntryBlocked
-                    }
-                    RefusalCode::StaleTarget => ReviewRejection::TargetChanged,
-                    _ => ReviewRejection::AuthorityLost,
-                })
-            })?;
-        Ok(())
     }
 
     pub async fn preflight(
@@ -868,10 +830,19 @@ impl Work {
         if anchor != live.target.anchor && !self.continuous {
             return Err(a.refuse(RefusalCode::StaleTarget));
         }
-        self.policy
+        let decision = self
+            .policy
             .gate
-            .recheck(&mut self.policy.state.lock().unwrap(), bound, &live)
+            .recheck_on(
+                &mut self.policy.state.lock().unwrap(),
+                bound,
+                &live,
+                Some((&self.policy.regions, frame)),
+            )
             .map_err(|code| a.refuse(code))?;
+        if let BoundaryDecision::Deny(reason) = decision {
+            return Err(a.deny(reason));
+        }
         if at_drop {
             return Ok((drop_target.expect("drag endpoint"), None));
         }

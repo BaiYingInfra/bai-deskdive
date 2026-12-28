@@ -9,22 +9,23 @@ use cpal::{Error, ErrorKind, SupportedStreamConfig, SupportedStreamConfigRange};
 use tokio::sync::mpsc;
 
 use super::{
-    AudioError, AudioTap, CaptureEvent, PACKET_TIMEOUT, Pcm, TAP_MIC_RATE_HZ, VoiceDeviceState,
-    microphone, monitor,
+    AudioError, AudioSession, CaptureEvent, CaptureTx, PACKET_TIMEOUT, TAP_MIC_RATE_HZ,
+    VoiceDeviceState, microphone, monitor,
 };
 
-type Frames = mpsc::Sender<Result<Pcm, AudioError>>;
-
 pub(in crate::audio) async fn capture(
-    tx: Frames,
+    tx: CaptureTx,
     device: Option<String>,
-    tap: Option<Arc<AudioTap>>,
+    session: Arc<AudioSession>,
     state: Arc<Mutex<VoiceDeviceState>>,
 ) {
     supervise(
         &tx,
-        |events, stalled| microphone(tx.clone(), device.clone(), events, tap.clone(), stalled),
-        move |next| {
+        |events, stalled| microphone(tx.clone(), device.clone(), events, session.clone(), stalled),
+        |next| {
+            if !matches!(next, VoiceDeviceState::Healthy) {
+                session.set_topology(&Default::default(), None, None);
+            }
             *state.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
             let (state, attempt) = match next {
                 VoiceDeviceState::Healthy => ("healthy", None),
@@ -38,7 +39,7 @@ pub(in crate::audio) async fn capture(
 }
 
 async fn supervise<S, F: Future<Output = Result<S, Error>>>(
-    tx: &Frames,
+    tx: &CaptureTx,
     mut open: impl FnMut(mpsc::Sender<CaptureEvent>, bool) -> F,
     mut changed: impl FnMut(VoiceDeviceState),
 ) {
@@ -146,6 +147,7 @@ pub(super) fn negotiate<S, I: IntoIterator<Item = SupportedStreamConfigRange>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::TimedPcm;
     use cpal::SampleFormat;
     use std::future::ready;
 
@@ -157,13 +159,17 @@ mod tests {
             &tx,
             |events, _| {
                 events.try_send(Ok(())).unwrap();
-                tx.try_send(Ok(vec![42])).unwrap();
+                tx.try_send(Ok(TimedPcm {
+                    samples: vec![42],
+                    interval: Default::default(),
+                }))
+                .unwrap();
                 ready(Ok(events))
             },
             |state| states.push(state),
         );
         tokio::join!(task, async {
-            assert_eq!(rx.recv().await.unwrap().unwrap(), [42]);
+            assert_eq!(rx.recv().await.unwrap().unwrap().samples, [42]);
             drop(rx);
         });
         assert_eq!(states, [VoiceDeviceState::Healthy]);
@@ -188,14 +194,18 @@ mod tests {
                 formats.push(config.sample_format());
                 if config.sample_format() == SampleFormat::I16 {
                     events.try_send(Ok(())).unwrap();
-                    tx.try_send(Ok(vec![0; 320])).unwrap();
+                    tx.try_send(Ok(TimedPcm {
+                        samples: vec![0; 320],
+                        interval: Default::default(),
+                    }))
+                    .unwrap();
                 }
                 ready(Ok(events))
             },
             |_| {},
         );
         let user = async {
-            assert_eq!(rx.recv().await.unwrap().unwrap(), [0; 320]);
+            assert_eq!(rx.recv().await.unwrap().unwrap().samples, [0; 320]);
             drop(rx);
         };
         tokio::join!(task, user);
@@ -255,7 +265,11 @@ mod tests {
                     2 => return ready(Err(ErrorKind::DeviceBusy.into())),
                     _ => {
                         events.try_send(Ok(())).unwrap();
-                        tx.try_send(Ok(vec![42])).unwrap();
+                        tx.try_send(Ok(TimedPcm {
+                            samples: vec![42],
+                            interval: Default::default(),
+                        }))
+                        .unwrap();
                     }
                 }
                 ready(Ok(events))
@@ -263,7 +277,7 @@ mod tests {
             |state| states.push(state),
         );
         let user = async {
-            assert_eq!(rx.recv().await.unwrap().unwrap(), [42]);
+            assert_eq!(rx.recv().await.unwrap().unwrap().samples, [42]);
             drop(rx);
         };
         tokio::join!(task, user);

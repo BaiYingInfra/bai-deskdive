@@ -11,7 +11,12 @@ use reqwest::{
     header::{CONTENT_TYPE, HeaderMap, HeaderValue},
 };
 use serde_json::Value;
-use tokio::{net::TcpStream, sync::mpsc, time::sleep_until};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    sync::mpsc,
+    time::sleep_until,
+};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
     tungstenite::{
@@ -99,11 +104,32 @@ where
 
 pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-fn transport_error(
+pub(in crate::models) fn transport_error(
     message: &'static str,
     mut error: &(dyn std::error::Error + 'static),
 ) -> ModelError {
+    let https = error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(|e| e.is_connect() && e.url().is_some_and(|url| url.scheme() == "https"));
     loop {
+        if https && let Some(io) = error.downcast_ref::<io::Error>() {
+            if let Some(source) = io.get_ref()
+                && io.kind() != io::ErrorKind::InvalidData
+            {
+                error = source;
+                continue;
+            }
+            if io.kind() == io::ErrorKind::InvalidData {
+                return ModelError::Transport(format!("{message}: TLS handshake failed"));
+            }
+        }
+        if https && !error.is::<reqwest::Error>() && error.to_string().contains("certificate") {
+            return ModelError::Transport(format!("{message}: TLS handshake failed"));
+        }
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        if error.is::<native_tls::Error>() {
+            return ModelError::Transport(format!("{message}: TLS handshake failed"));
+        }
         if let Some(os_error) = error
             .downcast_ref::<io::Error>()
             .and_then(io::Error::raw_os_error)
@@ -339,7 +365,7 @@ impl Transport {
             .await
             .map_err(|e| transport_error("Realtime capability request failed", &e))?;
         if !response.status().is_success() {
-            return Err(http_error(response).await);
+            return Err(http_error(response).await.error);
         }
         const LIMIT: usize = 64 * 1024;
         let mut body = Vec::new();
@@ -478,6 +504,14 @@ async fn ws_attempt(
                 WsError::Http(response) => Some(response.status().as_u16()),
                 _ => None,
             };
+            if url.scheme() == "wss"
+                && matches!(&error, WsError::Io(e) if e.kind() == io::ErrorKind::InvalidData)
+            {
+                return (
+                    ModelError::Transport("WebSocket TLS handshake failed".into()),
+                    false,
+                );
+            }
             let (message, retryable) = handshake_error(error);
             let error = match status {
                 Some(status) => ModelError::Http { status, message },
@@ -488,6 +522,9 @@ async fn ws_attempt(
 }
 
 fn handshake_error(error: WsError) -> (String, bool) {
+    if matches!(error, WsError::Tls(_)) {
+        return ("WebSocket TLS handshake failed".into(), false);
+    }
     if let WsError::Http(response) = error {
         let code = response.status().as_u16();
         let message = match code {
@@ -556,7 +593,40 @@ fn error_label(value: &Value) -> Option<String> {
     Some(label.to_owned())
 }
 
+// Never include the provider's free-form message, credentials or voice name.
+fn exhausted_quota(error: &Value) -> bool {
+    ["code", "type", "status"].iter().any(|field| {
+        matches!(
+            error[*field].as_str(),
+            Some(
+                "insufficient_quota"
+                    | "quota_exceeded"
+                    | "QUOTA_EXCEEDED"
+                    | "billing_hard_limit_reached"
+                    | "insufficient_balance"
+            )
+        )
+    }) || error["message"].as_str().is_some_and(|message| {
+        let message = message.to_ascii_lowercase();
+        message.contains("exceeded your current quota") || message.contains("insufficient quota")
+    })
+}
+
+fn voice_error(error: &Value) -> bool {
+    error["param"] == "voice"
+        || matches!(
+            error["code"].as_str(),
+            Some("invalid_voice" | "voice_not_found" | "unsupported_voice")
+        )
+}
+
 pub(in crate::models) fn provider_message(prefix: &str, error: &Value) -> String {
+    if exhausted_quota(error) {
+        return format!("{prefix} (quota exhausted)");
+    }
+    if voice_error(error) {
+        return format!("{prefix} (voice unavailable)");
+    }
     match error_label(&error["code"]).or_else(|| error_label(&error["type"])) {
         Some(label) => format!("{prefix} ({label})"),
         None => prefix.to_owned(),
@@ -580,15 +650,24 @@ fn check_error(value: &Value, prefix: &str) -> Result<(), ModelError> {
     )
 }
 
-async fn http_error(response: reqwest::Response) -> ModelError {
-    let code = response.status().as_u16();
-    let status = format!("HTTP {code}");
+pub(in crate::models) async fn http_error(response: reqwest::Response) -> AttemptError {
+    let status = response.status().as_u16();
+    let path = response.url().path();
+    let voice = if path.ends_with("/audio/speech") {
+        "Voice synthesis: "
+    } else if path.ends_with("/audio/transcriptions") {
+        "Voice transcription: "
+    } else {
+        ""
+    };
+    let prefix = format!("{voice}HTTP {status}");
     // The transcription streaming probe needs only the status to retry.
-    if matches!(code, 400 | 422 | 501) && response.url().path().ends_with("/audio/transcriptions") {
+    if matches!(status, 400 | 422 | 501) && path.ends_with("/audio/transcriptions") {
         return ModelError::Http {
-            status: code,
-            message: status,
-        };
+            status,
+            message: prefix,
+        }
+        .into();
     }
     let mut body = Vec::new();
     let mut reader = response
@@ -596,19 +675,23 @@ async fn http_error(response: reqwest::Response) -> ModelError {
         .map_err(io::Error::other)
         .into_async_read()
         .take(4096);
+    let mut error = Value::Null;
     if reader.read_to_end(&mut body).await.is_ok()
-        && let Ok(value) = trace::json("http_error", None, body.len(), || {
-            serde_json::from_slice(&body)
+        && let Ok(mut value) = trace::json("http_error", None, body.len(), || {
+            serde_json::from_slice::<Value>(&body)
         })
     {
-        return ModelError::Http {
-            status: code,
-            message: provider_message(&status, &value["error"]),
-        };
+        error = value.get_mut("error").map(Value::take).unwrap_or(value);
     }
-    ModelError::Http {
-        status: code,
-        message: status,
+    let limited = status == 429 && !exhausted_quota(&error) && !voice_error(&error);
+    let message = if limited {
+        format!("{prefix} (rate limit)")
+    } else {
+        provider_message(&prefix, &error)
+    };
+    AttemptError {
+        error: ModelError::Http { status, message },
+        limited,
     }
 }
 
@@ -623,7 +706,10 @@ pub(in crate::models) async fn ping(socket: &mut Socket) -> Result<(), ModelErro
         .map_err(ws_error)
 }
 
-pub async fn send(socket: &mut Socket, value: Value) -> Result<(), ModelError> {
+pub async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    value: Value,
+) -> Result<(), ModelError> {
     socket
         .send(Message::text(value.to_string()))
         .await
@@ -632,8 +718,8 @@ pub async fn send(socket: &mut Socket, value: Value) -> Result<(), ModelError> {
 
 // Realtime endpoints may echo a credential even in a string error code.
 // Only a numeric HTTP status is safe to retain from a rejected event.
-pub(in crate::models) async fn receive_live(
-    socket: &mut Socket,
+pub(in crate::models) async fn receive_live<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
 ) -> Result<Option<Value>, ModelError> {
     let value = receive_packet(socket).await?;
     if let Some(event) = &value
@@ -642,7 +728,16 @@ pub(in crate::models) async fn receive_live(
         let code = event["error"]["code"]
             .as_u64()
             .or_else(|| event["code"].as_u64());
+        let detail = if event["error"].is_object() {
+            &event["error"]
+        } else {
+            event
+        };
         let message = match code {
+            _ if exhausted_quota(detail) => "Provider quota exhausted".to_owned(),
+            _ if voice_error(detail) => "Provider voice unavailable".to_owned(),
+            Some(429) => "Provider rate limit exceeded (429)".to_owned(),
+            _ if rate_limited(detail) => "Provider rate limit exceeded".to_owned(),
             Some(status @ 100..=599) => format!("Provider rejected the request ({status})"),
             _ => "Provider rejected the request".to_owned(),
         };
@@ -662,7 +757,9 @@ pub async fn receive(socket: &mut Socket) -> Result<Option<Value>, ModelError> {
     Ok(value)
 }
 
-async fn receive_packet(socket: &mut Socket) -> Result<Option<Value>, ModelError> {
+async fn receive_packet<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+) -> Result<Option<Value>, ModelError> {
     while let Some(message) = socket.next().await {
         match message.map_err(ws_error)? {
             Message::Close(Some(frame)) if frame.code != CloseCode::Normal => {
@@ -712,6 +809,15 @@ impl From<ModelError> for AttemptError {
     }
 }
 
+fn rate_limited(value: &Value) -> bool {
+    ["code", "type"].iter().any(|field| {
+        matches!(
+            value[*field].as_str(),
+            Some("rate_limit_exceeded" | "rate_limit_error" | "rate_limit")
+        )
+    })
+}
+
 impl AttemptError {
     pub(in crate::models) fn non_retryable(mut self) -> Self {
         self.limited = false;
@@ -719,13 +825,9 @@ impl AttemptError {
     }
 
     pub(in crate::models) fn provider(error: ModelError, value: &Value) -> Self {
-        let limited = [&value["code"], &value["type"]].iter().any(|v| {
-            v.as_u64() == Some(429)
-                || matches!(
-                    v.as_str(),
-                    Some("429" | "rate_limit_exceeded" | "rate_limit_error" | "rate_limit")
-                )
-        });
+        let limited = !exhausted_quota(value)
+            && !voice_error(value)
+            && (rate_limited(value) || value["code"] == 429 || value["code"] == "429");
         Self { error, limited }
     }
 }
@@ -768,11 +870,7 @@ impl Records {
         let response = response.map_err(|e| transport_error("HTTP request failed", &e))?;
         trace::http_status(response.status().as_u16());
         if !response.status().is_success() {
-            let limited = response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS;
-            return Err(AttemptError {
-                error: http_error(response).await,
-                limited,
-            });
+            return Err(http_error(response).await);
         }
         let single = response
             .headers()
@@ -1035,7 +1133,7 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::ZERO);
         let ctx = Ctx {
             budget: None,
-            execution_mode: Default::default(),
+            task_kind: Default::default(),
             command_origin: None,
             memory: Default::default(),
             session_id: "deadline".into(),

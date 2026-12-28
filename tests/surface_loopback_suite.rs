@@ -7,11 +7,11 @@ pub mod fixtures;
 pub mod support;
 
 use deskdive::{
-    config::{AppConfig, ExternalPolicy, SurfaceSource},
+    config::{AppConfig, SurfaceSource},
     control::{
-        Action, ActionPacing, DispatchDisposition, Effect, ExecutionMode, GrantOwner, HeldGroup,
-        HeldInputState, HeldKeys, HoldSpec, InterventionKind, PauseCause, RefusalCode, ResultMsg,
-        SessionState, Update,
+        Action, ActionPacing, DispatchDisposition, Effect, GrantOwner, HeldGroup, HeldInputState,
+        HeldKeys, HoldSpec, InterventionKind, PauseCause, RefusalCode, SessionState, TaskKind,
+        Update,
     },
     desktop::{
         CheckResult, CoordinateSpace, DesktopBackend, FakeDesktop, InputKind, MonitorInfo,
@@ -56,7 +56,7 @@ fn held_clear(fact: &Fact) -> bool {
         if held_inputs.state == HeldInputState::Known && held_inputs.keys == 0 && held_inputs.buttons == 0 && held_inputs.modifiers == 0 && held_inputs.unresolved == 0)
 }
 
-async fn external_rig(path: Path, wire: &WireAdapter, mode: ExecutionMode, companion: bool) -> Rig {
+async fn external_rig(path: Path, wire: &WireAdapter, mode: TaskKind, companion: bool) -> Rig {
     let mut config = app(mode);
     config.surface.source = SurfaceSource::External;
     config.surface.external = Some(wire.settings.clone());
@@ -128,7 +128,7 @@ fn hold() -> ExternalAction {
 async fn gate_01_hud_command_handoff(path: Path) {
     use deskdive::surface::{ConnectionBinding, ConnectionScope};
     use tokio::io::AsyncReadExt;
-    let mut rig = Rig::native(path, app(ExecutionMode::StepConfirm)).await;
+    let mut rig = Rig::native(path, app(TaskKind::Run)).await;
     let caps = rig.register().await;
     let other = caps.client_scope;
     rig.listen();
@@ -198,8 +198,8 @@ async fn gate_01_hud_command_handoff(path: Path) {
     rig.close().await;
 }
 
-async fn gate_01_crop_confirm_post_action_finish(path: Path) {
-    let rig = Rig::native(path, app(ExecutionMode::StepConfirm)).await;
+async fn gate_01_crop_post_action_finish(path: Path) {
+    let rig = Rig::native(path, app(TaskKind::Run)).await;
     let client = rig.register().await.client_scope;
     let origin = rig.begin(client, 1).await;
     coding_flow(&rig, client, origin.turn_id, 2).await;
@@ -242,13 +242,9 @@ async fn coding_flow(rig: &Rig, client: ClientId, turn_id: u64, request_id: u64)
     if let R::Act { action, .. } = &mut request {
         action.coordinates = CoordinateSpace::ViewNormalized(viewport.view_id);
     }
-    let SubmissionOutcome::Reviewing(id) = submitted(rig.request(request).await) else {
-        panic!("click must require local review")
-    };
-    assert!(rig.io.applied.lock().unwrap().is_empty());
-    let result = rig.confirm(id.0).await;
+    let result = submitted(rig.request(request).await);
     assert!(
-        matches!(result, ResultMsg::Executed { .. } | ResultMsg::Verified(_)),
+        matches!(result, SubmissionOutcome::Applied { .. }),
         "{result:?}"
     );
     assert_eq!(rig.io.applied.lock().unwrap().len(), 1);
@@ -265,19 +261,12 @@ async fn coding_flow(rig: &Rig, client: ClientId, turn_id: u64, request_id: u64)
     );
     assert_eq!(rig.host.status().await.unwrap().state, SessionState::Ready);
     let facts = rig.facts(client).await;
-    assert!(facts.iter().any(|f| matches!(
-        f,
-        Fact::ReviewSettled {
-            disposition: deskdive::session_events::ReviewDisposition::Accepted,
-            ..
-        }
-    )));
     assert!(facts.iter().any(|f| matches!(f, Fact::ActuationSettled { dispatch: DispatchDisposition::Dispatched, evidence, .. } if evidence.dispatched_against.is_some())));
 }
 
 async fn gate_02_allowlist(path: Path) {
-    let mut config = app(ExecutionMode::Standard);
-    config.policy.allowed_apps = vec!["Other".into()];
+    let mut config = app(TaskKind::Run);
+    config.boundaries.only_apps = vec!["Other".into()];
     let desktop = fake();
     let rig = fake_rig(path, config, desktop.clone()).await;
     let client = rig.register().await.client_scope;
@@ -290,73 +279,12 @@ async fn gate_02_allowlist(path: Path) {
     assert!(rig.facts(client).await.iter().any(|f| matches!(
         f,
         Fact::PolicyEvaluated {
-            decision: deskdive::control::PolicyDecision::Deny(
+            decision: deskdive::control::BoundaryDecision::Deny(
                 deskdive::control::PolicyReason::AppNotAllowed
             ),
             ..
         }
     )));
-    rig.close().await;
-}
-
-async fn gate_02_evaluator_escalates(path: Path) {
-    let dir = tempfile::tempdir().unwrap();
-    let (program, args) = adapter::worker_command(dir.path(), "require_review");
-    let mut config = app(ExecutionMode::Standard);
-    config.policy.allowed_apps = vec!["Editor".into()];
-    config.policy.external = Some(ExternalPolicy { program, args });
-    let desktop = fake();
-    let rig = fake_rig(path, config, desktop.clone()).await;
-    let client = rig.register().await.client_scope;
-    rig.observe(client).await;
-    let outcome = rig.submit(click(1)).await;
-    assert!(
-        !adapter::entries(dir.path()).is_empty(),
-        "configured evaluator was not invoked: {outcome:?}"
-    );
-    assert!(
-        matches!(outcome, SubmissionOutcome::Reviewing(_)),
-        "require_review from real LF-framed evaluator: {outcome:?}"
-    );
-    assert!(rig.facts(client).await.iter().any(|f| matches!(
-        f,
-        Fact::PolicyEvaluated {
-            decision: deskdive::control::PolicyDecision::RequireReview,
-            ..
-        }
-    )));
-    assert!(desktop.recorded().is_empty());
-    let SubmissionOutcome::Reviewing(id) = outcome else {
-        unreachable!()
-    };
-    desktop.set_active_window(Some(WindowInfo {
-        app: Some("Other".into()),
-        ..window("other", monitor("primary", 0).bounds)
-    }));
-    assert!(matches!(rig.confirm(id.0).await, ResultMsg::Failed(_)));
-    assert!(desktop.recorded().is_empty());
-    rig.close().await;
-}
-
-async fn gate_02_focus_shift_during_review(path: Path) {
-    let mut config = app(ExecutionMode::StepConfirm);
-    config.policy.allowed_apps = vec!["Editor".into()];
-    let desktop = fake();
-    let rig = fake_rig(path, config, desktop.clone()).await;
-    let client = rig.register().await.client_scope;
-    rig.observe(client).await;
-    let outcome = rig.submit(click(1)).await;
-    let SubmissionOutcome::Reviewing(id) = outcome else {
-        panic!("expected review: {outcome:?}")
-    };
-    desktop.set_active_window(Some(WindowInfo {
-        app: Some("Other".into()),
-        ..window("other", monitor("primary", 0).bounds)
-    }));
-    let result = rig.confirm(id.0).await;
-    assert!(matches!(result, ResultMsg::Failed(_)), "{result:?}");
-    assert!(desktop.recorded().is_empty());
-    assert_eq!(rig.host.status().await.unwrap().state, SessionState::Paused);
     rig.close().await;
 }
 
@@ -400,7 +328,7 @@ fn assert_gap(events: &[deskdive::session_events::SessionEvent], after: u64) {
 }
 
 async fn gate_04_takeover_with_gap_and_pause_bracket(path: Path) {
-    let rig = Rig::native(path, app(ExecutionMode::Standard)).await;
+    let rig = Rig::native(path, app(TaskKind::Run)).await;
     let client = rig.register().await.client_scope;
     let cursor = overflow(&rig, client).await;
     let origin = rig.begin(client, 1).await;
@@ -464,14 +392,14 @@ async fn gate_04_takeover_with_gap_and_pause_bracket(path: Path) {
 
 async fn gate_05_companion_status_and_stop(path: Path) {
     let wire = WireAdapter::launch(Plan::default(), true, false).await;
-    let rig = external_rig(path, &wire, ExecutionMode::StepConfirm, true).await;
+    let rig = external_rig(path, &wire, TaskKind::Run, true).await;
     let caps = rig.register().await;
     assert_eq!(caps.surface.kind, SurfaceKind::ExternalControl);
     let client = caps.client_scope;
     let companion = rig.register().await.client_scope;
     rig.begin(client, 1).await;
     let view = rig.observe(client).await;
-    let SubmissionOutcome::Reviewing(_) = submitted(
+    let SubmissionOutcome::Applied { .. } = submitted(
         rig.request(act(
             client,
             2,
@@ -480,7 +408,7 @@ async fn gate_05_companion_status_and_stop(path: Path) {
         ))
         .await,
     ) else {
-        panic!("expected review")
+        panic!("expected one applied click")
     };
     let signal = |sequence, signal| R::Companion {
         client: companion,
@@ -492,8 +420,9 @@ async fn gate_05_companion_status_and_stop(path: Path) {
     else {
         panic!("compact status missing")
     };
-    assert_eq!(status.state, SessionState::Reviewing);
-    assert!(status.pending_review);
+    assert_eq!(status.state, rig.host.status().await.unwrap().state);
+    assert!(!status.pending_review);
+    assert!(status.handoff.is_some());
     let object = serde_json::to_value(status).unwrap();
     assert_eq!(object.as_object().unwrap().len(), 7);
     assert!(object.get("review").is_some());
@@ -514,13 +443,13 @@ async fn gate_05_companion_status_and_stop(path: Path) {
             .await
             .is_err()
     );
-    assert_eq!(wire.count("dispatch"), 0);
+    assert_eq!(wire.count("dispatch"), 1);
     rig.request(signal(3, CompanionSignal::Stop)).await;
     assert_eq!(
         rig.host.status().await.unwrap().state,
         SessionState::Terminated
     );
-    assert_eq!(wire.count("dispatch"), 0);
+    assert_eq!(wire.count("dispatch"), 1);
     assert_eq!(wire.desktop.native_attempts(), 0);
     rig.close().await;
 }
@@ -528,7 +457,7 @@ async fn gate_05_companion_status_and_stop(path: Path) {
 async fn gate_06_popup_during_glide_and_hover(path: Path) {
     for during_hover in [false, true] {
         let desktop = fake();
-        let mut config = app(ExecutionMode::Standard);
+        let mut config = app(TaskKind::Run);
         config.control.pacing = ActionPacing::Calm;
         let rig = fake_rig(path, config, desktop.clone()).await;
         let client = rig.register().await.client_scope;
@@ -621,7 +550,7 @@ async fn gate_06_sampled_press(path: Path) {
         .extend([CheckResult::Matched, CheckResult::Changed]);
     let rig = Rig::start(
         path,
-        app(ExecutionMode::Standard),
+        app(TaskKind::Run),
         io.clone(),
         io.clone(),
         io.clone(),
@@ -653,7 +582,7 @@ async fn gate_06_sampled_press(path: Path) {
 
 async fn gate_07_partial_second_click(path: Path) {
     let desktop = fake();
-    let rig = fake_rig(path, app(ExecutionMode::Standard), desktop.clone()).await;
+    let rig = fake_rig(path, app(TaskKind::Run), desktop.clone()).await;
     let client = rig.register().await.client_scope;
     let mut stream = desktop.events();
     let host = rig.host.clone();
@@ -700,24 +629,6 @@ async fn gate_07_partial_second_click(path: Path) {
     rig.close().await;
 }
 
-async fn gate_08_replaced_window_same_title(path: Path) {
-    let desktop = fake();
-    let rig = fake_rig(path, app(ExecutionMode::StepConfirm), desktop.clone()).await;
-    let SubmissionOutcome::Reviewing(id) = rig.submit(click(1)).await else {
-        panic!("expected review")
-    };
-    desktop.set_active_window(Some(window("editor-2", monitor("primary", 0).bounds)));
-    assert!(matches!(rig.confirm(id.0).await, ResultMsg::Failed(_)));
-    assert!(desktop.recorded().is_empty());
-    assert_eq!(
-        rig.host.status().await.unwrap().pause_cause,
-        Some(PauseCause::Review(
-            deskdive::control::ReviewRejection::FocusChanged
-        ))
-    );
-    rig.close().await;
-}
-
 async fn gate_09_concurrent_duplicate_changed_payload_lost_reply(path: Path) {
     let wire = WireAdapter::launch(
         Plan {
@@ -728,7 +639,7 @@ async fn gate_09_concurrent_duplicate_changed_payload_lost_reply(path: Path) {
         false,
     )
     .await;
-    let rig = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+    let rig = external_rig(path, &wire, TaskKind::Run, false).await;
     let client = rig.register().await.client_scope;
     rig.begin(client, 1).await;
     let view = rig.observe(client).await;
@@ -768,7 +679,7 @@ async fn gate_09_concurrent_duplicate_changed_payload_lost_reply(path: Path) {
 }
 
 async fn gate_09_eviction_and_restart(path: Path) {
-    let rig = Rig::native(path, app(ExecutionMode::Standard)).await;
+    let rig = Rig::native(path, app(TaskKind::Run)).await;
     let caps = rig.register().await;
     let client = caps.client_scope;
     let mut first = None;
@@ -803,7 +714,7 @@ async fn gate_09_eviction_and_restart(path: Path) {
     );
     let session = rig.host.status().await.unwrap().session_id;
     rig.close().await;
-    let restarted = Rig::native(path, app(ExecutionMode::Standard)).await;
+    let restarted = Rig::native(path, app(TaskKind::Run)).await;
     let next = restarted.register().await;
     assert_ne!(next.instance_id, caps.instance_id);
     assert_ne!(restarted.host.status().await.unwrap().session_id, session);
@@ -845,19 +756,14 @@ macro_rules! host_gates {
 
 host_gates!(real: [
     gate_01_hud_command_handoff,
-    gate_01_crop_confirm_post_action_finish,
+    gate_01_crop_post_action_finish,
     gate_02_allowlist,
-    gate_02_evaluator_escalates,
-    unattended_local_review_actions_require_confirmation,
-    unattended_evaluator_review_without_local_confirmation,
-    gate_02_focus_shift_during_review,
     gate_03_local_duplex_without_tools,
     gate_03_tool_free_unsolicited_click_refused,
     gate_04_takeover_with_gap_and_pause_bracket,
     gate_06_popup_during_glide_and_hover,
     gate_06_sampled_press,
     gate_07_partial_second_click,
-    gate_08_replaced_window_same_title,
     gate_09_eviction_and_restart,
     gate_10_semantic_selectors_and_stale_node,
     gate_10_blocked_snapshot_crash_and_protection,
@@ -870,13 +776,11 @@ host_gates!(real: [
     gate_14_reload_during_owner_turn,
     gate_16_delayed_frame_ordering,
     gate_16_unchanged_frame_and_local_first_barge_in,
-    gate_17_headless_standard_and_refusal,
+    gate_17_headless_action_boundary,
     stop_retires_the_supervised_adapter,
-    gate_17_mcp_confirmation_unavailable_contract,
     gate_18_stalled_subscriber_isolation,
     gate_25_stalled_tap_and_live_host_observations,
-    gate_29_live_tap_revoked_on_review_or_evidence_loss,
-    gate_30_hung_evaluator_does_not_delay_stop,
+    gate_29_live_tap_revoked_on_pause_or_evidence_loss,
     gate_30_blocked_semantic_snapshot_does_not_delay_release,
     #[cfg(unix)]
     gate_30_descendant_pipe_isolated,
@@ -906,6 +810,7 @@ fn semantic_request(client: ClientId) -> R {
         roi: None,
         max_size: None,
         since_observation_id: None,
+        full_desktop: false,
     }
 }
 
@@ -922,7 +827,7 @@ async fn semantic_rig(path: Path) -> (Rig, Arc<fixtures::semantic::Provider>) {
     // redaction and restart backoff for the same underlying provider.
     let rig = Rig::start_with_semantics(
         path,
-        app(ExecutionMode::Standard),
+        app(TaskKind::Run),
         desktop,
         io.clone(),
         io.clone(),
@@ -1009,7 +914,7 @@ async fn gate_11_persistent_guide_annotations(path: Path) {
     let left = monitor("left", -200);
     let right = monitor("right", 0);
     let desktop = Arc::new(FakeDesktop::with_monitors(vec![left.clone(), right]).unwrap());
-    let rig = fake_rig(path, app(ExecutionMode::Guide), desktop.clone()).await;
+    let rig = fake_rig(path, app(TaskKind::Guide), desktop.clone()).await;
     let client = rig.register().await.client_scope;
     let origin = rig.begin(client, 1).await;
     let capture = |id: &str| R::Observe {
@@ -1019,6 +924,7 @@ async fn gate_11_persistent_guide_annotations(path: Path) {
         roi: None,
         max_size: None,
         since_observation_id: None,
+        full_desktop: false,
     };
     let ExternalReply::Image { viewport, .. } = rig.request(capture("left")).await else {
         panic!("left capture")
@@ -1092,7 +998,7 @@ async fn pointing_rig(
         ..Default::default()
     });
     let desktop = fake();
-    let mut config = app(ExecutionMode::Standard);
+    let mut config = app(TaskKind::Run);
     config.control.conversational_pointing = true;
     config.companion.enabled = true;
     config.companion.allow_pointer_hint = true;
@@ -1256,7 +1162,7 @@ async fn gate_15_disconnect_pause_reconnect_fresh_evidence(path: Path) {
     use deskdive::surface::{ConnectionBinding, ConnectionScope};
     use tokio::io::AsyncReadExt;
     let wire = WireAdapter::launch(Plan::default(), true, false).await;
-    let mut rig = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+    let mut rig = external_rig(path, &wire, TaskKind::Run, false).await;
     // Both frontends use the real persistent controller liveness channel;
     // each mutation still travels through the selected ordinary Host path.
     rig.listen();
@@ -1348,14 +1254,10 @@ async fn gate_15_disconnect_pause_reconnect_fresh_evidence(path: Path) {
     rig.close().await;
 }
 
-fn mcp_tool(id: u64, name: &str, arguments: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":name,"arguments":arguments}})
-}
-
 async fn stop_retires_the_supervised_adapter(path: Path) {
     for control in [false, true] {
         let wire = WireAdapter::launch(Plan::default(), control, false).await;
-        let rig = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+        let rig = external_rig(path, &wire, TaskKind::Run, false).await;
         let client = rig.register().await.client_scope;
         rig.observe(client).await;
         rig.host.stop().await.unwrap();
@@ -1382,13 +1284,17 @@ async fn stop_retires_the_supervised_adapter(path: Path) {
     }
 }
 
-async fn gate_17_headless_standard_and_refusal(path: Path) {
+async fn gate_17_headless_action_boundary(path: Path) {
     let io = Arc::new(Harness::default());
     let desktop = fake();
     let mut bundle = models(&io);
     bundle.decider = Arc::new(deskdive::models::decider::LocalDecider::default());
-    let mut settings = app(ExecutionMode::Standard);
+    let mut settings = app(TaskKind::Run);
     settings.frame_tap.enabled = true;
+    settings
+        .boundaries
+        .blocked_actions
+        .push(deskdive::control::policy::ActionClass::Key);
     let rig = Rig::start(
         path,
         settings,
@@ -1425,7 +1331,7 @@ async fn gate_17_headless_standard_and_refusal(path: Path) {
         f,
         Fact::ActuationSettled {
             dispatch: DispatchDisposition::NotDispatched,
-            reason: Some(RefusalCode::ConfirmationUnavailable),
+            reason: Some(RefusalCode::PolicyDenied),
             ..
         }
     )));
@@ -1435,7 +1341,7 @@ async fn gate_17_headless_standard_and_refusal(path: Path) {
 
 async fn gate_17_capture_only(path: Path) {
     let wire = WireAdapter::launch(Plan::default(), false, false).await;
-    let capture = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+    let capture = external_rig(path, &wire, TaskKind::Run, false).await;
     let caps = capture.register().await;
     assert_eq!(caps.surface.kind, SurfaceKind::ExternalCapture);
     assert!(!caps.operations.act && !caps.action_admission);
@@ -1456,37 +1362,8 @@ async fn gate_17_capture_only(path: Path) {
     capture.close().await;
 }
 
-async fn gate_17_mcp_confirmation_unavailable_contract(path: Path) {
-    let io = Arc::new(Harness::default());
-    let rig = Rig::start(
-        path,
-        app(ExecutionMode::StepConfirm),
-        io.clone(),
-        io.clone(),
-        Arc::new(deskdive::overlay::NoopOverlay::new()),
-        models(&io),
-    )
-    .await;
-    let dispatcher = deskdive::mcp::Dispatcher::new(&*rig.host);
-    let observe = dispatcher
-        .dispatch(mcp_tool(1, "desktop_observe", serde_json::json!({})))
-        .await
-        .unwrap();
-    assert_eq!(observe["result"]["isError"], false);
-    let reply = timeout(WAIT, dispatcher.dispatch(mcp_tool(2, "desktop_act", serde_json::json!({"action":{"click":{"target":{"point":{"x":0.5,"y":0.5}},"button":"left","count":1}}})))).await.unwrap().unwrap();
-    let data = &reply["result"]["structuredContent"];
-    assert!(io.applied.lock().unwrap().is_empty());
-    assert_eq!(data["status"], "failed", "{reply}");
-    assert_eq!(data["code"], "confirmation_unavailable", "{reply}");
-    assert_eq!(data["review_required"], true);
-    assert_eq!(data["executed"], false);
-    assert_eq!(data["retryable"], false);
-    dispatcher.retire().await;
-    rig.close().await;
-}
-
 async fn gate_18_stalled_subscriber_isolation(path: Path) {
-    let rig = Rig::native(path, app(ExecutionMode::Standard)).await;
+    let rig = Rig::native(path, app(TaskKind::Run)).await;
     let reader = rig.register().await.client_scope;
     let client = rig.register().await.client_scope;
     let cursor = overflow(&rig, reader).await;
@@ -1531,7 +1408,7 @@ async fn gate_18_stalled_subscriber_isolation(path: Path) {
 
 async fn gate_19_external_no_native_input(path: Path) {
     let wire = WireAdapter::launch(Plan::default(), true, false).await;
-    let rig = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+    let rig = external_rig(path, &wire, TaskKind::Run, false).await;
     let client = rig.register().await.client_scope;
     rig.begin(client, 1).await;
     let view = rig.observe(client).await;
@@ -1580,7 +1457,7 @@ async fn gate_19_external_no_native_input(path: Path) {
 
 async fn gate_20_fixed_gestures_only(path: Path) {
     let wire = WireAdapter::launch(Plan::default(), true, false).await;
-    let rig = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+    let rig = external_rig(path, &wire, TaskKind::Run, false).await;
     let caps = rig.register().await;
     assert!(!caps.text_entry && !caps.surface.gestures.text);
     let client = caps.client_scope;
@@ -1642,7 +1519,7 @@ async fn gate_21_dropped_duplicate_reordered_adapter_replies(path: Path) {
         false,
     )
     .await;
-    let rig = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+    let rig = external_rig(path, &wire, TaskKind::Run, false).await;
     let client = rig.register().await.client_scope;
     rig.begin(client, 1).await;
     let view = rig.observe(client).await;
@@ -1715,7 +1592,7 @@ async fn gate_22_stop_or_redirect_during_hold(path: Path) {
                 false,
             )
             .await;
-            let rig = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+            let rig = external_rig(path, &wire, TaskKind::Run, false).await;
             let client = rig.register().await.client_scope;
             let origin = rig.begin(client, 1).await;
             let view = rig.observe(client).await;
@@ -1812,7 +1689,7 @@ async fn gate_23_failed_rollback_blocks_new_effects(path: Path) {
         false,
     )
     .await;
-    let rig = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+    let rig = external_rig(path, &wire, TaskKind::Run, false).await;
     let client = rig.register().await.client_scope;
     rig.begin(client, 1).await;
     let view = rig.observe(client).await;
@@ -1885,7 +1762,7 @@ async fn gate_24_mid_effect_adapter_loss_uncertain(path: Path) {
         false,
     )
     .await;
-    let rig = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+    let rig = external_rig(path, &wire, TaskKind::Run, false).await;
     let client = rig.register().await.client_scope;
     rig.begin(client, 1).await;
     let view = rig.observe(client).await;
@@ -2082,7 +1959,7 @@ async fn gate_27_formats_and_region_mapping(path: Path) {
             false,
         )
         .await;
-        let rig = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+        let rig = external_rig(path, &wire, TaskKind::Run, false).await;
         let caps = rig.register().await;
         assert_eq!(caps.surface.regions, adapter::regions(three));
         let client = caps.client_scope;
@@ -2143,7 +2020,7 @@ async fn gate_27_seam_layout_revision_and_adr_0006_rounding(path: Path) {
         false,
     )
     .await;
-    let rig = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+    let rig = external_rig(path, &wire, TaskKind::Run, false).await;
     let client = rig.register().await.client_scope;
     rig.begin(client, 1).await;
     let source = rig.observe(client).await;
@@ -2233,7 +2110,7 @@ async fn gate_27_seam_layout_revision_and_adr_0006_rounding(path: Path) {
 
     // The native fixture captures 640 × 480 desktop pixels into a 64 × 48
     // raster. Both partial edges of a retained crop must round outward.
-    let rig = Rig::native(path, app(ExecutionMode::Standard)).await;
+    let rig = Rig::native(path, app(TaskKind::Run)).await;
     let client = rig.register().await.client_scope;
     let source = rig.observe(client).await;
     let ExternalReply::Image { viewport, .. } = rig
@@ -2338,7 +2215,7 @@ async fn gate_28_virtual_clock_repeat_and_heartbeat_do_not_refresh() {
 
 async fn gate_28_frozen_external_stream(path: Path) {
     let wire = WireAdapter::launch(Plan::default(), true, false).await;
-    let rig = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+    let rig = external_rig(path, &wire, TaskKind::Run, false).await;
     let client = rig.register().await.client_scope;
     rig.begin(client, 1).await;
     let source = rig.observe(client).await;
@@ -2387,7 +2264,7 @@ fn tap_peer() -> deskdive::surface::ConnectionBinding {
 #[test]
 fn gate_29_frame_tap_fits_one_wire_record_without_copying_pixels() {
     use deskdive::{
-        config::PrivacySettings,
+        config::PrivacyConfig,
         desktop::EntryState,
         models::FrameView,
         surface::{
@@ -2400,7 +2277,7 @@ fn gate_29_frame_tap_fits_one_wire_record_without_copying_pixels() {
             adapter::BOUNDS,
             CheckResult::Matched,
             EntryState::Clear,
-            &PrivacySettings::default(),
+            &PrivacyConfig::default(),
             |_, _| unreachable!(),
         )
     };
@@ -2453,7 +2330,7 @@ fn gate_29_frame_tap_fits_one_wire_record_without_copying_pixels() {
 #[test]
 fn gate_29_frame_tap_revocation_discards_successor_and_repeat_base() {
     use deskdive::{
-        config::PrivacySettings,
+        config::PrivacyConfig,
         desktop::EntryState,
         models::FrameView,
         surface::tap::{FrameTap, FrameTapState, TapError, TapEvidence},
@@ -2464,7 +2341,7 @@ fn gate_29_frame_tap_revocation_discards_successor_and_repeat_base() {
             adapter::BOUNDS,
             exclusion,
             entry,
-            &PrivacySettings::default(),
+            &PrivacyConfig::default(),
             |_, _| panic!("empty privacy policy must not probe"),
         )
     };
@@ -2530,7 +2407,7 @@ fn gate_29_frame_tap_revocation_discards_successor_and_repeat_base() {
             payload
         });
         match cause {
-            0 => tap.on_session_state(SessionState::Reviewing),
+            0 => tap.on_session_state(SessionState::Paused),
             1 => assert!(
                 tap.next_record(&peer, evidence(EntryState::Protected, CheckResult::Matched))
                     .is_err()
@@ -2551,8 +2428,11 @@ fn gate_29_frame_tap_revocation_discards_successor_and_repeat_base() {
                     adapter::BOUNDS,
                     CheckResult::Matched,
                     EntryState::Clear,
-                    &PrivacySettings {
+                    &PrivacyConfig {
                         excluded_apps: vec!["private".into()],
+                        allow_desktop: false,
+                        allow_primary_taskbar: false,
+                        allowed_apps: Vec::new(),
                     },
                     |source, apps| {
                         assert_eq!(source, adapter::BOUNDS);
@@ -2662,178 +2542,6 @@ async fn gate_10_blocked_snapshot_crash_and_protection(path: Path) {
     rig.close().await;
 }
 
-#[tokio::test]
-async fn explicit_review_actions_require_a_local_confirmation() {
-    use deskdive::{
-        control::{
-            AdmissionDecision, ExecutionEpoch, ProposalOrigin, ResolvedStep, StepRef,
-            policy::{ActionClass, PolicyAction, PolicyGate, PolicyRequest, PolicyState},
-        },
-        desktop::{SurfaceEvidence, TargetBinding},
-    };
-    let mut state = PolicyState::default();
-    state.config.review_actions.push(ActionClass::Key);
-    let gate = PolicyGate {
-        settings: Default::default(),
-        revision: 1,
-    };
-    let request = PolicyRequest {
-        step: StepRef {
-            origin: ProposalOrigin {
-                session_id: "local".into(),
-                epoch: ExecutionEpoch(1),
-                generation_id: 1,
-                turn_id: 1,
-            },
-            proposal_id: 1,
-            step_index: 0,
-        },
-        action: PolicyAction::Native(ResolvedStep::Key {
-            chord: vec!["Left".into()],
-        }),
-        target: TargetBinding {
-            observation: ObservationRef {
-                surface_id: BINDING.surface_id,
-                observation_id: 1.try_into().unwrap(),
-            },
-            evidence: SurfaceEvidence {
-                binding: BINDING,
-                topology_revision: 1,
-                layout_revision: 1,
-                source_revision: 1,
-                foreground: None,
-                geometry: None,
-                hit: None,
-            },
-            anchor: None,
-        },
-        destination: None,
-        entry: None,
-        expires_at: Instant::now() + WAIT,
-    };
-    let decision = gate
-        .evaluate(&mut state, request, None, Default::default())
-        .await
-        .decision();
-    assert_eq!(
-        decision.restrict(AdmissionDecision::Allow, None),
-        Err(RefusalCode::ConfirmationUnavailable)
-    );
-    assert_eq!(
-        decision.restrict(AdmissionDecision::Allow, Some(23)),
-        Ok(AdmissionDecision::Review { review_id: 23 })
-    );
-}
-
-async fn unattended_local_review_actions_require_confirmation(path: Path) {
-    use deskdive::{
-        control::{
-            PolicyDecision, ReviewPolicy,
-            policy::{ActionClass, ReviewReason, ReviewSource},
-        },
-        overlay::{NoopOverlay, Overlay},
-    };
-    for confirmation in [true, false] {
-        let mut settings = app(ExecutionMode::Standard);
-        settings.control.review_policy = ReviewPolicy::Unattended;
-        settings.policy.review_actions.push(ActionClass::Key);
-        let io = Arc::new(Harness::default());
-        let overlay: Arc<dyn Overlay> = if confirmation {
-            io.clone()
-        } else {
-            Arc::new(NoopOverlay::new())
-        };
-        let rig = Rig::start(path, settings, io.clone(), io.clone(), overlay, models(&io)).await;
-        let caps = rig.register().await;
-        assert_eq!(caps.confirmation, confirmation);
-        assert_eq!(caps.review.unwrap().review_policy, ReviewPolicy::Unattended);
-        let client = caps.client_scope;
-        let view = rig.observe(client).await;
-        let action = ExternalAction::Update(Update::Ready(Action::Key {
-            chord: vec!["Left".into()],
-        }));
-        let reply = timeout(
-            Duration::from_secs(1),
-            rig.request(act(client, 1, view.source, action)),
-        )
-        .await
-        .expect("local rule must decide without waiting for the review deadline");
-        assert!(rig.facts(client).await.iter().any(|e| matches!(
-            e,
-            Fact::PolicyEvaluated {
-                decision: PolicyDecision::RequireReview {
-                    source: ReviewSource::LocalPolicy,
-                    reason: ReviewReason::ActionRestricted,
-                },
-                ..
-            }
-        )));
-        assert!(io.applied.lock().unwrap().is_empty());
-        if confirmation {
-            let SubmissionOutcome::Reviewing(id) = submitted(reply) else {
-                panic!("local policy must require review in Unattended");
-            };
-            assert_eq!(rig.host.status().await.unwrap().review_id, Some(id.0));
-            let result = rig.confirm(id.0).await;
-            let applied = io.applied.lock().unwrap();
-            assert!(
-                matches!(applied.as_slice(),
-                [(_, Primitive::Key { chord })] if chord == &["left"]),
-                "{result:?} {applied:?}"
-            );
-        } else {
-            refused(reply, RefusalCode::ConfirmationUnavailable);
-        }
-        let status = rig.host.status().await.unwrap();
-        assert!(status.review_id.is_none() && status.grant_owner.is_none());
-        rig.close().await;
-    }
-}
-
-async fn unattended_evaluator_review_without_local_confirmation(path: Path) {
-    let dir = tempfile::tempdir().unwrap();
-    let (program, args) = adapter::worker_command(dir.path(), "require_review");
-    let mut settings = app(ExecutionMode::Standard);
-    settings.control.review_policy = deskdive::control::ReviewPolicy::Unattended;
-    settings.policy.external = Some(ExternalPolicy { program, args });
-    let desktop = fake();
-    let io = Arc::new(Harness::default());
-    let rig = Rig::start(
-        path,
-        settings,
-        desktop.clone(),
-        io.clone(),
-        Arc::new(deskdive::overlay::NoopOverlay::new()),
-        models(&io),
-    )
-    .await;
-    let caps = rig.register().await;
-    assert!(caps.action_admission && !caps.confirmation);
-    assert_eq!(
-        caps.review.unwrap().review_policy,
-        deskdive::control::ReviewPolicy::Unattended
-    );
-    let client = caps.client_scope;
-    let view = rig.observe(client).await;
-    let request = act(client, 1, view.source, ExternalAction::Update(click(1)));
-    let reply = timeout(Duration::from_secs(1), rig.request(request))
-        .await
-        .expect("missing confirmation must not wait for a review deadline");
-    refused(reply, RefusalCode::ConfirmationUnavailable);
-    assert!(!adapter::entries(dir.path()).is_empty());
-    assert!(rig.facts(client).await.iter().any(|fact| matches!(
-        fact,
-        Fact::PolicyEvaluated {
-            decision: deskdive::control::PolicyDecision::RequireReview,
-            ..
-        }
-    )));
-    let status = rig.host.status().await.unwrap();
-    assert!(status.review_id.is_none() && status.grant_owner.is_none());
-    assert!(desktop.recorded().is_empty());
-    rig.close().await;
-}
-
 const ENTRY_CANARY: &str = "private-entry-canary";
 
 fn entry_markers() -> [Vec<u8>; 4] {
@@ -2870,7 +2578,7 @@ async fn assert_protected_isolation(rig: &Rig, client: ClientId, reply: &Externa
             .supervision
             .as_ref()
             .unwrap()
-            .review
+            .handoff
             .unwrap()
             .local_resume_required
     );
@@ -2923,43 +2631,6 @@ async fn protected_entry_retires_the_payload_and_redacts_client_reports(path: Pa
     rig.close().await;
 }
 
-async fn gate_30_hung_evaluator_does_not_delay_stop(path: Path) {
-    let dir = tempfile::tempdir().unwrap();
-    let (program, args) = adapter::worker_command(dir.path(), "hang");
-    let mut config = app(ExecutionMode::Standard);
-    config.policy.external = Some(ExternalPolicy { program, args });
-    let rig = Rig::native(path, config).await;
-    let client = rig.register().await.client_scope;
-    rig.observe(client).await;
-    let host = rig.host.clone();
-    let header = envelope(&host.status().await.unwrap());
-    let job =
-        tokio::spawn(async move { host.submit(Some(GrantOwner::Mcp), header, click(1)).await });
-    until(|| {
-        adapter::entries(dir.path())
-            .iter()
-            .any(|e| e.event == "helper_entered")
-    })
-    .await;
-    timeout(Duration::from_millis(150), rig.host.stop())
-        .await
-        .expect("hung evaluator delayed Owner Stop")
-        .unwrap();
-    assert_eq!(
-        rig.host.status().await.unwrap().state,
-        SessionState::Terminated
-    );
-    assert!(rig.io.trace.lock().unwrap().contains(&"release"));
-    assert!(rig.io.applied.lock().unwrap().is_empty());
-    timeout(WAIT, job).await.unwrap().unwrap().ok();
-    #[cfg(unix)]
-    {
-        let pid = adapter::entries(dir.path())[0].pid;
-        until(|| !process_running(pid)).await;
-    }
-    rig.close().await;
-}
-
 async fn gate_30_blocked_semantic_snapshot_does_not_delay_release(path: Path) {
     release_during_snapshot(path, None, async {}).await;
 }
@@ -2969,9 +2640,8 @@ async fn release_during_snapshot(
     worker: Option<deskdive::subprocess::HelperConfig>,
     wait_for_child: impl Future<Output = ()>,
 ) {
-    let mut config = app(ExecutionMode::Standard);
+    let config = app(TaskKind::Run);
     let duration_ms = if worker.is_some() { 1000 } else { 250 };
-    config.control.max_hold_ms = duration_ms;
     let provider = Arc::new(fixtures::semantic::Provider {
         snapshot_worker: worker,
         ..Default::default()
@@ -3235,7 +2905,7 @@ fn gate_13_220_mixed_events_keep_append_only_prefix() {
         .pin(AnchorKind::Constraint, "keep the draft local")
         .unwrap();
     let mut projection = context
-        .http_projection(ExecutionMode::Standard, 1000, 64 * 1024)
+        .http_projection(TaskKind::Run, 1000, 64 * 1024)
         .unwrap();
     let epoch = projection.prompt_epoch();
     let prefix = projection.snapshot().clone();
@@ -3269,7 +2939,7 @@ fn gate_13_220_mixed_events_keep_append_only_prefix() {
         task.verification = Some(verdict(turn_id));
         context.record_task(task);
         let prior = projection.committed().to_vec();
-        projection.prepare(&context, ExecutionMode::Standard);
+        projection.prepare(&context, TaskKind::Run);
         projection.append_turn(&context, text.into_bytes());
         assert_eq!(projection.prompt_epoch(), epoch);
         assert_eq!(projection.snapshot(), &prefix);
@@ -3281,16 +2951,14 @@ fn gate_13_220_mixed_events_keep_append_only_prefix() {
         assert_eq!(task.dispatch, Some(DispatchDisposition::Dispatched));
         assert_eq!(task.verification, Some(verdict(task.step.origin.turn_id)));
     }
-    let live = context
-        .handover(CapabilityRole::Brain, ExecutionMode::Standard)
-        .live;
+    let live = context.handover(CapabilityRole::Brain, TaskKind::Run).live;
     for (task, outcome) in context.tasks.iter().rev().zip(live.tasks.iter().rev()) {
         assert_eq!(outcome.dispatch, task.dispatch);
         assert_eq!(outcome.verification, task.verification);
     }
     assert_eq!(
         context
-            .handover(CapabilityRole::Brain, ExecutionMode::Standard)
+            .handover(CapabilityRole::Brain, TaskKind::Run)
             .live
             .pins
             .entries()
@@ -3327,7 +2995,7 @@ async fn gate_13_healthy_socket_and_one_granted_goaway_rotation() {
             client.next().await,
             BrainEvent::TextDelta(format!("assistant-{turn:03}"))
         );
-        assert_eq!(client.next().await, BrainEvent::Finished);
+        assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     }
     assert!(
         timeout(Duration::from_millis(30), peer.listener.accept())
@@ -3413,6 +3081,7 @@ async fn gate_14_reload_during_owner_turn(path: Path) {
                 .to_string()
                 .contains("old reference")
         );
+        assert!(fixtures::inference::image(&read(&mut ws).await));
         assert_eq!(
             read(&mut ws).await["realtimeInput"]["text"],
             "describe the draft"
@@ -3552,7 +3221,7 @@ async fn gate_14_standalone_empty_and_nonempty_drain_replacement() {
         read(&mut ws).await;
         send(&mut ws, serde_json::json!({"serverContent":{"modelTurn":{"parts":[{"text":"initial reply unique"}]},"turnComplete":true}})).await;
         assert!(matches!(client.next().await, BrainEvent::TextDelta(_)));
-        assert_eq!(client.next().await, BrainEvent::Finished);
+        assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
         client.offer(BrainInput::Text("late prompt unique".into()));
         read(&mut ws).await;
         let rotation = EpochRotation {
@@ -3563,7 +3232,7 @@ async fn gate_14_standalone_empty_and_nonempty_drain_replacement() {
         client.offer(BrainInput::FlushEpoch {
             rotation,
             replacement: Arc::new(EpochSnapshot {
-                execution_mode: ExecutionMode::Standard,
+                task_kind: TaskKind::Run,
                 anchors: Default::default(),
                 summary: if empty {
                     String::new()
@@ -3577,7 +3246,7 @@ async fn gate_14_standalone_empty_and_nonempty_drain_replacement() {
         assert!(fixtures::inference::audio(&read(&mut ws).await));
         send(&mut ws, serde_json::json!({"serverContent":{"modelTurn":{"parts":[{"text":"late reply unique"}]},"turnComplete":true}})).await;
         assert!(matches!(client.next().await, BrainEvent::TextDelta(_)));
-        assert_eq!(client.next().await, BrainEvent::Finished);
+        assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
         let BrainEvent::BarrierReady(offer) = client.next().await else {
             panic!("flush did not drain")
         };
@@ -3614,11 +3283,15 @@ async fn gate_16_delayed_frame_ordering(path: Path) {
             tap.inject(BrainInput::Audio(vec![1, 2]));
         }
         let mut saw_image = false;
-        let mut saw_trigger = is_gemini;
+        let mut saw_trigger = false;
         while !saw_image || !saw_trigger {
             let packet = read(&mut ws).await;
             saw_image |= image(&packet);
-            saw_trigger |= packet["type"] == "response.create";
+            saw_trigger |= if is_gemini {
+                packet["realtimeInput"]["text"].is_string()
+            } else {
+                packet["type"] == "response.create"
+            };
         }
         until(|| tap.events().iter().any(|e| matches!(e, BrainEvent::FrameReceipt { delivery, .. } if delivery.view == FrameView::Clean))).await;
         tap.freeze_frames();
@@ -3725,14 +3398,14 @@ async fn gate_16_unchanged_frame_and_local_first_barge_in(path: Path) {
 
 #[tokio::test]
 async fn gate_09_ipc_nonce_cannot_rebind_after_restart_at_same_endpoint() {
-    let mut rig = Rig::native(Path::Ipc, app(ExecutionMode::Standard)).await;
+    let mut rig = Rig::native(Path::Ipc, app(TaskKind::Run)).await;
     let caps = rig.register().await;
     let old = rig.host.clone();
     let endpoint = rig.client.endpoint().to_owned();
     let client = rig.client.clone();
     rig.begin(caps.client_scope, 1).await;
     rig.shutdown().await;
-    let restarted = Rig::native(Path::Local, app(ExecutionMode::Standard)).await;
+    let restarted = Rig::native(Path::Local, app(TaskKind::Run)).await;
     let listener = deskdive::daemon::spawn_ipc_server(&endpoint, restarted.server.clone()).unwrap();
     let new_host = deskdive::host::IpcHost::attach(client)
         .await
@@ -3803,7 +3476,7 @@ async fn gate_26_bad_repeat_recovers_with_full_frame(path: Path) {
         false,
     )
     .await;
-    let rig = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+    let rig = external_rig(path, &wire, TaskKind::Run, false).await;
     let client = rig.register().await.client_scope;
     let unavailable = rig.host.external().unwrap().request(observe(client)).await;
     assert!(
@@ -3859,7 +3532,7 @@ async fn tap_rig(
         semantics: Arc::new(SemanticCoordinator::new(provider.clone())),
         exclusion: true.into(),
     });
-    let mut config = app(ExecutionMode::StepConfirm);
+    let mut config = app(TaskKind::Run);
     config.frame_tap.enabled = true;
     let mut rig = Rig::start(
         path,
@@ -3892,7 +3565,7 @@ async fn read_tap_record(tap: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<u
     .expect("eligible sharing must deliver a clean frame")
 }
 
-async fn gate_29_live_tap_revoked_on_review_or_evidence_loss(path: Path) {
+async fn gate_29_live_tap_revoked_on_pause_or_evidence_loss(path: Path) {
     use deskdive::{overlay::FrameTapState, surface::ConnectionScope};
     use tokio::io::AsyncReadExt;
     for cause in 0..3 {
@@ -3911,13 +3584,10 @@ async fn gate_29_live_tap_revoked_on_review_or_evidence_loss(path: Path) {
             FrameTapState::Sharing
         );
         assert_eq!(rig.host.status().await.unwrap().observation_id, None);
-        // Deliberately omit the ACK. Protection/review revocation must wake a
+        // Deliberately omit the ACK. Revocation must wake a
         // stream waiting for it and discard any subsequent queued pixels.
         match cause {
-            0 => assert!(matches!(
-                rig.submit(click(1)).await,
-                SubmissionOutcome::Reviewing(_)
-            )),
+            0 => rig.owner.pause().await.unwrap(),
             1 => provider.entry_mode.store(0, Ordering::SeqCst),
             _ => desktop.exclusion.store(false, Ordering::SeqCst),
         }
@@ -4074,7 +3744,7 @@ async fn gate_13_owner_warm_continuity(path: Path) {
     assert_eq!(
         tap.events()
             .iter()
-            .filter(|e| matches!(e, BrainEvent::Finished))
+            .filter(|e| matches!(e, BrainEvent::UtteranceComplete))
             .count(),
         110
     );
@@ -4116,7 +3786,7 @@ async fn gate_13_owner_warm_continuity(path: Path) {
 
 async fn gate_10_external_semantic_only_never_falls_back_to_pixels(path: Path) {
     let wire = WireAdapter::launch(Plan::default(), false, false).await;
-    let rig = external_rig(path, &wire, ExecutionMode::Standard, false).await;
+    let rig = external_rig(path, &wire, TaskKind::Run, false).await;
     let caps = rig.register().await;
     assert!(!caps.operations.semantic_only);
     assert!(

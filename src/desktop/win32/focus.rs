@@ -32,14 +32,18 @@ use windows_sys::Win32::{
 };
 
 use super::{DesktopError, PILL_PROPERTY, PhysicalPixels, rect, win32_plan, window_class};
-use crate::control::RefusalCode;
+use crate::control::{
+    RefusalCode,
+    policy::{ObservationAllowlist, WindowSurface},
+};
 use crate::desktop::{
-    AppCoverage, CheckResult, Rect, SurfaceEvidence, TargetBinding, WindowGeometry, WindowIdentity,
+    CheckResult, Rect, SurfaceEvidence, TargetBinding, VisibilityOutcome, VisibleWindow,
+    WindowGeometry, WindowIdentity,
     focus::{FocusCandidate, executable_basename},
     preflight::check_integrity,
     viewport::ResolvedPoint,
 };
-use crate::desktop::{TextEntryEvidence, semantic::SemanticCoordinator};
+use crate::desktop::{EntryReason, TextEntryEvidence, semantic::SemanticCoordinator};
 use win32_plan::text::{Editor, Element, Host, TextTarget};
 
 const FOREGROUND_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
@@ -53,7 +57,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-pub(super) fn is_window_cloaked(hwnd: HWND) -> bool {
+fn is_window_cloaked(hwnd: HWND) -> bool {
     let mut cloaked: u32 = 0;
     let hr = unsafe {
         DwmGetWindowAttribute(
@@ -64,6 +68,48 @@ pub(super) fn is_window_cloaked(hwnd: HWND) -> bool {
         )
     };
     hr == 0 && cloaked != 0
+}
+
+pub(crate) fn visible(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && !is_window_cloaked(hwnd) }
+}
+
+/// Include untitled and tool windows. A failed enumeration cannot prove
+/// that the display is clear.
+pub(super) fn all_visible<F: FnMut(HWND) -> bool>(mut visit: F) -> bool {
+    unsafe extern "system" fn collect<F: FnMut(HWND) -> bool>(hwnd: HWND, data: LPARAM) -> i32 {
+        // EnumWindows calls synchronously on the enumerating thread.
+        let visit = unsafe { &mut *(data as *mut F) };
+        i32::from(!visible(hwnd) || visit(hwnd))
+    }
+    unsafe { EnumWindows(Some(collect::<F>), (&raw mut visit) as LPARAM) != 0 }
+}
+
+pub(super) fn password_manager_visible(source: Rect) -> bool {
+    let Ok(_pixels) = PhysicalPixels::enter() else {
+        return true;
+    };
+    !all_visible(|hwnd| {
+        let bounds = outer_bounds(hwnd);
+        if bounds.is_some_and(|b| b.width > 0 && b.height > 0 && b.overlap_area(source) == 0) {
+            return true;
+        }
+        let Some(app) = process_id(hwnd)
+            .and_then(open_process)
+            .as_ref()
+            .and_then(process_name)
+        else {
+            return true;
+        };
+        !VisibleWindow {
+            app: &app,
+            bounds,
+            visible: true,
+            minimized: false,
+            cloaked: false,
+        }
+        .protects(source)
+    })
 }
 
 pub(super) fn process_id(hwnd: HWND) -> Option<u32> {
@@ -242,6 +288,9 @@ impl WindowProcess {
 
 pub(crate) fn foreground_identity() -> Option<(HWND, WindowIdentity)> {
     let hwnd = unsafe { GetForegroundWindow() };
+    if !visible(hwnd) {
+        return None;
+    }
     Some((hwnd, WindowProcess::query(hwnd)?.identity()))
 }
 
@@ -277,16 +326,38 @@ pub(super) fn visible_frame_bounds(id: &str) -> Option<Rect> {
     visible_frame(parse_hwnd_id(id)? as HWND)
 }
 
-fn window_coverage(hwnd: HWND, source: Rect, apps: &[String]) -> AppCoverage {
+pub(in crate::desktop) fn visibility(
+    id: &str,
+    app: Option<&str>,
+    policy: ObservationAllowlist<'_>,
+) -> VisibilityOutcome {
+    let Some(hwnd) = parse_hwnd_id(id).map(|id| id as HWND) else {
+        return VisibilityOutcome::UnverifiedIdentity;
+    };
+    let Some(class) = window_class(hwnd) else {
+        return VisibilityOutcome::UnverifiedIdentity;
+    };
+    policy.check(
+        app,
+        Some(&class),
+        WindowSurface::from_window_class(app, Some(&class)),
+    )
+}
+
+fn window_coverage(
+    hwnd: HWND,
+    source: Rect,
+    policy: ObservationAllowlist<'_>,
+) -> VisibilityOutcome {
     let Some(outer) = outer_bounds(hwnd) else {
-        return AppCoverage::Uncertain;
+        return VisibilityOutcome::UnverifiedIdentity;
     };
     // A disjoint outer rectangle needs neither a process handle nor a DWM probe.
-    if win32_plan::window_coverage(source, Some(outer), apps, || None) == AppCoverage::Covered {
-        return AppCoverage::Covered;
+    if source.overlap_area(outer) == 0 {
+        return VisibilityOutcome::Allowed;
     }
     let Some(window) = WindowProcess::query(hwnd) else {
-        return AppCoverage::Uncertain;
+        return VisibilityOutcome::UnverifiedIdentity;
     };
     let geometry = WindowGeometry {
         outer_bounds: outer,
@@ -300,58 +371,57 @@ fn window_coverage(hwnd: HWND, source: Rect, apps: &[String]) -> AppCoverage {
     let bounds = (!display.is_null() && unsafe { GetMonitorInfoW(display, &mut monitor) } != 0)
         .then(|| rect(monitor.rcMonitor));
     let Some(live_outer) = outer_bounds(hwnd) else {
-        return AppCoverage::Uncertain;
+        return VisibilityOutcome::UnverifiedIdentity;
     };
     let same_window = window.start.is_some() && process_id(hwnd) == Some(window.pid);
     let area = geometry.coverage_bounds(source, bounds, same_window, live_outer);
-    win32_plan::window_coverage(source, area, apps, || {
-        if excluded_class(hwnd, apps) {
-            return window_class(hwnd);
+    let Some(area) = area else {
+        return VisibilityOutcome::UnverifiedIdentity;
+    };
+    if source.overlap_area(area) == 0 {
+        return VisibilityOutcome::Allowed;
+    }
+    let identity = window.identity();
+    let excluded = &policy.0.excluded_apps;
+    let outcome = if !excluded.is_empty() && !policy.0.has_allowlist() {
+        match win32_plan::window_coverage(source, Some(area), excluded, || {
+            if excluded_class(hwnd, excluded) {
+                window_class(hwnd)
+            } else {
+                identity.app
+            }
+        }) {
+            crate::desktop::AppCoverage::Covered => VisibilityOutcome::Allowed,
+            crate::desktop::AppCoverage::Excluded => VisibilityOutcome::Excluded,
+            crate::desktop::AppCoverage::Uncertain => VisibilityOutcome::UnverifiedIdentity,
         }
-        if process_id(hwnd) != Some(window.pid) {
-            return None;
-        }
-        process_name(window.handle.as_ref()?)
-    })
+    } else {
+        visibility(&identity.id, identity.app.as_deref(), policy)
+    };
+    if !same_window || process_id(hwnd) != Some(window.pid) {
+        return VisibilityOutcome::UnverifiedIdentity;
+    }
+    outcome
 }
 
-pub(super) fn app_coverage(source: Rect, apps: &[String]) -> AppCoverage {
-    if apps.is_empty() {
-        return AppCoverage::Covered;
-    }
+pub(super) fn app_coverage(source: Rect, policy: ObservationAllowlist<'_>) -> VisibilityOutcome {
     let Ok(_pixels) = PhysicalPixels::enter() else {
-        return AppCoverage::Uncertain;
+        return VisibilityOutcome::UnverifiedIdentity;
     };
-    struct Probe<'a> {
-        source: Rect,
-        apps: &'a [String],
-        result: AppCoverage,
-    }
-
-    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
-        // EnumWindows is synchronous. Do not use the title-filtered focus list
-        // here: even a nameless tool window can contribute captured pixels.
-        let probe = unsafe { &mut *(data as *mut Probe<'_>) };
-        if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } || is_window_cloaked(hwnd) {
-            return 1;
+    let mut result = VisibilityOutcome::Allowed;
+    let complete = all_visible(|hwnd| {
+        let coverage = window_coverage(hwnd, source, policy);
+        if coverage != VisibilityOutcome::Allowed {
+            result = coverage;
         }
-        let coverage = window_coverage(hwnd, probe.source, probe.apps);
-        if coverage != AppCoverage::Covered {
-            probe.result = coverage;
-        }
-        i32::from(coverage != AppCoverage::Excluded)
+        coverage != VisibilityOutcome::Excluded
+    });
+    if !complete && result != VisibilityOutcome::Excluded {
+        return VisibilityOutcome::IncompleteCoverage {
+            platform: "Windows",
+        };
     }
-
-    let mut probe = Probe {
-        source,
-        apps,
-        result: AppCoverage::Covered,
-    };
-    let complete = unsafe { EnumWindows(Some(collect), (&raw mut probe) as LPARAM) };
-    if complete == 0 && probe.result != AppCoverage::Excluded {
-        return AppCoverage::Uncertain;
-    }
-    probe.result
+    result
 }
 
 // Text and activation need only HWND, PID, creation time and integrity.
@@ -399,50 +469,52 @@ pub(super) async fn admit_editor(
         return (Protected.sampled_in(Some(window)), Err(ProtectedEntry));
     }
     let uia = match semantics {
-        Some(provider) => provider.focused_editor(true).await.ok(),
-        None => None,
+        Some(provider) => provider.focused_editor(None).await,
+        None => Err(EntryReason::Unsupported),
     };
     let (entry, element) = match uia {
-        Some((sampled, true, _)) => {
+        Ok((sampled, true, _)) => {
             return (Protected.sampled_in(Some(sampled)), Err(ProtectedEntry));
         }
-        Some((sampled, false, element)) if sampled == window => {
+        Ok((sampled, false, element)) if sampled == window => {
             (Clear.sampled_in(Some(sampled)), element)
         }
-        Some(_) => return (Unavailable, Err(StaleTarget)),
-        None => (Unavailable, None),
+        Ok(_) | Err(EntryReason::FocusChanged) => return (Unavailable, Err(StaleTarget)),
+        Err(_) => (Unavailable, None),
     };
     let editor = Editor::admit(window, child, native, host, element, multiline);
     (entry, editor)
 }
 
-/// UIA is only sampled for pins without an exclusive native editor HWND.
-/// This finishes before the short synchronous input preflight starts.
+/// Finish the fresh protection and editor query before the short native preflight.
 pub(super) async fn live_element(
     semantics: Option<&SemanticCoordinator>,
     editor: &Editor,
+    session: &mut crate::desktop::semantic::uia::EditorSession,
 ) -> Result<Option<Element>, DesktopError> {
-    if editor.runtime_id.is_none() {
+    let Some(provider) = semantics else {
         return Ok(None);
+    };
+    match provider.focused_editor(Some(session)).await {
+        Ok((window, true, _)) => {
+            TextEntryEvidence::Protected.sampled_in(Some(window));
+            Err(DesktopError::Preflight(RefusalCode::ProtectedEntry))
+        }
+        Ok((window, false, element)) if window == editor.window => Ok(element),
+        Ok(_) | Err(EntryReason::FocusChanged) => {
+            Err(DesktopError::Preflight(RefusalCode::StaleTarget))
+        }
+        Err(_) if session.interrupted() => {
+            Err(DesktopError::Preflight(RefusalCode::PreflightUnavailable))
+        }
+        // Native focus and integrity are still checked. Editor::check also
+        // requires a fresh match for every previously observed runtime ID.
+        Err(_) => Ok(None),
     }
-    let unavailable = || DesktopError::Preflight(RefusalCode::PreflightUnavailable);
-    let (window, protected, element) = semantics
-        .ok_or_else(unavailable)?
-        .focused_editor(false)
-        .await
-        .map_err(|_| unavailable())?;
-    if protected {
-        TextEntryEvidence::Protected.sampled_in(Some(window));
-        return Err(DesktopError::Preflight(RefusalCode::ProtectedEntry));
-    }
-    if window != editor.window {
-        return Err(DesktopError::Preflight(RefusalCode::StaleTarget));
-    }
-    Ok(element)
 }
 
 pub(super) fn check_editor(
-    editor: &Editor,
+    editor: &mut Editor,
     window: &WindowIdentity,
     element: Option<&Element>,
 ) -> Result<(), DesktopError> {
@@ -815,8 +887,14 @@ mod tests {
         assert_eq!(found.class.as_deref(), Some("Static"));
         assert!(window_title(untitled.0).is_empty());
         assert_eq!(
-            app_coverage(outer_bounds(untitled.0).unwrap(), &[expected_exe]),
-            AppCoverage::Excluded
+            app_coverage(
+                outer_bounds(untitled.0).unwrap(),
+                ObservationAllowlist(&crate::config::PrivacyConfig {
+                    excluded_apps: vec![expected_exe],
+                    ..Default::default()
+                })
+            ),
+            VisibilityOutcome::Excluded
         );
 
         let pill_id = format!("{:p}", pill.0);

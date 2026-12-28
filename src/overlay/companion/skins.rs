@@ -171,6 +171,7 @@ impl SkinCatalog {
         {
             return None;
         }
+        manifest.states.remove(&CompanionState::Confirm);
         manifest.states.retain(|_, frames| {
             let names = frames.names();
             (1..=Self::MAX_FRAMES_PER_STATE).contains(&names.len())

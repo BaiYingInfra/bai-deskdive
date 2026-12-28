@@ -1,5 +1,7 @@
 //! Shared request and session lifecycles.
 pub(super) mod bounded;
+const CONTINUE_PROMPT: &str =
+    "Continue the current task from the latest evidence. Do not repeat settled actions.";
 pub(super) mod interactive;
 pub mod usage;
 
@@ -11,6 +13,7 @@ use super::{
     brain::{PromptEpoch, history::EpochId},
 };
 use std::{
+    borrow::Cow,
     collections::{HashMap, VecDeque},
     sync::Arc,
 };
@@ -20,13 +23,14 @@ use tokio::time::Instant;
 pub use crate::context::{ContextHandover, HttpProjection, LiveContext};
 pub use crate::surface::pacing::{CapturePriority, FramePacer};
 use crate::{
-    control::{ProposalOrigin, RefusalCode, ResultMsg, StepRef, Update},
+    control::{PointingCue, ProposalOrigin, RefusalCode, ResultMsg, StepRef, Update},
     decimal,
     desktop::{
-        MonitorInfo, NormPoint, Observation, ObservationRef, PointerState, Rect, WindowInfo,
+        MonitorInfo, NormPoint, Observation, ObservationRef, ObservationStamp, ObservationViewport,
+        PointerState, Rect, ViewId, WindowInfo,
     },
     models::brain::transport::invalid_response,
-    surface::frame::FrameSequence,
+    surface::{SurfaceBinding, frame::FrameSequence},
 };
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +64,172 @@ pub enum FrameView {
     Clean,
     Decorated,
     CleanPostPointing,
+}
+
+/// Only the conversational recipient may render this view. The Owner queues
+/// the clean source and cue together, without cloning or marking its raster.
+pub struct DerivedView<'a> {
+    source: &'a Observation,
+    cue: PointingCue,
+    region: Option<(u32, u32, u32, u32)>,
+}
+
+impl PointingCue {
+    pub fn derived_view(self, source: &Observation) -> Result<DerivedView<'_>, ModelError> {
+        if self.observation_id == 0 || self.observation_id != source.observation_id {
+            return Err(invalid_response());
+        }
+        let region = match (self.point, self.region) {
+            (None, None) => None,
+            (Some(point), None) => {
+                point
+                    .to_pixel(source.bounds)
+                    .map_err(|_| invalid_response())?;
+                None
+            }
+            (None, Some(region)) => Some(
+                crate::frame::frame_roi(source, region)
+                    .filter(|&(_, _, w, h)| w >= 2 && h >= 2)
+                    .ok_or_else(invalid_response)?,
+            ),
+            (Some(_), Some(_)) => return Err(invalid_response()),
+        };
+        Ok(DerivedView {
+            source,
+            cue: self,
+            region,
+        })
+    }
+}
+
+impl<'a> DerivedView<'a> {
+    pub(crate) fn into_input(self, epoch: PromptEpoch, scene_revision: u64) -> super::BrainInput {
+        super::BrainVisual {
+            source: self.source,
+            scene_revision,
+        }
+        .pointing(epoch, self.cue)
+    }
+
+    pub fn view(&self) -> FrameView {
+        if self.cue.point.is_some() || self.region.is_some() {
+            FrameView::Decorated
+        } else {
+            FrameView::CleanPostPointing
+        }
+    }
+
+    /// A clear borrows the original raster, including after a region mark.
+    pub fn pixels(&self) -> Result<Cow<'a, image::RgbaImage>, ModelError> {
+        let mut pixels = Cow::Borrowed(self.source.frame.as_ref());
+        if let Some(point) = self.cue.point {
+            draw_pointing(pixels.to_mut(), point)?;
+        } else if let Some((x, y, w, h)) = self.region {
+            let pixels = pixels.to_mut();
+            for inset in 0..3.min(w.min(h) / 2) {
+                let color = image::Rgba(if inset == 1 {
+                    [255; 4]
+                } else {
+                    [255, 57, 56, 255]
+                });
+                let (left, right) = (x + inset, x + w - 1 - inset);
+                let (top, bottom) = (y + inset, y + h - 1 - inset);
+                for col in left..=right {
+                    pixels.put_pixel(col, top, color);
+                    pixels.put_pixel(col, bottom, color);
+                }
+                for row in top..=bottom {
+                    pixels.put_pixel(left, row, color);
+                    pixels.put_pixel(right, row, color);
+                }
+            }
+        }
+        Ok(pixels)
+    }
+}
+
+/// A temporary conversational reference. Keep only the source mapping, never
+/// a raster, a crop or a resolved action.
+pub struct RegionPointerHint {
+    source: ObservationStamp,
+    binding: SurfaceBinding,
+    region: Rect,
+    started: Instant,
+}
+
+impl RegionPointerHint {
+    pub(crate) fn new(
+        source: ObservationStamp,
+        binding: SurfaceBinding,
+        region: Rect,
+        started: Instant,
+    ) -> Self {
+        Self {
+            source,
+            binding,
+            region,
+            started,
+        }
+    }
+
+    pub(crate) fn cue(&self) -> PointingCue {
+        PointingCue::region(self.source.observation.observation_id.get(), self.region)
+    }
+
+    pub(crate) fn expires_at(&self) -> Instant {
+        self.started + std::time::Duration::from_secs(5)
+    }
+
+    /// Before proposing an effect, obtain a new clean capture through the
+    /// Owner's visibility checks. Pass only its current authorized stamp.
+    /// Re-ground the reference in this crop and discard the result on expiry
+    /// or revocation. The rectangle itself cannot identify a control.
+    pub fn clean_crop<'a>(
+        &self,
+        clean: &'a Observation,
+        authorized: Option<&ObservationStamp>,
+        binding: SurfaceBinding,
+        requested_at: Instant,
+    ) -> Option<image::SubImage<&'a image::RgbaImage>> {
+        let current = authorized?;
+        let now = Instant::now();
+        if now >= self.expires_at()
+            || requested_at < self.started
+            || !(requested_at..=now).contains(&clean.captured_at)
+            || binding != self.binding
+            || current.observation.surface_id != binding.reference.surface_id
+            || current.observation.observation_id <= self.source.observation.observation_id
+            || clean.observation_id != current.observation.observation_id.get()
+            || clean.captured_at != current.acquired_at
+            || clean.bounds != current.bounds
+            || clean.frame.dimensions() != current.raster
+            || current.bounds != self.source.bounds
+            || current.raster != self.source.raster
+            || current.topology_revision != self.source.topology_revision
+            || current.layout_revision != self.source.layout_revision
+            || current.source_revision != self.source.source_revision
+            || current.scene_revision != self.source.scene_revision
+        {
+            return None;
+        }
+        // Coverage uses outward half-open edges, even on a reduced capture.
+        let crop = ObservationViewport::new(
+            ViewId(clean.observation_id),
+            current,
+            self.region,
+            current.raster,
+            vec![],
+        )
+        .ok()?
+        .crop;
+        Some(image::imageops::crop_imm(
+            clean.frame.as_ref(),
+            crop.x as u32,
+            crop.y as u32,
+            crop.width,
+            crop.height,
+        ))
+    }
 }
 
 /// Recipient-specific delivery receipt, distinct from the legacy FrameGate ACK.
@@ -220,6 +390,10 @@ pub(super) struct ToolBatches {
 }
 
 impl ToolBatches {
+    pub(super) fn idle(&self) -> bool {
+        self.queue.is_empty()
+    }
+
     pub(super) fn admit(&mut self, pending: HashMap<String, Update>) {
         if !pending.is_empty() {
             self.queue.push_back(ToolBatch {
@@ -259,7 +433,7 @@ impl ToolBatches {
     }
 }
 
-pub(super) struct CleanSource {
+pub(crate) struct CleanSource {
     pub(super) id: u64,
     pub(super) revision: u64,
     bounds: Rect,
@@ -271,7 +445,7 @@ pub(super) struct CleanSource {
 }
 
 impl CleanSource {
-    pub(super) fn capture(observation: &Observation, revision: u64) -> Self {
+    pub(crate) fn capture(observation: &Observation, revision: u64) -> Self {
         Self {
             id: observation.observation_id,
             revision,
@@ -297,7 +471,7 @@ impl CleanSource {
         self.id == other.id && self.same_scene(other) && self.pixels.ptr_eq(&other.pixels)
     }
 
-    fn matches(&self, observation: &Observation, revision: u64) -> bool {
+    pub(crate) fn matches(&self, observation: &Observation, revision: u64) -> bool {
         self.id == observation.observation_id
             && self.revision == revision
             && self.bounds == observation.bounds

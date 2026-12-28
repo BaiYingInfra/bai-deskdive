@@ -46,6 +46,51 @@ pub(in crate::models) fn route(profile: &ProfileConfig) -> Result<(Url, &str), M
     ))
 }
 
+#[derive(Clone, Default)]
+struct ToolTurnState {
+    open: bool,
+    answered: bool,
+    gen_complete: bool,
+}
+
+impl ToolTurnState {
+    fn reset(&mut self) {
+        self.open = false;
+        self.answered = false;
+        self.gen_complete = false;
+    }
+
+    fn on_calls(&mut self) {
+        self.open = true;
+        self.answered = false;
+        self.gen_complete = false;
+    }
+
+    fn on_answers(&mut self, complete: bool) {
+        if self.open && complete {
+            self.answered = true;
+        }
+    }
+
+    fn on_output(&mut self) {
+        if self.answered {
+            self.reset();
+        }
+    }
+
+    fn on_gen_complete(&mut self) {
+        if self.open {
+            self.gen_complete = true;
+        }
+    }
+
+    fn take_trailing_done(&mut self) -> bool {
+        let suppress = self.open && self.answered && self.gen_complete;
+        self.reset();
+        suppress
+    }
+}
+
 #[derive(Clone)]
 struct GeminiLive {
     model: String,
@@ -53,6 +98,11 @@ struct GeminiLive {
     generation_config: Value,
     // None once output transcription owns the current turn.
     fallback: Option<String>,
+    tool_turn: ToolTurnState,
+    // Latest image uploaded during an open tool call; attached to the final
+    // functionResponse.parts so live post-action frames are visible in-turn.
+    pending_tool_image: Option<String>,
+    pace_pointing: bool,
 }
 
 /// Only `original` leaves the resolution up to Gemini Live.
@@ -78,6 +128,10 @@ impl GeminiLive {
             "model":self.model, "generationConfig":self.generation_config,
             "inputAudioTranscription":{}, "outputAudioTranscription":{}
         });
+        // A Brain can receive video even when its tool list is empty.
+        if tools.is_some() {
+            setup["contextWindowCompression"] = json!({"slidingWindow":{}});
+        }
         let parts: Vec<_> = instruction_parts(prefix, self.stable_prefix, base)
             .into_iter()
             .map(|text| json!({"text":text}))
@@ -121,6 +175,9 @@ impl Live {
                 .is_some_and(|c| c.gemini_prefix == Some(true)),
             fallback: Some(String::new()),
             generation_config: super::gemini_http::generation_config(profile, Some(vision))?,
+            tool_turn: ToolTurnState::default(),
+            pending_tool_image: None,
+            pace_pointing: false,
         };
         Ok(Self::with_wire(transport, wire, motor, false, profile))
     }
@@ -145,24 +202,67 @@ impl InteractiveWire for GeminiLive {
             let brain = tools.is_some();
             let setup = self.request(prefix, tools, base);
             send(socket, json!({"setup":setup})).await?;
-            let ack = receive(socket).await?.ok_or_else(invalid_response)?;
-            if !ack["setupComplete"].is_object() {
-                return Err(ModelError::Protocol("Expected Gemini setupComplete".into()));
+            let ack = receive(socket)
+                .await
+                .map_err(|error| {
+                    let what = if brain {
+                        "Gemini Live setup with contextWindowCompression failed"
+                    } else {
+                        "Gemini Live setup failed"
+                    };
+                    match error {
+                        ModelError::Rpc { code, message } => ModelError::Rpc {
+                            code,
+                            message: format!("{what}: {message}"),
+                        },
+                        ModelError::Protocol(message) => {
+                            ModelError::Protocol(format!("{what}: {message}"))
+                        }
+                        other => other,
+                    }
+                })?
+                .ok_or_else(|| ModelError::Transport("Gemini Live closed during setup".into()))?;
+            let complete = &ack["setupComplete"];
+            if !complete.is_object() {
+                return Err(ModelError::Protocol(
+                    "Gemini Live setup failed: expected setupComplete".into(),
+                ));
             }
-            negotiate(
-                &ack["setupComplete"],
+            // Default scene cadence is independent of short-lived pointing
+            // and clear edges. An explicit server ceiling applies to both.
+            self.pace_pointing = complete["capabilities"].get("max_fps").is_some();
+            let mut session = negotiate(
+                complete,
                 InteractiveCapabilities {
                     audio_input: true,
                     audio_output: true,
                     vision: brain,
+                    max_fps: brain.then_some(1),
                     tools: setup.get("tools").is_some(),
                     image_prerequisite: brain.then_some(ImagePrerequisite::None),
                     continuation: brain.then_some(ContinuationTrigger::ToolResponse),
                     usage: UsageScope::Live,
+                    context_window_compression: brain,
                     ..Default::default()
                 },
-            )
+            )?;
+            let caps = &mut session.capabilities;
+            caps.resume = false;
+            if brain
+                && (!caps.context_window_compression
+                    || complete["contextWindowCompression"] == false
+                    || complete["capabilities"]["contextWindowCompression"] == false)
+            {
+                return Err(ModelError::Config(
+                    "Gemini Live requires contextWindowCompression for audio and video".into(),
+                ));
+            }
+            Ok(session)
         })
+    }
+
+    fn pace_pointing(&self) -> bool {
+        self.pace_pointing
     }
 
     fn audio_policy(&self) -> AudioPolicy {
@@ -171,25 +271,50 @@ impl InteractiveWire for GeminiLive {
 
     fn encode(&mut self, message: Outbound<'_>) -> Frames {
         match message {
-            Outbound::Text(text) => json!({"realtimeInput":{"text":text}}),
+            Outbound::Text(text) => {
+                self.tool_turn.reset();
+                self.pending_tool_image = None;
+                return Frames {
+                    now: Vec::new(),
+                    after_screen: Some(json!({"realtimeInput":{"text":text}})),
+                };
+            }
             Outbound::Audio(pcm) => {
                 let bytes: Vec<_> = pcm.into_iter().flat_map(i16::to_le_bytes).collect();
                 json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":STANDARD.encode(bytes)}}})
             }
             Outbound::Image(data) => {
-                json!({"realtimeInput":{"video":{"mimeType":"image/jpeg","data":data}}})
+                if self.tool_turn.open {
+                    self.pending_tool_image = Some(data.to_owned());
+                }
+                json!({"clientContent":{"turns":[{"role":"user","parts":[{"inlineData":{"mimeType":"image/jpeg","data":data}}]}],"turnComplete":false}})
             }
             Outbound::Commit => json!({"realtimeInput":{"audioStreamEnd":true}}),
-            Outbound::Answers { items, .. } => {
+            Outbound::Answers { items, complete } => {
+                self.tool_turn.on_answers(complete);
+                let mut attached_image = complete
+                    .then(|| self.pending_tool_image.take())
+                    .flatten();
+                let len = items.len();
                 let responses: Vec<_> = items
                     .into_iter()
-                    .map(|answer| {
+                    .enumerate()
+                    .map(|(idx, answer)| {
                         let response = if answer.correction {
                             answer.output
                         } else {
                             json!({"result":answer.output})
                         };
-                        json!({"id":answer.id,"name":answer.name,"response":response})
+                        let mut entry =
+                            json!({"id":answer.id,"name":answer.name,"response":response});
+                        if idx + 1 == len
+                            && !answer.correction
+                            && let Some(data) = attached_image.take()
+                        {
+                            entry["parts"] =
+                                json!([{"inlineData":{"mimeType":"image/jpeg","data":data}}]);
+                        }
+                        entry
                     })
                     .collect();
                 json!({"toolResponse":{"functionResponses":responses}})
@@ -206,8 +331,11 @@ impl InteractiveWire for GeminiLive {
         stale: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<Vec<Event>, ModelError> {
         let mut events = Vec::new();
-        if value.get("goAway").is_some() {
-            events.push(Event::Rotate);
+        if let Some(notice) = value.get("goAway") {
+            if !notice.is_object() {
+                return Err(invalid_response());
+            }
+            events.push(Event::GoAway);
         }
         if let Some(usage) = value.get("usageMetadata") {
             events.push(Event::Usage(gemini_usage(usage)));
@@ -216,6 +344,8 @@ impl InteractiveWire for GeminiLive {
         let eligible = content["interrupted"] != true && !stale(None);
         if content["interrupted"] == true {
             self.fallback = Some(String::new());
+            self.tool_turn.reset();
+            self.pending_tool_image = None;
             events.push(Event::Interrupted);
         }
         let withdrawn = value["toolCallCancellation"]["ids"]
@@ -255,6 +385,8 @@ impl InteractiveWire for GeminiLive {
             events.push(Event::Withdraw(withdrawn));
         }
         if !calls.is_empty() {
+            self.tool_turn.on_calls();
+            self.pending_tool_image = None;
             events.push(Event::Calls(calls));
         }
         if let Some(text) = content["inputTranscription"]["text"].as_str() {
@@ -273,6 +405,7 @@ impl InteractiveWire for GeminiLive {
                     continue;
                 }
                 if let Some(data) = part.get("inlineData") {
+                    self.tool_turn.on_output();
                     events.push(Event::Audio {
                         pcm: decode_audio(data)?,
                         item: None,
@@ -281,6 +414,7 @@ impl InteractiveWire for GeminiLive {
                 if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty())
                     && let Some(fallback) = &mut self.fallback
                 {
+                    self.tool_turn.on_output();
                     fallback.push_str(text);
                     if content["turnComplete"] != true {
                         events.push(Event::Progress);
@@ -292,23 +426,41 @@ impl InteractiveWire for GeminiLive {
                 .filter(|s| !s.is_empty())
             {
                 self.fallback = None;
+                self.tool_turn.on_output();
                 events.push(Event::Text(text.into()));
+            }
+            if content["generationComplete"] == true {
+                self.tool_turn.on_gen_complete();
             }
         }
         if content["turnComplete"] == true {
+            let mut emitted_text = false;
             if let Some(text) = self.fallback.replace(String::new())
                 && eligible
                 && !text.is_empty()
             {
+                emitted_text = true;
                 events.push(Event::Text(text));
             }
-            events.push(Event::Done {
-                id: None,
-                usage: Value::Null,
-                status: Completion::Completed,
-            });
+            if emitted_text || !eligible || !self.tool_turn.take_trailing_done() {
+                self.tool_turn.reset();
+                self.pending_tool_image = None;
+                events.push(Event::Done {
+                    id: None,
+                    usage: Value::Null,
+                    status: Completion::Completed,
+                });
+            } else {
+                self.pending_tool_image = None;
+            }
         }
         Ok(events)
+    }
+
+    fn interrupted(&mut self) {
+        self.fallback = Some(String::new());
+        self.tool_turn.reset();
+        self.pending_tool_image = None;
     }
 }
 
@@ -347,9 +499,88 @@ fn decode_audio(data: &Value) -> Result<Pcm, ModelError> {
 mod tests {
     use super::*;
     use crate::{
-        control::ExecutionMode,
+        control::TaskKind,
         models::brain::{base_instructions, history},
     };
+
+    #[tokio::test]
+    async fn live_setup_and_http_requests_share_sampling_and_thinking() {
+        use crate::models::{
+            Brain, BrainInput,
+            brain::gemini_http::GeminiHttp,
+            exchange::{
+                http_reply,
+                interactive::tests::{ctx, read, stream_client, write},
+            },
+        };
+        use futures::{StreamExt, TryStreamExt, stream};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        for (thinking, thinking_budget, effort, expected) in [
+            (Some(false), None, None, json!({"thinkingBudget":0})),
+            (None, None, Some("none"), json!({"thinkingBudget":0})),
+            (
+                Some(false),
+                None,
+                Some("minimal"),
+                json!({"thinkingLevel":"MINIMAL"}),
+            ),
+            (None, Some(512), None, json!({"thinkingBudget":512})),
+            (
+                None,
+                None,
+                Some("minimal"),
+                json!({"thinkingLevel":"MINIMAL"}),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut profile = ProfileConfig {
+                endpoint: Some(format!("http://{addr}")),
+                model: Some("test".into()),
+                temperature: Some(0.25),
+                top_p: Some(0.75),
+                thinking,
+                thinking_budget,
+                reasoning_effort: effort.map(String::from),
+                ..Default::default()
+            };
+            let http = GeminiHttp::new(&profile, None, MotorMode::Direct, media::Vision::default())
+                .unwrap();
+            let input = stream::iter([BrainInput::Text("test".into())]).boxed();
+            let records = [json!({"candidates":[{"content":{"parts":[{"text":"ok"}]}}]})];
+            let (result, body) = tokio::join!(
+                http.open(ctx(), input).try_collect::<Vec<_>>(),
+                http_reply(&listener, &records)
+            );
+            result.unwrap();
+            assert_eq!(
+                body["generationConfig"],
+                json!({
+                    "temperature":0.25, "topP":0.75, "thinkingConfig":expected
+                })
+            );
+
+            profile.endpoint = Some(format!("ws://{addr}"));
+            let live = Live::new(&profile, None).unwrap();
+            let (_input, _events) = stream_client(&live);
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let setup = read(&mut socket).await["setup"].take();
+            let mut shared = body["generationConfig"].clone();
+            shared["responseModalities"] = json!(["AUDIO"]);
+            shared["mediaResolution"] = json!("MEDIA_RESOLUTION_HIGH");
+            assert_eq!(setup["generationConfig"], shared);
+            assert_eq!(
+                setup["contextWindowCompression"],
+                json!({"slidingWindow":{}})
+            );
+            assert!(setup.get("sessionResumption").is_none());
+            write(&mut socket, json!({"setupComplete":{}})).await;
+        }
+    }
 
     fn pcm(mime: &str, bytes: &[u8]) -> Value {
         json!({ "mimeType": mime, "data": STANDARD.encode(bytes) })
@@ -362,6 +593,9 @@ mod tests {
             stable_prefix: false,
             fallback: Some(String::new()),
             generation_config: json!({}),
+            tool_turn: ToolTurnState::default(),
+            pending_tool_image: None,
+            pace_pointing: false,
         };
         let mut text = String::new();
         for content in [
@@ -394,6 +628,9 @@ mod tests {
             stable_prefix: false,
             fallback: Some(String::new()),
             generation_config: json!({}),
+            tool_turn: ToolTurnState::default(),
+            pending_tool_image: None,
+            pace_pointing: false,
         };
         let events = wire.decode(json!({
             "toolCallCancellation":{"ids":["old"]},
@@ -411,14 +648,17 @@ mod tests {
             stable_prefix: false,
             fallback: Some(String::new()),
             generation_config: generation_config(media::Vision::default()).unwrap(),
+            tool_turn: ToolTurnState::default(),
+            pending_tool_image: None,
+            pace_pointing: false,
         };
         let prefix = EpochSnapshot {
-            execution_mode: ExecutionMode::Guide,
+            task_kind: TaskKind::Guide,
             anchors: Default::default(),
             summary: "previous turn".into(),
             memory: None,
         };
-        let base = base_instructions(MotorMode::Direct, prefix.execution_mode, false);
+        let base = base_instructions(MotorMode::Direct, prefix.task_kind, false);
         let brain = wire.request(&prefix, Some(Vec::new()), Some(&base));
         let speech = wire.request(&prefix, None, None);
         assert!(
@@ -429,6 +669,12 @@ mod tests {
         );
         assert!(speech.get("systemInstruction").is_none());
         assert!(brain.get("tools").is_none() && speech.get("tools").is_none());
+        assert_eq!(
+            brain["contextWindowCompression"],
+            json!({"slidingWindow":{}})
+        );
+        assert!(speech.get("contextWindowCompression").is_none());
+        assert!(speech.get("sessionResumption").is_none());
     }
 
     #[test]
@@ -485,12 +731,7 @@ mod tests {
             super::super::MotorMode::Grounded,
             super::super::MotorMode::Unspecified,
         ] {
-            for mode in [
-                ExecutionMode::Standard,
-                ExecutionMode::StepConfirm,
-                ExecutionMode::DryRun,
-                ExecutionMode::Guide,
-            ] {
+            for mode in [TaskKind::Run, TaskKind::Plan, TaskKind::Guide] {
                 let decls =
                     gemini_declarations(history::declarations_for_mode(motor, mode, true, true));
                 assert!(!decls.is_empty());
@@ -537,6 +778,9 @@ mod tests {
             stable_prefix: false,
             fallback: Some(String::new()),
             generation_config: generation_config(media::Vision::default()).unwrap(),
+            tool_turn: ToolTurnState::default(),
+            pending_tool_image: None,
+            pace_pointing: false,
         };
         let events = wire
             .decode(
@@ -569,6 +813,9 @@ mod tests {
             stable_prefix: true,
             fallback: Some(String::new()),
             generation_config: generation_config(media::Vision::default()).unwrap(),
+            tool_turn: ToolTurnState::default(),
+            pending_tool_image: None,
+            pace_pointing: false,
         };
         let prefix = crate::models::exchange::interactive::tests::snapshot_with_memory();
         let instructions = |setup: &Value| {
@@ -577,12 +824,7 @@ mod tests {
                 .map(str::to_owned)
         };
         for motor in [MotorMode::Direct, MotorMode::Grounded] {
-            for mode in [
-                ExecutionMode::Standard,
-                ExecutionMode::StepConfirm,
-                ExecutionMode::DryRun,
-                ExecutionMode::Guide,
-            ] {
+            for mode in [TaskKind::Run, TaskKind::Plan, TaskKind::Guide] {
                 let base = base_instructions(motor, mode, true);
                 let setup = wire.request(&prefix, Some(vec![json!({"name":"click"})]), Some(&base));
                 let text = instructions(&setup).unwrap();
@@ -592,7 +834,7 @@ mod tests {
             }
         }
         // A conversational Brain without tools still gets instructions.
-        let base = base_instructions(MotorMode::Direct, ExecutionMode::Standard, false);
+        let base = base_instructions(MotorMode::Direct, TaskKind::Run, false);
         let setup = wire.request(&prefix, Some(Vec::new()), Some(&base));
         assert!(instructions(&setup).unwrap().starts_with(&base));
         assert!(setup.get("tools").is_none());
@@ -626,5 +868,231 @@ mod tests {
             json!({"responseModalities":["AUDIO"]})
         );
         assert!(matches!(config("invalid"), Err(ModelError::Config(_))));
+    }
+
+    #[test]
+    fn fast_tool_response_suppresses_only_the_tool_turns_trailing_turn_complete() {
+        use crate::models::exchange::interactive::Answer;
+
+        let new_wire = || GeminiLive {
+            model: "models/gemini-4-live".into(),
+            stable_prefix: false,
+            fallback: Some(String::new()),
+            generation_config: json!({}),
+            tool_turn: ToolTurnState::default(),
+            pending_tool_image: None,
+            pace_pointing: false,
+        };
+        let call = |id: &str, name: &str| json!({"toolCall":{"functionCalls":[{"id":id,"name":name,"args":{}}]}});
+        let answer = |wire: &mut GeminiLive, id: &str, name: &str, complete: bool| {
+            let _ = wire.encode(Outbound::Answers {
+                items: vec![Answer {
+                    id,
+                    name,
+                    output: json!({"status":"executed"}),
+                    correction: false,
+                }],
+                complete,
+            });
+        };
+        let has_done = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Done { .. }));
+
+        // (i) toolCall -> Answers(complete=true) -> generationComplete -> turnComplete + usageMetadata
+        let mut wire = new_wire();
+        assert!(!has_done(
+            &wire.decode(call("c1", "inspect"), &|_| false).unwrap()
+        ));
+        answer(&mut wire, "c1", "inspect", true);
+        assert!(!has_done(
+            &wire
+                .decode(
+                    json!({"serverContent":{"generationComplete":true}}),
+                    &|_| false
+                )
+                .unwrap()
+        ));
+        let trailing = wire
+            .decode(
+                json!({
+                    "serverContent":{"turnComplete":true},
+                    "usageMetadata":{"promptTokenCount":10,"responseTokenCount":5}
+                }),
+                &|_| false,
+            )
+            .unwrap();
+        assert!(trailing.iter().any(|e| matches!(e, Event::Usage(_))));
+        assert!(!has_done(&trailing));
+
+        // (ii) follow-up toolCall -> Answers(complete=true) -> combined generationComplete + turnComplete
+        assert!(!has_done(
+            &wire.decode(call("c2", "click"), &|_| false).unwrap()
+        ));
+        answer(&mut wire, "c2", "click", true);
+        let combined = wire
+            .decode(
+                json!({"serverContent":{"generationComplete":true,"turnComplete":true}}),
+                &|_| false,
+            )
+            .unwrap();
+        assert!(!has_done(&combined));
+
+        // (iii) follow-up audio + outputTranscription + generationComplete + turnComplete -> Done emitted
+        let spoken = wire
+            .decode(
+                json!({
+                    "serverContent":{
+                        "modelTurn":{"parts":[{"inlineData":pcm("audio/pcm;rate=24000", &[1, 0])}]},
+                        "outputTranscription":{"text":"Done."}
+                    }
+                }),
+                &|_| false,
+            )
+            .unwrap();
+        assert!(spoken.iter().any(|e| matches!(e, Event::Audio { .. })));
+        assert!(spoken.iter().any(|e| matches!(e, Event::Text(_))));
+        assert!(!has_done(
+            &wire
+                .decode(
+                    json!({"serverContent":{"generationComplete":true}}),
+                    &|_| false
+                )
+                .unwrap()
+        ));
+        assert!(has_done(
+            &wire
+                .decode(json!({"serverContent":{"turnComplete":true}}), &|_| false)
+                .unwrap()
+        ));
+
+        // (iv) silent follow-up generationComplete + turnComplete -> Done emitted
+        assert!(!has_done(
+            &wire.decode(call("c3", "inspect"), &|_| false).unwrap()
+        ));
+        answer(&mut wire, "c3", "inspect", true);
+        assert!(!has_done(
+            &wire
+                .decode(
+                    json!({"serverContent":{"generationComplete":true,"turnComplete":true}}),
+                    &|_| false
+                )
+                .unwrap()
+        ));
+        assert!(has_done(
+            &wire
+                .decode(
+                    json!({"serverContent":{"generationComplete":true,"turnComplete":true}}),
+                    &|_| false
+                )
+                .unwrap()
+        ));
+
+        // (v) mock without generationComplete: toolCall -> Answers -> turnComplete -> Done emitted
+        let mut wire = new_wire();
+        assert!(!has_done(
+            &wire.decode(call("c4", "inspect"), &|_| false).unwrap()
+        ));
+        answer(&mut wire, "c4", "inspect", true);
+        assert!(has_done(
+            &wire
+                .decode(json!({"serverContent":{"turnComplete":true}}), &|_| false)
+                .unwrap()
+        ));
+
+        // (vi) partial batch (complete=false) does not suppress Done
+        let mut wire = new_wire();
+        assert!(!has_done(
+            &wire.decode(call("c5", "inspect"), &|_| false).unwrap()
+        ));
+        answer(&mut wire, "c5", "inspect", false);
+        assert!(has_done(
+            &wire
+                .decode(
+                    json!({"serverContent":{"generationComplete":true,"turnComplete":true}}),
+                    &|_| false
+                )
+                .unwrap()
+        ));
+    }
+
+    #[test]
+    fn gemini_live_encodes_images_as_client_content_and_attaches_tool_frame_once() {
+        use crate::models::exchange::interactive::Answer;
+
+        let new_wire = || GeminiLive {
+            model: "models/gemini-4-live".into(),
+            stable_prefix: false,
+            fallback: Some(String::new()),
+            generation_config: json!({}),
+            tool_turn: ToolTurnState::default(),
+            pending_tool_image: None,
+            pace_pointing: false,
+        };
+
+        let mut wire = new_wire();
+        let text_frames = wire.encode(Outbound::Text("hello"));
+        assert!(text_frames.now.is_empty());
+        assert_eq!(
+            text_frames.after_screen,
+            Some(json!({"realtimeInput":{"text":"hello"}}))
+        );
+
+        let img_frames = wire.encode(Outbound::Image("img0"));
+        assert_eq!(img_frames.after_screen, None);
+        assert_eq!(
+            img_frames.now,
+            vec![json!({
+                "clientContent": {
+                    "turns": [{"role":"user","parts":[{"inlineData":{"mimeType":"image/jpeg","data":"img0"}}]}],
+                    "turnComplete": false
+                }
+            })]
+        );
+        assert!(wire.pending_tool_image.is_none());
+
+        // Inside an open tool turn, the uploaded image is attached once to the final non-correction response.
+        wire.decode(
+            json!({"toolCall":{"functionCalls":[{"id":"c1","name":"click","args":{}}]}}),
+            &|_| false,
+        )
+        .unwrap();
+        let _ = wire.encode(Outbound::Image("img1"));
+        assert_eq!(wire.pending_tool_image.as_deref(), Some("img1"));
+        let answers = wire.encode(Outbound::Answers {
+            items: vec![Answer {
+                id: "c1",
+                name: "click",
+                output: json!({"status":"verified"}),
+                correction: false,
+            }],
+            complete: true,
+        });
+        assert_eq!(
+            answers.now[0]["toolResponse"]["functionResponses"][0]["parts"][0]["inlineData"]["data"],
+            "img1"
+        );
+        assert!(wire.pending_tool_image.is_none());
+
+        // Interrupted and new tool calls discard any unattached pending image.
+        wire.decode(
+            json!({"toolCall":{"functionCalls":[{"id":"c2","name":"wait","args":{}}]}}),
+            &|_| false,
+        )
+        .unwrap();
+        let _ = wire.encode(Outbound::Image("stale"));
+        wire.interrupted();
+        assert!(wire.pending_tool_image.is_none());
+
+        wire.decode(
+            json!({"toolCall":{"functionCalls":[{"id":"c3","name":"wait","args":{}}]}}),
+            &|_| false,
+        )
+        .unwrap();
+        let _ = wire.encode(Outbound::Image("old_call"));
+        wire.decode(
+            json!({"toolCall":{"functionCalls":[{"id":"c4","name":"wait","args":{}}]}}),
+            &|_| false,
+        )
+        .unwrap();
+        assert!(wire.pending_tool_image.is_none());
     }
 }

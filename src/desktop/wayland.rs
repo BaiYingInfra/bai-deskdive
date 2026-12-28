@@ -64,6 +64,7 @@ struct CaptureDriver {
 }
 
 enum CaptureSession {
+    Pending,
     Single { tool: CaptureTool, bounds: Rect },
     Plasma(Box<Plasma>),
     Hyprland(Vec<WaylandMonitor>),
@@ -1474,6 +1475,10 @@ pub fn probe_evdev_monitor() -> std::io::Result<usize> {
 }
 
 impl WaylandDesktop {
+    const INCOMPLETE: VisibilityOutcome = VisibilityOutcome::IncompleteCoverage {
+        platform: "wayland",
+    };
+
     /// Only warn in diagnostics. A genuinely black screen is a valid frame.
     pub fn blank_capture_diagnostic(frame: &RgbaImage) -> Option<&'static str> {
         crate::frame::is_blank(frame).then_some(
@@ -1487,7 +1492,7 @@ impl WaylandDesktop {
 
     pub fn with_settings(settings: &crate::config::ControlSettings) -> Result<Self, DesktopError> {
         let tool = CaptureTool::detect();
-        let core = Arc::new(DesktopCore::default());
+        let core = DesktopCore::with_source(settings.default_capture_source);
         let monitor = tokio::sync::watch::channel(if settings.wayland_monitor {
             MonitorHealth::Starting
         } else {
@@ -1510,8 +1515,8 @@ impl WaylandDesktop {
         Ok(Self {
             monitor,
             purpose: if settings.wayland_input
-                && (tool == CaptureTool::Portal
-                    || (tool == CaptureTool::KWin && settings.wayland_monitor))
+                && settings.wayland_monitor
+                && matches!(tool, CaptureTool::Portal | CaptureTool::KWin)
             {
                 PortalPurpose::RemoteDesktop
             } else {
@@ -1536,11 +1541,24 @@ impl WaylandDesktop {
         self.epoch().driver.get()?.input.clone()
     }
 
+    // Policy and revision queries must work before consent and between
+    // portal sessions. All epochs share the same DesktopCore.
+    fn visibility_driver(&self) -> CaptureDriver {
+        self.epoch()
+            .driver
+            .get()
+            .cloned()
+            .unwrap_or_else(|| CaptureDriver::new(self.core.clone(), CaptureSession::Pending))
+    }
+
     async fn capture_frame(
         &self,
         request: CaptureRequest,
         passive: bool,
     ) -> Result<Observation, DesktopError> {
+        if !self.core.privacy().is_default() {
+            Self::INCOMPLETE.require_coverage()?;
+        }
         if let Some((w, h)) = request.max_size
             && (w == 0 || h == 0)
         {
@@ -1594,14 +1612,63 @@ impl WaylandDesktop {
     }
 }
 
-impl DesktopBackend for WaylandDesktop {
-    // Local compositor metadata identifies only the focused window. Keep the default
-    // configure_exclusions refusal for nonempty lists before portal startup.
-    fn app_coverage(&self, _source: Rect, excluded_apps: &[String]) -> AppCoverage {
-        if excluded_apps.is_empty() {
-            return AppCoverage::Covered;
+impl remote::InputDriver {
+    // Keep raw transport evidence internal. A portal grant or a virtual device
+    // cannot prove that an action will reach the observed foreground client.
+    fn supervised_evidence(&self) -> WaylandEvidence {
+        let mut proof = self.remote.evidence();
+        if !proof.focus_and_hit_ownership {
+            proof.pointer_verified = false;
+            proof.keyboard_verified = false;
         }
-        AppCoverage::Uncertain
+        proof
+    }
+}
+
+impl DesktopBackend for WaylandDesktop {
+    fn configure_boundaries(&self, settings: &crate::config::BoundariesConfig) {
+        self.visibility_driver().configure_boundaries(settings);
+    }
+
+    fn visibility_revision(&self) -> u64 {
+        self.visibility_driver().visibility_revision()
+    }
+
+    fn source_revision(&self, id: u64) -> u64 {
+        self.core.source_revision(id).unwrap_or_default()
+    }
+
+    fn configure_visibility(
+        &self,
+        privacy: &crate::config::PrivacyConfig,
+    ) -> Result<(), DesktopError> {
+        if privacy.is_default() {
+            return if self.core.privacy().is_default() {
+                Ok(())
+            } else {
+                Self::INCOMPLETE.require_coverage()
+            };
+        }
+        // Focused-window metadata cannot prove complete compositor coverage.
+        // Also block direct callers that discard the configuration error.
+        if *self.core.privacy() != *privacy {
+            self.core.refuse_visibility(privacy);
+            let driver = self.visibility_driver();
+            driver.register_visibility(&self.core.privacy());
+            driver.retire_native_captures();
+        }
+        Self::INCOMPLETE.require_coverage()
+    }
+
+    fn configure_exclusions(&self, apps: &[String]) -> Result<(), DesktopError> {
+        self.configure_visibility(&crate::config::PrivacyConfig {
+            excluded_apps: apps.to_vec(),
+            ..Default::default()
+        })
+    }
+
+    fn app_coverage(&self, source: Rect, excluded_apps: &[String]) -> AppCoverage {
+        self.visibility_driver().app_coverage(source, excluded_apps)
     }
 
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
@@ -1657,18 +1724,17 @@ impl DesktopBackend for WaylandDesktop {
     fn wayland_evidence(&self) -> Option<WaylandEvidence> {
         Some(
             self.input_driver()
-                .map(|input| input.remote.evidence())
+                .map(|input| input.supervised_evidence())
                 .unwrap_or_default(),
         )
     }
 
     fn capabilities(&self) -> Capabilities {
-        if let Some(input) = self.input_driver() {
-            return input.caps();
-        }
-        // ScreenCast consent and the evdev opt-in prove neither clean exclusion
-        // for Frame Tap nor a live takeover bound for native input.
-        let mut caps = WaylandEvidence::default().capabilities(false);
+        let mut caps = self
+            .wayland_evidence()
+            .unwrap_or_default()
+            .capabilities(true);
+        caps.capture = self.core.privacy().is_default();
         caps.physical_input_monitoring = *self.monitor.borrow() == MonitorHealth::Live;
         caps
     }
@@ -1691,7 +1757,7 @@ impl DesktopBackend for WaylandDesktop {
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
         Box::pin(async move {
             let input = self.input_driver().ok_or_else(unavailable)?;
-            let proof = input.remote.evidence();
+            let proof = input.supervised_evidence();
             let allowed = match primitive {
                 Primitive::Key { .. } | Primitive::Text(_) => proof.supports_keyboard(true),
                 // Compensation must still run after an authorization or monitor loss.
@@ -1740,6 +1806,23 @@ impl DesktopBackend for WaylandDesktop {
 }
 
 impl CaptureDriver {
+    fn hyprland_outputs(&self) -> Option<Vec<WaylandMonitor>> {
+        if crate::session::niri(&crate::session::System) || !hyprland::detected() {
+            return None;
+        }
+        match &*self.capture.lock().unwrap() {
+            CaptureSession::Hyprland(monitors) => Some(monitors.clone()),
+            CaptureSession::Plasma(session) if matches!(session.source, OutputCapture::Grim) => {
+                Some(session.monitors.clone())
+            }
+            CaptureSession::Single {
+                tool: CaptureTool::Grim,
+                ..
+            } => Some(Vec::new()),
+            _ => None,
+        }
+    }
+
     fn new(core: Arc<DesktopCore>, session: CaptureSession) -> Self {
         let input = match &session {
             CaptureSession::Portal(session) => {
@@ -1887,6 +1970,21 @@ impl CaptureDriver {
 }
 
 impl Driver for CaptureDriver {
+    const NATIVE_SEMANTICS: bool = true;
+
+    fn password_manager_visible(&self, source: Rect) -> bool {
+        self.hyprland_outputs()
+            .is_some_and(|outputs| hyprland::password_manager_visible(&outputs, source))
+    }
+
+    fn probe_app_exclusion(
+        &self,
+        _: Rect,
+        _: crate::control::policy::ObservationAllowlist<'_>,
+    ) -> VisibilityOutcome {
+        WaylandDesktop::INCOMPLETE
+    }
+
     fn core(&self) -> &DesktopCore {
         &self.core
     }
@@ -1909,6 +2007,7 @@ impl Driver for CaptureDriver {
 
     fn capture_backend(&self) -> Option<&'static str> {
         let tool = match &*self.capture.try_lock().ok()? {
+            CaptureSession::Pending => return None,
             CaptureSession::Single { tool, .. } => *tool,
             CaptureSession::Hyprland(_) => CaptureTool::Grim,
             CaptureSession::Plasma(session) => match session.source {
@@ -1925,6 +2024,9 @@ impl Driver for CaptureDriver {
         let mut capture = self.capture.lock().unwrap();
         let single;
         let outputs: &[WaylandMonitor] = match &mut *capture {
+            CaptureSession::Pending => {
+                return Err(DesktopError::Unavailable("Wayland capture pending".into()));
+            }
             CaptureSession::Single { bounds, .. } => {
                 single = WaylandMonitor {
                     info: MonitorInfo {
@@ -1958,6 +2060,9 @@ impl Driver for CaptureDriver {
 
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
         match &mut *self.capture.lock().unwrap() {
+            CaptureSession::Pending => {
+                Err(DesktopError::Unavailable("Wayland capture pending".into()))
+            }
             CaptureSession::Single {
                 tool,
                 bounds: current,
@@ -1989,22 +2094,10 @@ impl Driver for CaptureDriver {
                 (window, identity)
             }));
         }
-        if !hyprland::detected() {
+        let Some(monitors) = self.hyprland_outputs() else {
             return Ok(None);
-        }
-        let session = self.capture.lock().unwrap();
-        let monitors = match &*session {
-            CaptureSession::Hyprland(monitors) => monitors.as_slice(),
-            CaptureSession::Plasma(session) if matches!(session.source, OutputCapture::Grim) => {
-                &session.monitors
-            }
-            CaptureSession::Single {
-                tool: CaptureTool::Grim,
-                ..
-            } => &[],
-            _ => return Ok(None),
         };
-        Ok(hyprland::active_window(monitors).map(|w| {
+        Ok(hyprland::active_window(&monitors).map(|w| {
             let identity = WindowIdentity::from(&w);
             (w, identity)
         }))

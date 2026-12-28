@@ -2,7 +2,11 @@ use cache::{CachedGrounding, GroundingCache, GroundingCacheKey};
 use image::{RgbaImage, imageops};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::time::Instant;
 
 use super::{Ctx, ModelError, MotorEvent, NormPoint, Observation, Rect, center, vision};
 use crate::{
@@ -146,11 +150,71 @@ fn candidate_answers(
     Ok((options, coordinate_space(reply, configured)?))
 }
 
+// Scoped to a single observation. Encode lazily so cache hits never pay for a resize.
+pub(super) struct PreparedView {
+    key: GroundingCacheKey,
+    viewport: Arc<RgbaImage>,
+    encoded: Option<(String, (u32, u32))>,
+}
+
+fn crowded(frame: &RgbaImage, point: NormPoint) -> bool {
+    // Estimate local detail from repeated contrasting edges near the hit.
+    let x = (point.x * f64::from(frame.width() - 1)).round() as u32;
+    let y = (point.y * f64::from(frame.height() - 1)).round() as u32;
+    let edges = |x, y, dx: u32, dy: u32| {
+        let mut last = frame.get_pixel(x, y);
+        let mut count = 0;
+        for offset in 1..=48 {
+            let Some(pixel) = frame.get_pixel_checked(x + offset * dx, y + offset * dy) else {
+                break;
+            };
+            if (0..3).any(|i| pixel[i].abs_diff(last[i]) >= 32) {
+                count += 1;
+            }
+            last = pixel;
+        }
+        count
+    };
+    edges(x.saturating_sub(24), y, 1, 0) >= 4 || edges(x, y.saturating_sub(24), 0, 1) >= 4
+}
+
+fn needs_detail(
+    frame: &RgbaImage,
+    size: (u32, u32),
+    roi: Rect,
+    point: NormPoint,
+    bounds: Option<Rect>,
+) -> bool {
+    if size == frame.dimensions() {
+        return false;
+    }
+    // Measure in delivered pixels. Point-only replies carry no target extent.
+    let small = bounds.is_none_or(|b| {
+        f64::from(b.width) * f64::from(size.0) / f64::from(roi.width) <= 24.
+            || f64::from(b.height) * f64::from(size.1) / f64::from(roi.height) <= 24.
+    });
+    small
+        && (crowded(frame, point)
+            || bounds.is_none() && frame.width().max(frame.height()) / 2 >= size.0.max(size.1))
+}
+
+fn can_refine(mode: Refine, elapsed: Duration, remaining: Duration) -> Result<bool, ModelError> {
+    // Include preparation and transport in the estimate, even with a fast local reply.
+    let enough = remaining >= elapsed.max(Duration::from_millis(10));
+    match mode {
+        Refine::Off => Ok(false),
+        Refine::Always if !enough => Err(ModelError::DeadlineExceeded),
+        _ => Ok(enough),
+    }
+}
+
 pub(super) async fn locate(
     ctx: &Ctx,
     client: &Client,
     obs: &Observation,
     query: &str,
+    prepared: &mut Option<PreparedView>,
+    reuse: bool,
 ) -> Result<Option<MotorEvent>, ModelError> {
     let scoped = query
         .trim_start()
@@ -172,8 +236,24 @@ pub(super) async fn locate(
     } else {
         obs.bounds
     };
-    let viewport = crop(obs, roi)?;
-    let key = GroundingCacheKey::for_view(obs, roi, &viewport, query);
+    let started = Instant::now();
+    if prepared.as_ref().is_none_or(|view| view.key.bounds != roi) {
+        let viewport = crop(obs, roi)?;
+        *prepared = Some(PreparedView {
+            key: GroundingCacheKey::for_view(obs, roi, &viewport, query),
+            viewport,
+            encoded: None,
+        });
+    }
+    let view = prepared.as_mut().unwrap();
+    if view.key.query != query {
+        query.clone_into(&mut view.key.query);
+    }
+    let PreparedView {
+        key,
+        viewport,
+        encoded,
+    } = view;
     // Cached points are ROI-relative. Bounds already use signed desktop coordinates.
     let absolute = |point| project(point, roi, obs.bounds);
     let observation_id = obs.observation_id;
@@ -182,12 +262,19 @@ pub(super) async fn locate(
         point: absolute(point),
         bounds,
     };
-    if let Some(hit) = client.cache.lock().unwrap().lookup(&key, viewport.as_raw()) {
+    if let Some(hit) = client.cache.lock().unwrap().lookup(key, viewport.as_raw()) {
         return Ok(Some(target(hit)));
     }
 
     let requested_space = client.configured_space.unwrap_or(Space::Norm1000);
-    let (reply, size) = request(ctx, client, viewport.clone(), query, requested_space).await?;
+    let (url, size) = match encoded.take() {
+        Some(image) => image,
+        None => encode(client, viewport.clone()).await?,
+    };
+    if reuse {
+        *encoded = Some((url.clone(), size));
+    }
+    let reply = request(ctx, client, url, size, query, requested_space).await?;
     let (answers, space) = candidate_answers(&reply, client.configured_space)?;
     let parse_point = |answer| {
         parse(
@@ -200,7 +287,7 @@ pub(super) async fn locate(
         )
     };
     let [answer] = answers else {
-        if answers.is_empty() {
+        if answers.is_empty() || client.refine == Refine::Always {
             return Ok(None);
         }
         let mut candidates = Vec::with_capacity(answers.len());
@@ -220,13 +307,24 @@ pub(super) async fn locate(
     let Some((mut point, mut bounds)) = parse_point(answer)? else {
         return Ok(None);
     };
-    if client.refine == Refine::Always
-        || client.refine == Refine::Auto && size != viewport.dimensions()
-    {
+    let refine = client.refine == Refine::Always
+        || client.refine == Refine::Auto && needs_detail(viewport, size, roi, point, bounds);
+    if refine {
+        super::check_context(ctx)?;
+        let now = Instant::now();
+        if !can_refine(
+            client.refine,
+            now - started,
+            ctx.deadline.saturating_duration_since(now),
+        )? {
+            // A short deadline should not prevent refinement on a future lookup.
+            return Ok(Some(target(CachedGrounding { point, bounds })));
+        }
         let region = refine_region(roi, point)?;
         let image = crop(obs, region)?;
         let dimensions = image.dimensions();
-        let (reply, size) = request(ctx, client, image, query, requested_space).await?;
+        let (url, size) = encode(client, image).await?;
+        let reply = request(ctx, client, url, size, query, requested_space).await?;
         let (options, space) = candidate_answers(&reply, client.configured_space)?;
         let [single] = options else { return Ok(None) };
         let Some((refined, refined_bounds)) =
@@ -244,28 +342,35 @@ pub(super) async fn locate(
         point = refined;
         bounds = refined_bounds;
     }
+    super::check_context(ctx)?;
     let value = CachedGrounding { point, bounds };
     client
         .cache
         .lock()
         .unwrap()
-        .insert(key, viewport.as_raw(), value);
+        .insert(key.clone(), viewport.as_raw(), value);
     Ok(Some(target(value)))
+}
+
+async fn encode(
+    client: &Client,
+    frame: Arc<RgbaImage>,
+) -> Result<(String, (u32, u32)), ModelError> {
+    let edge = client.http.vision_max_edge.unwrap_or(MAX_EDGE);
+    let image_format = client.image_format;
+    tokio::task::spawn_blocking(move || vision::image_url(&frame, edge, image_format))
+        .await
+        .map_err(|_| ModelError::Unavailable("Image encoder stopped".into()))?
 }
 
 async fn request(
     ctx: &Ctx,
     client: &Client,
-    frame: Arc<RgbaImage>,
+    url: String,
+    size: (u32, u32),
     query: &str,
     requested_space: Space,
-) -> Result<(Value, (u32, u32)), ModelError> {
-    let edge = client.http.vision_max_edge.unwrap_or(MAX_EDGE);
-    let image_format = client.image_format;
-    let (url, size) =
-        tokio::task::spawn_blocking(move || vision::image_url(&frame, edge, image_format))
-            .await
-            .map_err(|_| ModelError::Unavailable("Image encoder stopped".into()))??;
+) -> Result<Value, ModelError> {
     let (space, kind, x, y) = match requested_space {
         Space::Pixel => ("pixel", "int", size.0 - 1, size.1 - 1),
         Space::Normalized => ("normalized", "number", 1, 1),
@@ -294,6 +399,7 @@ async fn request(
             )
         }
     };
+    super::check_context(ctx)?;
     ctx.check_budget()?;
     let result = if client.reply_format == Format::Json {
         client.http.structured(prompt, vec![url]).await?
@@ -301,7 +407,7 @@ async fn request(
         let value = client.http.completion(prompt, vec![url], false).await?;
         native_coordinates(value, client.reply_format)?
     };
-    Ok((result, size))
+    Ok(result)
 }
 
 // Native grounding tags describe one point. No action enters the Brain tool protocol.
@@ -537,6 +643,40 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
+    fn auto_requires_detail_gain_and_a_second_pass_budget() {
+        let roi = Rect {
+            x: -80,
+            y: 10,
+            width: 120,
+            height: 100,
+        };
+        let point = NormPoint { x: 0.75, y: 0.5 };
+        let strip = refine_region(roi, point).unwrap();
+        assert_eq!((strip.x, strip.width), (roi.x, roi.width));
+        let mut frame = RgbaImage::new(120, 100);
+        let small = Some(Rect {
+            width: 12,
+            height: 10,
+            ..roi
+        });
+        assert!(!needs_detail(&frame, (80, 67), roi, point, small));
+        for x in [75, 84, 95] {
+            frame.put_pixel(x, 50, image::Rgba([255; 4]));
+        }
+        assert!(needs_detail(&frame, (80, 67), roi, point, small));
+        assert!(!needs_detail(&frame, frame.dimensions(), roi, point, small));
+        assert!(!needs_detail(&frame, (80, 67), roi, point, Some(roi)));
+        let pass = Duration::from_millis(30);
+        assert!(can_refine(Refine::Auto, pass, pass * 2).unwrap());
+        assert!(!can_refine(Refine::Off, pass, pass * 2).unwrap());
+        assert!(!can_refine(Refine::Auto, pass, pass / 2).unwrap());
+        assert!(matches!(
+            can_refine(Refine::Always, pass, pass / 2),
+            Err(ModelError::DeadlineExceeded)
+        ));
+    }
+
+    #[test]
     fn declared_units_reject_out_of_range_or_conflicting_answers() {
         let screen = Rect {
             x: -100,
@@ -597,6 +737,69 @@ mod tests {
         ));
     }
 
+    async fn answer(listener: &tokio::net::TcpListener, reply: Value) -> Value {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut req = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut request: Value = loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert_ne!(n, 0);
+            req.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&req[..pos]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if req.len() >= pos + 4 + content_len {
+                    break serde_json::from_slice(&req[pos + 4..]).unwrap();
+                }
+            }
+        };
+        let body = reply.to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        request["messages"][0]["content"].take()
+    }
+
+    fn fixture() -> (Observation, Ctx) {
+        let bounds = Rect {
+            x: -20,
+            y: 10,
+            width: 37,
+            height: 17,
+        };
+        let obs = Observation {
+            observation_id: 7,
+            captured_at: tokio::time::Instant::now(),
+            bounds,
+            frame: Arc::new(RgbaImage::new(19, 9)),
+            monitors: vec![],
+            active_window: None,
+            pointer: None,
+        };
+        let ctx = Ctx {
+            budget: None,
+            task_kind: Default::default(),
+            command_origin: None,
+            memory: Default::default(),
+            session_id: "grounding".into(),
+            generation_id: 1,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            cancellation_token: Default::default(),
+        };
+
+        (obs, ctx)
+    }
+
     async fn ground(space: Option<&str>, reply: Value, projected: bool) -> (MotorEvent, String) {
         use crate::{
             config::{AppConfig, EnvFileStore},
@@ -607,41 +810,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut req = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let request: Value = loop {
-                let n = stream.read(&mut chunk).await.unwrap();
-                assert_ne!(n, 0);
-                req.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&req[..pos]);
-                    let content_len = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    if req.len() >= pos + 4 + content_len {
-                        break serde_json::from_slice(&req[pos + 4..]).unwrap();
-                    }
-                }
-            };
-            let body = reply.to_string();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
-            request["messages"][0]["content"][0]["text"]
+            answer(&listener, reply).await[0]["text"]
                 .as_str()
                 .unwrap()
                 .to_owned()
         });
-
         let control = space
             .map(|s| format!("control.grounding_space = '{s}'"))
             .unwrap_or_default();
@@ -667,32 +840,7 @@ mod tests {
                 .unwrap()
                 .motor
         };
-        let bounds = Rect {
-            x: -20,
-            y: 10,
-            width: 37,
-            height: 17,
-        };
-        let obs = Observation {
-            observation_id: 7,
-            captured_at: tokio::time::Instant::now(),
-            bounds,
-            frame: Arc::new(RgbaImage::new(19, 9)),
-            monitors: vec![],
-            active_window: None,
-            pointer: None,
-        };
-        let ctx = Ctx {
-            budget: None,
-            execution_mode: Default::default(),
-            command_origin: None,
-            memory: Default::default(),
-            session_id: "grounding".into(),
-            generation_id: 1,
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-            cancellation_token: Default::default(),
-        };
-
+        let (obs, ctx) = fixture();
         let goal = MotorGoal::Locate {
             query: Target::Query("Save".into()),
         };
@@ -703,6 +851,75 @@ mod tests {
             .unwrap()
             .unwrap();
         (event, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn drag_uses_one_view_and_never_publishes_an_ambiguous_pair() {
+        use crate::models::{MotorGoal, MotorStatus, ProfileConfig, Target, motor};
+        use futures::{StreamExt, TryStreamExt, stream};
+
+        for ambiguous in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let profile = ProfileConfig {
+                adapter: "openai-grounding".into(),
+                endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
+                ..Default::default()
+            };
+            let motor = motor::build(&profile, None).unwrap();
+            let server = async {
+                let first = answer(&listener, json!({"point":[250,500]})).await;
+                let reply = if ambiguous {
+                    json!({"candidates":[{"label":"A","point":[500,500]},{"label":"B","point":[750,500]}]})
+                } else {
+                    json!({"point":[750,500]})
+                };
+                let second = answer(&listener, reply).await;
+                assert_ne!(first[0], second[0]);
+                assert_eq!(first[1], second[1]);
+            };
+            let (obs, ctx) = fixture();
+            let query = |text| Target::Query(json!({"query":text, "roi":obs.bounds}).to_string());
+            let goal = MotorGoal::Drag {
+                from: query("start"),
+                to: query("finish"),
+            };
+            let frames =
+                stream::iter([obs]).chain(stream::poll_fn(|_| panic!("second observation")));
+            let result = motor.run(ctx, goal, frames.boxed()).try_collect::<Vec<_>>();
+            let ((), result) = tokio::time::timeout(Duration::from_secs(6), async {
+                tokio::join!(server, result)
+            })
+            .await
+            .unwrap();
+            let events = result.unwrap();
+            if ambiguous {
+                assert_eq!(
+                    events,
+                    [MotorEvent::Finished {
+                        status: MotorStatus::TargetNotFound
+                    }]
+                );
+            } else {
+                assert!(matches!(
+                    events.as_slice(),
+                    [
+                        MotorEvent::Target {
+                            observation_id: 7,
+                            point: NormPoint { x: 0.25, .. },
+                            ..
+                        },
+                        MotorEvent::Target {
+                            observation_id: 7,
+                            point: NormPoint { x: 0.75, .. },
+                            ..
+                        },
+                        MotorEvent::Finished {
+                            status: MotorStatus::Completed
+                        }
+                    ]
+                ));
+            }
+        }
     }
 
     #[tokio::test]

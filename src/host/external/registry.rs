@@ -51,6 +51,19 @@ impl ExternalRegistry {
         }
     }
 
+    pub(crate) fn refresh_visibility(&mut self, revision: u64) -> bool {
+        let previous = self
+            .capabilities
+            .operations
+            .visibility_revision
+            .replace(revision);
+        if previous == Some(revision) {
+            return false;
+        }
+        self.requests.discard_images();
+        true
+    }
+
     pub(crate) fn set_capabilities(&mut self, capabilities: HostCapabilities) {
         self.capabilities = capabilities.for_client(capabilities.client_scope);
     }
@@ -87,6 +100,10 @@ impl ExternalRegistry {
             caps.operations.companion = false;
         }
         caps
+    }
+
+    pub(crate) fn client_operations(&self, client: ClientId) -> HostOperations {
+        self.client_capabilities(client).operations
     }
 
     /// Owner verifies the live run and controller before binding its committed Turn.

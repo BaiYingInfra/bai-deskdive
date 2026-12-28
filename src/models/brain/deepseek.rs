@@ -58,7 +58,7 @@ async fn replay_keeps_reasoning_but_only_the_live_frame() {
         json!({"choices":[{"finish_reason":"stop","delta":{"content":"ok","reasoning_content":"reason"}}]}),
     ]).await;
     let messages = &body["messages"];
-    assert_eq!(messages[0]["content"], "first");
-    assert_eq!(messages[1]["reasoning_content"], "reason");
-    assert_eq!(messages[2]["content"][1]["type"], "image_url");
+    assert_eq!(messages[1]["content"], "first");
+    assert_eq!(messages[2]["reasoning_content"], "reason");
+    assert_eq!(messages[3]["content"][1]["type"], "image_url");
 }

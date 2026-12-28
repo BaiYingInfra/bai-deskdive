@@ -733,7 +733,7 @@ fn assemble_bundle(
     visual_verification: bool,
     control: Option<&ControlSettings>,
 ) -> Result<ModelBundle, ModelError> {
-    let blocks = control.is_some_and(|settings| settings.action_block_enabled);
+    let blocks = control.is_some();
     let speech_profile = speech_route.for_role("openai-transcribe")?;
     let brain_profile = brain_route.for_role("openai-compat")?;
     let motor_profile = motor_route.for_role("openai-grounding")?;

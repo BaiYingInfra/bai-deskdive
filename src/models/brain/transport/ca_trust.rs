@@ -130,15 +130,20 @@ async fn relay_connect(proxy: &TcpListener) {
 async fn exchange(url: &str) -> bool {
     let mut transport = Transport::new(url, None, "authorization").unwrap();
     transport.public_http_headers = toml::from_str("x-project = 'http-only'").unwrap();
-    if transport.websocket() {
-        transport.connect("").await.is_ok()
+    let result = if transport.websocket() {
+        transport.connect("").await.map(|_| true)
     } else {
         transport
             .post("")
             .send()
             .await
-            .is_ok_and(|response| response.status() == 204)
-    }
+            .map(|response| response.status() == 204)
+            .map_err(|error| super::transport_error("HTTP request failed", &error))
+    };
+    result.unwrap_or_else(|error| {
+        assert!(error.to_string().contains("TLS"), "{error}");
+        false
+    })
 }
 
 #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]

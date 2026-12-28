@@ -208,7 +208,7 @@ async fn capture_requires_a_complete_packet_every_two_seconds_even_on_silence() 
 fn context() -> Ctx {
     Ctx {
         budget: None,
-        execution_mode: Default::default(),
+        task_kind: Default::default(),
         command_origin: None,
         memory: Default::default(),
         session_id: "mic".into(),
@@ -860,7 +860,7 @@ async fn controlled_short_noise_stays_silent_and_wake_never_feeds_a_cloud_recogn
 #[path = "control_support.rs"]
 pub mod support;
 
-async fn reviewing(
+async fn listening_during_task(
     early_asr_ms: u64,
 ) -> (
     deskdive::control::ControlHandle,
@@ -900,41 +900,31 @@ async fn reviewing(
     )
     .await
     .unwrap();
-    let status = control.status().await.unwrap();
     control
-        .submit(
-            support::envelope(&status),
-            Update::Ready(Action::Key {
-                chord: vec!["Shift".into(), "Delete".into()],
-            }),
-        )
+        .command("Wait for my next instruction".into())
         .await
         .unwrap();
-    assert_eq!(
-        control.status().await.unwrap().state,
-        SessionState::Reviewing
-    );
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
     (control, io, listener)
 }
 
 #[tokio::test]
-async fn review_cancel_is_local_at_250ms_even_when_wake_is_required() {
+async fn emergency_stop_is_local_at_250ms_even_when_wake_is_required() {
     use deskdive::control::SessionState;
-    let (control, io, listener) = reviewing(250).await;
+    let (control, io, listener) = listening_during_task(250).await;
     let mic = io.microphones.lock().unwrap()[0].clone();
     mic.unbounded_send([vec![2200; 3200], vec![0; 4000]].concat())
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        reply(&listener, true, "200 OK", r#"{"text":"Dive, cancel."}"#).await;
-        while control.status().await.unwrap().state != SessionState::Paused {
+        reply(&listener, true, "200 OK", r#"{"text":"Dive, stop."}"#).await;
+        while control.status().await.unwrap().state != SessionState::Terminated {
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
     assert!(io.applied.lock().unwrap().is_empty());
-    assert!(io.brains.lock().unwrap().is_empty());
-    control.stop().await.unwrap();
+    assert_eq!(io.brains.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1081,7 +1071,7 @@ async fn raw_pcm_stop_requires_three_claps_regardless_of_chunk_size() {
 #[tokio::test]
 async fn local_stop_preempts_a_stalled_committed_upload() {
     use deskdive::control::SessionState;
-    let (control, io, listener) = reviewing(600).await;
+    let (control, io, listener) = listening_during_task(600).await;
     let mic = io.microphones.lock().unwrap()[0].clone();
     mic.unbounded_send([vec![2400; 3200], vec![0; 9600]].concat())
         .unwrap();
@@ -1092,10 +1082,7 @@ async fn local_stop_preempts_a_stalled_committed_upload() {
     let clap = [vec![12000; 320], vec![0; 1920]].concat();
     mic.unbounded_send(clap.repeat(2)).unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(
-        control.status().await.unwrap().state,
-        SessionState::Reviewing
-    );
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
     mic.unbounded_send(clap[..77].to_vec()).unwrap();
     mic.unbounded_send(clap[77..].to_vec()).unwrap();
     tokio::time::timeout(Duration::from_millis(500), async {
@@ -1106,7 +1093,7 @@ async fn local_stop_preempts_a_stalled_committed_upload() {
     .await
     .unwrap();
     assert!(io.applied.lock().unwrap().is_empty());
-    assert!(io.brains.lock().unwrap().is_empty());
+    assert_eq!(io.brains.lock().unwrap().len(), 1);
 }
 
 async fn sidecar_request(listener: &TcpListener) -> (tokio::net::TcpStream, Vec<u8>) {

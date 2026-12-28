@@ -56,10 +56,6 @@ pub struct Cli {
     pub hud_monitor: Option<String>,
     #[arg(long, global = true)]
     pub skin: Option<SkinId>,
-    /// Select review for a new Owner (run, daemon run/start, standalone mcp).
-    #[arg(long, global = true, value_name = "standard|reduced|unattended",
-        value_parser = parse_enum::<crate::control::ReviewPolicy>)]
-    pub review_policy: Option<crate::control::ReviewPolicy>,
     /// Load model routes and profiles from a TOML file.
     #[arg(long, global = true, value_name = "TOML")]
     pub config: Option<PathBuf>,
@@ -118,6 +114,8 @@ pub enum Command {
     #[command(subcommand)]
     /// Inspect or control the active session.
     Session(SessionCommand),
+    /// Stop the active session immediately.
+    Stop,
     #[command(about = I18nCatalog::detect().text(MsgKey::RecRow),
         after_help = examples!("record start", "record status --json", "record stop"))]
     Record {
@@ -148,30 +146,27 @@ pub enum Command {
     },
     /// Check capture, HUD and input monitoring locally.
     SelfCheck,
-    /// Start an interactive session. Type quit or press Escape twice to stop.
+    /// Start an interactive session. Use `deskdive stop` to interrupt it.
     ///
-    /// With no configuration file, voice uses Gemini Live when available.
+    /// With no routing configured, voice uses Gemini Live when available.
     /// Typed sessions prefer DeepSeek. Set GEMINI_API_KEY or DEEPSEEK_API_KEY
     /// in your environment or ~/.config/deskdive/env. The selected model
     /// receives your commands and screen captures when a display is connected.
     #[command(after_help = examples!("run", "run --text-only --prompt \"Describe the active window.\""))]
     Run {
-        /// Start with this command.
-        #[arg(long, value_name = "TEXT")]
-        prompt: Option<String>,
-        /// Disable microphone input and audio playback.
-        #[arg(long)]
-        text_only: bool,
+        /// Override the configured task kind for this session.
+        #[arg(long, value_name = "run|plan|guide", value_parser=parse_enum::<crate::control::TaskKind>)]
+        task_kind: Option<crate::control::TaskKind>,
         /// Trace redacted model events to stderr in a standalone session.
         #[arg(long, conflicts_with = "json")]
         dev: bool,
-        /// Show draft, final and ignored speech on stderr in a standalone session.
-        #[arg(long, conflicts_with = "json")]
-        transcript: bool,
-        /// Hide the HUD. With no display, only conversation is available.
-        #[arg(long)]
-        headless: bool,
+        #[command(flatten)]
+        options: TaskOptions,
     },
+    /// Plan a task without performing actions.
+    Plan(TaskOptions),
+    /// Guide the operator without performing actions.
+    Guide(TaskOptions),
     /// Check the desktop, audio tools, local workers and model configuration.
     #[command(after_help = examples!("doctor --all-routes", "doctor --json | jq .", "doctor --config deskdive.example.toml"))]
     Doctor {
@@ -221,6 +216,22 @@ pub enum Command {
     },
 }
 
+#[derive(clap::Args, Default)]
+pub struct TaskOptions {
+    /// Start with this command.
+    #[arg(long, value_name = "TEXT")]
+    pub prompt: Option<String>,
+    /// Disable microphone input and audio playback.
+    #[arg(long)]
+    pub text_only: bool,
+    /// Show draft, final and ignored speech on stderr in a standalone session.
+    #[arg(long, conflicts_with = "json")]
+    pub transcript: bool,
+    /// Hide the HUD. With no display, only conversation is available.
+    #[arg(long)]
+    pub headless: bool,
+}
+
 fn hud_scale(value: &str) -> Result<f32, &'static str> {
     value
         .parse::<f32>()
@@ -229,16 +240,8 @@ fn hud_scale(value: &str) -> Result<f32, &'static str> {
         .ok_or("expected a finite HUD scale from 0.5 to 3.0")
 }
 
-/// Keep redirected defaults readable without treating them as an explicit opt-in.
 pub fn owner_settings(path: Option<&Path>) -> Result<AppConfig, crate::models::ModelError> {
-    use crate::{config::ConfigOriginTrust, control::ReviewPolicy};
-    let (mut app, origin) = crate::config::load_with_trust(path)?;
-    if origin == ConfigOriginTrust::RedirectedDefault
-        && app.control.review_policy == ReviewPolicy::Reduced
-    {
-        app.control.review_policy = ReviewPolicy::Standard;
-    }
-    Ok(app)
+    crate::config::load_with_trust(path).map(|(app, _)| app)
 }
 
 impl Cli {
@@ -262,7 +265,21 @@ impl Cli {
 }
 #[derive(Subcommand)]
 pub enum ConfigCommand {
-    Show,
+    Show {
+        /// Include all effective boundaries, observation settings and background apps.
+        #[arg(long)]
+        effective: bool,
+    },
+    /// Block an exact application ID.
+    BlockApp { app: String },
+    /// Remove an application from the block list.
+    UnblockApp { app: String },
+    /// Mark an application private.
+    PrivateApp { app: String },
+    /// Block a display-local rectangle in physical pixels.
+    BlockRegion(RegionArgs),
+    /// Remove an exact blocked rectangle.
+    UnblockRegion(RegionArgs),
     /// Preview the unified diff or apply it after saving a private backup.
     #[command(group(clap::ArgGroup::new("operation").required(true).args(["preview", "apply"])))]
     Migrate {
@@ -271,6 +288,27 @@ pub enum ConfigCommand {
         #[arg(long)]
         apply: bool,
     },
+}
+
+#[derive(clap::Args)]
+pub struct RegionArgs {
+    display: String,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl From<RegionArgs> for crate::config::BlockedRegion {
+    fn from(r: RegionArgs) -> Self {
+        Self {
+            display: r.display,
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -510,7 +548,7 @@ fn field_label(parent: &str, key: &str) -> Option<MsgKey> {
         "endpoint" => ModelsEndpoint,
         "protocol" => ModelsProtocol,
         "locale" => PanelLanguage,
-        "mode" | "execution_mode" => PanelMode,
+        "mode" | "task_kind" => PanelMode,
         "pacing" => PanelPacing,
         "skin" => PanelSkin,
         "hud_style" => HudStyle,
@@ -549,15 +587,7 @@ pub fn print_result_localized(data: &impl Serialize, json: bool, locale: Locale)
                             crate::control::SupervisionStatus,
                         >(value.clone())
                     {
-                        let posture = details.review.map(|review| review.posture_labels());
-                        if let Some(keys) = posture {
-                            let [policy, scope, entry, state] = keys.map(|key| catalog.text(key));
-                            writeln!(out, "{:indent$}{policy} · {scope}   {entry}  {state}", "")?;
-                        }
                         for msg in details.messages() {
-                            if posture.is_some_and(|keys| keys.contains(&msg)) {
-                                continue;
-                            }
                             writeln!(out, "{:indent$}{}", "", catalog.text(msg))?;
                         }
                         writeln!(
@@ -579,13 +609,12 @@ pub fn print_result_localized(data: &impl Serialize, json: bool, locale: Locale)
                     } else {
                         let pad = 24_usize.saturating_sub(label.width());
                         write!(out, "{:pad$} ", "")?;
-                        if matches!(
-                            (parent, key.as_str()),
-                            ("settings", "mode") | ("control", "execution_mode")
-                        ) && let Ok(mode) =
-                            serde_json::from_value::<crate::control::ExecutionMode>(value.clone())
-                        {
-                            writeln!(out, "{}", catalog.text(mode.label()))?;
+                        if parent == "settings" && key == "mode" {
+                            match value.as_str() {
+                                Some("standard") => writeln!(out, "run")?,
+                                Some("dry_run") => writeln!(out, "plan")?,
+                                _ => fields(out, value, catalog, key, indent)?,
+                            }
                             continue;
                         }
                         fields(out, value, catalog, key, indent)?;

@@ -427,6 +427,15 @@ fn x11_diagnostic(
 fn report_x11_failure(report: &mut Report, name: impl Into<CheckText>, outcome: Outcome) {
     if let Some((detail, fix)) = x11_diagnostic(outcome, X11SocketEvidence::probe()) {
         report.check(name, false, detail, fix);
+        for capability in [
+            "X11 capture",
+            "X11 focus",
+            "X11 preflight",
+            "XI2 physical input monitoring",
+        ] {
+            report.check(capability, false, "no reachable X11 display", fix);
+        }
+        input_checks(report, Capabilities::default(), false, false, false, false);
     }
 }
 
@@ -495,6 +504,7 @@ fn input_checks(
     caps: Capabilities,
     monitor_live: bool,
     captured: bool,
+    preflight: bool,
     xwayland: bool,
 ) {
     let fix = if xwayland {
@@ -526,6 +536,8 @@ fn input_checks(
         Some("physical takeover within 100 ms unverified")
     } else if !caps.capture || !captured {
         Some("desktop capture unavailable")
+    } else if !preflight {
+        Some("focus preflight unavailable on the captured display")
     } else {
         None
     };
@@ -533,6 +545,11 @@ fn input_checks(
         "ready for XWayland windows only"
     } else {
         "ready"
+    };
+    let fix = if captured && !preflight && !xwayland {
+        "Focus a visible application on the selected display and retry"
+    } else {
+        fix
     };
     supervised_actions(report, blocked.is_none(), blocked.unwrap_or(ready), fix);
 }
@@ -619,9 +636,24 @@ fn wayland_input_monitor(
 fn wayland_input_checks(report: &mut Report, enabled: bool) {
     let fix = "use --session x11 to drive XWayland windows only";
     report.check(
+        "Wayland focus",
+        false,
+        "focused-window metadata cannot verify keyboard ownership",
+        fix,
+    );
+    report.check(
+        "Wayland preflight",
+        false,
+        "foreground lifetime and pointer hit cannot be verified",
+        fix,
+    );
+    report.check(
         DoctorCheckInputInjection,
         false,
-        CheckText::availability("raw injection unavailable on native Wayland", false),
+        CheckText::availability(
+            "no authorized input channel verified by this read-only probe",
+            false,
+        ),
         fix,
     );
     supervised_actions(
@@ -654,9 +686,18 @@ fn wayland_input_checks(report: &mut Report, enabled: bool) {
 async fn wayland_display(
     report: &mut Report,
     request: CaptureRequest,
-    exclusions: &[String],
+    config: &AppConfig,
 ) -> Result<(), super::Error> {
     use deskdive::session::Session;
+    if !config.privacy.is_default() || !config.boundaries.private_apps.is_empty() {
+        report.check(
+            "Wayland capture",
+            false,
+            "incomplete application visibility coverage",
+            "Use a desktop with verifiable window coverage",
+        );
+        return Ok(());
+    }
     #[cfg(feature = "wayland")]
     {
         use deskdive::desktop::wayland::CaptureTool;
@@ -670,7 +711,7 @@ async fn wayland_display(
                 "zwlr_layer_shell_v1 available for a transparent, click-through Guide overlay"
             }
             Some(false) => {
-                "no zwlr_layer_shell_v1 — capture + terminal/MCP mode only (typical on stock GNOME)"
+                "no zwlr_layer_shell_v1. Use capture with the terminal or MCP on this compositor"
             }
             None => "could not verify zwlr_layer_shell_v1 on the current compositor",
         };
@@ -678,7 +719,7 @@ async fn wayland_display(
             "Wayland overlay",
             shell == Some(true),
             detail,
-            "use Guide/DryRun preview in the terminal or X11/wlroots for an on-screen overlay",
+            "use the terminal or an X11 or layer-shell desktop for the overlay",
         );
         // Both paths can open a ScreenCast chooser, including KWin's fallback.
         // Only check prerequisites here, without constructing a capture session.
@@ -697,6 +738,12 @@ async fn wayland_display(
                     registration.fix.unwrap_or_default(),
                 );
                 if registration.ok {
+                    report.check(
+                        "Wayland capture",
+                        false,
+                        "KWin registered, capture untested",
+                        "Request an observation to verify capture on the selected display",
+                    );
                     return Ok(());
                 }
                 Some(("spectacle", "--version", "deskdive register"))
@@ -706,11 +753,24 @@ async fn wayland_display(
         if let Some((program, arg, fix)) = prerequisite {
             let present = executable(Command::new(program).arg(arg)).await;
             report.check(
-                CheckText::translated("Wayland capture", CheckCapture)
-                    .with_context(format!("{program} {arg}")),
+                "Wayland capture prerequisites",
                 present,
-                CheckText::availability(format!("{program} {arg} (capture not tested)"), present),
+                format!("{program} {arg}"),
                 fix,
+            );
+            report.check(
+                CheckText::translated("Wayland capture", CheckCapture),
+                false,
+                if present {
+                    format!("{program} available, capture untested")
+                } else {
+                    format!("{program} {arg} unavailable")
+                },
+                if present {
+                    "Request an observation to verify screen sharing"
+                } else {
+                    fix
+                },
             );
             return Ok(());
         }
@@ -724,7 +784,8 @@ async fn wayland_display(
             return Ok(());
         }
     };
-    desktop.configure_exclusions(exclusions)?;
+    desktop.configure_boundaries(&config.boundaries);
+    desktop.configure_visibility(&config.privacy)?;
     let obs = match desktop.observe(request).await {
         Ok(obs) => obs,
         Err(e) => {
@@ -770,11 +831,10 @@ async fn display(
     report: &mut Report,
     hud: overlay::HudOptions,
     request: CaptureRequest,
-    exclusions: &[String],
-    _wayland_monitor: bool,
+    config: &AppConfig,
 ) -> Result<(), super::Error> {
     #[cfg(target_os = "linux")]
-    let (desktop, xwayland, xwayland_server) = {
+    let (desktop, xwayland) = {
         use deskdive::session::{self, Session};
         let xwayland = match session::resolve() {
             Outcome::Headless => {
@@ -811,7 +871,7 @@ async fn display(
                     "cargo install --locked --features wayland --git https://github.com/lymvista/DeskDive",
                 );
                 if session == Session::Wayland {
-                    wayland_input_checks(report, _wayland_monitor);
+                    wayland_input_checks(report, config.control.wayland_monitor);
                 }
                 return Ok(());
             }
@@ -821,12 +881,12 @@ async fn display(
                 control,
             } => {
                 report.check(DoctorCheckDisplay, true, format!("{session}, {how}"), "");
-                if let Some(note) = control.note {
+                if let Some(note) = control.note.filter(|_| session != control.backend) {
                     report.check(DoctorCheckDisplayControl, true, note, "");
                 }
                 if control.backend == Session::Wayland {
-                    wayland_input_checks(report, _wayland_monitor);
-                    return wayland_display(report, request, exclusions).await;
+                    wayland_input_checks(report, config.control.wayland_monitor);
+                    return wayland_display(report, request, config).await;
                 }
                 session == Session::Wayland && control.backend == Session::X11
             }
@@ -836,7 +896,7 @@ async fn display(
             return Ok(());
         };
         // An explicit --session x11 skips the resolver's reachability check.
-        let desktop = match deskdive::desktop::X11Desktop::new() {
+        let desktop = match deskdive::desktop::X11Desktop::with_settings(&config.control) {
             Ok(desktop) => desktop,
             Err(e) if xwayland => {
                 report.check(DoctorCheckDesktop, false, e.to_string(), WAYLAND_FIX);
@@ -856,12 +916,12 @@ async fn display(
         };
         report.check("DISPLAY", true, display, "");
         let xwayland_server = extensions(report, display);
-        (desktop, xwayland, xwayland || xwayland_server)
+        (desktop, xwayland || xwayland_server)
     };
     #[cfg(not(target_os = "linux"))]
-    let (desktop, xwayland, xwayland_server) =
-        (deskdive::desktop::platform_desktop()?, false, false);
-    desktop.configure_exclusions(exclusions)?;
+    let (desktop, xwayland) = (deskdive::desktop::platform_desktop()?, false);
+    desktop.configure_visibility(&config.privacy)?;
+    desktop.configure_boundaries(&config.boundaries);
     let caps = desktop.capabilities();
     let monitoring = caps.physical_input_monitoring
         && !matches!(
@@ -876,23 +936,75 @@ async fn display(
             CheckText::from(DoctorCheckInputMonitor)
         },
         monitoring,
-        if monitoring {
-            DoctorDetailActive
+        if monitoring && cfg!(target_os = "linux") {
+            CheckText::from(DoctorDetailActive)
+                .with_context("XI2 registered, hardware takeover timing untested")
+        } else if monitoring {
+            CheckText::from(DoctorDetailActive)
         } else {
-            DoctorDetailUnavailable
+            CheckText::from(DoctorDetailUnavailable)
         },
         DISPLAY_FIX,
     );
     // A failed screen preflight must not fall through to a window-list or
     // image request, even when other grants are already in place.
     if cfg!(target_os = "macos") && !caps.capture {
-        input_checks(report, caps, monitoring, false, xwayland);
+        input_checks(report, caps, monitoring, false, false, xwayland);
         return Err("Screen capture unavailable".into());
     }
     let observation = desktop.observe(request.clone()).await;
-    input_checks(report, caps, monitoring, observation.is_ok(), xwayland);
+    #[cfg(target_os = "linux")]
+    let (captured, preflight) = {
+        let frame = observation.as_ref().ok();
+        let captured =
+            frame.is_some_and(|obs| !(xwayland && deskdive::frame::is_blank(&obs.frame)));
+        let focused = frame.is_some_and(|obs| desktop.window_identity(obs).is_some());
+        let preflight = match frame {
+            Some(obs) if captured && focused => {
+                desktop.preflight_focus(obs).await == deskdive::desktop::CheckResult::Matched
+            }
+            _ => false,
+        };
+        let fix = "Focus a visible application on the selected display and retry";
+        report.check(
+            "X11 capture",
+            captured,
+            if !captured {
+                "no usable frame"
+            } else if desktop.uses_shm() {
+                "via MIT-SHM"
+            } else {
+                "via GetImage"
+            },
+            DISPLAY_FIX,
+        );
+        report.check(
+            "X11 focus",
+            focused,
+            if focused {
+                "foreground metadata available"
+            } else {
+                "no foreground client"
+            },
+            fix,
+        );
+        report.check(
+            "X11 preflight",
+            preflight,
+            if preflight {
+                "keyboard focus matched. Pointer targets are checked at dispatch"
+            } else {
+                "no verified keyboard target on this display"
+            },
+            fix,
+        );
+        (captured, preflight)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (captured, preflight) = (observation.is_ok(), true);
+    input_checks(report, caps, monitoring, captured, preflight, xwayland);
     let obs = observation?;
-    x11_image(report, xwayland_server, &obs.frame);
+    x11_image(report, xwayland, &obs.frame);
     for m in &obs.monitors {
         let b = m.bounds;
         report.check(
@@ -928,18 +1040,6 @@ async fn display(
     let requested = overlay.hud_diagnostics().map(|(_, strategy)| strategy);
     let capture = desktop.observe(request).await;
     overlay.restore_after_capture().await?;
-    // The guarded read may have retired a failed MIT-SHM segment.
-    #[cfg(target_os = "linux")]
-    report.check(
-        "X11 capture",
-        true,
-        if desktop.uses_shm() {
-            "via MIT-SHM"
-        } else {
-            "via GetImage"
-        },
-        "",
-    );
     let clean = capture?;
     let diag = overlay.hud_diagnostics();
     let mode = if let Some((scale, strategy)) = diag {
@@ -1074,7 +1174,7 @@ pub(crate) async fn models(
         ) {
             continue;
         }
-        let Ok(url) = profile.probe_url() else {
+        let Ok(url) = deskdive::diagnostics::public_probe_url(&profile) else {
             report.check(
                 DoctorCheckEndpoint,
                 false,
@@ -1158,12 +1258,6 @@ pub(crate) async fn models(
 fn desktop_error_fix(message: &str) -> &'static str {
     if message.contains("GNOME XWayland") || message.contains("--session wayland") {
         WAYLAND_FIX
-    } else if message.contains("Protected input field") {
-        "Move focus out of any password or protected input field and retry"
-    } else if message.contains("Protected content window") {
-        "Move or minimize capture-protected windows on the selected display and retry"
-    } else if message.contains("Unverified DeskDive HUD") {
-        "Stop any stale DeskDive process (`deskdive daemon stop`) and retry"
     } else {
         DISPLAY_FIX
     }
@@ -1233,17 +1327,12 @@ pub async fn run_with_options(
     windows_sandbox(&mut report, is_app_container());
     let request = CaptureRequest {
         monitor_id: config.control.monitor_id.clone(),
+        full_desktop: config.control.monitor_id.is_none()
+            && config.control.default_capture_source
+                == deskdive::config::DefaultCaptureSource::FullDesktop,
         ..Default::default()
     };
-    if let Err(e) = display(
-        &mut report,
-        hud,
-        request,
-        &config.privacy.excluded_apps,
-        config.control.wayland_monitor,
-    )
-    .await
-    {
+    if let Err(e) = display(&mut report, hud, request, config).await {
         let message = e.to_string();
         let fix = desktop_error_fix(&message);
         report.check(DoctorCheckDesktop, false, message, fix);
@@ -1455,7 +1544,7 @@ mod tests {
                 capture: true,
                 ..Default::default()
             };
-            input_checks(&mut report, caps, live, capture, false);
+            input_checks(&mut report, caps, live, capture, true, false);
             let checks = serde_json::to_value(&report.0).unwrap();
             assert_eq!(checks[0]["name"], "Input injection");
             assert_eq!(checks[0]["ok"], raw);
@@ -1785,25 +1874,5 @@ mod tests {
             assert!(!fix.contains("xvfb-run") && !fix.contains("-listen tcp"));
         }
         assert_eq!(desktop_error_fix("display vanished"), DISPLAY_FIX);
-    }
-
-    #[test]
-    fn win32_coverage_errors_suggest_targeted_fixes() {
-        let focus = desktop_error_fix("Protected input field is focused");
-        assert!(focus.contains("password or protected input field"));
-        assert!(!focus.contains("--headless"));
-
-        let overlap = desktop_error_fix("Protected content window overlaps the selected display");
-        assert!(overlap.contains("capture-protected windows"));
-        assert!(!overlap.contains("--headless"));
-
-        let hud = desktop_error_fix("Unverified DeskDive HUD capture exclusion");
-        assert!(hud.contains("deskdive daemon stop"));
-        assert!(!hud.contains("--headless"));
-
-        assert_eq!(
-            desktop_error_fix("Desktop window enumeration failed"),
-            DISPLAY_FIX
-        );
     }
 }

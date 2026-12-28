@@ -18,7 +18,7 @@ use tokio::time::Instant;
 fn context() -> Ctx {
     Ctx {
         budget: None,
-        execution_mode: Default::default(),
+        task_kind: Default::default(),
         command_origin: None,
         memory: Default::default(),
         session_id: uuid::Uuid::new_v4().to_string(),
@@ -108,7 +108,7 @@ async fn deepseek_fast_and_reasoning_tool_round_trip() {
                     .await
                     .unwrap();
                 }
-                BrainEvent::Finished => break,
+                BrainEvent::UtteranceComplete => break,
                 _ => panic!("Unexpected model action"),
             }
         }
@@ -185,7 +185,7 @@ async fn gemini_live_text_and_spoken_turns() {
                     first_audio.get_or_insert_with(|| ms(start));
                     samples += chunk.len();
                 }
-                BrainEvent::Finished => finished = true,
+                BrainEvent::UtteranceComplete => finished = true,
                 BrainEvent::EpochStarted { .. } | BrainEvent::WaitingOnModel { .. } => {}
                 _ => panic!("Unexpected model action"),
             }
@@ -255,7 +255,10 @@ async fn explicit_live_interruption_preempts_echo_and_same_packet_tool_calls() {
             output.try_next().await.unwrap(),
             Some(BrainEvent::TextDelta("heard".into()))
         );
-        assert_eq!(output.try_next().await.unwrap(), Some(BrainEvent::Finished));
+        assert_eq!(
+            output.try_next().await.unwrap(),
+            Some(BrainEvent::UtteranceComplete)
+        );
         assert!(output.try_next().await.unwrap().is_none());
     };
     timeout(Duration::from_secs(4), async { tokio::join!(peer, verify) })

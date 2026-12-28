@@ -26,6 +26,7 @@ pub(crate) struct ShellRun {
     pub origin: ProposalOrigin,
     pub surface: SurfaceBindingRef,
     pub run_id: Uuid,
+    pub end_turn: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub cwd: PathBuf,
     pub prompt: String,
     pub resume: Option<ResumeHandle>,

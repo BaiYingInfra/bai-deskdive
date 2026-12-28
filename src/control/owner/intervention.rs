@@ -1,74 +1,72 @@
 //! Only the owner may turn a physical hold into a conversational cue.
 use super::*;
 use crate::desktop::F8Edge;
-use crate::models::BrainVisual;
+use crate::models::exchange::{CleanSource, RegionPointerHint};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum InputUse {
     Free,
     Pointing(PointingCue),
-    Actuating,
-}
-
-/// Input and HUD activation are separate streams. Keep exact timestamps until
-/// the matching release arrives, then replay the surviving displacement.
-#[derive(Default)]
-struct ReviewMotion {
-    events: VecDeque<InputEvent>,
-    overflow: Option<(Instant, InputSource)>,
-}
-
-impl ReviewMotion {
-    fn push(&mut self, event: InputEvent) {
-        const CAPACITY: usize = 1024;
-        if self.events.len() == CAPACITY {
-            let old = self.events.pop_front().unwrap();
-            if self.overflow.is_none_or(|(at, _)| at < old.at) {
-                self.overflow = Some((old.at, old.source));
-            }
-        }
-        self.events.push_back(event);
-    }
 }
 
 #[derive(Default)]
 pub(super) struct MotionWindow {
-    review: ReviewMotion,
-    released_at: Option<Instant>,
     physical: MotionRing,
     external: MotionRing,
+    drag: Option<F8Drag>,
+}
+
+/// F8 is the hold edge. Mouse button edges still take the ordinary takeover path.
+struct F8Drag {
+    source: CleanSource,
+    binding: SurfaceBinding,
+    generation: u64,
+    topology: u64,
+    privacy: crate::config::PrivacyConfig,
+    started: Instant,
+    cursor: NormPoint,
+    region: Option<RegionPointerHint>,
+}
+
+impl F8Drag {
+    fn matches(&self, owner: &Owner) -> bool {
+        self.binding == owner.binding
+            && self.binding == owner.desktop.binding()
+            && self.generation == owner.status.generation_id
+            && self.topology == owner.topology
+            && self.privacy == owner.config.privacy
+            && !owner.protected_input
+            && owner.last.as_ref().is_some_and(|frame| {
+                self.source.matches(frame, owner.status.scene_revision)
+                    && (owner.monitors.is_empty() || frame.monitors == owner.monitors)
+            })
+    }
+
+    fn rectangle(&self, frame: &Observation, deadband: f64) -> Option<Rect> {
+        let (x, y) = frame.pointer?.point.to_pixel(frame.bounds).ok()?;
+        let (end_x, end_y) = self.cursor.to_pixel(frame.bounds).ok()?;
+        let (dx, dy) = (x.abs_diff(end_x), y.abs_diff(end_y));
+        if f64::from(dx.min(dy)) <= deadband {
+            return None;
+        }
+        Some(Rect {
+            x: x.min(end_x),
+            y: y.min(end_y),
+            width: dx + 1,
+            height: dy + 1,
+        })
+    }
 }
 
 impl MotionWindow {
     pub(super) fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    pub(super) fn activate(
-        &mut self,
-        released_at: Instant,
-        deadband_px: f64,
-    ) -> Option<(InputSource, Instant)> {
-        let review = std::mem::take(&mut self.review);
-        self.clear();
-        self.released_at = Some(released_at);
-        // If post-release evidence overflowed, accepting would lose a possible takeover.
-        if let Some((at, source)) = review.overflow
-            && at > released_at
-        {
-            return Some((source, at));
-        }
-        review.events.into_iter().find_map(|event| {
-            let source = event.source;
-            let at = event.at;
-            self.exceeds(event, deadband_px).then_some((source, at))
-        })
+        *self = Self {
+            drag: self.drag.take(),
+            ..Self::default()
+        };
     }
 
     fn exceeds(&mut self, event: InputEvent, deadband_px: f64) -> bool {
-        if self.released_at.is_some_and(|at| event.at <= at) {
-            return false;
-        }
         let ring = match event.source {
             InputSource::Physical => &mut self.physical,
             InputSource::ExternalInjected => &mut self.external,
@@ -127,7 +125,6 @@ pub(super) struct Takeover {
     source: InputSource,
     input_class: &'static str,
     active_control: bool,
-    review_state: &'static str,
     held_before: Option<usize>,
 }
 
@@ -151,7 +148,7 @@ impl Owner {
                     HoldState::Reserved | HoldState::Released => self.held.known_count(),
                     _ => None,
                 })
-        } else if self.input_use == InputUse::Actuating {
+        } else if active_control {
             None
         } else {
             self.held.known_count()
@@ -163,11 +160,6 @@ impl Owner {
             input_class,
             active_control,
             held_before,
-            review_state: match &self.pending {
-                Some(p) if p.rechecking() => "rechecking",
-                Some(_) => "reviewing",
-                None => "none",
-            },
         });
     }
 
@@ -211,12 +203,21 @@ impl Owner {
         let epoch = t.epoch.0;
         // The bounded visitor has twelve scalar slots. Keep the optional
         // pause bracket correlated by the same session and retired epoch.
+        let held_after_known = self.held.known_count();
         tracing::debug!(name: "takeover_settled", target: "deskdive::control",
             session_tag, epoch, backend, source, input_class = t.input_class,
-            active_control = t.active_control, review_state = t.review_state,
+            active_control = t.active_control,
             threshold_exceeded = t.input_class == "motion",
-            held_before = count(&t.held_before), held_after = count(&self.held.known_count()),
+            held_before = count(&t.held_before), held_after = count(&held_after_known),
             release_state, release_elapsed_us);
+        let released_at_ns = crate::recording::audio::timestamp_ns();
+        let elapsed_ns =
+            u64::try_from(release_elapsed_us.saturating_mul(1_000)).unwrap_or(u64::MAX);
+        self.emit_timeline(ControlTimelineEvent::TakeoverReleased {
+            input_at_ns: released_at_ns.saturating_sub(elapsed_ns),
+            released_at_ns,
+            held_after: held_after_known.unwrap_or(1),
+        });
         if let Some(pause) = self.pause {
             tracing::debug!(target: "deskdive::control", session_tag, epoch, pause = pause.0, "takeover_pause");
         }
@@ -226,14 +227,10 @@ impl Owner {
         if let Some(brain) = &mut self.dialogue
             && let Some(epoch) = brain.epoch
             && let Some(frame) = &self.last
-            && cue.observation_id == frame.observation_id
+            && let Ok(view) = cue.derived_view(frame)
         {
-            let visual = BrainVisual {
-                source: frame,
-                scene_revision: self.status.scene_revision,
-            };
             brain.enqueue(
-                visual.pointing(epoch, cue),
+                view.into_input(epoch, self.status.scene_revision),
                 None,
                 self.status.scene_revision,
             );
@@ -264,16 +261,12 @@ impl Owner {
             || self.status.state != Running
             || self.job.is_some()
             || self.attempt.is_some()
-            || self.pending.is_some()
             || self.overlay.active_trusted().is_some()
             || !self.models.brain.supports_pointing()
         {
             return Err(ControlError::InvalidRequest("stale_context".into()));
         }
-        let cue = PointingCue {
-            observation_id: hint.source.observation_id.get(),
-            point: Some(hint.point),
-        };
+        let cue = PointingCue::point(hint.source.observation_id.get(), Some(hint.point));
         self.remote.hint = Some((
             client,
             Instant::now() + Duration::from_millis(hint.ttl_ms.into()),
@@ -289,12 +282,43 @@ impl Owner {
     }
 
     pub(super) fn retire_pointing(&mut self) {
+        if let Some(brain) = &mut self.dialogue {
+            brain.paint = None;
+        }
         self.hint_repaint = None;
         self.remote.hint = None;
+        let drag = self.motion.drag.take();
         if let InputUse::Pointing(cue) = self.input_use {
             self.input_use = InputUse::Free;
-            self.cue(PointingCue { point: None, ..cue });
+            // Never republish a withheld image or move the clear to a new display.
+            if drag.is_none_or(|d| d.matches(self)) {
+                self.cue(PointingCue::point(cue.observation_id, None));
+            }
         }
+    }
+
+    fn can_point_at(&self, id: u64) -> bool {
+        self.config.conversational_pointing
+            && self.status.state == Running
+            && !self.protected_input
+            && self.desktop.binding() == self.binding
+            && self.job.is_none()
+            && self.attempt.is_none()
+            && self.holding.is_none()
+            && self.held.clear()
+            && self.overlay.active_trusted().is_none()
+            && self.monitor == MonitorState::Healthy
+            && self.intervention_available()
+            && self.models.brain.supports_pointing()
+            && self
+                .dialogue
+                .as_ref()
+                .is_some_and(|d| d.can_point(id, self.status.scene_revision))
+    }
+
+    fn clear_pointing(&mut self) {
+        self.retire_pointing();
+        self.hint_repaint = Some(self.paint_pointing());
     }
 
     // This runs on the input loop. Bound both drawing and clearing the ring.
@@ -312,7 +336,85 @@ impl Owner {
         })
     }
 
-    async fn pointing_input(&mut self, event: &InputEvent) -> bool {
+    // The current cue holds the latest position. Only the Owner polls the
+    // paint, and dropping its private receiver retires that generation.
+    fn queue_pointing(&mut self, cue: PointingCue, down: bool) {
+        self.input_use = InputUse::Pointing(cue);
+        if self.dialogue.as_ref().is_some_and(|d| d.paint.is_some()) {
+            return;
+        }
+        let (mut done, completion) = oneshot::channel();
+        self.dialogue.as_mut().unwrap().paint = Some(completion);
+        let paint = self.paint_pointing();
+        self.hint_repaint = Some(Box::pin(async move {
+            let result = tokio::select! {
+                biased;
+                _ = done.closed() => return Ok(()),
+                result = paint => result,
+            };
+            if result.is_ok() {
+                let _ = done.send((cue, down));
+            }
+            result
+        }));
+        if down {
+            // A short press must still have both edges even if no paint finishes.
+            self.cue(cue);
+        }
+    }
+
+    pub(super) fn settle_pointing(&mut self) {
+        let deadline = self
+            .motion
+            .drag
+            .as_ref()
+            .and_then(|d| d.region.as_ref())
+            .map(RegionPointerHint::expires_at);
+        if let Some(drag) = &self.motion.drag {
+            let InputUse::Pointing(cue) = self.input_use else {
+                self.motion.drag = None;
+                return;
+            };
+            if !self.f8_down
+                || !drag.matches(self)
+                || !self.can_point_at(cue.observation_id)
+                || deadline.is_some_and(|until| Instant::now() >= until)
+            {
+                self.clear_pointing();
+                return;
+            }
+        }
+        if self.hint_repaint.is_some() {
+            return;
+        }
+        let Some(mut completion) = self.dialogue.as_mut().and_then(|d| d.paint.take()) else {
+            return;
+        };
+        let InputUse::Pointing(latest) = self.input_use else {
+            return;
+        };
+        if let Ok((painted, down)) = completion.try_recv()
+            && self.motion.drag.is_some()
+        {
+            if painted != latest {
+                self.queue_pointing(latest, false);
+            } else if !down {
+                self.cue(painted);
+                // Wake the Owner even if the operator stops moving. A new
+                // position replaces this wakeup without extending the hold.
+                if let Some(until) = deadline {
+                    self.hint_repaint = Some(Box::pin(async move {
+                        tokio::time::sleep_until(until).await;
+                        Ok(())
+                    }));
+                }
+            }
+        } else {
+            self.clear_pointing();
+        }
+    }
+
+    fn pointing_input(&mut self, event: &InputEvent) -> bool {
         let edge = event.f8_edge(self.config.conversational_pointing);
         match edge {
             Some(F8Edge::Down) => {
@@ -322,8 +424,7 @@ impl Owner {
                 self.f8_down = true;
                 if self.remote.hint.is_some() {
                     if self.last.as_ref().and_then(|f| f.pointer).is_none() {
-                        self.retire_pointing();
-                        self.hint_repaint = Some(self.paint_pointing());
+                        self.clear_pointing();
                         return true;
                     }
                     self.remote.hint = None;
@@ -334,37 +435,52 @@ impl Owner {
             None if self.remote.hint.is_some() => return false,
             None => {}
         }
-        // A configured pointing key has no function on a trusted review card.
-        if self.status.state == Reviewing {
-            return edge.is_some();
-        }
         if edge == Some(F8Edge::Up)
             && self.remote.hint.is_none()
             && matches!(self.input_use, InputUse::Pointing(_))
         {
-            self.retire_pointing();
-            if let Err(error) = self.paint_pointing().await {
-                self.report_error(error);
-            }
+            self.clear_pointing();
             return true;
         }
         let Some(frame) = &self.last else {
             return false;
         };
-        let point = match (self.input_use, edge, &event.kind) {
+        let id = frame.observation_id;
+        let cue = match (self.input_use, edge, &event.kind) {
             (InputUse::Free, Some(F8Edge::Down), _) => {
                 let Some(pointer) = frame.pointer else {
                     return false;
                 };
-                pointer.point
-            }
-            (InputUse::Pointing(_), Some(F8Edge::Down), _) => return true,
-            (InputUse::Pointing(cue), _, InputKind::Motion { dx, dy })
-                if frame.observation_id == cue.observation_id =>
-            {
-                let Some(mut point) = cue.point else {
+                if !self.can_point_at(id) || !canvas::point(pointer.point) {
                     return false;
-                };
+                }
+                self.motion.drag = Some(F8Drag {
+                    source: CleanSource::capture(frame, self.status.scene_revision),
+                    binding: self.binding,
+                    generation: self.status.generation_id,
+                    topology: self.topology,
+                    privacy: self.config.privacy.clone(),
+                    started: event.at,
+                    cursor: pointer.point,
+                    region: None,
+                });
+                PointingCue::point(id, Some(pointer.point))
+            }
+            (InputUse::Pointing(previous), None, InputKind::Motion { dx, dy }) => {
+                if !self.f8_down
+                    || !self.can_point_at(id)
+                    || !self.motion.drag.as_ref().is_some_and(|d| d.matches(self))
+                    || !dx.is_finite()
+                    || !dy.is_finite()
+                {
+                    self.clear_pointing();
+                    return false;
+                }
+                let stamp = self
+                    .reference(id)
+                    .and_then(|source| self.index.lookup(self.scope(), source).ok())
+                    .copied();
+                let drag = self.motion.drag.as_mut().unwrap();
                 let shift = |p: f64, delta: f64, extent: u32| {
                     if extent <= 1 {
                         0.
@@ -372,96 +488,72 @@ impl Owner {
                         (p + delta / f64::from(extent - 1)).clamp(0., 1.)
                     }
                 };
-                point.x = shift(point.x, *dx, frame.bounds.width);
-                point.y = shift(point.y, *dy, frame.bounds.height);
-                if Some(point) == cue.point {
+                drag.cursor.x = shift(drag.cursor.x, *dx, frame.bounds.width);
+                drag.cursor.y = shift(drag.cursor.y, *dy, frame.bounds.height);
+                let cue = if let Some(rect) = drag.rectangle(frame, self.config.deadband_px) {
+                    let Some(stamp) = stamp.filter(|s| {
+                        s.bounds == frame.bounds
+                            && s.topology_revision == drag.topology
+                            && s.scene_revision == self.status.scene_revision
+                    }) else {
+                        self.clear_pointing();
+                        return true;
+                    };
+                    let hint = RegionPointerHint::new(stamp, drag.binding, rect, drag.started);
+                    if Instant::now() >= hint.expires_at() {
+                        self.clear_pointing();
+                        return true;
+                    }
+                    let cue = hint.cue();
+                    drag.region = Some(hint);
+                    cue
+                } else {
+                    drag.region = None;
+                    PointingCue::point(id, Some(drag.cursor))
+                };
+                if cue == previous {
                     return true;
                 }
-                point
+                cue
             }
             _ => return false,
         };
-        if self.status.state != Running
-            || self.job.is_some()
-            || self.pending.is_some()
-            || self.overlay.active_trusted().is_some()
-            || self.monitor != MonitorState::Healthy
-            || !self.intervention_available()
-            || !self.models.brain.supports_pointing()
-            || !self
-                .dialogue
-                .as_ref()
-                .is_some_and(|d| d.can_point(frame.observation_id, self.status.scene_revision))
-        {
-            self.retire_pointing();
-            return false;
-        }
-        let cue = PointingCue {
-            observation_id: frame.observation_id,
-            point: Some(point),
-        };
-        self.input_use = InputUse::Pointing(cue);
-        if let Err(error) = self.paint_pointing().await {
-            self.retire_pointing();
-            self.report_error(error);
-            // The original request may already be queued on the native thread.
-            let _ = self.paint_pointing().await;
-        } else {
-            self.cue(cue);
-        }
+        self.queue_pointing(cue, edge == Some(F8Edge::Down));
         true
     }
 
     pub(super) fn active_automated_control(&self, at: Instant) -> bool {
-        if let Some(p) = &self.pending {
-            return p.rechecking();
-        }
-        // A wait between workflow inputs still belongs to the active grant.
-        if self.input_use == InputUse::Actuating
+        self.input_window.lock().unwrap().contains(at)
             || !self.held.clear()
-            || (self.block.is_some() && self.authority.current_owner().is_some())
-        {
-            return true;
-        }
-        if self.config.execution_mode == ExecutionMode::Guide {
-            return false;
-        }
-        if self.shell.running() {
-            return self.attempt.is_some()
-                || self.holding.is_some()
-                || self
-                    .remote
-                    .registry
-                    .turn()
-                    .is_some_and(|t| t.state == crate::host::ExternalTurnState::Executing);
-        }
-        self.attempt.is_some()
-            || (self.status.state == Running
-                && (self.dialogue.as_ref().is_some_and(|d| !d.dormant)
-                    || self.command_origin.is_some()))
-            || (matches!(self.status.state, Ready | Listening)
-                && (self.authority.current_owner().is_some() || self.shortcut_check.is_some()))
-            || (self.status.state == Listening
-                && self.takeover_until.is_some_and(|until| at <= until))
+            || self.desktop.held_inputs().is_some_and(|held| !held.clear())
+            || matches!(
+                self.hold_state(),
+                HoldState::Pressing
+                    | HoldState::Held
+                    | HoldState::Releasing
+                    | HoldState::ReleasePending
+            )
+            || self.attempt.as_ref().is_some_and(|a| {
+                a.effect == Effect::ExternalInput
+                    && a.progress.lock().unwrap().dispatch == DispatchDisposition::Uncertain
+            })
     }
 
     pub(super) async fn input(&mut self, event: InputEvent) {
-        if !event
-            .source
-            .may_interrupt(self.config.interrupt_on_external_input)
-        {
+        if !event.source.may_interrupt(false) && !event.is_interrupting_escape(true) {
             return;
         }
         // Manual input during a handoff must never become a pointing cue.
         if matches!(
             self.resume_gate,
             ResumeGate::HandoffPending | ResumeGate::HandoffReady
-        ) && !event.is_interrupting_escape(self.config.interrupt_on_external_input)
+        ) && !event.is_interrupting_escape(true)
         {
             return;
         }
         let physical = event.source == InputSource::Physical;
-        if physical && self.input_use != InputUse::Actuating && self.pointing_input(&event).await {
+        let running = self.active_automated_control(event.at);
+        if physical && !running && self.pointing_input(&event) {
             self.motion.clear();
             return;
         }
@@ -470,9 +562,6 @@ impl Owner {
         } else {
             PauseCause::ExternalInput
         };
-        // Physical events can queue while a local speech interruption drains.
-        let running = self.active_automated_control(event.at);
-        let key_down = matches!(event.kind, InputKind::Key { pressed: true, .. });
         let source = event.source;
         let input_class = match event.kind {
             InputKind::Motion { .. } => "motion",
@@ -482,7 +571,7 @@ impl Owner {
         };
         let event_at = event.at;
         let takeover = match event.kind {
-            _ if event.is_interrupting_escape(self.config.interrupt_on_external_input) => {
+            _ if event.is_interrupting_escape(true) => {
                 if self
                     .last_escape
                     .as_ref()
@@ -495,45 +584,15 @@ impl Owner {
                     return;
                 }
                 self.last_escape = Some(event);
-                if !matches!(self.status.state, Paused | Terminated) {
+                if physical && !matches!(self.status.state, Paused | Terminated) {
                     self.begin_takeover(event_at, source, input_class, running);
                     let _ = self.pause_for(cause).await;
                 }
                 return;
             }
-            InputKind::Key { key, pressed } if physical && self.status.state == Reviewing => {
-                match key.to_ascii_lowercase().as_str() {
-                    "ctrl" | "control" | "control_l" | "control_r" => {
-                        self.review_ctrl = pressed && self.job.is_none();
-                        return;
-                    }
-                    "enter" | "return" | "ctrl+enter"
-                        if pressed
-                            && (self.review_ctrl || key.eq_ignore_ascii_case("ctrl+enter")) =>
-                    {
-                        self.review_ctrl = false;
-                        self.activate_review(
-                            self.status.review_id.unwrap(),
-                            ReviewOrigin::PhysicalShortcut,
-                            event.at,
-                        )
-                        .await;
-                        return;
-                    }
-                    _ => pressed,
-                }
-            }
             InputKind::Key { pressed, .. } => pressed,
-            // The user must be able to move the pointer to a trusted decision.
             InputKind::Motion { .. } => {
-                if self.pending.as_ref().is_some_and(|p| !p.rechecking()) {
-                    self.motion.review.push(event);
-                    return;
-                }
-                if running
-                    && (self.pending.as_ref().is_some_and(Pending::rechecking)
-                        || self.overlay.active_trusted().is_none())
-                {
+                if running {
                     self.motion.exceeds(event, self.config.deadband_px)
                 } else {
                     self.motion.clear();
@@ -545,26 +604,381 @@ impl Owner {
                 on_overlay,
                 ..
             } => pressed && !(physical && on_overlay),
-            InputKind::Scroll { delta } => {
-                let owned = physical
-                    && self.status.state == Reviewing
-                    && self.pending.as_ref().is_some_and(|pending| {
-                        !pending.withdrawn
-                            && pending.pin.is_some()
-                            && self.desktop.review_scroll_owner(&event)
-                                == Some(pending.prompt.presentation_id)
-                    });
-                delta != 0 && !owned
-            }
+            InputKind::Scroll { delta } => delta != 0,
         };
-        let key_takeover = key_down
-            && self.status.state == Running
-            && !self.remote.active()
-            && !self.shell.running()
-            && self.config.execution_mode != ExecutionMode::Guide;
-        if takeover && (running || key_takeover || self.status.state == Reviewing) {
+        if takeover && running {
             self.begin_takeover(event_at, source, input_class, running);
             let _ = self.pause_for(cause).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{
+        Brain, Input,
+        brain::{PromptEpoch, history::EpochId},
+        routing::{RoutingConfig, build_models},
+    };
+
+    struct PointingBrain;
+
+    impl Brain for PointingBrain {
+        fn supports_pointing(&self) -> bool {
+            true
+        }
+
+        fn open(&self, _: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            input.filter_map(|_| async { None }).boxed()
+        }
+    }
+
+    fn owner() -> Owner {
+        owner_with_desktop(Arc::new(crate::desktop::FakeDesktop::new()))
+    }
+
+    fn owner_with_desktop(desktop: Arc<crate::desktop::FakeDesktop>) -> Owner {
+        let mut models = build_models(&RoutingConfig::default()).unwrap();
+        models.brain = Arc::new(PointingBrain);
+        let mut owner = Owner::new(
+            ControlConfig {
+                conversational_pointing: true,
+                ..Default::default()
+            },
+            desktop,
+            Arc::new(crate::overlay::FakeOverlay::new()),
+            None,
+            models,
+            ControlRuntime::default(),
+        );
+        owner.monitor = MonitorState::Healthy;
+        owner.status.state = Running;
+        owner.begin_turn();
+        owner
+    }
+
+    fn physical(kind: InputKind) -> InputEvent {
+        InputEvent {
+            at: Instant::now(),
+            server_time_ms: None,
+            source: InputSource::Physical,
+            kind,
+        }
+    }
+
+    fn key(key: &str, pressed: bool) -> InputEvent {
+        physical(InputKind::Key {
+            key: key.into(),
+            pressed,
+        })
+    }
+
+    async fn pointing_session() -> (
+        Owner,
+        Arc<crate::desktop::FakeDesktop>,
+        mpsc::Receiver<BrainInput>,
+    ) {
+        let desktop = Arc::new(
+            crate::desktop::FakeDesktop::with_monitors(vec![crate::desktop::MonitorInfo {
+                id: "left".into(),
+                bounds: Rect {
+                    x: -100,
+                    y: -20,
+                    width: 100,
+                    height: 80,
+                },
+                scale_factor: 1.5,
+                primary: true,
+                work_area: None,
+            }])
+            .unwrap(),
+        );
+        let mut owner = owner_with_desktop(desktop.clone());
+        let mut frame = desktop.observe(Default::default()).await.unwrap();
+        frame.pointer.as_mut().unwrap().point =
+            NormPoint::from_pixel(frame.bounds, -30, 40).unwrap();
+        owner.publish_observation(&frame, false);
+        owner.last = Some(frame);
+        owner.start_turn(BrainInput::Text("Look".into()));
+        let dialogue = owner.dialogue.as_mut().unwrap();
+        dialogue.epoch = Some(PromptEpoch {
+            connection_id: crate::models::ConnectionId(1),
+            prompt_epoch: EpochId(1),
+        });
+        let (input, rx) = mpsc::channel(8);
+        dialogue.input = input;
+        (owner, desktop, rx)
+    }
+
+    async fn paint(owner: &mut Owner) {
+        owner.hint_repaint.take().unwrap().await.unwrap();
+        owner.settle_pointing();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn physical_f8_region_is_conversational_and_only_a_fresh_clean_crop_can_ground_it() {
+        use crate::models::FrameView;
+        let (mut owner, desktop, mut rx) = pointing_session().await;
+        let source = owner.last.clone().unwrap();
+        let original = source.frame.as_ref().clone();
+        let grant = owner.authority.current_owner();
+        owner.input(key("F8", true)).await;
+        owner
+            .input(physical(InputKind::Motion { dx: -40., dy: -30. }))
+            .await;
+        paint(&mut owner).await;
+        paint(&mut owner).await;
+        assert!(
+            matches!(rx.try_recv().unwrap(), BrainInput::Pointing { cue, .. } if cue.point.is_some())
+        );
+        let BrainInput::Pointing {
+            cue, observation, ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        let rect = Rect {
+            x: -70,
+            y: 10,
+            width: 41,
+            height: 31,
+        };
+        assert_eq!(cue, PointingCue::region(source.observation_id, rect));
+        assert!(Arc::ptr_eq(&observation.frame, &source.frame));
+        let marked = cue.derived_view(&observation).unwrap();
+        assert_eq!(marked.view(), FrameView::Decorated);
+        let pixels = marked.pixels().unwrap();
+        assert_eq!(observation.bounds, source.bounds);
+        assert_eq!(pixels[(30, 30)].0, [255, 57, 56, 255]);
+        assert_eq!(pixels[(70, 60)].0, [255, 57, 56, 255]);
+        assert_eq!(pixels[(50, 44)], original[(50, 44)]);
+        assert_eq!(*source.frame, original);
+
+        let requested = Instant::now();
+        let fresh = desktop.observe(Default::default()).await.unwrap();
+        owner.publish_observation(&fresh, false);
+        let stamp = |id| {
+            *owner
+                .index
+                .lookup(owner.scope(), owner.reference(id).unwrap())
+                .unwrap()
+        };
+        let hint = owner.motion.drag.as_ref().unwrap().region.as_ref().unwrap();
+        let crop = |frame, stamp| hint.clean_crop(frame, stamp, owner.binding, requested);
+        let old = stamp(source.observation_id);
+        assert!(crop(&source, Some(&old)).is_none());
+        let current = stamp(fresh.observation_id);
+        assert!(crop(&fresh, None).is_none());
+        let mut changed = current;
+        changed.topology_revision += 1;
+        assert!(crop(&fresh, Some(&changed)).is_none());
+        let clean = crop(&fresh, Some(&current)).unwrap().to_image();
+        assert_eq!(clean.dimensions(), (41, 31));
+        assert_eq!(clean[(0, 0)], original[(30, 30)]);
+
+        owner.input(key("F8", false)).await;
+        let BrainInput::Pointing {
+            cue, observation, ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(cue, PointingCue::point(source.observation_id, None));
+        let cleared = cue.derived_view(&observation).unwrap();
+        assert_eq!(cleared.view(), FrameView::CleanPostPointing);
+        assert!(std::ptr::eq(
+            cleared.pixels().unwrap().as_ref(),
+            source.frame.as_ref()
+        ));
+        assert!(owner.motion.drag.is_none());
+        assert_eq!(owner.authority.current_owner(), grant);
+        assert!(owner.attempt.is_none());
+        assert!(desktop.recorded().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_region_expires_without_motion_and_cannot_be_repainted_after_invalidation() {
+        for cause in [
+            "timeout",
+            "display",
+            "topology",
+            "binding",
+            "privacy",
+            "protected",
+        ] {
+            let (mut owner, desktop, mut rx) = pointing_session().await;
+            owner.input(key("F8", true)).await;
+            rx.try_recv().unwrap();
+            paint(&mut owner).await;
+            owner
+                .input(physical(InputKind::Motion { dx: 300., dy: 300. }))
+                .await;
+            let InputUse::Pointing(cue) = owner.input_use else {
+                panic!()
+            };
+            assert_eq!(
+                cue.region,
+                Some(Rect {
+                    x: -30,
+                    y: 40,
+                    width: 30,
+                    height: 20
+                })
+            );
+            let paint = owner.hint_repaint.take().unwrap();
+            paint.await.unwrap();
+            match cause {
+                "timeout" => {
+                    owner.settle_pointing();
+                    assert!(
+                        matches!(rx.try_recv().unwrap(), BrainInput::Pointing { cue, .. } if cue.region.is_some())
+                    );
+                    owner.hint_repaint.take().unwrap().await.unwrap();
+                }
+                "display" => owner.last.as_mut().unwrap().monitors[0].id = "other".into(),
+                "topology" => owner.topology += 1,
+                "binding" => owner.binding.reference.binding_generation += 1,
+                "privacy" => owner.config.privacy.excluded_apps.push("Fake".into()),
+                "protected" => owner.protected_input = true,
+                _ => unreachable!(),
+            }
+            owner.settle_pointing();
+            assert_eq!(owner.input_use, InputUse::Free, "{cause}");
+            assert!(owner.motion.drag.is_none());
+            if cause == "timeout" {
+                assert!(
+                    matches!(rx.try_recv().unwrap(), BrainInput::Pointing { cue, .. } if cue.region.is_none() && cue.point.is_none())
+                );
+            }
+            assert!(rx.try_recv().is_err(), "{cause}");
+            assert!(desktop.recorded().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn motion_burst_keeps_one_paint_and_retires_late_completions() {
+        let mut owner = owner();
+        let frame = owner.desktop.observe(Default::default()).await.unwrap();
+        let x = frame.pointer.unwrap().point.x;
+        let width = frame.bounds.width;
+        owner.last = Some(frame);
+        owner.start_turn(BrainInput::Text("Look".into()));
+        owner.dialogue.as_mut().unwrap().epoch = Some(PromptEpoch {
+            connection_id: crate::models::ConnectionId(1),
+            prompt_epoch: EpochId(1),
+        });
+        owner.input(key("F8", true)).await;
+        assert!(owner.hint_repaint.is_some());
+        for _ in 0..256 {
+            owner
+                .input(physical(InputKind::Motion { dx: 1., dy: 0. }))
+                .await;
+        }
+        let InputUse::Pointing(latest) = owner.input_use else {
+            panic!()
+        };
+        assert!((latest.point.unwrap().x - x - 256. / f64::from(width - 1)).abs() < 1e-9);
+        owner.hint_repaint.take().unwrap().await.unwrap();
+        owner.settle_pointing();
+        assert!(owner.hint_repaint.is_some());
+        owner.hint_repaint.take().unwrap().await.unwrap();
+        owner.settle_pointing();
+        assert!(owner.hint_repaint.is_none());
+
+        owner
+            .input(physical(InputKind::Motion { dx: 3., dy: 0. }))
+            .await;
+        let old = owner.hint_repaint.take().unwrap();
+        owner.input(key("F8", false)).await;
+        assert_eq!(owner.input_use, InputUse::Free);
+        owner.input(key("F8", true)).await;
+        let new = owner.input_use;
+        old.await.unwrap();
+        owner.hint_repaint.take().unwrap().await.unwrap();
+        owner.settle_pointing();
+        assert_eq!(owner.input_use, new);
+        assert_ne!(new, InputUse::Pointing(latest));
+        owner.input(key("Escape", true)).await;
+        assert_eq!(owner.input_use, InputUse::Free);
+        assert_eq!(owner.status.state, Paused);
+    }
+
+    #[tokio::test]
+    async fn task_seam_takeover_only_during_input_or_held_edges() {
+        let mut owner = owner();
+        owner.start_turn(BrainInput::Text("Check the screen".into()));
+        owner.input(key("a", true)).await;
+        assert_eq!(owner.status.state, Running);
+        owner.input_window.lock().unwrap().begin(Instant::now());
+        assert!(owner.active_automated_control(Instant::now()));
+        owner.input_window.lock().unwrap().end(Instant::now());
+        let mut after = key("b", true);
+        after.at += Duration::from_millis(1);
+        owner.input(after).await;
+        assert_eq!(owner.status.state, Running);
+        owner.input_window.lock().unwrap().begin(Instant::now());
+        owner.input(key("c", true)).await;
+        assert_eq!(owner.status.pause_cause, Some(PauseCause::PhysicalTakeover));
+    }
+
+    #[tokio::test]
+    async fn protected_handoff_revokes_history_even_while_paused() {
+        let mut owner = owner();
+        owner.status.state = Paused;
+        owner.visual_history =
+            crate::frame::EphemeralVisualHistory::new(crate::config::VisualHistoryFormat::Luma);
+        let frame = owner.desktop.observe(Default::default()).await.unwrap();
+        owner.publish_observation(&frame, false);
+        assert!(owner.visual_history.expire().is_some());
+        owner.begin_handoff();
+        assert!(owner.visual_history.expire().is_none());
+    }
+
+    #[tokio::test]
+    async fn task_seam_external_double_escape_stops_without_granting_authority() {
+        let mut owner = owner();
+        owner.visual_history =
+            crate::frame::EphemeralVisualHistory::new(crate::config::VisualHistoryFormat::Luma);
+        let frame = owner.desktop.observe(Default::default()).await.unwrap();
+        owner.publish_observation(&frame, false);
+        assert!(owner.visual_history.expire().is_some());
+        let mut esc = key("Esc", true);
+        esc.source = InputSource::ExternalInjected;
+        owner.input(esc.clone()).await;
+        assert_eq!(owner.status.state, Running);
+        esc.at += Duration::from_millis(100);
+        owner.input(esc).await;
+        assert_eq!(owner.status.state, Terminated);
+        assert!(owner.visual_history.expire().is_none());
+        assert!(!owner.authority.is_active());
+    }
+
+    #[tokio::test]
+    async fn modifier_wheel_and_double_escape_still_interrupt() {
+        for event in [
+            key("Control", true),
+            key("a", true),
+            physical(InputKind::Button {
+                button: MouseButton::Left,
+                pressed: true,
+                on_overlay: false,
+            }),
+            physical(InputKind::Scroll { delta: 1 }),
+            key("Escape", true),
+        ] {
+            let mut owner = owner();
+            owner.input_window.lock().unwrap().begin(event.at);
+            owner
+                .authority
+                .acquire(GrantOwner::Mcp, None, std::time::Instant::now())
+                .unwrap();
+            owner.input(event).await;
+            assert_eq!(owner.status.state, Paused);
+            assert_eq!(owner.authority.current_owner(), None);
+            owner.input(key("Escape", true)).await;
+            owner.input(key("Escape", true)).await;
+            assert_eq!(owner.status.state, Terminated);
         }
     }
 }

@@ -82,7 +82,7 @@ async fn tool(req: Request, name: &str, args: Value) {
 pub async fn recovery(refresh: &str, ack: bool) {
     let listener = listen().await;
     let cfg = AppConfig::from_toml_str(&format!(
-        r#"version=1
+        r#"version=2
 [routing]
 brain="local"
 speech="disabled"
@@ -177,7 +177,7 @@ timeout_secs=5
         last.reply(
             200,
             "application/x-ndjson",
-            r#"{"message":{"role":"assistant","content":"done"},"done":true}"#,
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"finish\",\"arguments\":{\"status\":\"completed\",\"summary\":\"done\"}}}]},\"done\":true}\n",
         )
         .await;
     };

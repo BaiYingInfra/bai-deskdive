@@ -25,12 +25,11 @@ fn move_step() -> ActionBlockStep {
     }
 }
 
-async fn start(mode: ExecutionMode, enabled: bool) -> (Arc<Harness>, ControlHandle) {
+async fn start(mode: TaskKind) -> (Arc<Harness>, ControlHandle) {
     let io = Arc::new(Harness::default());
     let handle = io
         .start_with_config(ControlConfig {
-            execution_mode: mode,
-            action_block_enabled: enabled,
+            task_kind: mode,
             ..config()
         })
         .await;
@@ -48,15 +47,12 @@ async fn submit(handle: &ControlHandle, steps: Vec<ActionBlockStep>) -> ResultMs
 }
 
 #[tokio::test]
-async fn bounded_opt_in_only() {
+async fn bounds_and_guide_limit_action_blocks() {
     for steps in [vec![], vec![text("a"); 4], vec![text("a"), text("")]] {
         assert!(ActionBlock::new(steps).is_err());
     }
-    for (mode, enabled) in [
-        (ExecutionMode::Standard, false),
-        (ExecutionMode::Guide, true),
-    ] {
-        let (io, h) = start(mode, enabled).await;
+    {
+        let (io, h) = start(TaskKind::Guide).await;
         assert!(matches!(
             submit(&h, vec![text("a"); 3]).await,
             ResultMsg::Failed(_)
@@ -68,7 +64,7 @@ async fn bounded_opt_in_only() {
 
 #[tokio::test]
 async fn dry_run_previews_without_actuation() {
-    let (io, h) = start(ExecutionMode::DryRun, true).await;
+    let (io, h) = start(TaskKind::Plan).await;
     let click = |x| ActionBlockStep::Click {
         target: deskdive::models::Target::Point(NormPoint { x, y: 0.5 }),
         button: MouseButton::Left,
@@ -81,7 +77,7 @@ async fn dry_run_previews_without_actuation() {
     );
     assert!(io.applied.lock().unwrap().is_empty());
     assert!(io.goals.lock().unwrap().is_empty());
-    let HudPresentation::DryRun(previews) = io.preview_surface.presentation() else {
+    let HudPresentation::Plan(previews) = io.preview_surface.presentation() else {
         panic!("missing preview")
     };
     assert_eq!(
@@ -102,7 +98,7 @@ async fn dry_run_previews_without_actuation() {
 
 #[tokio::test]
 async fn standard_executes_in_order() {
-    let (io, h) = start_editor(ExecutionMode::Standard).await;
+    let (io, h) = start_editor(TaskKind::Run).await;
     assert_eq!(
         submit(
             &h,
@@ -145,10 +141,7 @@ async fn popup_during_block_preserves_prior_and_partial_dispatch_receipts() {
             editable: None,
         };
         desktop.set_active_window(Some(window.clone()));
-        let mut cfg = ControlConfig {
-            action_block_enabled: true,
-            ..config()
-        };
+        let mut cfg = config();
         cfg.session_events.enabled = true;
         let control = start_control(
             cfg,
@@ -361,16 +354,11 @@ impl DesktopBackend for InterruptedText {
     }
 }
 
-async fn interrupted_text(
-    mode: ExecutionMode,
-    review_policy: ReviewPolicy,
-) -> (ControlHandle, Arc<InterruptedText>, Arc<Harness>) {
+async fn interrupted_text(mode: TaskKind) -> (ControlHandle, Arc<InterruptedText>, Arc<Harness>) {
     let io = Arc::new(Harness::default());
     let desktop = Arc::new(InterruptedText::default());
     let mut cfg = ControlConfig {
-        execution_mode: mode,
-        review_policy,
-        action_block_enabled: true,
+        task_kind: mode,
         ..config()
     };
     cfg.session_events.enabled = true;
@@ -395,17 +383,7 @@ async fn interrupted_text(
 
 #[tokio::test]
 async fn partial_text_aborts_the_block_without_counting_the_prefix_or_running_the_tail() {
-    for review_policy in [
-        ReviewPolicy::Standard,
-        ReviewPolicy::Reduced,
-        ReviewPolicy::Unattended,
-    ] {
-        check_partial_text(review_policy).await;
-    }
-}
-
-async fn check_partial_text(review_policy: ReviewPolicy) {
-    let (c, desktop, _) = interrupted_text(ExecutionMode::Standard, review_policy).await;
+    let (c, desktop, _) = interrupted_text(TaskKind::Run).await;
     let outcome = submit(
         &c,
         vec![
@@ -442,48 +420,12 @@ async fn check_partial_text(review_policy: ReviewPolicy) {
 }
 
 #[tokio::test]
-async fn reviewed_prefix_wins_over_stale_target_and_short_writes_remain_uncertain() {
-    for (value, dispatch) in [
-        ("prefix", DispatchDisposition::Partial),
-        ("short", DispatchDisposition::Uncertain),
-    ] {
-        let (c, desktop, io) =
-            interrupted_text(ExecutionMode::StepConfirm, ReviewPolicy::Standard).await;
-        let mut outcomes = c.review_outcomes();
-        let message = c
-            .submit(
-                envelope(&c.status().await.unwrap()),
-                Update::Ready(Action::Text(value.into())),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(message, ResultMsg::Nack { .. }));
-        io.confirm(io.last_review().review_id);
-        let (_, message) = timeout(Duration::from_secs(2), outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let message = message.unwrap();
-        assert!(
-            matches!(message, ResultMsg::AppliedUnverified { .. }),
-            "{message:?}"
-        );
-        assert_eq!(message.wire_payload()["retryable"], false);
-        assert_eq!(desktop.0.recorded().len(), 1);
-        assert!(io.checks.lock().unwrap().is_empty());
-        assert!(c.session_events().await.unwrap().read_after(0).iter().any(|e| matches!(
-            e.fact, SessionFact::ActuationSettled {dispatch: actual, ..} if actual == dispatch
-        )));
-    }
-}
-
-#[tokio::test]
 async fn correlated_partial_text_returns_the_same_non_retryable_receipt_on_lookup() {
     use deskdive::host::{
         ActRequest, Assessment, ExternalAction, ExternalHost, ExternalReply,
         ExternalRequest as Request, RequestId, RequestState, SubmissionOutcome,
     };
-    let (c, desktop, _) = interrupted_text(ExecutionMode::Standard, ReviewPolicy::Standard).await;
+    let (c, desktop, _) = interrupted_text(TaskKind::Run).await;
     let ExternalReply::Registered(caps) = c.request(Request::RegisterClient).await.unwrap() else {
         panic!()
     };
@@ -502,6 +444,7 @@ async fn correlated_partial_text_returns_the_same_non_retryable_receipt_on_looku
             roi: None,
             max_size: None,
             since_observation_id: None,
+            full_desktop: false,
         })
         .await
         .unwrap()
@@ -536,41 +479,8 @@ async fn correlated_partial_text_returns_the_same_non_retryable_receipt_on_looku
 }
 
 #[tokio::test]
-async fn physical_review_only_authorizes_the_held_step() {
-    for (mode, completed) in [
-        (ExecutionMode::StepConfirm, 0),
-        (ExecutionMode::Standard, 1),
-    ] {
-        let (io, h) = start_editor(mode).await;
-        let mut outcomes = h.review_outcomes();
-        let message = submit(
-            &h,
-            vec![
-                text("first"),
-                ActionBlockStep::PressKey {
-                    chord: vec!["Enter".into()],
-                },
-                text("tail"),
-            ],
-        )
-        .await;
-        assert!(
-            matches!(message,ResultMsg::Block(BlockOutcome::Aborted{completed_steps,planned_steps,state:SessionState::Reviewing,..}) if completed_steps==completed && planned_steps==3-completed)
-        );
-        assert_eq!(io.applied.lock().unwrap().len(), completed);
-        io.confirm(io.last_review().review_id);
-        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(2), outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(result, Ok(ResultMsg::Verified(_))));
-        assert_eq!(io.applied.lock().unwrap().len(), completed + 1);
-    }
-}
-
-#[tokio::test]
 async fn escape_drains_the_current_step_and_reports_only_applied_input() {
-    let (io, h) = start_editor(ExecutionMode::Standard).await;
+    let (io, h) = start_editor(TaskKind::Run).await;
     let stop = async {
         while !io.trace.lock().unwrap().contains(&"holding") {
             tokio::task::yield_now().await;
@@ -650,18 +560,17 @@ impl DesktopBackend for Editor {
     }
 }
 
-async fn start_editor(mode: ExecutionMode) -> (Arc<Harness>, ControlHandle) {
+async fn start_editor(mode: TaskKind) -> (Arc<Harness>, ControlHandle) {
     let io = Arc::new(Harness::default());
     let cfg = ControlConfig {
-        execution_mode: mode,
+        task_kind: mode,
         ..config()
     };
     let h = editor_control(&io, cfg).await;
     (io, h)
 }
 
-async fn editor_control(io: &Arc<Harness>, mut cfg: ControlConfig) -> ControlHandle {
-    cfg.action_block_enabled = true;
+async fn editor_control(io: &Arc<Harness>, cfg: ControlConfig) -> ControlHandle {
     start_control(
         cfg,
         Arc::new(Editor(io.clone())),
@@ -681,68 +590,9 @@ async fn editor_control(io: &Arc<Harness>, mut cfg: ControlConfig) -> ControlHan
 }
 
 #[tokio::test]
-async fn skipping_enter_review_never_authorizes_the_second_step_or_its_tail() {
-    for review_policy in [ReviewPolicy::Reduced, ReviewPolicy::Unattended] {
-        for require_review in [false, true] {
-            let io = Arc::new(Harness {
-                entry: Some(TextEntryEvidence::UnknownFocus {
-                    application: "Editor".into(),
-                    window_id: "0".into(),
-                }),
-                ..Default::default()
-            });
-            let mut cfg = ControlConfig {
-                review_policy,
-                unknown_text_focus: UnknownTextFocus::Confirm,
-                ..config()
-            };
-            cfg.policy.allowed_apps = vec!["Editor".into()];
-            let control = editor_control(&io, cfg).await;
-            let enter = ActionBlockStep::PressKey {
-                chord: vec!["Enter".into()],
-            };
-            // The pointer target has no app identity. Text has a known window but unknown focus.
-            let second = if require_review {
-                text("draft")
-            } else {
-                move_step()
-            };
-            let result = submit(&control, vec![enter, second, text("tail")]).await;
-            let ResultMsg::Block(BlockOutcome::Aborted {
-                completed_steps: 1,
-                planned_steps: 2,
-                state,
-                reason,
-            }) = result
-            else {
-                panic!("{review_policy:?}: {result:?}")
-            };
-            assert!(matches!(io.applied.lock().unwrap().as_slice(),
-                [(_, Primitive::Key { chord })] if chord == &["Enter"]));
-            if require_review {
-                assert_eq!(state, SessionState::Reviewing);
-                let mut outcomes = control.review_outcomes();
-                io.confirm(io.last_review().review_id);
-                let (_, result) = timeout(Duration::from_secs(2), outcomes.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert!(matches!(result, Ok(ResultMsg::Verified(_))), "{result:?}");
-                assert!(matches!(io.applied.lock().unwrap().as_slice(),
-                    [_, (_, Primitive::Text(value))] if value == "draft"));
-                assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
-            } else {
-                assert_eq!(reason, "policy_denied");
-                assert_eq!(control.status().await.unwrap().review_id, None);
-            }
-        }
-    }
-}
-
-#[tokio::test]
 async fn abort_counts_input_that_landed_even_if_capture_failed() {
     for (fault, count) in [("fail", 1), ("unverified", 2)] {
-        let (io, h) = start_editor(ExecutionMode::Standard).await;
+        let (io, h) = start_editor(TaskKind::Run).await;
         let message = submit(&h, vec![text("a"), text(fault), text("tail")]).await;
         assert!(
             matches!(message,ResultMsg::Block(BlockOutcome::Aborted{completed_steps,planned_steps,..}) if completed_steps==count && planned_steps==3-count)
@@ -797,26 +647,92 @@ fn terse_proposals_are_complete_and_mode_checked() {
 }
 
 #[tokio::test]
-async fn three_ineffective_actions_pause_even_across_blocks() {
-    let (io, h) = start(ExecutionMode::Standard, true).await;
+async fn three_ineffective_actions_retire_task_to_ready_across_blocks() {
+    let (io, h) = start(TaskKind::Run).await;
     submit(&h, vec![move_step(), move_step()]).await;
     let message = submit(&h, vec![text("c"), text("tail")]).await;
-    assert!(matches!(
-        message,
-        ResultMsg::Block(BlockOutcome::Aborted {
-            completed_steps: 1,
-            planned_steps: 1,
-            state: SessionState::Paused,
-            ..
-        })
-    ));
-    assert_eq!(h.status().await.unwrap().state, SessionState::Paused);
+    assert!(
+        matches!(
+            message,
+            ResultMsg::Block(BlockOutcome::Aborted {
+                completed_steps: 1,
+                planned_steps: 1,
+                state: SessionState::Ready,
+                ..
+            })
+        ),
+        "{message:?}"
+    );
+    let status = h.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Ready);
+    assert_eq!(status.pause_cause, None);
     assert_eq!(io.applied.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
+async fn select_all_type_and_enter_run_once_without_visible_feedback() {
+    let (io, h) = start(TaskKind::Run).await;
+    let steps = vec![
+        ActionBlockStep::PressKey {
+            chord: vec!["Ctrl".into(), "a".into()],
+        },
+        text("sample"),
+        ActionBlockStep::PressKey {
+            chord: vec!["Enter".into()],
+        },
+    ];
+    assert_eq!(
+        submit(&h, steps).await,
+        ResultMsg::Block(BlockOutcome::Completed { completed_steps: 3 })
+    );
+    assert_eq!(h.status().await.unwrap().state, SessionState::Ready);
+    assert!(matches!(&io.applied.lock().unwrap()[..],
+        [(_, Primitive::Key {chord: first}), (_, Primitive::Text(value)), (_, Primitive::Key {chord: last})]
+        if first == &["Ctrl", "a"] && value == "sample" && last == &["Enter"]));
+}
+
+#[tokio::test]
+async fn wait_has_one_capture_for_the_receipt_and_delivered_frame() {
+    let (io, h) = start(TaskKind::Run).await;
+    h.command("wait".into()).await.unwrap();
+    let inputs = async |count| {
+        timeout(Duration::from_secs(2), async {
+            while io.brain_inputs.lock().unwrap().len() < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    inputs(2).await;
+    let before = io.captures.load(Ordering::Relaxed);
+    let offset = io.brain_inputs.lock().unwrap().len();
+    let envelope = envelope(&h.status().await.unwrap());
+    io.brains
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .1
+        .unbounded_send(BrainEvent::Update {
+            envelope,
+            update: Update::Ready(Action::Wait(Duration::from_millis(60))),
+        })
+        .unwrap();
+    inputs(offset + 2).await;
+    let status = h.status().await.unwrap();
+    let history = io.brain_inputs.lock().unwrap();
+    assert_eq!(io.captures.load(Ordering::Relaxed), before + 1);
+    assert!(matches!(&history[offset..],
+        [BrainInput::ToolResult { result: ResultMsg::Executed { receipt, .. }, .. },
+        BrainInput::Observation { observation, .. }, ..]
+        if receipt.observation_id == before + 1 && receipt.observation_id == observation.observation_id
+            && Some(observation.observation_id) == status.observation_id));
+}
+
+#[tokio::test]
 async fn progress_and_reset_session_break_the_streak() {
-    let (io, h) = start(ExecutionMode::Standard, true).await;
+    let (io, h) = start(TaskKind::Run).await;
     for i in 0..4 {
         if i == 1 {
             io.pixel.store(235, Ordering::Relaxed);
@@ -839,34 +755,13 @@ async fn progress_and_reset_session_break_the_streak() {
 }
 
 #[tokio::test]
-async fn step_confirm_also_holds_a_leading_wait() {
-    let (io, h) = start(ExecutionMode::StepConfirm, true).await;
-    let message = submit(&h, vec![ActionBlockStep::Wait { ms: 1 }, text("tail")]).await;
-    assert!(matches!(
-        message,
-        ResultMsg::Block(BlockOutcome::Aborted {
-            completed_steps: 0,
-            planned_steps: 2,
-            state: SessionState::Reviewing,
-            ..
-        })
-    ));
-    let mut outcomes = h.review_outcomes();
-    io.confirm(io.last_review().review_id);
-    assert!(matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(2), outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .1,
-        Ok(ResultMsg::Executed { .. })
-    ));
-    assert!(io.applied.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn brain_receives_block_counts_after_review_without_executing_the_tail() {
-    let (io, h) = start_editor(ExecutionMode::Standard).await;
+async fn brain_receives_block_counts_after_denial_without_executing_the_tail() {
+    let io = Arc::new(Harness::default());
+    let mut cfg = config();
+    cfg.boundaries
+        .blocked_actions
+        .push(policy::ActionClass::Key);
+    let h = editor_control(&io, cfg).await;
     h.command("fill form".into()).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while io.brain_inputs.lock().unwrap().len() < 2 {
@@ -888,10 +783,6 @@ async fn brain_receives_block_counts_after_review_without_executing_the_tail() {
             .1
             .unbounded_send(BrainEvent::Update { envelope, update })
             .unwrap();
-        while h.status().await.unwrap().state != SessionState::Reviewing {
-            tokio::task::yield_now().await;
-        }
-        io.confirm(io.last_review().review_id);
         while io.brain_inputs.lock().unwrap().len() < 3 {
             tokio::task::yield_now().await;
         }
@@ -902,19 +793,19 @@ async fn brain_receives_block_counts_after_review_without_executing_the_tail() {
         &io.brain_inputs.lock().unwrap()[2],
         BrainInput::ToolResult {
             result: ResultMsg::Block(BlockOutcome::Aborted {
-                completed_steps: 2,
-                planned_steps: 1,
+                completed_steps: 1,
+                planned_steps: 2,
                 ..
             }),
             ..
         }
     ));
-    assert_eq!(io.applied.lock().unwrap().len(), 2);
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn standalone_clicks_count_and_new_focus_between_actions_resets_progress() {
-    let (io, h) = start(ExecutionMode::Standard, false).await;
+async fn standalone_clicks_on_unchanged_frames_leave_the_session_ready() {
+    let (io, h) = start(TaskKind::Run).await;
     for i in 0..5 {
         if i == 2 {
             io.window.store(9, Ordering::Relaxed);
@@ -925,30 +816,8 @@ async fn standalone_clicks_count_and_new_focus_between_actions_resets_progress()
             h.submit(header, support::query_click("File")).await,
             Ok(ResultMsg::Verified(_))
         ));
-        let expected = if i == 4 {
-            SessionState::Paused
-        } else {
-            SessionState::Ready
-        };
-        assert_eq!(h.status().await.unwrap().state, expected);
+        assert_eq!(h.status().await.unwrap().state, SessionState::Ready);
     }
-}
-
-#[tokio::test]
-async fn confirmed_keys_count_once_per_physical_approval() {
-    let (io, h) = start(ExecutionMode::StepConfirm, true).await;
-    let mut outcomes = h.review_outcomes();
-    for index in 1..=3 {
-        submit(&h, vec![text("confirmed")]).await;
-        io.confirm(io.last_review().review_id);
-        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(2), outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(result, Ok(ResultMsg::AppliedUnverified { .. })));
-        assert_eq!(io.applied.lock().unwrap().len(), index);
-    }
-    assert_eq!(h.status().await.unwrap().state, SessionState::Paused);
 }
 
 #[tokio::test]
@@ -978,10 +847,7 @@ async fn unconfirmed_step_aborts_block_after_counting_landed_click() {
     ] {
         let io = Arc::new(Harness::default());
         let h = start_control(
-            ControlConfig {
-                action_block_enabled: true,
-                ..config()
-            },
+            config(),
             io.clone(),
             io.clone(),
             None,
@@ -1016,25 +882,42 @@ async fn unconfirmed_step_aborts_block_after_counting_landed_click() {
 }
 
 #[tokio::test]
-async fn final_ineffective_block_step_reports_paused_instead_of_completed() {
-    let (io, h) = start(ExecutionMode::Standard, true).await;
-    let outcome = submit(&h, vec![move_step(), move_step(), move_step()]).await;
-    assert!(matches!(
-        outcome,
-        ResultMsg::Block(BlockOutcome::Aborted {
-            completed_steps: 3,
-            planned_steps: 0,
-            state: SessionState::Paused,
-            ..
-        })
-    ));
-    assert_eq!(h.status().await.unwrap().state, SessionState::Paused);
+async fn repeat_denies_only_the_fourth_step_and_leaves_the_session_ready() {
+    let (io, h) = start(TaskKind::Run).await;
+    for index in 0..4 {
+        let result = h
+            .submit_with_owner(
+                GrantOwner::Mcp,
+                envelope(&h.status().await.unwrap()),
+                Update::Ready(move_step().into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            matches!(result, ResultMsg::Nack { .. }),
+            index == 3,
+            "{result:?}"
+        );
+        assert_eq!(h.status().await.unwrap().state, SessionState::Ready);
+    }
     assert_eq!(io.applied.lock().unwrap().len(), 3);
+    let result = h
+        .submit_with_owner(
+            GrantOwner::Mcp,
+            envelope(&h.status().await.unwrap()),
+            Update::Ready(Action::Key {
+                chord: vec!["Enter".into()],
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, ResultMsg::AppliedUnverified { .. }));
+    assert_eq!(io.applied.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]
 async fn brain_can_cancel_block_using_starting_observation_after_step_one() {
-    let (io, h) = start_editor(ExecutionMode::Standard).await;
+    let (io, h) = start_editor(TaskKind::Run).await;
     h.command("fill".into()).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while io.brain_inputs.lock().unwrap().len() < 2 {
@@ -1067,7 +950,7 @@ async fn brain_can_cancel_block_using_starting_observation_after_step_one() {
     })
     .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while h.status().await.unwrap().state != SessionState::Paused {
+        while h.status().await.unwrap().state != SessionState::Ready {
             tokio::task::yield_now().await;
         }
     })
@@ -1080,8 +963,8 @@ mod still {
     use deskdive::{
         i18n::MsgKey,
         overlay::{
-            FakeOverlay, HudContext, NoopOverlay, Overlay, OverlayError, OverlayEvent, PillState,
-            PresentationSlot, ReviewAction, Scene,
+            FakeOverlay, HudContext, NoopOverlay, Overlay, OverlayError, OverlayEvent,
+            PresentationSlot, Scene,
         },
     };
     use futures::channel::mpsc::UnboundedSender;
@@ -1093,9 +976,9 @@ mod still {
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 
-    fn provision(mode: ExecutionMode, dir: &Path) -> ControlConfig {
+    fn provision(mode: TaskKind, dir: &Path) -> ControlConfig {
         let mut cfg = config();
-        cfg.execution_mode = mode;
+        cfg.task_kind = mode;
         cfg.screenshots.dir = Some(dir.canonicalize().unwrap());
         cfg
     }
@@ -1135,20 +1018,6 @@ mod still {
         result.clone()
     }
 
-    async fn review(io: &Harness) -> u64 {
-        until(|| {
-            io.scenes
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|scene| matches!(scene.pill, PillState::Reviewing(_)))
-        })
-        .await;
-        let prompt = io.last_review();
-        assert_eq!(prompt.details.action, ReviewAction::StillExport);
-        prompt.review_id
-    }
-
     // Keep the initial prompt and the frame to save distinguishable.
     async fn queue_frames(io: &Harness) -> Arc<image::RgbaImage> {
         let samples = Harness::default();
@@ -1171,84 +1040,16 @@ mod still {
     }
 
     #[tokio::test]
-    async fn step_confirm_saves_only_the_original_reviewed_raster() {
-        for policy in [
-            ReviewPolicy::Standard,
-            ReviewPolicy::Reduced,
-            ReviewPolicy::Unattended,
-        ] {
-            check_reviewed_raster(policy).await;
-        }
-    }
-
-    async fn check_reviewed_raster(review_policy: ReviewPolicy) {
-        let dir = tempfile::tempdir().unwrap();
-        let io = Arc::new(Harness::default());
-        let mut cfg = provision(ExecutionMode::StepConfirm, dir.path());
-        cfg.review_policy = review_policy;
-        let h = io.start_with_config(cfg).await;
-        let original = queue_frames(&io).await;
-        // All rechecks differ within the gate's per-channel rounding tolerance.
-        io.pixel.store(122, Ordering::Relaxed);
-        request(&io, &h).await;
-        let id = review(&io).await;
-        let reviewed = h.status().await.unwrap().observation_id.unwrap();
-        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
-        io.confirm(id);
-        assert_eq!(
-            receipt(&io).await,
-            ResultMsg::StillExported {
-                observation_id: reviewed
-            }
-        );
-        assert!(h.status().await.unwrap().observation_id.unwrap() > reviewed);
-        assert_eq!(only_png(dir.path()), *original);
-        assert!(io.applied.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn withdrawal_during_review_refresh_prevents_save_and_feedback() {
-        let dir = tempfile::tempdir().unwrap();
-        let io = Arc::new(Harness::default());
-        let h = io
-            .start_with_config(provision(ExecutionMode::StepConfirm, dir.path()))
-            .await;
-        let (brain, envelope) = request(&io, &h).await;
-        let id = review(&io).await;
-        let mut outcomes = h.review_outcomes();
-        io.stall_capture.store(true, Ordering::Relaxed);
-        io.confirm(id);
-        until(|| io.trace.lock().unwrap().contains(&"capturing")).await;
-        brain
-            .unbounded_send(BrainEvent::ToolWithdrawn {
-                command_id: envelope.command_id,
-                turn_id: 1,
-            })
-            .unwrap();
-        io.stall_capture.store(false, Ordering::Relaxed);
-        io.resume_capture.notify_one();
-        let (attempt, result) = timeout(TIMEOUT, outcomes.recv()).await.unwrap().unwrap();
-        assert_eq!(attempt, id);
-        assert!(matches!(result, Ok(ResultMsg::Failed(_))));
-        assert_eq!(
-            h.status().await.unwrap().pause_cause,
-            Some(PauseCause::Review(ReviewRejection::Withdrawn))
-        );
-        assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
-        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
-    }
-
-    #[tokio::test]
     async fn guide_dry_run_no_dir_hidden_and_headless_only_capture_the_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let visible = Arc::new(FakeOverlay::new());
         let hidden = Arc::new(FakeOverlay::new());
         hidden.hide_for_capture().await.unwrap();
-        let standard = provision(ExecutionMode::Standard, dir.path());
+        let standard = provision(TaskKind::Run, dir.path());
         for (cfg, overlay) in [
             (config(), visible.clone() as Arc<dyn Overlay>),
-            (provision(ExecutionMode::Guide, dir.path()), visible.clone()),
-            (provision(ExecutionMode::DryRun, dir.path()), visible),
+            (provision(TaskKind::Guide, dir.path()), visible.clone()),
+            (provision(TaskKind::Plan, dir.path()), visible),
             (standard.clone(), hidden),
             (standard, Arc::new(NoopOverlay::new())),
         ] {
@@ -1269,8 +1070,7 @@ mod still {
     async fn provisioned_brain_does_not_grant_still_export_to_submissions_or_blocks() {
         let dir = tempfile::tempdir().unwrap();
         let io = Arc::new(Harness::default());
-        let mut cfg = provision(ExecutionMode::Standard, dir.path());
-        cfg.action_block_enabled = true;
+        let cfg = provision(TaskKind::Run, dir.path());
         let h = io.start_with_config(cfg).await;
         h.command("describe this window".into()).await.unwrap();
         let before = h.status().await.unwrap();
@@ -1313,6 +1113,9 @@ mod still {
         fn supports_confirmation(&self) -> bool {
             self.surface.supports_confirmation()
         }
+        fn is_visible_surface(&self) -> bool {
+            self.surface.is_visible_surface()
+        }
         fn present_hud(
             &self,
             scene: Scene,
@@ -1352,7 +1155,7 @@ mod still {
                 notices,
             });
             let h = io
-                .start_with_overlay(provision(ExecutionMode::Standard, dir.path()), hud)
+                .start_with_overlay(provision(TaskKind::Run, dir.path()), hud)
                 .await;
             let original = queue_frames(&io).await;
             request(&io, &h).await;
@@ -1379,46 +1182,6 @@ mod still {
             assert_eq!(receipt(&io).await, expected);
             assert_eq!(dir.path().read_dir().unwrap().count(), usize::from(painted));
         }
-    }
-
-    #[tokio::test]
-    async fn cancellation_on_the_starting_observation_stops_an_approved_export() {
-        let dir = tempfile::tempdir().unwrap();
-        let io = Arc::new(Harness::default());
-        let (notices, mut rx) = mpsc::unbounded_channel();
-        let hud = Arc::new(NoticeHud {
-            surface: io.clone(),
-            notices,
-        });
-        let h = io
-            .start_with_overlay(provision(ExecutionMode::StepConfirm, dir.path()), hud)
-            .await;
-        let (brain, mut envelope) = request(&io, &h).await;
-        let mut outcomes = h.review_outcomes();
-        io.confirm(review(&io).await);
-        let (notice, ack) = timeout(TIMEOUT, rx.recv()).await.unwrap().unwrap();
-        assert_eq!(notice, MsgKey::StillExportSaving);
-        assert_ne!(
-            envelope.observation_id,
-            h.status().await.unwrap().observation_id
-        );
-        envelope.seq += 1;
-        brain
-            .unbounded_send(BrainEvent::Update {
-                envelope,
-                update: Update::Cancelled("withdraw".into()),
-            })
-            .unwrap();
-        ack.send(Ok(())).unwrap();
-        timeout(TIMEOUT, async {
-            tokio::select! {
-                outcome = outcomes.recv() => assert!(outcome.unwrap().1.is_err()),
-                Some((notice, _)) = rx.recv() => panic!("unexpected notice after cancellation: {notice:?}"),
-            }
-        }).await.unwrap();
-        assert_eq!(h.status().await.unwrap().state, SessionState::Paused);
-        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
-        assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
     }
 }
 
@@ -1477,10 +1240,12 @@ fn completed_wait_is_not_actuating_progress_in_a_refused_batch() {
 }
 
 #[tokio::test]
-async fn headless_confirmation_failure_reports_the_executed_prefix() {
+async fn headless_boundary_denial_reports_the_executed_prefix() {
     let io = Arc::new(Harness::default());
     let mut cfg = config();
-    cfg.action_block_enabled = true;
+    cfg.boundaries
+        .blocked_actions
+        .push(policy::ActionClass::Key);
     let c = io
         .start_with_overlay(cfg, Arc::new(deskdive::overlay::NoopOverlay::new()))
         .await;
@@ -1495,10 +1260,11 @@ async fn headless_confirmation_failure_reports_the_executed_prefix() {
         ],
     )
     .await;
-    let data = result.wire_payload();
-    assert_eq!(data["code"], "confirmation_unavailable", "{result:?}");
-    assert_eq!(data["completed_steps"], 1);
-    assert_eq!(data["executed"], true);
+    assert!(matches!(result, ResultMsg::Block(BlockOutcome::Aborted {
+        completed_steps: 1,
+        planned_steps: 2,
+        reason, ..
+    }) if reason == "policy_denied"));
     assert_eq!(io.applied.lock().unwrap().len(), 1);
 }
 

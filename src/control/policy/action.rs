@@ -5,7 +5,7 @@ use crate::control::{
 use crate::desktop::{DesktopError, Rect};
 use serde::{Deserialize, Serialize};
 
-/// The only action information disclosed to an evaluator.
+/// Stable action names accepted by boundary rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionClass {
@@ -37,7 +37,6 @@ pub enum PolicyAction {
     Native(ResolvedStep),
     PressButton {
         binding: crate::desktop::semantic::BackgroundTargetBinding,
-        require_review: bool,
     },
     Hold(HoldSpec),
     External(SurfaceGesture),

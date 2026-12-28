@@ -31,6 +31,7 @@ pub struct ObservationAccess {
     pub clock_origin: tokio::time::Instant,
     pub generation_id: u64,
     pub topology_revision: u64,
+    pub visibility_revision: u64,
     pub excluded_apps: Vec<String>,
 }
 
@@ -38,6 +39,7 @@ pub struct ObservationAccess {
 /// original observation stamp, surface geometry and source raster.
 #[derive(Clone, Copy, Debug)]
 pub struct DeliveredView {
+    pub visibility_revision: u64,
     pub view_id: crate::desktop::ViewId,
     pub roi: Rect,
     pub raster: (u32, u32),
@@ -236,6 +238,51 @@ pub struct SubmitOptions {
     pub return_observation: bool,
 }
 
+/// Read-only review explanation emitted only when `review_receipt_v1` is negotiated (`#374`).
+/// Never carries an approval token and never confers confirmation authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewReceiptMetadata {
+    pub review_id: ReviewId,
+    pub reason: String,
+    pub local_decision_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_summary: Option<String>,
+}
+
+impl ReviewReceiptMetadata {
+    /// Describe the pending local choice without copying text, labels, key
+    /// sequences or identifiers from the trusted presentation.
+    pub fn for_pending(review_id: ReviewId, update: Option<&Update>) -> Self {
+        use crate::control::Action;
+        let summary = match update {
+            Some(Update::Ready(Action::Key { chord })) if matches!(chord.as_slice(), [key] if key.eq_ignore_ascii_case("enter")) => {
+                Some("Press Enter")
+            }
+            Some(Update::Ready(Action::Key { .. })) => Some("Press keys"),
+            Some(Update::Ready(Action::Text(_))) => Some("Enter text"),
+            Some(Update::Ready(Action::Click { .. })) => Some("Click"),
+            Some(Update::Ready(Action::Drag { .. })) => Some("Drag"),
+            _ => None,
+        };
+        Self {
+            review_id,
+            reason: "Confirm or decline the pending action on the desktop.".into(),
+            local_decision_required: true,
+            action_summary: summary.map(str::to_owned),
+        }
+    }
+}
+
+/// Explicit post-action image failure reported independently of the action receipt (`#371`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationError {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitReply {
@@ -244,6 +291,22 @@ pub struct SubmitReply {
     pub review_progress: Option<ReviewProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<HostObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_metadata: Option<ReviewReceiptMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_error: Option<ObservationError>,
+}
+
+impl SubmitReply {
+    /// Apply the receiving registration's negotiation before serializing IPC v2.
+    pub fn set_review_metadata(&mut self, operations: HostOperations, update: Option<&Update>) {
+        self.review_metadata = match self.outcome {
+            SubmissionOutcome::Reviewing(id) if operations.act && operations.review_receipt_v1 => {
+                Some(ReviewReceiptMetadata::for_pending(id, update))
+            }
+            _ => None,
+        };
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +336,8 @@ pub struct HostObservation {
 /// Client-held pre-JPEG differential viewport comparison token.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ObserveToken {
+    #[serde(default)]
+    pub visibility_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor_id: Option<String>,
     pub bounds: Rect,
@@ -365,6 +430,8 @@ pub trait Host: Send + Sync {
                 review_progress: None,
                 outcome: self.submit(owner, envelope, update).await?,
                 observation: None,
+                review_metadata: None,
+                observation_error: None,
             })
         })
     }
@@ -372,4 +439,75 @@ pub trait Host: Send + Sync {
     fn resume(&self) -> BoxFuture<'_, Result<(), HostError>>;
     fn stop(&self) -> BoxFuture<'_, Result<(), HostError>>;
     fn reset_session(&self) -> BoxFuture<'_, Result<SessionResetOutcome, HostError>>;
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyReply {
+        outcome: SubmissionOutcome,
+        review_progress: Option<ReviewProgress>,
+        observation: Option<HostObservation>,
+    }
+
+    #[test]
+    fn review_metadata_is_read_only_and_omitted_for_strict_v2_readers() {
+        let id = ReviewId(12);
+        let mut reply = SubmitReply {
+            outcome: SubmissionOutcome::Reviewing(id),
+            review_progress: Some(ReviewProgress {
+                completed_steps: 1,
+                planned_steps: 3,
+            }),
+            observation: None,
+            review_metadata: None,
+            observation_error: None,
+        };
+        let original = serde_json::to_value(&reply).unwrap();
+        let mut operations = HostOperations {
+            act: true,
+            review_receipt_v1: true,
+            ..Default::default()
+        };
+        reply.set_review_metadata(
+            operations,
+            Some(&Update::Ready(crate::control::Action::Text(
+                "private".into(),
+            ))),
+        );
+        let metadata = serde_json::to_value(&reply.review_metadata).unwrap();
+        assert_eq!(
+            metadata,
+            json!({
+                "review_id": 12, "local_decision_required": true, "action_summary": "Enter text",
+                "reason": "Confirm or decline the pending action on the desktop."
+            })
+        );
+        assert!(
+            serde_json::from_value::<LegacyReply>(serde_json::to_value(&reply).unwrap()).is_err()
+        );
+        operations.review_receipt_v1 = false;
+        reply.set_review_metadata(operations, None);
+        assert_eq!(serde_json::to_value(&reply).unwrap(), original);
+        assert!(
+            serde_json::to_value(operations)
+                .unwrap()
+                .get("review_receipt_v1")
+                .is_none()
+        );
+        let legacy: LegacyReply =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&reply).unwrap()).unwrap();
+        assert_eq!(legacy.outcome, reply.outcome);
+        assert_eq!(legacy.review_progress, reply.review_progress);
+        assert!(legacy.observation.is_none());
+        operations.review_receipt_v1 = true;
+        reply.outcome =
+            SubmissionOutcome::Rejected(Rejection::Failed("confirmation_unavailable".into()));
+        reply.set_review_metadata(operations, None);
+        assert!(reply.review_metadata.is_none());
+    }
 }

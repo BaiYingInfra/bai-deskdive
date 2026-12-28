@@ -22,7 +22,7 @@ use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 /// A Standard snapshot with a summary and reference memory.
 pub(in crate::models) fn snapshot_with_memory() -> EpochSnapshot {
     EpochSnapshot {
-        execution_mode: ExecutionMode::Standard,
+        task_kind: TaskKind::Run,
         anchors: Default::default(),
         summary: "earlier turn".into(),
         memory: Some(MemorySnapshot {
@@ -54,7 +54,7 @@ pub(in crate::models) fn ctx() -> Ctx {
         generation_id: 1,
         command_origin: None,
         deadline: Instant::now() + Duration::from_secs(10),
-        execution_mode: ExecutionMode::Standard,
+        task_kind: TaskKind::Run,
         budget: None,
         memory: Default::default(),
         cancellation_token: Default::default(),
@@ -83,7 +83,7 @@ pub(in crate::models) fn snapshot() -> ExchangeSnapshot {
             binding_generation: 1,
         },
         handover: Arc::new(
-            SessionContext::default().handover(CapabilityRole::Brain, ExecutionMode::Standard),
+            SessionContext::default().handover(CapabilityRole::Brain, TaskKind::Run),
         ),
         deadline: Some(ctx().deadline),
         playback: None,
@@ -195,6 +195,22 @@ fn digest_reuse_needs_exact_scene_encoding_surface_recipient_and_upload() {
     let mut changed = fresh.clone();
     Arc::make_mut(&mut changed.frame).get_pixel_mut(0, 0)[3] = 0;
     assert!(!base.matches(&screen(&changed), exchange, next));
+    // Both colors round to zero luma. Advisory tile settings cannot alias
+    // distinct clean uploads.
+    let mut color = fresh.clone();
+    Arc::make_mut(&mut color.frame).get_pixel_mut(0, 0)[2] = 4;
+    for enabled in [false, true] {
+        let mut gate = crate::frame::FrameGate::with_color_change_detection(enabled);
+        gate.observe(&source);
+        gate.mark_sent(1);
+        gate.observe(&color);
+        assert_eq!(gate.tile_luma_motion(), Some(Default::default()));
+        assert_eq!(
+            gate.tile_color_changes().map(|t| t[0][0]),
+            enabled.then_some(true)
+        );
+        assert!(!base.matches(&screen(&color), exchange, next));
+    }
     let mut candidate = screen(&fresh);
     candidate.source.revision += 1;
     assert!(!base.matches(&candidate, exchange, next));
@@ -237,7 +253,7 @@ async fn clean_cache_promotes_only_after_flush_and_delivery_ack() {
         let live = client(&listener, "openai-realtime");
         let prefix = snapshot().handover;
         let (connected, mut peer) =
-            tokio::join!(live.connect(true, &prefix.snapshot, false), async {
+            tokio::join!(live.connect(true, &prefix.snapshot, None, false), async {
                 let mut ws = accept_async(listener.accept().await.unwrap().0)
                     .await
                     .unwrap();
@@ -364,7 +380,7 @@ async fn route_binding_checks_tool_and_playback_requirements_after_setup() {
         live.tools = tools;
         live.strict_confirmed_playback = strict;
         let prefix = snapshot().handover;
-        let (result, ()) = tokio::join!(live.connect(true, &prefix.snapshot, false), async {
+        let (result, ()) = tokio::join!(live.connect(true, &prefix.snapshot, None, false), async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
                 .unwrap();
@@ -382,7 +398,7 @@ async fn route_binding_checks_tool_and_playback_requirements_after_setup() {
 }
 
 #[test]
-fn coalescing_only_slows_the_recipient_that_dropped_a_frame() {
+fn replacing_a_successor_leaves_both_upload_clocks_unchanged() {
     let mut sessions = [8, 8].map(|fps| Session {
         capabilities: InteractiveCapabilities {
             vision: true,
@@ -398,9 +414,12 @@ fn coalescing_only_slows_the_recipient_that_dropped_a_frame() {
         session.queue_frame(observation(1, 0), 7);
     }
     sessions[0].queue_frame(observation(2, 40), 7);
+    assert_eq!(sessions[0].pacer.coalesced(), 1);
+    assert_eq!(sessions[0].pacer.congestion_drops(), 0);
+    assert_eq!(sessions[1].pacer.coalesced(), 0);
     assert_eq!(
         sessions[0].pacer.due_at(now),
-        Some(now + Duration::from_millis(250))
+        Some(now + Duration::from_millis(125))
     );
     assert_eq!(
         sessions[1].pacer.due_at(now),
@@ -447,7 +466,7 @@ fn execution_receipt_is_not_post_action_evidence() {
     let after = Instant::now();
     let target = PostAction::After {
         before: Some(1),
-        completed: Some(after),
+        completed: after,
     };
     assert!(!target.accepts(&observation(1, 0)));
     let mut frame = observation(2, 0);
@@ -471,6 +490,8 @@ async fn tap_and_marks_cannot_resume_a_turn_and_the_turn_deadline_wins() {
         target: PostAction::Verified(2),
         deadline: Instant::now() + Duration::from_millis(90),
         step: state.tool.map(|(_, s)| s),
+        read_only: None,
+        expected: None,
         pending: None,
         offered: None,
         answer: None,
@@ -506,6 +527,47 @@ async fn tap_and_marks_cannot_resume_a_turn_and_the_turn_deadline_wins() {
     assert_eq!(ready(clean), Ok(true));
     tokio::time::advance(Duration::from_millis(90)).await;
     assert_eq!(ready(clean), Err(RefusalCode::FrameDeliveryTimeout));
+}
+
+#[tokio::test(start_paused = true)]
+async fn task_seam_read_only_visual_wait_requires_matching_response_source_and_revision() {
+    let active = snapshot().response;
+    let mut wait = VisualWait {
+        command_id: "inspect".into(),
+        target: PostAction::Verified(9),
+        deadline: Instant::now() + Duration::from_millis(200),
+        step: None,
+        pending: None,
+        offered: None,
+        answer: None,
+        read_only: Some(active.clone()),
+        expected: None,
+    };
+    let frame = FrameSequence {
+        stream_generation: 1,
+        sequence: 4,
+    };
+    wait.offer(&observation(9, 0), 7, active.exchange, 2, frame);
+    assert!(wait.step.is_none() && wait.pending.is_none());
+    let ack = FrameDelivery::inference(active.exchange, frame, 2, 9, FrameView::Clean).unwrap();
+    assert_eq!(wait.ready(Some(&active), 7, ack, None), Ok(true));
+    let mut other = active.clone();
+    other.exchange.stream_turn += 1;
+    assert_eq!(
+        wait.ready(Some(&other), 7, ack, None),
+        Err(RefusalCode::FrameDeliveryUnavailable)
+    );
+    assert_eq!(
+        wait.ready(Some(&active), 8, ack, None),
+        Err(RefusalCode::FrameDeliveryUnavailable)
+    );
+    let wrong = FrameDelivery::inference(active.exchange, frame, 3, 9, FrameView::Clean).unwrap();
+    assert_eq!(wait.ready(Some(&active), 7, wrong, None), Ok(false));
+    tokio::time::advance(Duration::from_millis(200)).await;
+    assert_eq!(
+        wait.ready(Some(&active), 7, ack, None),
+        Err(RefusalCode::FrameDeliveryTimeout)
+    );
 }
 
 #[test]
@@ -664,12 +726,17 @@ fn playback_needs_the_real_key_and_position_and_respects_strict_precision() {
 const WAIT: Duration = Duration::from_secs(3);
 type Peer = WebSocketStream<TcpStream>;
 
-pub(in crate::models) async fn read(ws: &mut Peer) -> Value {
+pub(in crate::models) async fn read<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+) -> Value {
     let packet = timeout(WAIT, ws.next()).await.unwrap().unwrap().unwrap();
     serde_json::from_slice(&packet.into_data()).unwrap()
 }
 
-pub(in crate::models) async fn write(ws: &mut Peer, packet: Value) {
+pub(in crate::models) async fn write<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    packet: Value,
+) {
     ws.send(Message::text(packet.to_string())).await.unwrap();
 }
 
@@ -693,67 +760,6 @@ fn client(listener: &TcpListener, dialect: &str) -> Live {
         _ => OpenAiRealtime::client(&profile, None, MotorMode::Direct, false),
     }
     .unwrap()
-}
-
-#[tokio::test]
-async fn spoken_draft_guidance_is_scoped_to_acting_realtime_brains() {
-    for (dialect, brain, tools, mode, expected) in [
-        ("gemini-live", true, true, ExecutionMode::Standard, true),
-        (
-            "openai-realtime",
-            true,
-            true,
-            ExecutionMode::StepConfirm,
-            true,
-        ),
-        (
-            "qwen-omni-realtime",
-            true,
-            true,
-            ExecutionMode::Standard,
-            true,
-        ),
-        ("gemini-live", true, true, ExecutionMode::Guide, false),
-        ("openai-realtime", true, true, ExecutionMode::DryRun, false),
-        ("gemini-live", true, false, ExecutionMode::Standard, false),
-        ("gemini-live", false, false, ExecutionMode::Standard, false),
-    ] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut live = client(&listener, dialect);
-        live.tools = Some(tools);
-        let mut prefix = snapshot_with_memory();
-        prefix.execution_mode = mode;
-        let (connected, instructions) = tokio::join!(live.connect(brain, &prefix, false), async {
-            let mut ws = accept_async(listener.accept().await.unwrap().0)
-                .await
-                .unwrap();
-            if dialect == "gemini-live" {
-                let setup = read(&mut ws).await;
-                write(&mut ws, json!({"setupComplete":{}})).await;
-                setup["setup"]["systemInstruction"]["parts"][0]["text"].clone()
-            } else {
-                write(&mut ws, json!({"type":"session.created"})).await;
-                let setup = read(&mut ws).await;
-                write(
-                    &mut ws,
-                    json!({"type":"session.updated","session":setup["session"]}),
-                )
-                .await;
-                setup["session"]["instructions"].clone()
-            }
-        });
-        connected.unwrap();
-        let text = instructions.as_str().unwrap_or_default();
-        for rule in [
-            "a clue",
-            "self-corrections",
-            "never submit",
-            "answer separately",
-        ] {
-            assert_eq!(text.contains(rule), expected, "{dialect} {mode:?}: {text}");
-        }
-        assert_eq!(text.contains("remember this"), brain);
-    }
 }
 
 impl Client {
@@ -886,7 +892,9 @@ async fn delayed_repaint_keeps_microphone_live_and_precedes_each_trigger() {
         client.offer(observation(2, 200));
         let frame = read(&mut client.ws).await;
         assert!(
-            frame["realtimeInput"]["video"].is_object()
+            frame["clientContent"]["turns"][0]["parts"][0]["inlineData"]["mimeType"]
+                == "image/jpeg"
+                || frame["realtimeInput"]["video"].is_object()
                 || frame["item"]["content"][0]["type"] == "input_image"
                 || frame["type"] == "input_image_buffer.append"
         );
@@ -1036,6 +1044,7 @@ async fn physical_f8_replaces_hint_then_releases_to_the_clean_source() {
             cue: PointingCue {
                 observation_id: 1,
                 point: Some(NormPoint { x: 0.6, y: 0.4 }),
+                region: None,
             },
         })
         .unwrap();
@@ -1054,6 +1063,7 @@ async fn physical_f8_replaces_hint_then_releases_to_the_clean_source() {
                 cue: PointingCue {
                     observation_id: 1,
                     point,
+                    region: None,
                 },
             })
             .unwrap()
@@ -1114,6 +1124,40 @@ pub(in crate::models) async fn accept_session(listener: &TcpListener) -> (Peer, 
     let update = read(&mut ws).await;
     assert_eq!(update["type"], "session.update");
     (ws, update["session"].clone())
+}
+
+#[tokio::test]
+async fn initial_reference_fills_only_an_absent_owner_snapshot() {
+    for cleared in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = client(&listener, "openai-realtime");
+        let mut context = ctx();
+        context.memory.enabled = true;
+        context.memory.snapshot = snapshot_with_memory().memory;
+        let mut state = snapshot();
+        if cleared {
+            let mut empty = context.memory.snapshot.clone().unwrap();
+            empty.text.clear();
+            Arc::make_mut(&mut state.handover).snapshot.memory = Some(empty);
+        }
+        let (_input, rx) = mpsc::unbounded();
+        let (_owner, mut events) =
+            ExchangeContext::open(state, || None, || Brain::open(&live, context, rx.boxed()));
+        let setup = async {
+            let (mut ws, config) = accept_session(&listener).await;
+            assert_eq!(
+                config["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("remember this"),
+                !cleared
+            );
+            write(&mut ws, json!({"type":"session.updated","session":config})).await;
+            ws
+        };
+        let (epoch, _socket) = tokio::join!(events.next(), setup);
+        assert!(matches!(epoch, Some(Ok(BrainEvent::EpochStarted { .. }))));
+    }
 }
 
 #[tokio::test]
@@ -1178,7 +1222,10 @@ async fn single_slot_rotation_drains_closes_and_verifies_before_advancing() {
         };
         let terminal = |id: &str, n| json!({"type":"response.done","response":{"status":"completed","id":id,"usage":{"input_tokens":n}}});
         write(&mut old, terminal("a", rotate - 1)).await;
-        assert_eq!(events.next().await.unwrap().unwrap(), BrainEvent::Finished);
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            BrainEvent::UtteranceComplete
+        );
         if fail {
             write(
                 &mut old,
@@ -1223,7 +1270,10 @@ async fn single_slot_rotation_drains_closes_and_verifies_before_advancing() {
             ));
         }
         write(&mut old, terminal("b", rotate)).await;
-        assert_eq!(events.next().await.unwrap().unwrap(), BrainEvent::Finished);
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            BrainEvent::UtteranceComplete
+        );
         let Some(Ok(BrainEvent::BarrierReady(rotation))) =
             timeout(WAIT, events.next()).await.unwrap()
         else {
@@ -1270,7 +1320,7 @@ async fn single_slot_rotation_drains_closes_and_verifies_before_advancing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn authorized_capture_demand_tracks_the_current_exchange_and_adaptive_limit() {
+async fn local_capture_keeps_fifteen_slots_under_one_upload_per_second() {
     let state = snapshot();
     let exchange = state.response.exchange;
     let (tx, owner) = ExchangeContext::open(state, || None, || ExchangeContext::current().unwrap());
@@ -1281,13 +1331,16 @@ async fn authorized_capture_demand_tracks_the_current_exchange_and_adaptive_limi
         capabilities: InteractiveCapabilities {
             vision: true,
             image_prerequisite: Some(crate::models::ImagePrerequisite::None),
-            max_fps: Some(30),
+            max_fps: Some(1),
             ..Default::default()
         },
+        pacer: FramePacer::new(1),
         ..Default::default()
     };
+    let start = Instant::now();
+    session.pacer.started(start);
     let mut previous = None;
-    for _ in 0..16 {
+    for id in 1..=15 {
         let request = ExchangeContext::with_frame_demand(true, async {
             let due = session.demand_at().unwrap();
             tokio::time::sleep_until(due).await;
@@ -1300,7 +1353,14 @@ async fn authorized_capture_demand_tracks_the_current_exchange_and_adaptive_limi
             assert!(Instant::now() - last >= Duration::from_nanos(66_666_667));
         }
         previous = Some(Instant::now());
+        session.queue_frame(observation(id, id as u8), 1);
+        session.admit_latest(None);
+        assert!(session.delivery.idle());
     }
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(session.pacer.coalesced(), 14);
+    assert_eq!(session.pacer.congestion_drops(), 0);
+    assert_eq!(session.latest.as_ref().unwrap().0.observation_id, 15);
     assert_eq!(
         ExchangeContext::with_frame_demand(false, async { session.demand_at() }).await,
         Ok(None)
@@ -1357,7 +1417,10 @@ async fn same_wire_id_after_rotation_cannot_consume_a_receipt_from_the_old_conne
         assert_eq!(read(&mut ws).await["type"], "response.create");
         if i == 0 {
             write(&mut ws,json!({"type":"response.done","response":{"id":"end","status":"completed","usage":{"input_tokens":96000}}})).await;
-            assert_eq!(events.next().await.unwrap().unwrap(), BrainEvent::Finished);
+            assert_eq!(
+                events.next().await.unwrap().unwrap(),
+                BrainEvent::UtteranceComplete
+            );
             let Some(Ok(BrainEvent::BarrierReady(rotate))) = events.next().await else {
                 panic!()
             };
@@ -1551,7 +1614,7 @@ async fn routing_config_enforces_implicit_no_tools_without_a_billing_route() {
     assert!(session.get("tools").is_none());
     assert_eq!(
         session["instructions"],
-        brain::base_instructions(MotorMode::Direct, ExecutionMode::Standard, false)
+        brain::base_instructions(MotorMode::Direct, TaskKind::Run, false)
     );
     write(
         &mut ws,
@@ -1587,7 +1650,7 @@ async fn initial_structured_tools_denial_survives_a_permissive_update() {
     assert!(session.get("tools").is_none());
     assert_eq!(
         session["instructions"],
-        brain::base_instructions(MotorMode::Direct, ExecutionMode::Standard, false)
+        brain::base_instructions(MotorMode::Direct, TaskKind::Run, false)
     );
     write(&mut ws,json!({"type":"session.updated","session":{"capabilities":{"tools":true,"structured_tools":"declared"}}})).await;
     assert!(matches!(
@@ -1599,4 +1662,912 @@ async fn initial_structured_tools_denial_survives_a_permissive_update() {
         events.next().await,
         Some(Err(ModelError::Protocol(_)))
     ));
+}
+
+async fn gemini_setup(listener: &TcpListener) -> (Peer, Value) {
+    let mut peer = accept_async(timeout(WAIT, listener.accept()).await.unwrap().unwrap().0)
+        .await
+        .unwrap();
+    let setup = read(&mut peer).await["setup"].take();
+    assert_eq!(
+        setup["contextWindowCompression"],
+        json!({"slidingWindow":{}})
+    );
+    assert!(setup.get("sessionResumption").is_none());
+    (peer, setup)
+}
+
+#[tokio::test]
+async fn compression_requires_acceptance_and_never_enables_resumption() {
+    for supported in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = client(&listener, "gemini-live");
+        let prefix = snapshot().handover;
+        let (result, _peer) =
+            tokio::join!(live.connect(true, &prefix.snapshot, None, false), async {
+                let (mut peer, _) = gemini_setup(&listener).await;
+                write(
+                    &mut peer,
+                    json!({"setupComplete":{"capabilities":{
+                        "context_window_compression":supported, "resume":true
+                    }}}),
+                )
+                .await;
+                peer
+            });
+        if supported {
+            let caps = result.unwrap().capabilities;
+            assert!(caps.context_window_compression && !caps.resume);
+            assert_eq!(caps.max_fps, Some(1));
+        } else {
+            assert!(
+                matches!(result, Err(ModelError::Config(message)) if message.contains("contextWindowCompression"))
+            );
+            assert!(
+                timeout(Duration::from_millis(30), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn trailing_calls_cannot_consume_an_unsent_prompt() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "gemini-live");
+    let prefix = snapshot().handover;
+    let (connection, _peer) =
+        tokio::join!(live.connect(true, &prefix.snapshot, None, false), async {
+            let (mut peer, _) = gemini_setup(&listener).await;
+            write(&mut peer, json!({"setupComplete":{}})).await;
+            peer
+        });
+    let mut connection = connection.unwrap();
+    let mut session = live.session(&connection, SessionMemory::default());
+    let prompt = json!({"realtimeInput":{"text":"new task"}});
+    connection.after_screen = Some(prompt.clone());
+    let mut destination = None;
+    let mut events = output(ctx(), |sink| {
+        destination = Some(Destination::Brain(sink));
+        async { Ok(()) }
+    });
+    for (name, args) in [
+        ("inspect", json!({})),
+        ("finish", json!({"status":"completed","summary":"old task"})),
+    ] {
+        let packet = json!({"toolCall":{"functionCalls":[{"id":"old","name":name,"args":args}]}});
+        session
+            .handle_incoming(
+                &ctx(),
+                destination.as_ref().unwrap(),
+                &mut connection,
+                Some(packet),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(connection.after_screen.as_ref(), Some(&prompt));
+        assert!(session.pending.is_empty() && !session.task_finished);
+        assert!(events.next().now_or_never().is_none());
+    }
+}
+
+#[tokio::test]
+async fn task_seam_gemini_continues_across_empty_response_and_go_away_without_finish_echo() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "gemini-live");
+    let (owner, (tx, mut events)) =
+        ExchangeContext::open(snapshot(), || None, || stream_client(&live));
+    let (mut old, setup) = gemini_setup(&listener).await;
+    assert!(
+        setup["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "finish")
+    );
+    write(&mut old, json!({"setupComplete":{}})).await;
+    let Some(Ok(BrainEvent::EpochStarted { connection_id, .. })) = events.next().await else {
+        panic!()
+    };
+    owner.send_modify(|s| s.response.exchange.connection_id = connection_id);
+    tx.unbounded_send(BrainInput::Text("watch".into())).unwrap();
+    assert_eq!(read(&mut old).await["realtimeInput"]["text"], "watch");
+    write(&mut old, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(
+        events.next().await.unwrap().unwrap(),
+        BrainEvent::UtteranceComplete
+    );
+    owner.send_modify(|s| s.response.exchange.stream_turn += 1);
+    tx.unbounded_send(BrainInput::Continue).unwrap();
+    assert_eq!(
+        read(&mut old).await["realtimeInput"]["text"],
+        super::super::CONTINUE_PROMPT
+    );
+    owner.send_modify(|s| {
+        s.playback = Some(PlaybackKey {
+            epoch: s.response.exchange.prompt_epoch,
+            output_id: OutputId(1),
+        })
+    });
+    write(&mut old,json!({"goAway":{},"serverContent":{"outputTranscription":{"text":"checking"},"turnComplete":true}})).await;
+    assert_eq!(
+        events.next().await.unwrap().unwrap(),
+        BrainEvent::TextDelta("checking".into())
+    );
+    assert_eq!(
+        events.next().await.unwrap().unwrap(),
+        BrainEvent::UtteranceComplete
+    );
+    assert!(
+        timeout(Duration::from_millis(120), events.next())
+            .await
+            .is_err()
+    );
+    owner.send_modify(|s| s.playback = None);
+    let Some(Ok(BrainEvent::BarrierReady(rotation))) = timeout(WAIT, events.next()).await.unwrap()
+    else {
+        panic!()
+    };
+    // The first grant can race pending Owner work. The quiet socket must re-offer.
+    assert_eq!(
+        timeout(WAIT, events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        BrainEvent::BarrierReady(rotation)
+    );
+    owner.send_modify(|s| s.response.exchange.stream_turn += 1);
+    tx.unbounded_send(BrainInput::Continue).unwrap();
+    tx.unbounded_send(BrainInput::RotateEpoch(rotation))
+        .unwrap();
+    let (mut next, _) = gemini_setup(&listener).await;
+    write(&mut next, json!({"setupComplete":{}})).await;
+    let Some(Ok(BrainEvent::EpochStarted {
+        connection_id,
+        prompt_epoch,
+    })) = events.next().await
+    else {
+        panic!()
+    };
+    owner.send_modify(|s| {
+        s.response.exchange.connection_id = connection_id;
+        s.response.exchange.prompt_epoch = prompt_epoch;
+        s.response.exchange.stream_turn = 1;
+    });
+    assert_eq!(
+        read(&mut next).await["realtimeInput"]["text"],
+        super::super::CONTINUE_PROMPT
+    );
+    write(&mut next,json!({"toolCall":{"functionCalls":[{"name":"finish","id":"f","args":{"status":"blocked","summary":"cannot proceed"}}]},"serverContent":{"turnComplete":true}})).await;
+    assert!(
+        matches!(events.next().await,Some(Ok(BrainEvent::TaskFinish(f))) if f.summary == "cannot proceed")
+    );
+    assert!(
+        timeout(Duration::from_millis(60), events.next())
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(60), next.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(live.usage.snapshot().rotations, 1);
+}
+
+#[tokio::test]
+async fn only_live_occupancy_at_the_declared_high_water_offers_rotation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "gemini-live");
+    let prefix = snapshot().handover;
+    let (result, _peer) = tokio::join!(live.connect(true, &prefix.snapshot, None, false), async {
+        let (mut peer, _) = gemini_setup(&listener).await;
+        write(
+            &mut peer,
+            json!({"setupComplete":{"capabilities":{"context_window_tokens":32768}}}),
+        )
+        .await;
+        peer
+    });
+    let mut connection = result.unwrap();
+    assert_eq!(
+        connection.capabilities.live_high_water_tokens(),
+        Some(24576)
+    );
+    let mut destination = None;
+    let _events = output(ctx(), |sink| {
+        destination = Some(Destination::Brain(sink));
+        async { Ok(()) }
+    });
+    let destination = destination.unwrap();
+    for (window, threshold) in [
+        (8192, 6144),
+        (16384, 12288),
+        (32768, 24576),
+        (256000, 96000),
+    ] {
+        let mut session = live.session(&connection, SessionMemory::default());
+        session.epoch = Some(PromptEpoch {
+            connection_id: ConnectionId(1),
+            prompt_epoch: EpochId(1),
+        });
+        session.capabilities.context_window_tokens = Some(window);
+        for (scope, tokens) in [
+            (UsageScope::Unknown, 256000),
+            (UsageScope::Cumulative, 256000),
+            (UsageScope::PerRequest, 256000),
+            (UsageScope::Live, threshold - 1),
+            (UsageScope::Live, threshold),
+        ] {
+            session.capabilities.usage = scope;
+            session
+                .handle_incoming(
+                    &ctx(),
+                    &destination,
+                    &mut connection,
+                    Some(json!({"usageMetadata":{"promptTokenCount":tokens}})),
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                session.rotation.map(|r| r.reason),
+                (tokens == threshold).then_some(EpochRotationReason::ContextBudget)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn go_away_drains_revoked_work_once_and_freezes_the_latest_owner_handover() {
+    use crate::{
+        context::TaskRecord,
+        control::{DispatchDisposition, Effect, VerificationDisposition},
+        models::brain::history::AnchorKind,
+    };
+
+    for fail in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = client(&listener, "gemini-live");
+        let mut state = snapshot();
+        let mut context = SessionContext::default();
+        context.set_objective(4, "locate invoice");
+        for i in 1..=2 {
+            context
+                .pin(AnchorKind::Fact, format!("pinned-{i}"))
+                .unwrap();
+        }
+        let task = |id| {
+            let mut step = state.tool.as_ref().unwrap().1.clone();
+            step.proposal_id = id;
+            step.origin.session_id = "private-lineage".into();
+            let mut task = TaskRecord::new(step, Effect::DesktopInput);
+            task.dispatch = Some(DispatchDisposition::Partial);
+            task.verification = Some(if id % 2 == 0 {
+                VerificationDisposition::Confirmed
+            } else {
+                VerificationDisposition::Uncertain
+            });
+            task
+        };
+        context.record_task(task(1));
+        let handover = |context: &SessionContext| {
+            Arc::new(context.handover(CapabilityRole::Brain, TaskKind::Run))
+        };
+        state.handover = handover(&context);
+        let (owner, (input, mut events)) =
+            ExchangeContext::open(state.clone(), || None, || stream_client(&live));
+        let (mut old, initial) = gemini_setup(&listener).await;
+        let parts = &initial["systemInstruction"]["parts"];
+        let tail = parts[1]["text"].as_str().unwrap();
+        assert!(!parts[0].to_string().contains("locate invoice"));
+        for fact in [
+            "locate invoice",
+            "pinned-1",
+            "pinned-2",
+            r#""dispatch":"partial""#,
+            r#""verification":"uncertain""#,
+        ] {
+            assert_eq!(tail.matches(fact).count(), 1, "{tail}");
+        }
+        write(&mut old, json!({"setupComplete":{}})).await;
+        let Some(Ok(BrainEvent::EpochStarted {
+            connection_id,
+            prompt_epoch,
+        })) = events.next().await
+        else {
+            panic!()
+        };
+        owner.send_modify(|s| s.response.exchange.connection_id = connection_id);
+        input
+            .unbounded_send(BrainInput::Text("continue".into()))
+            .unwrap();
+        assert_eq!(read(&mut old).await["realtimeInput"]["text"], "continue");
+        write(&mut old, json!({"toolCall":{"functionCalls":[{"id":"retired-call","name":"inspect","args":{}}]}})).await;
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(BrainEvent::Update { .. }))
+        ));
+        for seconds in ["20s", "19s"] {
+            write(&mut old, json!({"goAway":{"timeLeft":seconds}})).await;
+        }
+        write(&mut old, json!({"serverContent":{"turnComplete":true}})).await;
+        let expected = EpochRotation {
+            connection_id,
+            prompt_epoch,
+            reason: EpochRotationReason::ServerGoAway,
+        };
+        input
+            .unbounded_send(BrainInput::RotateEpoch(expected))
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), events.next())
+                .await
+                .is_err()
+        );
+
+        for i in 3..=8 {
+            context
+                .pin(AnchorKind::Fact, format!("pinned-{i}"))
+                .unwrap();
+        }
+        for i in 2..=10 {
+            context.record_task(task(i));
+        }
+        context.record_task(TaskRecord::new(task(11).step, Effect::ExternalInput));
+        context.commit_turn(4, "settled question", "settled answer");
+        owner.send_modify(|s| s.handover = handover(&context));
+        write(
+            &mut old,
+            json!({"toolCallCancellation":{"ids":["retired-call"]}}),
+        )
+        .await;
+        assert!(
+            matches!(events.next().await, Some(Ok(BrainEvent::ToolWithdrawn { command_id, .. })) if command_id == "retired-call")
+        );
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            BrainEvent::UtteranceComplete
+        );
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            BrainEvent::BarrierReady(expected)
+        );
+        assert!(
+            timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+        input
+            .unbounded_send(BrainInput::ToolResult {
+                command_id: "retired-call".into(),
+                result: ResultMsg::Failed("revoked-result".into()),
+            })
+            .unwrap();
+        input
+            .unbounded_send(BrainInput::RotateEpoch(expected))
+            .unwrap();
+        let (mut next, replacement) = gemini_setup(&listener).await;
+        write(
+            &mut old,
+            json!({"serverContent":{"outputTranscription":{"text":"late"},"turnComplete":true},
+            "toolCall":{"functionCalls":[{"id":"late","name":"inspect","args":{}}]}}),
+        )
+        .await;
+        let parts = &replacement["systemInstruction"]["parts"];
+        assert!(
+            parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("settled answer")
+        );
+        let tail = parts[1]["text"].as_str().unwrap();
+        assert_eq!(tail.matches("Task outcome:").count(), 8);
+        assert_eq!(tail.matches("pinned-").count(), 8);
+        assert_eq!(tail.matches("locate invoice").count(), 1);
+        for (index, line) in tail
+            .lines()
+            .filter_map(|line| line.strip_prefix("Task outcome: "))
+            .enumerate()
+        {
+            assert_eq!(
+                serde_json::from_str::<Value>(line).unwrap()["verification"],
+                if index % 2 == 0 {
+                    "uncertain"
+                } else {
+                    "confirmed"
+                }
+            );
+        }
+        for private in [
+            "retired-call",
+            "revoked-result",
+            "private-lineage",
+            "external_input",
+        ] {
+            assert!(!replacement.to_string().contains(private));
+        }
+        if fail {
+            write(&mut next, json!({"error":{"code":400}})).await;
+            assert!(
+                matches!(events.next().await, Some(Err(ModelError::Rpc {code:400, message})) if message.contains("setup"))
+            );
+            assert!(events.next().await.is_none());
+            assert_eq!(live.usage.snapshot().rotations, 0);
+        } else {
+            write(&mut next, json!({"setupComplete":{}})).await;
+            assert!(
+                matches!(events.next().await, Some(Ok(BrainEvent::EpochStarted { connection_id: id, prompt_epoch: epoch }))
+                if id != connection_id && epoch.0 == prompt_epoch.0 + 1)
+            );
+            assert!(
+                timeout(Duration::from_millis(50), events.next())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(live.usage.snapshot().rotations, 1);
+        }
+        assert!(
+            timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn partial_image_flush_retires_locally_before_control_and_preserves_wire_order() {
+    use std::{
+        io,
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Poll},
+    };
+    use tokio::{
+        io::{DuplexStream, duplex},
+        sync::Notify,
+    };
+    use tokio_tungstenite::client_async;
+
+    struct NotifyWrite {
+        inner: DuplexStream,
+        armed: Arc<AtomicBool>,
+        wrote: Arc<Notify>,
+        notified: bool,
+    }
+
+    impl AsyncRead for NotifyWrite {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for NotifyWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if matches!(poll, Poll::Ready(Ok(n)) if n > 0)
+                && self.armed.load(Ordering::Acquire)
+                && !self.notified
+            {
+                self.notified = true;
+                self.wrote.notify_one();
+            }
+            poll
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    // Use a bounded in-memory duplex stream so a legal image cannot flush
+    // until the peer reads it, independent of OS TCP loopback buffering.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "openai-realtime");
+    let (client_io, server_io) = duplex(4096);
+    let armed = Arc::new(AtomicBool::new(false));
+    let wrote = Arc::new(Notify::new());
+    let wrapped = NotifyWrite {
+        inner: client_io,
+        armed: armed.clone(),
+        wrote: wrote.clone(),
+        notified: false,
+    };
+    let (ws, peer) = tokio::join!(
+        client_async("ws://127.0.0.1/", wrapped),
+        accept_async(server_io)
+    );
+    let peer = &mut peer.unwrap();
+    let mut connection = Connection {
+        socket: ws.unwrap().0,
+        wire: (live.wire)(),
+        billing: Billing::default(),
+        capabilities: InteractiveCapabilities {
+            cancellation: true,
+            audio_input: true,
+            ..Default::default()
+        },
+        image_limit: None,
+        after_screen: None,
+        writing_image: false,
+    };
+    let mut session = live.session(&connection, SessionMemory::default());
+    session.active_response = Some("retired".into());
+    session.epoch = Some(PromptEpoch {
+        connection_id: ConnectionId(1),
+        prompt_epoch: EpochId(1),
+    });
+    let data = Arc::new("A".repeat(media::REALTIME_BASE64_LIMIT));
+    let frame = EncodedFrame {
+        exchange: session.exchange(),
+        offered: session.next_sequence(),
+        id: 1,
+        revision: 1,
+        view: Ok(View::Screen {
+            screen: Box::new(Screen::new(
+                &BrainVisual {
+                    source: &observation(1, 0),
+                    scene_revision: 1,
+                },
+                None,
+                None,
+            )),
+            jpeg: data.clone(),
+            unchanged: None,
+        }),
+    };
+    armed.store(true, Ordering::Release);
+    let mut events = output(ctx(), move |sink| async move {
+        let mut input = futures::stream::pending().boxed().peekable();
+        session
+            .publish(
+                &ctx(),
+                &Destination::Brain(sink),
+                &mut connection,
+                &mut input,
+                frame,
+            )
+            .await?;
+        assert_eq!(session.images, 0);
+        assert!(session.baseline.is_none() && session.delivery.idle());
+        assert!(!connection.writing_image);
+        connection.dispatch(&ctx(), Outbound::Audio(vec![1])).await
+    });
+    let (event, ()) = tokio::join!(events.next(), async {
+        timeout(WAIT, wrote.notified()).await.unwrap();
+        write(peer, json!({"type":"input_audio_buffer.speech_started"})).await;
+    });
+    assert_eq!(event.unwrap().unwrap(), BrainEvent::Interrupted);
+    assert!(events.next().now_or_never().is_none());
+    let (end, ()) = tokio::join!(events.next(), async {
+        let frame = read(peer).await;
+        assert_eq!(
+            frame["item"]["content"][0]["image_url"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("data:image/jpeg;base64,")
+                .unwrap(),
+            data.as_str()
+        );
+        assert_eq!(read(peer).await["type"], "response.cancel");
+        assert_eq!(read(peer).await["type"], "input_audio_buffer.append");
+    });
+    assert!(end.is_none());
+}
+
+#[tokio::test]
+async fn encoded_image_yields_to_ready_audio_and_cancellation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "gemini-live");
+    let prefix = snapshot().handover;
+    let (result, mut peer) =
+        tokio::join!(live.connect(true, &prefix.snapshot, None, false), async {
+            let (mut peer, _) = gemini_setup(&listener).await;
+            write(&mut peer, json!({"setupComplete":{}})).await;
+            peer
+        });
+    let mut connection = result.unwrap();
+    let mut session = live.session(&connection, SessionMemory::default());
+    let mut input =
+        futures::stream::iter([BrainInput::Audio(vec![10]), BrainInput::Audio(vec![20])])
+            .boxed()
+            .peekable();
+    let context = ctx();
+    session.queue_frame(observation(1, 0), 1);
+    session.admit_latest(connection.image_limit);
+    session.delivery.encode(false).await;
+    assert!(
+        session
+            .forward_ready_audio(&context, &mut connection, &mut input)
+            .await
+            .unwrap()
+    );
+    assert!(read(&mut peer).await["realtimeInput"]["audio"].is_object());
+    assert!(session.delivery.ready(false));
+    context.cancellation_token.cancel();
+    assert!(matches!(
+        session
+            .forward_ready_audio(&context, &mut connection, &mut input)
+            .await,
+        Err(ModelError::Cancelled)
+    ));
+    assert!(matches!(
+        connection.enqueue_image(&context, "AAAA", None).await,
+        Err(ModelError::Cancelled)
+    ));
+    assert!(
+        timeout(Duration::from_millis(30), peer.next())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn slow_writes_reduce_only_optional_pixels_and_pressure_recovers() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut session = Session {
+        capabilities: InteractiveCapabilities {
+            vision: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    session.measure_write(Duration::from_millis(150));
+    session.queue_frame(observation(1, 0), 1);
+    session.measure_write(Duration::from_millis(150));
+    assert_eq!(session.pacer.congestion_drops(), 1);
+    assert_eq!((session.capture.fps(), session.pacer.fps()), (15, 7));
+    assert!(session.latest.is_none());
+
+    for (id, evidence, size) in [(2, false, 6), (3, true, 24), (4, false, 24)] {
+        if evidence {
+            session.visual = Some(VisualWait {
+                command_id: "settled".into(),
+                target: PostAction::Verified(id),
+                deadline: ctx().deadline,
+                step: None,
+                read_only: None,
+                expected: None,
+                pending: None,
+                offered: None,
+                answer: None,
+            });
+        }
+        session.queue_frame(observation(id, 50), 1);
+        session.admit_latest(Some((32, 24)));
+        session.delivery.encode(false).await;
+        let frame = session.delivery.take_ready(false).unwrap();
+        let Ok(View::Screen { jpeg, .. }) = frame.view else {
+            panic!()
+        };
+        assert!(jpeg.len() <= media::REALTIME_BASE64_LIMIT);
+        let decoded = image::load_from_memory(&STANDARD.decode(jpeg.as_str()).unwrap()).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (size, size));
+        session.visual = None;
+        session.measure_write(Duration::from_millis(1));
+    }
+}
+
+#[tokio::test]
+async fn action_kicks_a_fresh_capture_before_the_upload_slot_and_holds_the_answer() {
+    use crate::desktop::Receipt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "gemini-live");
+    let (input, rx) = mpsc::unbounded();
+    let (owner, mut stream) = ExchangeContext::open(
+        snapshot(),
+        || None,
+        || Brain::open(&live, ctx(), rx.boxed()),
+    );
+    let (epoch, mut peer) = tokio::join!(stream.next(), async {
+        let (mut peer, _) = gemini_setup(&listener).await;
+        write(
+            &mut peer,
+            json!({"setupComplete":{"capabilities":{"max_fps":1}}}),
+        )
+        .await;
+        peer
+    });
+    let Some(Ok(BrainEvent::EpochStarted { connection_id, .. })) = epoch else {
+        panic!()
+    };
+    owner.send_modify(|s| s.response.exchange.connection_id = connection_id);
+    let exchange = owner.borrow().response.exchange;
+    let offer = |frame| {
+        input
+            .unbounded_send(BrainInput::Observation {
+                observation: frame,
+                scene_revision: 7,
+            })
+            .unwrap()
+    };
+    let first = Instant::now();
+    offer(observation(1, 0));
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(BrainEvent::FrameReceipt { .. }))
+    ));
+    assert!(
+        read(&mut peer).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]["mimeType"]
+            == "image/jpeg"
+    );
+    write(
+        &mut peer,
+        json!({"toolCall":{"functionCalls":[{
+            "id":"c","name":"click","args":{"target":{"point":{"x":0.3,"y":0.4}}}
+        }]}}),
+    )
+    .await;
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(BrainEvent::Update { .. }))
+    ));
+    let stale = observation(2, 20);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let receipt = Receipt {
+        observation_id: 1,
+        started_at: first,
+        completed_at: Instant::now(),
+    };
+    input
+        .unbounded_send(BrainInput::ToolResult {
+            command_id: "c".into(),
+            result: ResultMsg::AppliedUnverified {
+                receipt,
+                reason: "uncertain".into(),
+            },
+        })
+        .unwrap();
+    offer(stale);
+    let demand = timeout(
+        Duration::from_millis(400),
+        ExchangeContext::with_frame_demand(true, stream.next()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(demand.unwrap_err(), exchange);
+    offer(observation(3, 90));
+    assert!(
+        timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err()
+    );
+    assert!(
+        matches!(stream.next().await, Some(Ok(BrainEvent::FrameReceipt {delivery,..}))
+        if delivery.source.observation_id.get() == 3)
+    );
+    assert!(first.elapsed() >= Duration::from_secs(1));
+    assert!(
+        read(&mut peer).await["clientContent"]["turns"][0]["parts"][0]["inlineData"]["mimeType"]
+            == "image/jpeg"
+    );
+    let answer = read(&mut peer).await;
+    assert_eq!(answer["toolResponse"]["functionResponses"][0]["id"], "c");
+    assert!(!answer.to_string().contains("frame_delivery_timeout"));
+}
+
+#[tokio::test]
+async fn compressed_audio_video_stays_on_one_socket_for_three_minutes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut live = client(&listener, "gemini-live");
+    live.motor = MotorMode::Direct;
+    let mut context = ctx();
+    context.deadline = Instant::now() + Duration::from_secs(240);
+    let (input, rx) = mpsc::unbounded();
+    let mut events = Brain::open(&live, context, rx.boxed());
+    let (epoch, mut peer) = tokio::join!(events.next(), async {
+        let (mut peer, _) = gemini_setup(&listener).await;
+        peer.get_mut().set_nodelay(true).unwrap();
+        write(
+            &mut peer,
+            json!({"setupComplete":{"capabilities":{"max_fps":1}}}),
+        )
+        .await;
+        peer
+    });
+    let Some(Ok(BrainEvent::EpochStarted { connection_id, .. })) = epoch else {
+        panic!()
+    };
+    let start = Instant::now();
+    for id in 1..=180 {
+        // Advance only the clock between samples. Socket I/O and encoding
+        // use the normal executor, including warm-connection keepalives.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        input
+            .unbounded_send(BrainInput::Audio(vec![1; 160]))
+            .unwrap();
+        input
+            .unbounded_send(BrainInput::Observation {
+                observation: observation(id, id as u8),
+                scene_revision: id,
+            })
+            .unwrap();
+        let (receipt, ()) = tokio::join!(events.next(), async {
+            for key in ["audio", "video"] {
+                let packet = loop {
+                    let msg = timeout(WAIT, peer.next()).await.unwrap().unwrap().unwrap();
+                    if msg.is_text() {
+                        break serde_json::from_slice::<Value>(&msg.into_data()).unwrap();
+                    }
+                    assert!(msg.is_ping());
+                };
+                if key == "video" {
+                    assert_eq!(
+                        packet["clientContent"]["turns"][0]["parts"][0]["inlineData"]["mimeType"],
+                        "image/jpeg"
+                    );
+                    assert_eq!(packet["clientContent"]["turnComplete"], false);
+                } else {
+                    assert!(packet["realtimeInput"][key].is_object());
+                }
+            }
+        });
+        assert!(
+            matches!(receipt, Some(Ok(BrainEvent::FrameDelivery {epoch,..})) if epoch.connection_id == connection_id)
+        );
+        if id % 30 == 0 {
+            write(&mut peer, json!({"serverContent":{"outputTranscription":{"text":"ready"},"turnComplete":true}})).await;
+            assert_eq!(
+                events.next().await.unwrap().unwrap(),
+                BrainEvent::TextDelta("ready".into())
+            );
+            assert_eq!(
+                events.next().await.unwrap().unwrap(),
+                BrainEvent::UtteranceComplete
+            );
+        }
+    }
+    assert!(start.elapsed() >= Duration::from_secs(180));
+    assert!(
+        timeout(Duration::from_millis(30), events.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(live.usage.snapshot().images_sent, 180);
+    assert_eq!(live.usage.snapshot().rotations, 0);
+}
+
+#[test]
+fn post_action_returns_verified_for_fresh_inspect_and_wait_but_not_circle() {
+    let executed_with_obs = |observation_id| {
+        let now = Instant::now();
+        ResultMsg::Executed {
+            receipt: crate::desktop::Receipt {
+                observation_id,
+                started_at: now,
+                completed_at: now,
+            },
+            timings: crate::control::Timings {
+                queued: Duration::ZERO,
+                grounding: None,
+                execution: Duration::ZERO,
+            },
+        }
+    };
+    assert!(matches!(
+        PostAction::for_result("inspect", &executed_with_obs(2), Some(1)),
+        Some(PostAction::Verified(2))
+    ));
+    assert!(PostAction::for_result("inspect", &executed_with_obs(1), Some(1)).is_none());
+    assert!(matches!(
+        PostAction::for_result("wait", &executed_with_obs(3), Some(1)),
+        Some(PostAction::Verified(3))
+    ));
+    assert!(PostAction::for_result("circle", &executed_with_obs(4), Some(1)).is_none());
 }

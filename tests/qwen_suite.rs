@@ -3,7 +3,7 @@
 pub mod support;
 
 use deskdive::{
-    control::{Action, BlockOutcome, ExecutionMode, PointingCue, ResultMsg, Update},
+    control::{Action, BlockOutcome, PointingCue, ResultMsg, TaskKind, Update},
     desktop::{NormPoint, Observation, Rect},
     frame::FrameDelivery,
     models::{
@@ -99,19 +99,15 @@ struct Client {
     events: UnboundedReceiver<Result<BrainEvent, deskdive::models::ModelError>>,
 }
 impl Client {
-    fn open(listener: &TcpListener, mode: ExecutionMode) -> Self {
+    fn open(listener: &TcpListener, mode: TaskKind) -> Self {
         Self::with_budget(listener, mode, None)
     }
 
-    fn with_budget(
-        listener: &TcpListener,
-        mode: ExecutionMode,
-        budget: Option<BudgetGuard>,
-    ) -> Self {
+    fn with_budget(listener: &TcpListener, mode: TaskKind, budget: Option<BudgetGuard>) -> Self {
         let brain = brain::build(&profile(listener), Some("loopback")).unwrap();
         let ctx = Ctx {
             budget,
-            execution_mode: mode,
+            task_kind: mode,
             command_origin: None,
             memory: Default::default(),
             session_id: "session".into(),
@@ -188,7 +184,7 @@ impl Client {
 #[tokio::test]
 async fn dashscope_pointing_respects_audio_order_and_retires_with_the_turn() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     let epoch = client.epoch().await;
     let source = client.offer_frame(9, image::Rgba([25, 30, 35, 255]));
@@ -207,6 +203,7 @@ async fn dashscope_pointing_respects_audio_order_and_retires_with_the_turn() {
                 cue: PointingCue {
                     observation_id: 9,
                     point: position,
+                    region: None,
                 },
             })
             .unwrap();
@@ -246,7 +243,7 @@ async fn dashscope_pointing_respects_audio_order_and_retires_with_the_turn() {
         json!({"type":"response.done","response":{"id":"done","status":"completed"}}),
     )
     .await;
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     // The next utterance reuses the same socket, never the retired pointer.
     point(start);
     point(None);
@@ -265,7 +262,7 @@ async fn dashscope_pointing_respects_audio_order_and_retires_with_the_turn() {
 #[tokio::test]
 async fn dashscope_waits_for_microphone_and_commits_only_sent_images() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     let epoch = client.epoch().await;
     client.offer_screen();
@@ -309,7 +306,7 @@ async fn dashscope_waits_for_microphone_and_commits_only_sent_images() {
     send(&mut ws,json!({"type":"response.done","response":{"status":"completed","usage":{"input_tokens":12,"input_tokens_details":{"image_tokens":5,"audio_tokens":7,"cached_tokens":2,"cached_tokens_details":{"audio_tokens":2}},"output_tokens":4,"output_tokens_details":{"audio_tokens":4}}}})).await;
     assert_eq!(client.next().await, BrainEvent::Audio(vec![1, -1]));
     assert_eq!(client.next().await, BrainEvent::TextDelta("done".into()));
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     let u = client.brain.usage();
     assert_eq!(
         (
@@ -334,7 +331,7 @@ async fn negotiated_image_prerequisites_never_invent_microphone_packets() {
         (ImagePrerequisite::AudioOrTextSent, "audio_or_text_sent"),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = Client::open(&listener, ExecutionMode::Standard);
+        let mut client = Client::open(&listener, TaskKind::Run);
         let (mut ws, setup) = setup_request(&listener).await;
         send(
             &mut ws,
@@ -404,7 +401,7 @@ async fn negotiated_image_prerequisites_never_invent_microphone_packets() {
 #[tokio::test]
 async fn guide_rejects_actuation_and_returns_structured_results_before_rotation() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Guide);
+    let mut client = Client::open(&listener, TaskKind::Guide);
     let (mut ws, session) = handshake(&listener).await;
     let tools = session["tools"].as_array().unwrap();
     assert!(
@@ -465,7 +462,7 @@ async fn guide_rejects_actuation_and_returns_structured_results_before_rotation(
         assert_eq!(read(&mut ws).await["type"], "response.create");
     }
     send(&mut ws,json!({"type":"response.done","response":{"status":"completed","usage":{"input_tokens":100000}}})).await;
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     assert_eq!(client.next().await, BrainEvent::BarrierReady(rotation));
     client
         .input
@@ -493,13 +490,52 @@ async fn guide_rejects_actuation_and_returns_structured_results_before_rotation(
 }
 
 #[tokio::test]
+async fn task_seam_qwen_serializes_creates_even_without_client_cancellation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = Client::open(&listener, TaskKind::Run);
+    let (mut ws, _) = handshake(&listener).await;
+    client.epoch().await;
+    client
+        .input
+        .unbounded_send(BrainInput::Text("watch".into()))
+        .unwrap();
+    assert_eq!(read(&mut ws).await["type"], "conversation.item.create");
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    send(
+        &mut ws,
+        json!({"type":"response.created","response":{"id":"one"}}),
+    )
+    .await;
+    send(&mut ws,json!({"type":"response.function_call_arguments.done","response_id":"one","call_id":"a","name":"inspect","arguments":"{}"})).await;
+    assert!(matches!(client.next().await, BrainEvent::Update { .. }));
+    client
+        .input
+        .unbounded_send(BrainInput::ToolResult {
+            command_id: "a".into(),
+            result: ResultMsg::Planned {
+                observation_id: 1,
+                preview: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(read(&mut ws).await["item"]["call_id"], "a");
+    assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
+    finish_calls(&mut ws, Some("one")).await;
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    finish_calls(&mut ws, Some("two")).await;
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
+    client.input.unbounded_send(BrainInput::Continue).unwrap();
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+}
+
+#[tokio::test]
 async fn tool_response_completion_cannot_retire_the_follow_up_and_retirement_forgets_memory() {
     use deskdive::{
         config::EpochSnapshot,
         models::brain::history::{AnchorKind, PinnedAnchors},
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Guide);
+    let mut client = Client::open(&listener, TaskKind::Guide);
     let (mut ws, _) = handshake(&listener).await;
     let epoch = client.epoch().await;
     let rotation = EpochRotation {
@@ -516,7 +552,7 @@ async fn tool_response_completion_cannot_retire_the_follow_up_and_retirement_for
         .unbounded_send(BrainInput::FlushEpoch {
             rotation,
             replacement: Arc::new(EpochSnapshot {
-                execution_mode: ExecutionMode::Guide,
+                task_kind: TaskKind::Guide,
                 anchors,
                 summary: "folded".into(),
                 memory: None,
@@ -543,7 +579,7 @@ async fn tool_response_completion_cannot_retire_the_follow_up_and_retirement_for
             .is_err()
     );
     send(&mut ws,json!({"type":"response.done","response":{"status":"completed","usage":{"input_tokens":10}}})).await;
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     assert_eq!(client.next().await, BrainEvent::BarrierReady(rotation));
     client
         .input
@@ -564,7 +600,7 @@ async fn tool_response_completion_cannot_retire_the_follow_up_and_retirement_for
     assert_eq!(client.brain.usage().input_tokens, 15);
     let ctx = Ctx {
         budget: None,
-        execution_mode: ExecutionMode::Guide,
+        task_kind: TaskKind::Guide,
         command_origin: None,
         memory: Default::default(),
         session_id: "session".into(),
@@ -596,7 +632,7 @@ async fn spending_limit_blocks_tool_results_corrections_and_response_creation() 
         let spent = Arc::new(AtomicBool::new(false));
         let meter = spent.clone();
         let budget = BudgetGuard::new(move || meter.load(Ordering::SeqCst));
-        let mut client = Client::with_budget(&listener, ExecutionMode::Guide, Some(budget));
+        let mut client = Client::with_budget(&listener, TaskKind::Guide, Some(budget));
         let (mut ws, _) = handshake(&listener).await;
         let epoch = client.epoch().await;
         if request == "result" {
@@ -658,6 +694,7 @@ async fn spending_limit_blocks_tool_results_corrections_and_response_creation() 
                     cue: PointingCue {
                         observation_id: 9,
                         point: Some(NormPoint { x: 0.5, y: 0.5 }),
+                        region: None,
                     },
                 })
                 .unwrap(),
@@ -685,7 +722,7 @@ async fn spending_limit_blocks_tool_results_corrections_and_response_creation() 
 #[tokio::test]
 async fn malformed_tool_exhaustion_stops_before_another_correction_or_response() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Guide);
+    let mut client = Client::open(&listener, TaskKind::Guide);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     let bad = json!({"type":"response.function_call_arguments.done","call_id":"bad","name":"text","arguments":"{}"});
@@ -707,7 +744,7 @@ async fn malformed_tool_exhaustion_stops_before_another_correction_or_response()
 #[tokio::test]
 async fn provider_errors_do_not_echo_credentials_or_retry_after_setup() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     send(
@@ -728,7 +765,7 @@ async fn provider_errors_do_not_echo_credentials_or_retry_after_setup() {
 #[tokio::test]
 async fn interrupted_response_cannot_issue_a_call_under_the_next_turn() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     for event in [
@@ -747,14 +784,14 @@ async fn interrupted_response_cannot_issue_a_call_under_the_next_turn() {
     }
     assert_eq!(client.next().await, BrainEvent::Interrupted);
     assert_eq!(client.next().await, BrainEvent::TextDelta("fresh".into()));
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     assert_eq!(client.brain.usage().input_tokens, 13);
 }
 
 #[tokio::test]
 async fn failed_interrupted_response_is_metered_without_ending_the_new_turn() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     for packet in [
@@ -773,7 +810,7 @@ async fn failed_interrupted_response_is_metered_without_ending_the_new_turn() {
     }
     assert_eq!(client.next().await, BrainEvent::Interrupted);
     assert_eq!(client.next().await, BrainEvent::TextDelta("ok".into()));
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     assert!(matches!(client.next().await, BrainEvent::BarrierReady(_)));
     assert_eq!(
         client.next().await,
@@ -785,7 +822,7 @@ async fn failed_interrupted_response_is_metered_without_ending_the_new_turn() {
 #[tokio::test]
 async fn interrupted_id_stays_retired_after_done_and_only_the_active_response_can_act() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     for packet in [
@@ -805,14 +842,14 @@ async fn interrupted_id_stays_retired_after_done_and_only_the_active_response_ca
     }
     assert_eq!(client.next().await, BrainEvent::Interrupted);
     assert_eq!(client.next().await, BrainEvent::TextDelta("fresh".into()));
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     assert_eq!(client.brain.usage().input_tokens, 11);
 }
 
 #[tokio::test]
 async fn provider_cancellation_retires_the_id_but_an_active_failure_still_ends_the_stream() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     for event in [
@@ -842,7 +879,7 @@ async fn only_the_active_response_decodes_call_arguments_and_audio() {
         json!({"type":"response.audio.delta","delta":[]}),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = Client::open(&listener, ExecutionMode::Standard);
+        let mut client = Client::open(&listener, TaskKind::Run);
         let (mut ws, _) = handshake(&listener).await;
         client.epoch().await;
         send(
@@ -850,7 +887,7 @@ async fn only_the_active_response_decodes_call_arguments_and_audio() {
             json!({"type":"response.done","response":{"id":"retired","status":"completed"}}),
         )
         .await;
-        assert_eq!(client.next().await, BrainEvent::Finished);
+        assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
         send(
             &mut ws,
             json!({"type":"response.created","response_id":"active"}),
@@ -880,7 +917,7 @@ async fn only_the_active_response_decodes_call_arguments_and_audio() {
 #[tokio::test]
 async fn qwen_call_cannot_replay_after_result_before_response_done() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     let call = json!({"type":"response.function_call_arguments.done","response_id":"tool","call_id":"a","name":"inspect","arguments":"{}"});
@@ -914,13 +951,13 @@ async fn qwen_call_cannot_replay_after_result_before_response_done() {
         json!({"type":"response.done","response":{"id":"answer","status":"completed"}}),
     )
     .await;
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
 }
 
 #[tokio::test]
 async fn fragmented_call_uses_its_output_item_and_cannot_run_on_failure_or_cancellation() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     for (id, status) in [("cancel", "cancelled"), ("ok", "completed")] {
@@ -964,7 +1001,7 @@ async fn fragmented_call_uses_its_output_item_and_cannot_run_on_failure_or_cance
 #[tokio::test]
 async fn untagged_arguments_cannot_survive_barge_in_to_another_completion() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     for packet in [
@@ -977,13 +1014,13 @@ async fn untagged_arguments_cannot_survive_barge_in_to_another_completion() {
         send(&mut ws, packet).await;
     }
     assert_eq!(client.next().await, BrainEvent::Interrupted);
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
 }
 
 #[tokio::test]
 async fn speech_can_interrupt_a_request_before_the_first_model_packet() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     client
@@ -1035,14 +1072,14 @@ async fn speech_can_interrupt_a_request_before_the_first_model_packet() {
     .await;
     finish_calls(&mut ws, Some("fresh")).await;
     assert_eq!(client.next().await, BrainEvent::TextDelta("ok".into()));
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
 }
 
 #[tokio::test]
 async fn superseded_request_closes_on_missing_terminal() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     client
@@ -1069,7 +1106,7 @@ async fn superseded_request_closes_on_missing_terminal() {
 #[tokio::test]
 async fn early_inspect_result_does_not_trigger_after_a_newer_turn() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     send(
@@ -1101,7 +1138,7 @@ async fn early_inspect_result_does_not_trigger_after_a_newer_turn() {
 #[tokio::test]
 async fn completed_response_cannot_reissue_a_call_before_the_next_response() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     let call = json!({"type":"response.function_call_arguments.done","response_id":"tool","call_id":"a","name":"inspect","arguments":"{}"});
@@ -1134,7 +1171,7 @@ async fn completed_response_cannot_reissue_a_call_before_the_next_response() {
     ] {
         send(&mut ws, event).await;
     }
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     assert_eq!(client.next().await, BrainEvent::TextDelta("ok".into()));
 }
 
@@ -1142,7 +1179,7 @@ async fn completed_response_cannot_reissue_a_call_before_the_next_response() {
 async fn interrupt_after_tool_response_done_allows_rotation_and_graceful_eof() {
     for close in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = Client::open(&listener, ExecutionMode::Standard);
+        let mut client = Client::open(&listener, TaskKind::Run);
         let (mut ws, _) = handshake(&listener).await;
         client.epoch().await;
         for event in [
@@ -1183,7 +1220,7 @@ async fn interrupt_after_tool_response_done_allows_rotation_and_graceful_eof() {
 async fn rotation_and_close_wait_for_interrupted_response_usage() {
     for (close, tagged) in [(false, true), (true, true), (false, false), (true, false)] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = Client::open(&listener, ExecutionMode::Standard);
+        let mut client = Client::open(&listener, TaskKind::Run);
         let (mut ws, _) = handshake(&listener).await;
         client.epoch().await;
         for event in [
@@ -1195,7 +1232,7 @@ async fn rotation_and_close_wait_for_interrupted_response_usage() {
             send(&mut ws, event).await;
         }
         assert_eq!(client.next().await, BrainEvent::Interrupted);
-        assert_eq!(client.next().await, BrainEvent::Finished);
+        assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
         if close {
             client.input.close_channel();
         }
@@ -1231,7 +1268,7 @@ async fn incompatible_turn_detection_is_a_protocol_error() {
         json!({"type":"semantic_vad","create_response":false,"interrupt_response":false}),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = Client::open(&listener, ExecutionMode::Standard);
+        let mut client = Client::open(&listener, TaskKind::Run);
         let (mut ws, _) = setup_request(&listener).await;
         send(
             &mut ws,
@@ -1249,7 +1286,7 @@ async fn incompatible_turn_detection_is_a_protocol_error() {
 async fn semantic_vad_stop_and_uncommitted_eof_each_request_one_response() {
     for eof in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = Client::open(&listener, ExecutionMode::Standard);
+        let mut client = Client::open(&listener, TaskKind::Run);
         let (mut ws, _) = handshake(&listener).await;
         client.epoch().await;
         client
@@ -1270,7 +1307,7 @@ async fn semantic_vad_stop_and_uncommitted_eof_each_request_one_response() {
             json!({"type":"response.done","response":{"status":"completed"}}),
         )
         .await;
-        assert_eq!(client.next().await, BrainEvent::Finished);
+        assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
         assert!(ws.next().await.unwrap().unwrap().is_close());
     }
 }
@@ -1278,7 +1315,7 @@ async fn semantic_vad_stop_and_uncommitted_eof_each_request_one_response() {
 #[tokio::test]
 async fn budget_rotation_keeps_completed_text_and_tool_outcomes_only() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     for (id, prompt) in [("drop", "obsolete instruction"), ("keep", "show recap")] {
@@ -1331,7 +1368,7 @@ async fn budget_rotation_keeps_completed_text_and_tool_outcomes_only() {
         client.next().await,
         BrainEvent::TextDelta("recap ready".into())
     );
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     let BrainEvent::BarrierReady(rotation) = client.next().await else {
         panic!()
     };
@@ -1352,7 +1389,7 @@ async fn dashscope_text_turn_sends_the_screen_before_each_response() {
     use deskdive::{control::Evidence, models::Verdict};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     let epoch = client.epoch().await;
     let sent = |id| BrainEvent::FrameDelivery {
@@ -1437,7 +1474,7 @@ async fn dashscope_text_turn_sends_the_screen_before_each_response() {
         json!({"type":"response.done","response":{"status":"completed"}}),
     )
     .await;
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     assert!(ws.next().await.unwrap().unwrap().is_close());
 }
 
@@ -1554,7 +1591,7 @@ async fn barge_in_retires_the_click_continuation_even_if_speech_stops_later() {
     use deskdive::{control::Evidence, models::Verdict};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     client.epoch().await;
     client
@@ -1626,7 +1663,7 @@ async fn barge_in_retires_the_click_continuation_even_if_speech_stops_later() {
         client.next().await,
         BrainEvent::TextDelta("redirect".into())
     );
-    assert_eq!(client.next().await, BrainEvent::Finished);
+    assert_eq!(client.next().await, BrainEvent::UtteranceComplete);
     assert_eq!(client.brain.usage().retries, 0);
     assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
 }
@@ -1634,7 +1671,7 @@ async fn barge_in_retires_the_click_continuation_even_if_speech_stops_later() {
 #[tokio::test]
 async fn dashscope_text_without_a_screen_responds_immediately() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let mut client = Client::open(&listener, TaskKind::Run);
     let (mut ws, _) = handshake(&listener).await;
     let epoch = client.epoch().await;
     client

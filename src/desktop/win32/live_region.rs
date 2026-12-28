@@ -6,7 +6,7 @@ use crate::{
 
 pub(crate) fn labels(scene: &Scene, workspace: Rect, suppressed: bool) -> String {
     let mut name = String::new();
-    if suppressed || matches!(scene.pill, PillState::Reviewing(_) | PillState::Terminated) {
+    if suppressed || matches!(scene.pill, PillState::Terminated) {
         return name;
     }
     for shape in &scene.shapes {

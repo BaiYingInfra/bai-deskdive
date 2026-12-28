@@ -11,17 +11,15 @@ use deskdive::{
     control::*,
     desktop::{
         Capabilities, CaptureRequest, DesktopBackend, DesktopError, FakeDesktop, FocusCandidate,
-        InputEvent, InputKind, InputSource, InterventionSource, MonitorInfo, MouseButton,
-        NormPoint, Observation, PointerState, Primitive, Receipt, Rect, TextEntryEvidence,
-        WindowInfo,
+        InputEvent, InputKind, InputSource, MonitorInfo, MouseButton, NormPoint, Observation,
+        PointerState, Primitive, Receipt, Rect, TextEntryEvidence, WindowInfo,
     },
     models::{
         BrainEvent, BrainInput, Ctx, Input, ModelBundle, ModelCapabilities, ModelError, MotorEvent,
         MotorGoal, MotorStatus, NoopDecider, Output, ProfileConfig, Target, TimedPointerState,
         Verdict, verify,
     },
-    overlay::{HudCueKind, OverlayEvent, OverlayShape, PillState},
-    ui_copy::ERR_DRIFT_CANCELLED,
+    overlay::{OverlayEvent, OverlayShape, PillState},
 };
 use futures::{Stream, StreamExt, future::BoxFuture, stream::BoxStream};
 use tokio::sync::Semaphore;
@@ -76,6 +74,7 @@ async fn capture_excludes_the_hud_and_restores_even_after_a_backend_error() {
         .observe(CaptureRequest {
             monitor_id: Some("missing".into()),
             max_size: None,
+            full_desktop: false,
         })
         .await;
     assert!(matches!(
@@ -135,6 +134,7 @@ async fn explicit_client_monitor_overrides_the_default_until_removed() {
     let request = CaptureRequest {
         monitor_id: Some(b.id.clone()),
         max_size: Some((80, 60)),
+        full_desktop: false,
     };
     assert_eq!(host.capture(request, None).await.unwrap().bounds, b.bounds);
     let reply = host
@@ -193,7 +193,7 @@ async fn dormant_control() -> (Arc<Harness>, ControlHandle) {
             prompt_epoch: EpochId(1),
         })
         .unwrap();
-    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    brain.unbounded_send(BrainEvent::UtteranceComplete).unwrap();
     until_state(&control, SessionState::Listening).await;
     (io, control)
 }
@@ -263,8 +263,8 @@ async fn dormant_wake_drains_hidden_capture_before_presenting_the_next_turn() {
 }
 
 #[tokio::test]
-async fn capture_errors_reach_the_console_before_prompt_and_review_pauses() {
-    for phase in ["voice", "command", "proposal", "confirmation"] {
+async fn capture_errors_reach_the_console_before_prompt_and_proposal() {
+    for phase in ["voice", "command", "proposal"] {
         let io = duplex_harness();
         let control = io.start().await;
         let mut events = control.events().await.unwrap();
@@ -281,17 +281,9 @@ async fn capture_errors_reach_the_console_before_prompt_and_review_pauses() {
                 fail_capture();
                 control.command("go".into()).await.err()
             }
-            "proposal" => {
+            _ => {
                 fail_capture();
                 submit(&control, delete()).await.err()
-            }
-            _ => {
-                let id = review(&control, delete()).await;
-                fail_capture();
-                click_confirm(&io, &control, id)
-                    .await
-                    .err()
-                    .map(|error| Arc::try_unwrap(error).unwrap())
             }
         };
         if phase != "voice" {
@@ -300,22 +292,19 @@ async fn capture_errors_reach_the_console_before_prompt_and_review_pauses() {
                 Some(ControlError::Desktop(DesktopError::Unavailable(_)))
             ));
         }
-        let status = until_state(&control, SessionState::Paused).await;
-        if phase == "confirmation" {
-            assert_eq!(
-                status.pause_cause,
-                Some(PauseCause::Review(ReviewRejection::EvidenceUnavailable))
-            );
+        if phase != "proposal" {
+            let error = timeout(Duration::from_secs(2), async {
+                loop {
+                    if let SessionEvent::Error(error) = events.recv().await.unwrap() {
+                        return error;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(error, "Desktop unavailable: missing monitor", "{phase}");
         }
-        let mut errors = Vec::new();
-        loop {
-            match events.try_recv().unwrap() {
-                SessionEvent::State(SessionState::Paused) => break,
-                SessionEvent::Error(error) => errors.push(error),
-                _ => {}
-            }
-        }
-        assert_eq!(errors, ["Desktop unavailable: missing monitor"], "{phase}");
+        until_state(&control, SessionState::Listening).await;
         assert!(io.applied.lock().unwrap().is_empty());
         assert!(io.brains.lock().unwrap().is_empty());
     }
@@ -342,12 +331,12 @@ async fn native_focus_and_paste_bypass_motor_and_use_the_source_observation() {
     let result = submit(&control, semantic("focus_window", "Editor"))
         .await
         .unwrap();
-    assert!(matches!(result, ResultMsg::Verified(_)));
+    assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
     let id = control.status().await.unwrap().observation_id.unwrap();
     let result = submit(&control, semantic("clipboard_paste", "hello"))
         .await
         .unwrap();
-    assert!(matches!(result, ResultMsg::Verified(_)));
+    assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
     assert_eq!(
         *io.applied.lock().unwrap(),
         [(id, Primitive::Text("hello".into()))]
@@ -530,11 +519,17 @@ async fn only_physical_motion_over_the_deadband_cancels_even_a_blocked_actuator(
     assert!(io.applied.lock().unwrap().is_empty());
 }
 
+async fn stall_input(io: &Arc<Harness>, control: &ControlHandle) {
+    let active = control.clone();
+    tokio::spawn(async move { submit(&active, Update::Ready(Action::Text("slow".into()))).await });
+    until_logged(io, "holding").await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn slow_motion_crosses_the_deadband_only_on_net_displacement() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
-    control.command("observe".into()).await.unwrap();
+    stall_input(&io, &control).await;
     for dx in [3., -3., -3., 3., 2., 2., 2.] {
         io.physical(InputKind::Motion { dx, dy: 0. });
         assert_eq!(control.status().await.unwrap().state, SessionState::Running);
@@ -547,38 +542,25 @@ async fn slow_motion_crosses_the_deadband_only_on_net_displacement() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn physical_and_external_motion_accumulate_independently() {
-    use InputSource::{ExternalInjected, Physical};
-    for (source, other, cause) in [
-        (Physical, ExternalInjected, PauseCause::PhysicalTakeover),
-        (ExternalInjected, Physical, PauseCause::ExternalInput),
-    ] {
-        let io = Arc::new(Harness::default());
-        let control = io
-            .start_with_config(ControlConfig {
-                interrupt_on_external_input: true,
-                ..config()
-            })
-            .await;
-        control.command("observe".into()).await.unwrap();
-        let motion = |source, dx| {
-            io.input.push(InputEvent {
-                source,
-                at: Instant::now(),
-                server_time_ms: None,
-                kind: InputKind::Motion { dx, dy: 0. },
-            })
-        };
-        motion(source, 4.);
-        motion(source, -3.);
-        assert_eq!(control.status().await.unwrap().state, SessionState::Running);
-        tokio::time::advance(Duration::from_millis(250)).await;
-        motion(source, 4.);
-        motion(other, -3.);
-        assert_eq!(control.status().await.unwrap().state, SessionState::Running);
-        motion(source, 4.);
-        assert_eq!(control.status().await.unwrap().pause_cause, Some(cause));
+async fn external_motion_cannot_trigger_or_mask_physical_takeover() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    stall_input(&io, &control).await;
+    io.physical(InputKind::Motion { dx: 4., dy: 0. });
+    for dx in [10., -4.] {
+        io.input.push(InputEvent {
+            source: InputSource::ExternalInjected,
+            at: Instant::now(),
+            server_time_ms: None,
+            kind: InputKind::Motion { dx, dy: 0. },
+        });
     }
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    io.physical(InputKind::Motion { dx: 4., dy: 0. });
+    assert_eq!(
+        control.status().await.unwrap().pause_cause,
+        Some(PauseCause::PhysicalTakeover)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -596,7 +578,7 @@ async fn motion_window_uses_elapsed_time_including_fractional_milliseconds() {
     ] {
         let io = Arc::new(Harness::default());
         let control = io.start().await;
-        control.command("watch".into()).await.unwrap();
+        stall_input(&io, &control).await;
         let base = Instant::now();
         for ((us, server_time_ms), dx) in times.into_iter().zip(server).zip([3., 3., 1.]) {
             io.input.push(InputEvent {
@@ -624,7 +606,7 @@ async fn motion_has_no_sample_cap_and_preserves_large_opposing_steps() {
     for final_dx in [0.125, -7.] {
         let io = Arc::new(Harness::default());
         let control = io.start().await;
-        control.command("watch".into()).await.unwrap();
+        stall_input(&io, &control).await;
         for _ in 0..768 {
             io.physical(InputKind::Motion {
                 dx: 1. / 128.,
@@ -663,7 +645,7 @@ async fn motion_does_not_carry_across_turns_cancel_pause_or_resume() {
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
     io.brains.lock().unwrap()[0]
         .1
-        .unbounded_send(BrainEvent::Finished)
+        .unbounded_send(BrainEvent::UtteranceComplete)
         .unwrap();
     until_state(&control, SessionState::Ready).await;
     control.command("continue".into()).await.unwrap();
@@ -672,6 +654,8 @@ async fn motion_does_not_carry_across_turns_cancel_pause_or_resume() {
     submit(&control, Update::Cancelled("cancel".into()))
         .await
         .unwrap();
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+    control.pause().await.unwrap();
     for _ in 0..2 {
         assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
         edge();
@@ -695,14 +679,9 @@ async fn motion_does_not_carry_across_turns_cancel_pause_or_resume() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn motion_in_idle_gaps_clears_displacement_and_external_motion_requires_opt_in() {
+async fn an_idle_grant_does_not_capture_pointer_motion() {
     let io = Arc::new(Harness::default());
-    let control = io
-        .start_with_config(ControlConfig {
-            interrupt_on_external_input: true,
-            ..config()
-        })
-        .await;
+    let control = io.start_with_config(config()).await;
     let grant = control
         .acquire_grant(GrantOwner::Mcp, None)
         .await
@@ -727,10 +706,7 @@ async fn motion_in_idle_gaps_clears_displacement_and_external_motion_requires_op
     external();
     assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
     external();
-    assert_eq!(
-        control.status().await.unwrap().pause_cause,
-        Some(PauseCause::ExternalInput)
-    );
+    assert_eq!(control.status().await.unwrap().pause_cause, None);
 }
 
 fn key(key: &str) -> InputKind {
@@ -787,16 +763,12 @@ async fn double_escape_ignores_synthetic_keys_and_escapes_outside_the_window() {
 }
 
 #[tokio::test]
-async fn cancelling_pill_edit_pauses_and_discards_late_submission() {
+async fn cancelling_pill_edit_returns_to_ready_and_discards_late_submission() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     io.hud.push(OverlayEvent::BeginEdit);
     until_state(&control, SessionState::Editing).await;
     io.hud.push(OverlayEvent::CancelEdit);
-    until_state(&control, SessionState::Paused).await;
-    io.hud.push(OverlayEvent::ResumeClicked {
-        verified_origin: true,
-    });
     until_state(&control, SessionState::Ready).await;
     io.hud.push(OverlayEvent::SubmitCommand("stale".into()));
     assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
@@ -830,1077 +802,14 @@ async fn begin_edit_releases_before_focus_and_locks_execution_until_submit_or_re
     until_state(&control, SessionState::Ready).await;
     submit(&control, Update::Begin(Kind::Action)).await.unwrap();
     io.physical(key("a"));
-    until_state(&control, SessionState::Paused).await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    control.stop().await.unwrap();
 }
 
 fn delete() -> Update {
     Update::Ready(Action::Key {
         chord: vec!["Shift".into(), "Delete".into()],
     })
-}
-
-async fn review(control: &ControlHandle, update: Update) -> u64 {
-    let result = submit(control, update).await.unwrap();
-    assert!(matches!(result, ResultMsg::Nack { .. }));
-    let status = control.status().await.unwrap();
-    assert_eq!(status.state, SessionState::Reviewing);
-    status.review_id.unwrap()
-}
-
-struct QuartzDesktop {
-    io: Arc<Harness>,
-    entry_calls: tokio::sync::Mutex<usize>,
-    entry_gate: tokio::sync::Mutex<()>,
-    evidence: Mutex<std::collections::VecDeque<TextEntryEvidence>>,
-}
-
-impl DesktopBackend for QuartzDesktop {
-    fn preflight<'a>(
-        &'a self,
-        target: &'a deskdive::desktop::TargetBinding,
-    ) -> BoxFuture<'a, deskdive::desktop::CheckResult> {
-        self.io.preflight(target)
-    }
-    fn capabilities(&self) -> Capabilities {
-        let mut caps = self.io.capabilities();
-        caps.intervention.as_mut().unwrap().source = InterventionSource::QuartzEventTap;
-        caps
-    }
-
-    fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
-        Box::pin(async {
-            let mut calls = self
-                .entry_calls
-                .try_lock()
-                .map_err(|_| DesktopError::Unavailable("Semantic helper busy".into()))?;
-            *calls += 1;
-            let _gate = self.entry_gate.lock().await;
-            let mut evidence = self.evidence.lock().unwrap();
-            if evidence.len() > 1 {
-                Ok(evidence.pop_front().unwrap())
-            } else {
-                Ok(evidence[0].clone())
-            }
-        })
-    }
-
-    fn paste_chord(&self) -> Vec<String> {
-        vec!["Meta".into(), "v".into()]
-    }
-
-    fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
-        self.io.observe(request)
-    }
-
-    fn apply(
-        &self,
-        id: u64,
-        primitive: Primitive,
-        token: tokio_util::sync::CancellationToken,
-    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
-        self.io.apply(id, primitive, token)
-    }
-
-    fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-        DesktopBackend::events(self.io.as_ref())
-    }
-
-    fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
-        self.io.release_all_inputs()
-    }
-}
-
-async fn quartz_control(mode: ExecutionMode) -> (Arc<QuartzDesktop>, ControlHandle) {
-    let io = Arc::new(Harness::default());
-    io.window.store(42, Ordering::Relaxed);
-    let desktop = Arc::new(QuartzDesktop {
-        io: io.clone(),
-        entry_calls: Default::default(),
-        entry_gate: Default::default(),
-        evidence: Mutex::new(
-            [TextEntryEvidence::UnknownFocus {
-                application: "Editor".into(),
-                window_id: "42".into(),
-            }]
-            .into(),
-        ),
-    });
-    let control = start_control(
-        ControlConfig {
-            execution_mode: mode,
-            unknown_text_focus: UnknownTextFocus::Confirm,
-            ..config()
-        },
-        desktop.clone(),
-        io.clone(),
-        None,
-        ModelBundle {
-            decider: Arc::new(NoopDecider),
-            speech: io.clone(),
-            brain: io.clone(),
-            motor: io.clone(),
-            verify: io.clone(),
-            capabilities: io.capabilities,
-        },
-    )
-    .await
-    .unwrap();
-    (desktop, control)
-}
-
-#[tokio::test]
-async fn unknown_focus_requires_a_named_private_review_for_each_operation() {
-    use deskdive::overlay::ReviewAction;
-    for mode in [ExecutionMode::Standard, ExecutionMode::StepConfirm] {
-        let (desktop, control) = quartz_control(mode).await;
-        let io = &desktop.io;
-        let first = review(&control, Update::Ready(Action::Text("secret".into()))).await;
-        let details = io.last_review().details;
-        assert_eq!(details.application.as_deref(), Some("Editor"));
-        assert_eq!(details.action, ReviewAction::Text { characters: 6 });
-        assert_eq!(details.target, None);
-        assert!(io.applied.lock().unwrap().is_empty());
-        assert!(matches!(
-            click_confirm(io, &control, first).await.unwrap(),
-            ResultMsg::AppliedUnverified { .. }
-        ));
-        let second = review(&control, semantic("clipboard_paste", "")).await;
-        assert_ne!(first, second);
-        assert_eq!(
-            io.last_review().details.application.as_deref(),
-            Some("Editor")
-        );
-        assert_eq!(io.applied.lock().unwrap().len(), 1);
-        click_confirm(io, &control, second).await.unwrap();
-        assert!(matches!(io.applied.lock().unwrap().as_slice(),
-            [(_, Primitive::Text(text)), (_, Primitive::Key { chord })]
-            if text == "secret" && chord == &["Meta", "v"]));
-        desktop.evidence.lock().unwrap()[0] = TextEntryEvidence::Protected;
-        let next = submit(&control, Update::Ready(Action::Text("blocked".into())))
-            .await
-            .unwrap();
-        assert!(matches!(next, ResultMsg::Failed(_)));
-        assert_eq!(io.applied.lock().unwrap().len(), 2);
-    }
-}
-
-#[tokio::test]
-async fn unknown_focus_never_offers_a_card_for_a_different_captured_window() {
-    let (desktop, control) = quartz_control(ExecutionMode::Standard).await;
-    desktop.io.window.store(43, Ordering::Relaxed);
-    assert!(matches!(
-        submit(&control, semantic("clipboard_paste", "")).await,
-        Err(ControlError::ReviewRejected(ReviewRejection::FocusChanged))
-    ));
-    assert!(
-        !desktop
-            .io
-            .scenes
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|scene| matches!(scene.pill, PillState::Reviewing(_)))
-    );
-    assert!(desktop.io.applied.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn unknown_focus_approval_is_revoked_on_ax_drift_or_protection_even_with_identical_pixels() {
-    use ReviewRejection::{EntryBlocked, FocusChanged};
-    use TextEntryEvidence::*;
-    for (live, cause) in [
-        (
-            UnknownFocus {
-                application: "Editor".into(),
-                window_id: "43".into(),
-            },
-            FocusChanged,
-        ),
-        (
-            UnknownFocus {
-                application: "Other".into(),
-                window_id: "42".into(),
-            },
-            FocusChanged,
-        ),
-        (Clear, FocusChanged),
-        (Protected, EntryBlocked),
-        (Unavailable, EntryBlocked),
-    ] {
-        let (desktop, control) = quartz_control(ExecutionMode::Standard).await;
-        let io = &desktop.io;
-        let id = review(&control, semantic("clipboard_paste", "private")).await;
-        let details = io.last_review().details;
-        assert_eq!(details.target, None);
-        assert_eq!(details.effect, None);
-        desktop.evidence.lock().unwrap()[0] = live;
-        assert!(matches!(
-            click_confirm(io, &control, id).await.unwrap(),
-            ResultMsg::Failed(_)
-        ));
-        let status = control.status().await.unwrap();
-        assert_eq!(status.pause_cause, Some(PauseCause::Review(cause)));
-        assert_eq!(status.review_id, None);
-        assert!(io.applied.lock().unwrap().is_empty());
-    }
-}
-
-#[tokio::test]
-async fn idle_text_review_dismisses_on_focus_drift_or_protection_without_a_click() {
-    for (live, cause) in [
-        (
-            TextEntryEvidence::UnknownFocus {
-                application: "Editor".into(),
-                window_id: "43".into(),
-            },
-            ReviewRejection::FocusChanged,
-        ),
-        (TextEntryEvidence::Protected, ReviewRejection::EntryBlocked),
-    ] {
-        let (desktop, control) = quartz_control(ExecutionMode::Standard).await;
-        let id = review(&control, semantic("clipboard_paste", "")).await;
-        let captures = desktop.io.captures.load(Ordering::Relaxed);
-        desktop.evidence.lock().unwrap()[0] = live;
-        let status = until_state(&control, SessionState::Paused).await;
-        assert_eq!(status.pause_cause, Some(PauseCause::Review(cause)));
-        assert_eq!(status.review_id, None);
-        assert_eq!(desktop.io.captures.load(Ordering::Relaxed), captures);
-        desktop.io.confirm(id);
-        assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-        assert!(desktop.io.applied.lock().unwrap().is_empty());
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn approval_drains_an_idle_entry_query_before_both_fresh_checks() {
-    let (desktop, control) = quartz_control(ExecutionMode::StepConfirm).await;
-    let id = review(&control, semantic("clipboard_paste", "")).await;
-    let before = *desktop.entry_calls.lock().await;
-    let gate = desktop.entry_gate.lock().await;
-    tokio::time::advance(Duration::from_millis(251)).await;
-    control.status().await.unwrap();
-    assert!(desktop.entry_calls.try_lock().is_err());
-    let mut results = control.review_outcomes();
-    desktop.io.confirm(id);
-    control.status().await.unwrap();
-    assert!(desktop.io.applied.lock().unwrap().is_empty());
-    drop(gate);
-    let (actual, result) = results.recv().await.unwrap();
-    assert_eq!(actual, id);
-    assert!(matches!(
-        result.unwrap(),
-        ResultMsg::AppliedUnverified { .. } | ResultMsg::Executed { .. } | ResultMsg::Verified(_)
-    ));
-    assert!(*desktop.entry_calls.lock().await >= before + 3);
-    assert_eq!(desktop.io.applied.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn secure_input_after_the_approval_check_still_prevents_paste() {
-    let (desktop, control) = quartz_control(ExecutionMode::StepConfirm).await;
-    let id = review(&control, semantic("clipboard_paste", "")).await;
-    desktop
-        .evidence
-        .lock()
-        .unwrap()
-        .push_back(TextEntryEvidence::Protected);
-    let outcome = click_confirm(&desktop.io, &control, id).await.unwrap();
-    assert!(matches!(outcome, ResultMsg::Failed(_)));
-    assert_eq!(
-        control.status().await.unwrap().pause_cause,
-        Some(PauseCause::Review(ReviewRejection::EntryBlocked))
-    );
-    assert!(desktop.io.applied.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn review_scroll_requires_a_physical_current_presentation_hit() {
-    for source in [InputSource::Physical, InputSource::ExternalInjected] {
-        let io = Arc::new(Harness::default());
-        let control = io
-            .start_with_config(ControlConfig {
-                interrupt_on_external_input: true,
-                ..config()
-            })
-            .await;
-        let review_id = review(&control, delete()).await;
-        let prompt = io.last_review();
-        io.review_scroll
-            .store(prompt.presentation_id, Ordering::Relaxed);
-        let wheel = InputKind::Scroll { delta: 1 };
-        io.physical(wheel.clone());
-        let status = control.status().await.unwrap();
-        assert_eq!(status.review_id, Some(review_id));
-        assert_eq!(io.last_review().deadline, prompt.deadline);
-        if source == InputSource::Physical {
-            io.review_scroll
-                .store(prompt.presentation_id + 1, Ordering::Relaxed);
-        }
-        io.input.push(InputEvent {
-            source,
-            at: Instant::now(),
-            server_time_ms: None,
-            kind: wheel,
-        });
-        let status = control.status().await.unwrap();
-        assert_eq!(status.state, SessionState::Paused);
-        assert_eq!(
-            status.pause_cause,
-            Some(if source == InputSource::Physical {
-                PauseCause::PhysicalTakeover
-            } else {
-                PauseCause::ExternalInput
-            })
-        );
-        assert!(io.applied.lock().unwrap().is_empty());
-    }
-}
-
-#[tokio::test]
-async fn review_frees_the_pointer_before_showing_the_prompt_and_requires_the_matching_id() {
-    let io = Arc::new(Harness::default());
-    let control = io.start().await;
-    let id = review(&control, delete()).await;
-    assert!(io.applied.lock().unwrap().is_empty());
-    {
-        let trace = io.trace.lock().unwrap();
-        let released = trace.iter().position(|entry| *entry == "release").unwrap();
-        let prompt = trace.iter().rposition(|entry| *entry == "present").unwrap();
-        assert!(released < prompt);
-    }
-    assert!(matches!(&io.scenes.lock().unwrap().last().unwrap().pill,
-        PillState::Reviewing(prompt) if prompt.review_id == id && prompt.deadline > Instant::now()));
-    // The user must be able to reach Confirm with the pointer.
-    io.physical(InputKind::Motion {
-        dx: 260.,
-        dy: -380.,
-    });
-    io.physical(InputKind::Button {
-        button: MouseButton::Left,
-        pressed: true,
-        on_overlay: true,
-    });
-    assert_eq!(control.status().await.unwrap().review_id, Some(id));
-    io.confirm(id + 1);
-    assert!(control.resume().await.is_err());
-    assert!(matches!(
-        submit(&control, Update::Ready(Action::Clear)).await,
-        Err(ControlError::Blocked(SessionState::Reviewing))
-    ));
-    assert!(io.applied.lock().unwrap().is_empty());
-    io.confirm(id);
-    until_logged(&io, "apply").await;
-    let after = control.status().await.unwrap();
-    assert_eq!(after.state, SessionState::Ready);
-    assert_eq!(after.review_id, None);
-    assert_eq!(
-        *io.applied.lock().unwrap(),
-        [(
-            3,
-            Primitive::Key {
-                chord: vec!["Shift".into(), "Delete".into()]
-            }
-        )]
-    );
-    io.confirm(id);
-    control.status().await.unwrap();
-    assert_eq!(io.applied.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn changing_the_focus_or_target_pixels_blocks_confirm_and_discards_the_proposal() {
-    for focus_changed in [true, false] {
-        let io = Arc::new(Harness::default());
-        let control = io.start().await;
-        let id = review(&control, delete()).await;
-        if focus_changed {
-            io.window.store(2, Ordering::Relaxed);
-        } else {
-            io.pixel.store(255, Ordering::Relaxed);
-        }
-        let result = click_confirm(&io, &control, id).await.unwrap();
-        assert_eq!(result, ResultMsg::Failed(ERR_DRIFT_CANCELLED.into()));
-        let paused = control.status().await.unwrap();
-        assert_eq!(paused.state, SessionState::Paused);
-        assert_eq!(paused.review_id, None);
-        let reason = if focus_changed {
-            ReviewRejection::FocusChanged
-        } else {
-            ReviewRejection::TargetChanged
-        };
-        assert_eq!(paused.pause_cause, Some(PauseCause::Review(reason)));
-        control.resume().await.unwrap();
-        assert_eq!(control.status().await.unwrap().pause_cause, None);
-        assert!(click_confirm(&io, &control, id).await.is_err());
-        assert!(io.applied.lock().unwrap().is_empty());
-    }
-}
-
-const fn rect(x: i32, y: i32, width: u32, height: u32) -> Rect {
-    Rect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-
-const WINDOW: Rect = rect(-150, 0, 130, 100);
-const BUTTON: Rect = rect(-60, 30, 24, 20);
-const REMOTE_BUTTON: Rect = rect(40, 20, 24, 20);
-
-// Capture 1 is the displayed pin, 2 is physical approval, 3 is the refresh before input.
-fn review_frames() -> [Observation; 3] {
-    let frame = Observation {
-        observation_id: 0, // Assigned by the harness on capture.
-        captured_at: Instant::now(),
-        bounds: rect(-160, -10, 320, 120),
-        frame: Arc::new(image::RgbaImage::from_pixel(
-            320,
-            120,
-            image::Rgba([0, 0, 0, 255]),
-        )),
-        monitors: [(-160, 2.0), (0, 1.0)]
-            .into_iter()
-            .map(|(x, scale_factor)| MonitorInfo {
-                id: x.to_string(),
-                bounds: rect(x, -10, 160, 120),
-                primary: x == 0,
-                work_area: None,
-                scale_factor,
-            })
-            .collect(),
-        active_window: Some(WindowInfo {
-            id: "42".into(),
-            title: "Draft".into(),
-            app: Some("Editor".into()),
-            editable: None,
-            bounds: Some(WINDOW),
-        }),
-        pointer: None,
-    };
-    // No time passes between approval and the post-card refresh.
-    [frame.clone(), frame.clone(), frame]
-}
-
-fn changed_at(capture: u64, edit: impl FnOnce(&mut Observation)) -> [Observation; 3] {
-    let mut frames = review_frames();
-    edit(&mut frames[capture as usize - 1]);
-    frames
-}
-
-fn paint(frame: &mut Observation, x: u32, y: u32, width: u32, height: u32) {
-    let raster = Arc::make_mut(&mut frame.frame);
-    for row in y..y + height {
-        for col in x..x + width {
-            raster.put_pixel(col, row, image::Rgba([255; 4]));
-        }
-    }
-}
-
-async fn reviewed_action(
-    action: Action,
-    targets: &[ResolvedTarget],
-    frames: [Observation; 3],
-    rejection: Option<(u64, ReviewRejection)>,
-) {
-    let [original, approval, refresh] = frames;
-    let io = Arc::new(Harness {
-        capabilities: ModelCapabilities {
-            continuous_motor: true,
-            ..Default::default()
-        },
-        locations: Mutex::new(targets.iter().copied().collect()),
-        observations: Mutex::new([original, approval, refresh.clone(), refresh].into()),
-        ..Default::default()
-    });
-    let control = io
-        .start_with_config(ControlConfig {
-            execution_mode: ExecutionMode::StepConfirm,
-            ..config()
-        })
-        .await;
-    let keyboard = matches!(action, Action::Text(_) | Action::Key { .. });
-    let id = review(&control, Update::Ready(action)).await;
-    assert_eq!(io.captures.load(Ordering::Relaxed), 1);
-    let result = click_confirm(&io, &control, id).await.unwrap();
-    let status = control.status().await.unwrap();
-    assert_eq!(status.review_id, None);
-    assert_eq!(io.goals.lock().unwrap().len(), targets.len());
-    if let Some((capture, reason)) = rejection {
-        assert_eq!(
-            result,
-            ResultMsg::Failed(ERR_DRIFT_CANCELLED.into()),
-            "capture {capture}"
-        );
-        assert_eq!(status.state, SessionState::Paused);
-        assert_eq!(status.pause_cause, Some(PauseCause::Review(reason)));
-        assert_eq!(io.captures.load(Ordering::Relaxed), capture);
-        assert!(io.applied.lock().unwrap().is_empty());
-    } else {
-        if keyboard {
-            assert!(
-                matches!(result, ResultMsg::AppliedUnverified { .. }),
-                "{result:?}"
-            );
-        } else {
-            assert!(
-                matches!(result, ResultMsg::Verified(_) | ResultMsg::Executed { .. }),
-                "{result:?}"
-            );
-        }
-        assert_eq!(status.state, SessionState::Ready);
-        assert_eq!(status.pause_cause, None);
-        assert!(matches!(io.applied.lock().unwrap().as_slice(), [(3, _)]));
-    }
-}
-
-async fn check_drag_endpoints(capture: u64) {
-    let drag = Action::Drag {
-        from: Target::Query("handle".into()),
-        to: Target::Query("destination".into()),
-    };
-    let pins = [
-        ResolvedTarget {
-            point: (-100, 40),
-            bounds: None,
-        },
-        ResolvedTarget {
-            point: (60, 40),
-            bounds: None,
-        },
-    ];
-    let boxed = pins.map(|pin| ResolvedTarget {
-        bounds: Some(rect(pin.point.0 - 4, 30, 8, 30)),
-        ..pin
-    });
-    for endpoints in [boxed, pins] {
-        for x in [220, 60] {
-            let frames = changed_at(capture, |frame| paint(frame, x, 45, 2, 16));
-            reviewed_action(
-                drag.clone(),
-                &endpoints,
-                frames,
-                Some((capture, ReviewRejection::TargetChanged)),
-            )
-            .await;
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_approval_rejects_a_caret_at_either_drag_endpoint() {
-    check_drag_endpoints(2).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_refresh_rejects_a_caret_at_either_drag_endpoint() {
-    check_drag_endpoints(3).await;
-}
-
-async fn reviewed_click(
-    frames: [Observation; 3],
-    pin: Rect,
-    rejection: Option<(u64, ReviewRejection)>,
-) {
-    let target = ResolvedTarget {
-        point: (
-            pin.x + (pin.width / 2) as i32,
-            pin.y + (pin.height / 2) as i32,
-        ),
-        bounds: Some(pin),
-    };
-    reviewed_action(
-        Action::Click {
-            target: Target::Query("button".into()),
-            button: MouseButton::Left,
-            count: 1,
-        },
-        &[target],
-        frames,
-        rejection,
-    )
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_allows_an_isolated_retina_blink_outside_the_pin_at_both_checks() {
-    for capture in [2, 3] {
-        let frames = changed_at(capture, |frame| paint(frame, 30, 35, 4, 24));
-        reviewed_click(frames, BUTTON, None).await;
-        for (width, height) in [(4, 4), (5, 24), (4, 49)] {
-            let frames = changed_at(capture, |frame| paint(frame, 30, 35, width, height));
-            reviewed_click(
-                frames,
-                BUTTON,
-                Some((capture, ReviewRejection::TargetChanged)),
-            )
-            .await;
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_retina_enter_requires_a_native_2x_display_and_plain_enter() {
-    for capture in [2, 3] {
-        for (keys, scale, allowed) in [
-            (vec!["Enter"], 2., true),
-            (vec!["Enter"], 1., false),
-            (vec!["Ctrl", "Enter"], 2., false),
-            (vec!["Delete"], 2., false),
-        ] {
-            let mut frames = changed_at(capture, |frame| paint(frame, 30, 35, 4, 24));
-            for frame in &mut frames {
-                frame.monitors[0].scale_factor = scale;
-            }
-            let key = Action::Key {
-                chord: keys.into_iter().map(str::to_owned).collect(),
-            };
-            let rejection = (!allowed).then_some((capture, ReviewRejection::TargetChanged));
-            reviewed_action(key, &[], frames, rejection).await;
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_wide_blink_must_fit_one_retina_display_when_window_bounds_are_unknown() {
-    for capture in [2, 3] {
-        for x in [30, 158, 220] {
-            let mut frames = changed_at(capture, |frame| paint(frame, x, 35, 4, 24));
-            for frame in &mut frames {
-                frame.active_window.as_mut().unwrap().bounds = None;
-            }
-            let enter = Action::Key {
-                chord: vec!["Enter".into()],
-            };
-            let rejection = (x != 30).then_some((capture, ReviewRejection::TargetChanged));
-            reviewed_action(enter, &[], frames, rejection).await;
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_reports_focus_topology_and_raster_changes_at_both_checks() {
-    use ReviewRejection::{DisplayChanged, FocusChanged};
-    for capture in [2, 3] {
-        let frames = changed_at(capture, |f| {
-            f.active_window.as_mut().unwrap().id = "43".into()
-        });
-        reviewed_click(frames, BUTTON, Some((capture, FocusChanged))).await;
-        let frames = changed_at(capture, |f| f.monitors[1].scale_factor = 1.5);
-        reviewed_click(frames, BUTTON, Some((capture, DisplayChanged))).await;
-        let frames = changed_at(capture, |f| f.monitors[1].bounds.x += 1);
-        reviewed_click(frames, BUTTON, Some((capture, DisplayChanged))).await;
-        let frames = changed_at(capture, |f| {
-            f.frame = Arc::new(image::RgbaImage::new(160, 60))
-        });
-        reviewed_click(frames, BUTTON, Some((capture, DisplayChanged))).await;
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_maps_the_entire_pin_into_a_reduced_negative_origin_capture() {
-    // The remote pin ends at (63,39), mapping to (111,24) on the half-size raster.
-    for capture in [2, 3] {
-        for x in [111, 112] {
-            let mut frames = review_frames();
-            for frame in &mut frames {
-                frame.frame = Arc::new(image::RgbaImage::new(160, 60));
-            }
-            paint(&mut frames[capture as usize - 1], x, 24, 1, 1);
-            let rejection = (x == 111).then_some((capture, ReviewRejection::TargetChanged));
-            reviewed_click(frames, REMOTE_BUTTON, rejection).await;
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_refuses_ambiguous_or_missing_source_pixels() {
-    for width in [0, 1] {
-        let mut frames = review_frames();
-        for frame in &mut frames {
-            frame.frame = Arc::new(image::RgbaImage::new(width, 60));
-        }
-        reviewed_click(
-            frames,
-            BUTTON,
-            Some((2, ReviewRejection::EvidenceUnavailable)),
-        )
-        .await;
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_dual_monitor_ignores_only_repaints_outside_the_window_and_pin() {
-    for capture in [2, 3] {
-        let frames = changed_at(capture, |frame| paint(frame, 250, 30, 40, 40));
-        reviewed_click(frames, REMOTE_BUTTON, None).await;
-        for x in [70, 201] {
-            let frames = changed_at(capture, |frame| paint(frame, x, 31, 4, 4));
-            reviewed_click(
-                frames,
-                REMOTE_BUTTON,
-                Some((capture, ReviewRejection::TargetChanged)),
-            )
-            .await;
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_keeps_the_whole_pin_even_when_it_matches_the_window_interior() {
-    let interior = rect(-149, 1, 128, 98);
-    for capture in [2, 3] {
-        for pin in [interior, WINDOW] {
-            for (w, h) in [(1, 1), (2, 16)] {
-                let frames = changed_at(capture, |frame| paint(frame, 11, 11, w, h));
-                reviewed_click(frames, pin, Some((capture, ReviewRejection::TargetChanged))).await;
-            }
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_checks_the_far_side_of_a_mixed_dpi_macos_window() {
-    for capture in [2, 3] {
-        let mut frames = changed_at(capture, |frame| paint(frame, 190, 30, 7, 7));
-        for frame in &mut frames {
-            frame.monitors[0].scale_factor = 1.;
-            frame.monitors[1].scale_factor = 2.;
-            // Quartz projects the whole window with the first display's scale.
-            // Its last 20 points cover 40 pixels on the second display.
-            frame.active_window.as_mut().unwrap().bounds = Some(rect(-60, 0, 80, 60));
-        }
-        reviewed_click(
-            frames,
-            BUTTON,
-            Some((capture, ReviewRejection::TargetChanged)),
-        )
-        .await;
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_refresh_compares_with_the_original_pin() {
-    // Two successive changes of three levels look like rounding noise in
-    // isolation. Together they change the originally reviewed button.
-    let mut frames = review_frames();
-    for (frame, level) in frames.iter_mut().zip([0, 3, 6]) {
-        Arc::make_mut(&mut frame.frame).get_pixel_mut(103, 41).0[0] = level;
-    }
-    reviewed_click(frames, BUTTON, Some((3, ReviewRejection::TargetChanged))).await;
-}
-
-async fn check_refresh_rejection(reason: ReviewRejection) {
-    use ReviewRejection::{EvidenceUnavailable, Expired, Withdrawn};
-    let io = Arc::new(Harness {
-        capabilities: ModelCapabilities {
-            continuous_motor: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    let control = io.start().await;
-    control.command("go".into()).await.unwrap();
-    until_inputs(&io, 2).await;
-    let [original, approval, _] = review_frames();
-    io.observations.lock().unwrap().extend([original, approval]);
-    io.locations.lock().unwrap().push_back(ResolvedTarget {
-        point: (-50, 40),
-        bounds: Some(BUTTON),
-    });
-    let command = queue_brain_update(&io, &control, query_click("Delete")).await;
-    let id = until_state(&control, SessionState::Reviewing)
-        .await
-        .review_id
-        .unwrap();
-    let mut outcomes = control.review_outcomes();
-    io.fail_capture
-        .store(reason == EvidenceUnavailable, Ordering::Relaxed);
-    io.stall_capture
-        .store(reason != EvidenceUnavailable, Ordering::Relaxed);
-    io.confirm(id);
-    if reason != EvidenceUnavailable {
-        until_logged(&io, "capturing").await;
-        if reason == Expired {
-            tokio::time::advance(config().review_timeout).await;
-            assert_eq!(
-                control.status().await.unwrap().pause_cause,
-                Some(PauseCause::Review(Expired))
-            );
-        } else {
-            io.brains.lock().unwrap()[0]
-                .1
-                .unbounded_send(withdraw(command))
-                .unwrap();
-            io.resume_capture.notify_one();
-        }
-    }
-    let (attempt, result) = timeout(Duration::from_secs(1), outcomes.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(attempt, id);
-    if reason == Withdrawn {
-        assert_eq!(
-            result.unwrap(),
-            ResultMsg::Failed("Tool call cancelled before confirmation".into())
-        );
-    } else {
-        assert!(result.is_err());
-    }
-    let status = control.status().await.unwrap();
-    assert_eq!(status.state, SessionState::Paused);
-    assert_eq!(status.review_id, None);
-    assert_eq!(status.pause_cause, Some(PauseCause::Review(reason)));
-    assert!(io.applied.lock().unwrap().is_empty());
-    let trace = io.trace.lock().unwrap();
-    assert_eq!(trace.iter().filter(|e| **e == "hide").count(), 4);
-    assert_eq!(trace.iter().filter(|e| **e == "restore").count(), 4);
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_refresh_expires_at_the_original_deadline() {
-    check_refresh_rejection(ReviewRejection::Expired).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_refresh_honors_tool_withdrawal() {
-    check_refresh_rejection(ReviewRejection::Withdrawn).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn review_refresh_capture_failure_pauses_with_evidence_unavailable() {
-    check_refresh_rejection(ReviewRejection::EvidenceUnavailable).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn timeout_does_not_execute_and_late_confirmation_cannot_revive_review() {
-    let io = Arc::new(Harness::default());
-    let control = io.start().await;
-    let id = review(
-        &control,
-        Update::Ready(Action::Text("sudo rm -rf dir".into())),
-    )
-    .await;
-    tokio::time::advance(config().review_timeout - Duration::from_millis(1)).await;
-    assert_eq!(control.status().await.unwrap().review_id, Some(id));
-    tokio::time::advance(Duration::from_millis(1)).await;
-    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-    assert_eq!(
-        control.status().await.unwrap().pause_cause,
-        Some(PauseCause::Review(ReviewRejection::Expired))
-    );
-    assert!(click_confirm(&io, &control, id).await.is_err());
-    io.confirm(id);
-    tokio::time::advance(Duration::from_secs(30)).await;
-    assert_eq!(control.status().await.unwrap().review_id, None);
-    assert!(io.applied.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn cancellation_paths_discard_reviews_including_clicks_outside_the_hud() {
-    let io = Arc::new(Harness::default());
-    let control = io.start().await;
-    for event in 0..5 {
-        let id = review(&control, delete()).await;
-        match event {
-            0 => control.cancel_review(id).await.unwrap(),
-            1 => io.hud.push(OverlayEvent::CancelClicked(id)),
-            2 => io.physical(InputKind::Button {
-                button: MouseButton::Left,
-                pressed: true,
-                on_overlay: false,
-            }),
-            3 => io.physical(InputKind::Scroll { delta: 1 }),
-            _ => io.physical(key("Escape")),
-        }
-        let status = until_state(&control, SessionState::Paused).await;
-        assert_eq!(status.review_id, None);
-        control.resume().await.unwrap();
-        assert!(click_confirm(&io, &control, id).await.is_err());
-    }
-    assert!(io.applied.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn destructive_intents_labels_shell_commands_and_chords_only_allow_locate_before_approval() {
-    let io = Arc::new(Harness::default());
-    let control = io.start().await;
-    for update in [
-        semantic("Send", "draft"),
-        semantic("Submit", "form"),
-        semantic("Purchase", "order"),
-        semantic("delete_file", "archive"),
-        semantic("grant_permission", "share"),
-        semantic("clipboard_paste", "mkfs.ext4 /dev/example"),
-        Update::Ready(Action::Text("dd if=example of=target".into())),
-        Update::Ready(Action::Text("chmod 777 file".into())),
-        Update::Ready(Action::Key {
-            chord: vec!["CTRL".into(), "Backspace".into()],
-        }),
-        Update::Ready(Action::Click {
-            target: Target::Query("Send email".into()),
-            button: MouseButton::Left,
-            count: 1,
-        }),
-    ] {
-        let id = review(&control, update).await;
-        control.cancel_review(id).await.unwrap();
-        control.resume().await.unwrap();
-    }
-    assert!(io.applied.lock().unwrap().is_empty());
-    assert!(
-        io.goals
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|g| matches!(g, MotorGoal::Locate { .. }))
-    );
-}
-
-#[tokio::test]
-async fn emergency_stop_preempts_confirmation_capture_and_restores_the_overlay() {
-    let io = Arc::new(Harness::default());
-    let control = io.start().await;
-    let id = review(&control, delete()).await;
-    io.stall_capture.store(true, Ordering::Relaxed);
-    io.confirm(id);
-    until_logged(&io, "capturing").await;
-    io.hud.push(OverlayEvent::StopClicked);
-    let stopped = until_state(&control, SessionState::Terminated).await;
-    assert_eq!(stopped.review_id, None);
-    assert!(io.applied.lock().unwrap().is_empty());
-    let trace = io.trace.lock().unwrap();
-    assert_eq!(trace.iter().filter(|x| **x == "hide").count(), 2);
-    assert_eq!(trace.iter().filter(|x| **x == "restore").count(), 2);
-}
-
-#[tokio::test]
-async fn destructive_query_waits_for_confirmation_and_uses_the_rechecked_frame() {
-    let hud = Arc::new(Recorder::default());
-    let control = hud.start().await;
-    control.command("send my draft".into()).await.unwrap();
-    let accepted = control.status().await.unwrap();
-    hud.cues.lock().unwrap().clear();
-    let result = submit(&control, query_click("Send message")).await.unwrap();
-    assert!(matches!(result, ResultMsg::Nack { .. }));
-    let (scene, context) = hud.last();
-    let PillState::Reviewing(review) = scene.pill else {
-        panic!("missing local review")
-    };
-    assert_eq!(context.command.as_deref(), Some("send my draft"));
-    assert!(context.review_target().is_some());
-    assert_eq!(hud.io.goals.lock().unwrap().len(), 1);
-    assert!(hud.io.applied.lock().unwrap().is_empty());
-    assert!(hud.cues.lock().unwrap().is_empty());
-
-    let result = click_confirm(&hud.io, &control, review.review_id)
-        .await
-        .unwrap();
-    assert!(matches!(result, ResultMsg::Verified(_)));
-    assert_eq!(hud.last().0.pill, PillState::Running);
-    assert_eq!(hud.last().1.command.as_deref(), Some("send my draft"));
-    assert_eq!(hud.io.goals.lock().unwrap().len(), 1);
-    assert!(matches!(
-        hud.io.applied.lock().unwrap().as_slice(),
-        [(4, Primitive::Click { .. })]
-    ));
-    let cues = hud.cues.lock().unwrap();
-    assert!(
-        cues.iter()
-            .all(|c| c.generation_id == accepted.generation_id)
-    );
-    assert!(cues.iter().any(|c| matches!(c.kind, HudCueKind::Target(_))));
-    assert!(
-        cues.iter()
-            .any(|c| matches!(c.kind, HudCueKind::Click { at: (140, 369) }))
-    );
-}
-
-#[tokio::test]
-async fn cancelling_during_review_recheck_cannot_leak_action_cues() {
-    let hud = Arc::new(Recorder::default());
-    let control = hud.start().await;
-    submit(&control, query_click("Delete")).await.unwrap();
-    let review = control.status().await.unwrap();
-    let id = review.review_id.unwrap();
-    assert_eq!(hud.io.goals.lock().unwrap().len(), 1);
-    assert!(hud.last().1.review_target().is_some());
-    assert!(hud.io.applied.lock().unwrap().is_empty());
-    hud.io
-        .stall_capture
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    let mut pending = control.review_outcomes();
-    hud.io.confirm(id);
-    until_logged(&hud.io, "capturing").await;
-    control.cancel_review(id).await.unwrap();
-    let (attempt, result) = pending.recv().await.unwrap();
-    assert_eq!(attempt, id);
-    assert!(result.is_err());
-    assert_eq!(hud.last().0.pill, PillState::Paused);
-    assert!(hud.last().1.command.is_none());
-    assert!(hud.last().1.generation_id > review.generation_id);
-    assert!(click_confirm(&hud.io, &control, id).await.is_err());
-    assert_eq!(hud.io.goals.lock().unwrap().len(), 1);
-    assert!(hud.io.applied.lock().unwrap().is_empty());
-    assert!(hud.cues.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn confirmed_semantic_send_is_grounded_once_then_verified_against_the_fresh_frame() {
-    let io = Arc::new(Harness::default());
-    let control = io.start().await;
-    let id = review(&control, semantic("send", "Send message")).await;
-    let result = click_confirm(&io, &control, id).await.unwrap();
-    assert!(matches!(
-        result,
-        ResultMsg::Verified(Evidence {
-            observation_id: 4,
-            verdict: Verdict::Confirmed { .. },
-            ..
-        })
-    ));
-    let applied = io.applied.lock().unwrap();
-    let [
-        (
-            3,
-            Primitive::Click {
-                point,
-                button: MouseButton::Left,
-                count: 1,
-            },
-        ),
-    ] = applied.as_slice()
-    else {
-        panic!("unexpected input {applied:?}")
-    };
-    assert_eq!(
-        point
-            .to_pixel(io.checks.lock().unwrap()[0].before.bounds)
-            .unwrap(),
-        (140, 369)
-    );
-    assert_eq!(
-        *io.goals.lock().unwrap(),
-        [MotorGoal::Locate {
-            query: Target::Query("Send message".into())
-        }]
-    );
-    let checks = io.checks.lock().unwrap();
-    assert_eq!(checks.len(), 1);
-    assert_eq!(checks[0].before.observation_id, 3);
-    assert_eq!(checks[0].after.observation_id, 4);
-    assert_eq!(checks[0].expected_effect, "Done");
-    assert_eq!(
-        checks[0].target_roi,
-        Some(Rect {
-            x: 60,
-            y: 309,
-            width: 160,
-            height: 120
-        })
-    );
 }
 
 #[tokio::test]
@@ -2041,18 +950,38 @@ async fn drag_verifies_both_target_boxes_clipped_to_the_captured_display() {
 #[tokio::test]
 async fn confirmed_drag_verifies_the_full_union_of_both_pinned_boxes() {
     let io = Arc::new(Harness::default());
-    let control = io
-        .start_with_config(ControlConfig {
-            execution_mode: ExecutionMode::StepConfirm,
-            ..config()
-        })
-        .await;
+    let control = io.start_with_config(config()).await;
+    let before = control.observe(Default::default()).await.unwrap();
+    *io.motor_events.lock().unwrap() = Some(vec![
+        MotorEvent::Target {
+            observation_id: before.observation_id,
+            point: NormPoint::from_pixel(before.bounds, 50, 335).unwrap(),
+            bounds: Some(Rect {
+                x: 10,
+                y: 310,
+                width: 81,
+                height: 51,
+            }),
+        },
+        MotorEvent::Target {
+            observation_id: before.observation_id,
+            point: NormPoint::from_pixel(before.bounds, 360, 100).unwrap(),
+            bounds: Some(Rect {
+                x: 300,
+                y: 60,
+                width: 121,
+                height: 81,
+            }),
+        },
+        MotorEvent::Finished {
+            status: MotorStatus::Completed,
+        },
+    ]);
     let drag = Update::Ready(Action::Drag {
         from: Target::Query(r#"{"bounds":{"x":10,"y":310,"width":81,"height":51}}"#.into()),
         to: Target::Query(r#"{"bounds":{"x":300,"y":60,"width":121,"height":81}}"#.into()),
     });
-    let id = review(&control, drag).await;
-    let result = click_confirm(&io, &control, id).await.unwrap();
+    let result = submit(&control, drag).await.unwrap();
     assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
     assert_eq!(
         io.checks.lock().unwrap()[0].target_roi,
@@ -2299,6 +1228,149 @@ async fn brain_waits_can_repeat_without_injecting_input() {
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
 }
 
+#[tokio::test(start_paused = true)]
+async fn task_seam_five_active_waits_outlive_response_timeout_and_finish_once() {
+    let mut capabilities = ModelCapabilities::default();
+    capabilities.declared.structured_tools = deskdive::models::StructuredTools::Declared;
+    let io = Arc::new(Harness {
+        capabilities,
+        ..Default::default()
+    });
+    let control = io
+        .start_with_config(ControlConfig {
+            model_timeout: Duration::from_secs(2),
+            ..config()
+        })
+        .await;
+    let client = control.clone();
+    let terminal = tokio::spawn(async move {
+        client
+            .command_with_origin(CommandOrigin::Cli, "watch this animation".into())
+            .await
+    });
+    until_inputs(&io, 2).await;
+    let generation = control.status().await.unwrap().generation_id;
+    let events = io.brains.lock().unwrap()[0].1.clone();
+    events
+        .unbounded_send(BrainEvent::TextDelta("Watching.".into()))
+        .unwrap();
+    events
+        .unbounded_send(BrainEvent::UtteranceComplete)
+        .unwrap();
+    until_inputs(&io, 4).await;
+    assert!(matches!(
+        io.brain_inputs.lock().unwrap()[2],
+        BrainInput::Continue
+    ));
+    for i in 0..5 {
+        queue_brain_update(
+            &io,
+            &control,
+            Update::Ready(Action::Wait(Duration::from_secs(5))),
+        )
+        .await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+        until_inputs(&io, 6 + i * 2).await;
+        let status = control.status().await.unwrap();
+        assert_eq!(
+            (status.state, status.generation_id),
+            (SessionState::Running, generation)
+        );
+        assert!(!terminal.is_finished());
+    }
+    assert_eq!(io.captures.load(Ordering::Relaxed), 6);
+    events
+        .unbounded_send(BrainEvent::TaskFinish(TaskFinish {
+            status: FinishDisposition::Completed,
+            summary: "Observed the animation.".into(),
+        }))
+        .unwrap();
+    assert_eq!(terminal.await.unwrap().unwrap(), TaskOutcome::Completed);
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+    assert_eq!(io.brain_inputs.lock().unwrap().len(), 14);
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn task_seam_timeline_correlates_real_dispatch_and_verified_capture() {
+    use ControlTimelineEvent::*;
+    for confirmed in [false, true] {
+        let io = Arc::new(Harness::default());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let events = recorded.clone();
+        let desktop: Arc<dyn DesktopBackend> = if confirmed {
+            Arc::new(AdvancingDesktop(io.clone()))
+        } else {
+            io.clone()
+        };
+        let c = ControlHandle::start_with_runtime(
+            config(),
+            desktop,
+            io.clone(),
+            None,
+            ModelBundle {
+                decider: Arc::new(NoopDecider),
+                speech: io.clone(),
+                brain: io.clone(),
+                motor: io.clone(),
+                verify: io.clone(),
+                capabilities: io.capabilities,
+            },
+            ControlRuntime {
+                timeline: Some(Arc::new(move |e| events.lock().unwrap().push(e))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let source = c.observe(Default::default()).await.unwrap();
+        let result = submit(&c, Update::Ready(Action::Text("hello".into())))
+            .await
+            .unwrap();
+        let events = recorded.lock().unwrap();
+        let (step, sent) = events
+            .iter()
+            .find_map(|e| match e {
+                ActionDispatched {
+                    step,
+                    observation_id,
+                    at_ns,
+                } if *observation_id == source.observation_id => Some((step, *at_ns)),
+                _ => None,
+            })
+            .expect("input receipt");
+        let effect = events.iter().find_map(|e| match e {
+            FirstEffect {
+                step: same, at_ns, ..
+            } if same == step => Some(*at_ns),
+            _ => None,
+        });
+        if confirmed {
+            let ResultMsg::Verified(evidence) = result else {
+                panic!("expected verification")
+            };
+            let captured = events
+                .iter()
+                .find_map(|e| match e {
+                    ObservationCaptured {
+                        observation_id,
+                        started_ns,
+                    } if *observation_id == evidence.observation_id => Some(*started_ns),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(captured > sent);
+            assert_eq!(effect, Some(captured));
+        } else {
+            assert!(matches!(result, ResultMsg::AppliedUnverified { .. }));
+            assert!(effect.is_none());
+        }
+    }
+}
+
 struct AdvancingDesktop(Arc<Harness>);
 
 impl DesktopBackend for AdvancingDesktop {
@@ -2509,6 +1581,69 @@ async fn exact_alias_precedes_agent_routing_and_cannot_escape_to_the_brain() {
     control.stop().await.unwrap();
 }
 
+struct CornerTickDesktop {
+    inner: Arc<Harness>,
+    tick: std::sync::atomic::AtomicU8,
+}
+
+impl CornerTickDesktop {
+    fn new(inner: Arc<Harness>) -> Self {
+        Self {
+            inner,
+            tick: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+}
+
+impl DesktopBackend for CornerTickDesktop {
+    fn held_inputs(&self) -> Option<HeldInputs> {
+        Some(HeldInputs::default())
+    }
+    fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+        self.inner.text_entry_evidence()
+    }
+    fn preflight<'a>(
+        &'a self,
+        target: &'a deskdive::desktop::TargetBinding,
+    ) -> BoxFuture<'a, deskdive::desktop::CheckResult> {
+        self.inner.preflight(target)
+    }
+    fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        let fut = self.inner.observe(request);
+        let value = self.tick.load(Ordering::Relaxed).wrapping_mul(37);
+        Box::pin(async move {
+            let mut obs = fut.await?;
+            let frame = Arc::make_mut(&mut obs.frame);
+            let (w, h) = frame.dimensions();
+            for y in h.saturating_sub(4)..h {
+                for x in w.saturating_sub(4)..w {
+                    frame.put_pixel(x, y, image::Rgba([value, value, value, 255]));
+                }
+            }
+            Ok(obs)
+        })
+    }
+    fn apply(
+        &self,
+        id: u64,
+        primitive: Primitive,
+        token: tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        let receipt = self.inner.apply(id, primitive, token);
+        self.tick.fetch_add(1, Ordering::Relaxed);
+        receipt
+    }
+    fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+        DesktopBackend::events(self.inner.as_ref())
+    }
+    fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+        self.inner.release_all_inputs()
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
 #[tokio::test]
 async fn fourth_brain_click_or_text_is_blocked_and_a_different_action_can_execute() {
     let clicks = [0.25, 0.254, 0.258, 0.262].map(|x| {
@@ -2519,16 +1654,36 @@ async fn fourth_brain_click_or_text_is_blocked_and_a_different_action_can_execut
         })
     });
     let texts = ["repeat"; 4].map(|text| Update::Ready(Action::Text(text.into())));
-    for [first, second, third, fourth] in [clicks, texts] {
+    for (is_text, [first, second, third, fourth]) in [(false, clicks), (true, texts)] {
         let io = Arc::new(Harness::default());
-        let control = start_responsive(&io).await;
+        let control = if is_text {
+            start_responsive(&io).await
+        } else {
+            start_control(
+                config(),
+                Arc::new(CornerTickDesktop::new(io.clone())),
+                io.clone(),
+                Some(io.clone()),
+                ModelBundle {
+                    decider: Arc::new(NoopDecider),
+                    speech: io.clone(),
+                    brain: io.clone(),
+                    motor: io.clone(),
+                    verify: io.clone(),
+                    capabilities: io.capabilities,
+                },
+            )
+            .await
+            .unwrap()
+        };
         control.command("repeat".into()).await.unwrap();
         until_inputs(&io, 2).await;
         for (index, update) in [first, second, third].into_iter().enumerate() {
-            assert!(matches!(
-                brain_submit(&io, &control, update).await,
-                ResultMsg::Verified(_)
-            ));
+            let res = brain_submit(&io, &control, update).await;
+            assert!(
+                matches!(res, ResultMsg::Verified(_)),
+                "is_text={is_text} idx={index}: {res:?}"
+            );
             assert_eq!(io.applied.lock().unwrap().len(), index + 1);
         }
         for action in [Action::Inspect { target: None }, Action::Clear] {
@@ -2543,22 +1698,34 @@ async fn fourth_brain_click_or_text_is_blocked_and_a_different_action_can_execut
             ResultMsg::Failed("Empty key chord".into())
         );
         let before = control.status().await.unwrap();
-        assert_eq!(
-            brain_submit(&io, &control, fourth).await,
-            repeat_nack(&before)
-        );
-        assert_eq!(io.applied.lock().unwrap().len(), 3);
+        if is_text {
+            // Verified keyboard progress resets RepeatGuard under v0.6.0.
+            assert!(matches!(
+                brain_submit(&io, &control, fourth).await,
+                ResultMsg::Verified(_)
+            ));
+            assert_eq!(io.applied.lock().unwrap().len(), 4);
+        } else {
+            assert_eq!(
+                brain_submit(&io, &control, fourth).await,
+                repeat_nack(&before)
+            );
+            assert_eq!(io.applied.lock().unwrap().len(), 3);
+        }
         let after = control.status().await.unwrap();
         assert_eq!(after.state, SessionState::Running);
         assert_eq!(after.generation_id, before.generation_id);
-        assert_eq!(after.observation_id, before.observation_id);
+        assert!(after.observation_id >= before.observation_id);
 
         let different = Update::Ready(Action::Text("different".into()));
         assert!(matches!(
             brain_submit(&io, &control, different).await,
             ResultMsg::Verified(_)
         ));
-        assert_eq!(io.applied.lock().unwrap().len(), 4);
+        assert_eq!(
+            io.applied.lock().unwrap().len(),
+            if is_text { 5 } else { 4 }
+        );
         assert_eq!(control.status().await.unwrap().state, SessionState::Running);
     }
 }
@@ -2595,37 +1762,6 @@ async fn direct_desktop_submissions_are_exempt_from_the_repeat_guard() {
         ));
     }
     assert_eq!(io.applied.lock().unwrap().len(), 6);
-}
-
-#[tokio::test]
-async fn each_physically_confirmed_brain_action_counts_once() {
-    let io = Arc::new(Harness::default());
-    let control = start_responsive(&io).await;
-    control.command("review each action".into()).await.unwrap();
-    until_inputs(&io, 2).await;
-    for applied in 0..3 {
-        io.trace.lock().unwrap().clear();
-        let command_id = queue_brain_update(&io, &control, delete()).await;
-        until_logged(&io, "present").await;
-        let reviewing = control.status().await.unwrap();
-        assert_eq!(reviewing.state, SessionState::Reviewing);
-        assert_eq!(io.applied.lock().unwrap().len(), applied);
-        io.confirm(reviewing.review_id.unwrap());
-        let result_index = 2 + applied * 2;
-        until_inputs(&io, result_index + 2).await;
-        assert!(matches!(&io.brain_inputs.lock().unwrap()[result_index],
-            BrainInput::ToolResult { command_id: id, result: ResultMsg::Verified(_) }
-            if id == &command_id));
-    }
-    let before = control.status().await.unwrap();
-    assert_eq!(
-        brain_submit(&io, &control, delete()).await,
-        repeat_nack(&before)
-    );
-    assert_eq!(io.applied.lock().unwrap().len(), 3);
-    let after = control.status().await.unwrap();
-    assert_eq!(after.state, SessionState::Running);
-    assert_eq!(after.review_id, None);
 }
 
 #[tokio::test]
@@ -2691,58 +1827,10 @@ async fn new_command_fences_old_brain_and_tool_result_returns_to_active_stream()
     events.unbounded_send(BrainEvent::Audio(vec![42])).unwrap();
     until_logged(&io, "play").await;
     io.physical(key("Space"));
-    until_state(&control, SessionState::Paused).await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    assert!(!ctx.cancellation_token.is_cancelled());
+    control.pause().await.unwrap();
     assert!(ctx.cancellation_token.is_cancelled());
-}
-
-#[tokio::test]
-async fn final_speech_starts_brain_and_review_returns_only_the_confirmed_tool_result() {
-    let io = Arc::new(Harness {
-        capabilities: ModelCapabilities {
-            speech_input: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    let control = io.start().await;
-    assert_eq!(
-        control.status().await.unwrap().state,
-        SessionState::Listening
-    );
-    let mic = io.microphones.lock().unwrap()[0].clone();
-    mic.unbounded_send(vec![1]).unwrap();
-    mic.unbounded_send(vec![2]).unwrap();
-    mic.unbounded_send(vec![3]).unwrap();
-    until_inputs(&io, 2).await;
-    assert!(
-        matches!(&io.brain_inputs.lock().unwrap()[0], BrainInput::Text(text) if text == "draft")
-    );
-    assert_eq!(io.brains.lock().unwrap().len(), 1);
-    let (_, events) = io.brains.lock().unwrap()[0].clone();
-    let header = envelope(&control.status().await.unwrap());
-    events
-        .unbounded_send(BrainEvent::Update {
-            envelope: header.clone(),
-            update: delete(),
-        })
-        .unwrap();
-    let waiting = until_state(&control, SessionState::Reviewing).await;
-    assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
-    assert!(io.applied.lock().unwrap().is_empty());
-    click_confirm(&io, &control, waiting.review_id.unwrap())
-        .await
-        .unwrap();
-    until_inputs(&io, 3).await;
-    assert!(matches!(&io.brain_inputs.lock().unwrap()[2],
-        BrainInput::ToolResult { command_id, result: ResultMsg::AppliedUnverified { .. } } if command_id == &header.command_id));
-    control.stop().await.unwrap();
-    assert!(
-        io.speech_tokens
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|token| token.is_cancelled())
-    );
 }
 
 #[tokio::test]
@@ -2823,7 +1911,9 @@ async fn brain_barge_in_keeps_both_halves_of_the_utterance_on_one_dialogue() {
     ));
     assert!(io.applied.lock().unwrap().is_empty());
     io.physical(key("Key"));
-    until_state(&control, SessionState::Paused).await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    assert!(!ctx.cancellation_token.is_cancelled());
+    control.pause().await.unwrap();
     assert!(ctx.cancellation_token.is_cancelled());
     assert!(io.speech_tokens.lock().unwrap()[0].is_cancelled());
 }
@@ -2852,7 +1942,7 @@ async fn interrupted_stream_cannot_rebind_a_retired_tool_to_the_replacement_turn
             })
             .unwrap();
     }
-    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    brain.unbounded_send(BrainEvent::UtteranceComplete).unwrap();
     until_state(&control, SessionState::Listening).await;
     assert!(matches!(io.applied.lock().unwrap().as_slice(),
         [(_, Primitive::Text(text))] if text == "fresh"));
@@ -2964,140 +2054,20 @@ async fn ordinary_brain_events_resume_in_order_after_a_busy_job() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn an_overfull_queue_cannot_hide_a_withdrawal_and_allow_confirmation() {
-    let io = duplex_harness();
-    let control = io.start().await;
-    control.command("go".into()).await.unwrap();
-    until_inputs(&io, 2).await;
-    queue_brain_update(&io, &control, delete()).await;
-    let waiting = until_state(&control, SessionState::Reviewing).await;
-    let mut events = control.events().await.unwrap();
-    let (_, brain) = io.brains.lock().unwrap()[0].clone();
-    for _ in 0..257 {
-        brain.unbounded_send(BrainEvent::Audio(vec![42])).unwrap();
-    }
-    brain.unbounded_send(BrainEvent::Interrupted).unwrap();
-    assert!(
-        matches!(events.recv().await, Ok(SessionEvent::Error(error)) if error.contains("queued events"))
-    );
-    // Remote brain failures must never dismiss a pending human review.
-    assert_eq!(control.status().await.unwrap(), waiting);
-    assert_eq!(
-        click_confirm(&io, &control, waiting.review_id.unwrap())
-            .await
-            .unwrap(),
-        ResultMsg::Failed("Tool call cancelled before confirmation".into())
-    );
-    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-    assert!(io.applied.lock().unwrap().is_empty());
-}
-
 #[tokio::test]
-async fn ordinary_brain_cancellation_still_pauses_an_audio_capable_gateway() {
+async fn ordinary_brain_cancellation_returns_an_audio_gateway_to_listening() {
     let io = duplex_harness();
     let control = io.start().await;
     control.command("go".into()).await.unwrap();
     until_inputs(&io, 2).await;
     queue_brain_update(&io, &control, Update::Cancelled("abort".into())).await;
-    until_state(&control, SessionState::Paused).await;
+    until_state(&control, SessionState::Listening).await;
     assert!(
         io.brains.lock().unwrap()[0]
             .0
             .cancellation_token
             .is_cancelled()
     );
-}
-
-#[tokio::test]
-async fn withdrawn_brain_tool_stays_in_review_but_cannot_be_confirmed() {
-    for (interrupted, simultaneous_confirm) in [(false, false), (true, false), (false, true)] {
-        let io = duplex_harness();
-        let control = io.start().await;
-        control.command("go".into()).await.unwrap();
-        until_inputs(&io, 2).await;
-        let (ctx, brain) = io.brains.lock().unwrap()[0].clone();
-        let header = envelope(&control.status().await.unwrap());
-        brain
-            .unbounded_send(BrainEvent::Update {
-                envelope: header.clone(),
-                update: delete(),
-            })
-            .unwrap();
-        let waiting = until_state(&control, SessionState::Reviewing).await;
-        brain
-            .unbounded_send(BrainEvent::TextDelta("queued".into()))
-            .unwrap();
-        brain
-            .unbounded_send(if interrupted {
-                BrainEvent::Interrupted
-            } else {
-                withdraw(header.command_id)
-            })
-            .unwrap();
-        if !simultaneous_confirm {
-            tokio::task::yield_now().await;
-            assert_eq!(control.status().await.unwrap(), waiting);
-            assert!(!ctx.cancellation_token.is_cancelled());
-        }
-        assert_eq!(
-            click_confirm(&io, &control, waiting.review_id.unwrap())
-                .await
-                .unwrap(),
-            ResultMsg::Failed("Tool call cancelled before confirmation".into())
-        );
-        let status = control.status().await.unwrap();
-        assert_eq!(status.state, SessionState::Paused);
-        assert_eq!(
-            status.pause_cause,
-            Some(PauseCause::Review(ReviewRejection::Withdrawn))
-        );
-        assert!(io.applied.lock().unwrap().is_empty());
-        assert!(ctx.cancellation_token.is_cancelled());
-    }
-}
-
-#[tokio::test]
-async fn unrelated_tool_cancellation_cannot_withdraw_a_local_or_different_review() {
-    for local in [false, true] {
-        let io = duplex_harness();
-        let control = io.start().await;
-        control.command("go".into()).await.unwrap();
-        until_inputs(&io, 2).await;
-        let id = if local {
-            review(&control, delete()).await
-        } else {
-            queue_brain_update(&io, &control, delete()).await;
-            until_state(&control, SessionState::Reviewing)
-                .await
-                .review_id
-                .unwrap()
-        };
-        let (_, brain) = io.brains.lock().unwrap()[0].clone();
-        let queued = envelope(&control.status().await.unwrap());
-        brain
-            .unbounded_send(BrainEvent::Update {
-                envelope: queued.clone(),
-                update: Update::Ready(Action::Text("withdrawn".into())),
-            })
-            .unwrap();
-        brain.unbounded_send(withdraw(queued.command_id)).unwrap();
-        if local {
-            brain.unbounded_send(BrainEvent::Interrupted).unwrap();
-        }
-        let outcome = click_confirm(&io, &control, id).await.unwrap();
-        if local {
-            assert!(matches!(outcome, ResultMsg::AppliedUnverified { .. }));
-        } else {
-            assert!(matches!(outcome, ResultMsg::Executed { .. }));
-        }
-        assert_eq!(io.applied.lock().unwrap().len(), 1);
-        assert_eq!(control.status().await.unwrap().state, SessionState::Running);
-        assert_eq!(
-            io.brain_inputs.lock().unwrap().len(),
-            if local { 2 } else { 4 }
-        );
-    }
 }
 
 struct StalledAudio {
@@ -3158,7 +2128,7 @@ async fn with_stalled_audio(
 }
 
 #[tokio::test(start_paused = true)]
-async fn physical_input_during_local_speech_cleanup_still_takes_over() {
+async fn physical_input_during_speech_cleanup_keeps_listening() {
     for kind in [
         key("Key"),
         InputKind::Motion { dx: 10., dy: 0. },
@@ -3183,14 +2153,17 @@ async fn physical_input_during_local_speech_cleanup_still_takes_over() {
         until_logged(&io, "flushing").await;
         tokio::time::advance(Duration::from_millis(50)).await;
         io.physical(kind);
-        assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+        assert_eq!(
+            control.status().await.unwrap().state,
+            SessionState::Listening
+        );
         assert!(
             io.brains.lock().unwrap()[0]
                 .0
                 .cancellation_token
                 .is_cancelled()
         );
-        assert!(io.speech_tokens.lock().unwrap()[0].is_cancelled());
+        assert!(!io.speech_tokens.lock().unwrap()[0].is_cancelled());
     }
 }
 
@@ -3225,7 +2198,7 @@ async fn microphone_capture_errors_reach_subscribers_but_normal_eof_is_quiet() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn failed_flush_during_barge_in_reports_the_backend_error_and_stays_paused() {
+async fn failed_flush_during_barge_in_reports_the_backend_error_and_returns_to_listening() {
     let io = duplex_harness();
     let (control, audio) = with_stalled_audio(&io, true).await;
     audio.capture.push(Ok(voiced_onset()));
@@ -3245,9 +2218,9 @@ async fn failed_flush_during_barge_in_reports_the_backend_error_and_stays_paused
     ));
     assert!(matches!(
         events.recv().await,
-        Ok(SessionEvent::State(SessionState::Paused))
+        Ok(SessionEvent::State(SessionState::Listening))
     ));
-    assert!(io.speech_tokens.lock().unwrap()[0].is_cancelled());
+    assert!(!io.speech_tokens.lock().unwrap()[0].is_cancelled());
 }
 
 #[tokio::test(start_paused = true)]
@@ -3280,14 +2253,13 @@ async fn continuous_motor_supplies_fresh_frames_after_a_slow_reader_drains_the_q
 }
 
 #[tokio::test]
-async fn stop_takes_effect_even_if_the_review_window_never_finishes_drawing() {
+async fn stop_preempts_capture_before_desktop_dispatch() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
-    io.stall_prompt.store(true, Ordering::Relaxed);
+    io.stall_capture.store(true, Ordering::Relaxed);
     let active = control.clone();
     let proposal = tokio::spawn(async move { submit(&active, delete()).await });
-    until_logged(&io, "drawing").await;
-    assert!(io.trace.lock().unwrap().contains(&"release"));
+    until_logged(&io, "capturing").await;
     io.hud.push(OverlayEvent::StopClicked);
     until_state(&control, SessionState::Terminated).await;
     assert!(proposal.await.unwrap().is_err());
@@ -3317,7 +2289,7 @@ async fn deadline_cancels_a_stalled_backend_and_releases_held_inputs() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_wait_action_cannot_outlive_the_action_deadline() {
+async fn task_seam_wait_can_outlive_the_action_budget() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     let result = submit(
@@ -3325,15 +2297,12 @@ async fn a_wait_action_cannot_outlive_the_action_deadline() {
         Update::Ready(Action::Wait(Duration::from_secs(120))),
     )
     .await;
-    assert!(matches!(
-        result,
-        Err(ControlError::Model(ModelError::DeadlineExceeded))
-    ));
+    assert!(matches!(result, Ok(ResultMsg::Executed { .. })));
     assert!(io.applied.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn keyboard_takeover_preempts_a_stalled_canvas_update() {
+async fn keyboard_does_not_interrupt_a_canvas_update_but_stop_does() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     io.stall_canvas.store(true, Ordering::Relaxed);
@@ -3350,7 +2319,8 @@ async fn keyboard_takeover_preempts_a_stalled_canvas_update() {
     });
     until_logged(&io, "canvas").await;
     io.physical(key("a"));
-    until_state(&control, SessionState::Paused).await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    control.stop().await.unwrap();
     assert!(draw.await.unwrap().is_err());
     assert!(io.scenes.lock().unwrap().last().unwrap().shapes.is_empty());
 }
@@ -3371,7 +2341,9 @@ async fn finishing_a_voice_turn_retires_its_generation_before_the_next_utterance
     until_inputs(&io, 2).await;
     let first = control.status().await.unwrap();
     let (old, events) = io.brains.lock().unwrap()[0].clone();
-    events.unbounded_send(BrainEvent::Finished).unwrap();
+    events
+        .unbounded_send(BrainEvent::UtteranceComplete)
+        .unwrap();
     let idle = until_state(&control, SessionState::Listening).await;
     assert_eq!(io.microphones.lock().unwrap().len(), 1);
     assert!(old.cancellation_token.is_cancelled());
@@ -3418,28 +2390,6 @@ async fn a_new_command_supersedes_in_flight_and_queued_work_from_other_handles()
     assert!(
         matches!(queued.await, Ok(ResultMsg::Nack { current_generation, .. }) if current_generation == status.generation_id)
     );
-    assert!(io.applied.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn high_risk_expected_effect_requires_review_even_for_a_generic_button_label() {
-    let io = Arc::new(Harness::default());
-    let control = io.start().await;
-    review(
-        &control,
-        Update::SemanticAction {
-            intent: "click".into(),
-            target: "OK".into(),
-            expected_effect: "Submit payment".into(),
-        },
-    )
-    .await;
-    assert!(matches!(&io.scenes.lock().unwrap().last().unwrap().pill,
-        PillState::Reviewing(prompt) if prompt.details.effect.as_deref() == Some("Submit payment")));
-    assert!(matches!(
-        io.goals.lock().unwrap().as_slice(),
-        [MotorGoal::Locate { .. }]
-    ));
     assert!(io.applied.lock().unwrap().is_empty());
 }
 
@@ -3595,10 +2545,9 @@ async fn fragments_do_not_inject_and_cancellation_and_stop_invalidate_the_genera
         .await
         .unwrap();
     let after = control.status().await.unwrap();
-    assert_eq!(after.state, SessionState::Paused);
+    assert_eq!(after.state, SessionState::Ready);
     assert!(after.generation_id > before.generation_id);
     assert_eq!(after.next_seq, before.next_seq + 3);
-    control.resume().await.unwrap();
     submit(&control, Update::Ready(Action::Stop)).await.unwrap();
     assert_eq!(
         control.status().await.unwrap().state,
@@ -3683,7 +2632,7 @@ async fn unconfirmed_chat_keyboard_actions_stay_unverified_after_the_final_answe
         brain
             .unbounded_send(BrainEvent::TextDelta("Done".into()))
             .unwrap();
-        brain.unbounded_send(BrainEvent::Finished).unwrap();
+        brain.unbounded_send(BrainEvent::UtteranceComplete).unwrap();
         assert_eq!(
             terminal.await.unwrap().unwrap(),
             CommandOutcome::AppliedUnverified
@@ -3776,10 +2725,7 @@ async fn local_key_and_text_confirmation_requires_fresh_target_progress() {
             let result = submit(&c, Update::Ready(action.clone())).await.unwrap();
             assert_eq!(io.applied.lock().unwrap().len(), 1);
             assert!(io.checks.lock().unwrap().is_empty());
-            if matches!(
-                case,
-                "edit" | "title" | "caret and edit" | "two new strokes"
-            ) {
+            if matches!(case, "edit" | "caret and edit" | "two new strokes") {
                 assert!(
                     matches!(&result, ResultMsg::Verified(Evidence {
                     observation_id: 3, verdict: Verdict::Confirmed { reason }, ..
@@ -4087,7 +3033,7 @@ async fn brain_recovers_after_capture_loss_only_through_bare_inspect_or_wait() {
             update: Update::Cancelled("cancel".into()),
         })
         .unwrap();
-        until_state(&control, SessionState::Paused).await;
+        until_state(&control, SessionState::Ready).await;
         assert!(ctx.cancellation_token.is_cancelled());
         assert_eq!(io.applied.lock().unwrap().len(), 1);
         assert_eq!(receipt.wire_payload()["retryable"], false);
@@ -4151,11 +3097,11 @@ async fn idle_speech_wins_over_simultaneous_brain_completion() {
     let (_, brain) = io.brains.lock().unwrap()[0].clone();
     // Both streams become ready while the owner is idle: speech must win so
     // the new utterance starts instead of being dropped by generation retirement.
-    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    brain.unbounded_send(BrainEvent::UtteranceComplete).unwrap();
     mic.unbounded_send(vec![3]).unwrap();
     timeout(Duration::from_secs(2), until_inputs(&io, 4))
         .await
-        .expect("idle speech must not be dropped by simultaneous BrainEvent::Finished");
+        .expect("idle speech must not be dropped by simultaneous BrainEvent::UtteranceComplete");
     assert_eq!(io.brains.lock().unwrap().len(), 2);
 }
 
@@ -4182,7 +3128,7 @@ fn passthrough_speech() -> Arc<dyn deskdive::models::Speech> {
 async fn duplex_speech_keeps_bounded_deadline_and_passthrough_ignores_idle_deadline() {
     let expired = Ctx {
         budget: None,
-        execution_mode: Default::default(),
+        task_kind: Default::default(),
         command_origin: None,
         memory: Default::default(),
         session_id: "p".into(),
@@ -4247,72 +3193,6 @@ async fn duplex_speech_keeps_bounded_deadline_and_passthrough_ignores_idle_deadl
         recorded <= max_expected,
         "speech deadline must remain bounded near model_timeout"
     );
-}
-
-#[tokio::test]
-async fn brain_error_during_local_review_reports_error_without_cancelling_review() {
-    type BrainFeed = futures::channel::mpsc::UnboundedSender<Result<BrainEvent, ModelError>>;
-    struct FailBrain {
-        tx: Arc<std::sync::Mutex<Option<BrainFeed>>>,
-    }
-    impl deskdive::models::Brain for FailBrain {
-        fn open(
-            &self,
-            _ctx: Ctx,
-            _input: deskdive::models::Input<BrainInput>,
-        ) -> deskdive::models::Output<BrainEvent> {
-            let (tx, rx) = futures::channel::mpsc::unbounded();
-            *self.tx.lock().unwrap() = Some(tx);
-            Box::pin(rx)
-        }
-    }
-    let io = Arc::new(Harness::default());
-    let brain_tx = Arc::new(std::sync::Mutex::new(None));
-    let control = start_control(
-        config(),
-        io.clone(),
-        io.clone(),
-        None,
-        ModelBundle {
-            decider: Arc::new(NoopDecider),
-            speech: io.clone(),
-            brain: Arc::new(FailBrain {
-                tx: brain_tx.clone(),
-            }),
-            motor: io.clone(),
-            verify: io.clone(),
-            capabilities: io.capabilities,
-        },
-    )
-    .await
-    .unwrap();
-    control.command("open".into()).await.unwrap();
-    until_state(&control, SessionState::Running).await;
-    while brain_tx.lock().unwrap().is_none() {
-        tokio::task::yield_now().await;
-    }
-    let id = review(&control, delete()).await;
-    let mut events = control.events().await.unwrap();
-    brain_tx
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .unbounded_send(Err(ModelError::Transport("network dropped".into())))
-        .unwrap();
-    assert!(matches!(
-        events.recv().await,
-        Ok(SessionEvent::Error(msg)) if msg.contains("network dropped")
-    ));
-    assert_eq!(
-        control.status().await.unwrap().state,
-        SessionState::Reviewing
-    );
-    assert!(matches!(
-        click_confirm(&io, &control, id).await,
-        Ok(ResultMsg::AppliedUnverified { .. })
-    ));
-    assert_eq!(io.applied.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -4419,7 +3299,7 @@ async fn brain_finished_preserves_active_microphone_recognizer() {
     mic.unbounded_send(vec![3]).unwrap();
     until_inputs(&io, 2).await;
     let (_, brain) = io.brains.lock().unwrap()[0].clone();
-    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    brain.unbounded_send(BrainEvent::UtteranceComplete).unwrap();
     until_state(&control, SessionState::Listening).await;
     assert_eq!(io.microphones.lock().unwrap().len(), 1);
     assert!(!io.speech_tokens.lock().unwrap()[0].is_cancelled());
@@ -4519,7 +3399,10 @@ async fn brain_eof_during_playback_preserves_active_microphone_recognizer() {
         tokio::task::yield_now().await;
     }
     assert!(!io.speech_tokens.lock().unwrap()[0].is_cancelled());
-    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    assert_eq!(
+        control.status().await.unwrap().state,
+        SessionState::Listening
+    );
 
     gate.notify_waiters();
     until_state(&control, SessionState::Listening).await;
@@ -4558,7 +3441,7 @@ async fn duplex_quiet_mic_stays_listening_and_voiced_pcm_carries_recent_preroll(
     );
 
     let (_, brain) = io.brains.lock().unwrap()[0].clone();
-    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    brain.unbounded_send(BrainEvent::UtteranceComplete).unwrap();
     until_state(&control, SessionState::Listening).await;
     let mic = io.microphones.lock().unwrap().last().unwrap().clone();
     mic.unbounded_send([vec![12; 300], vec![19; 4_800]].concat())
@@ -4727,7 +3610,7 @@ impl deskdive::models::Brain for GatedDuplex {
             .inspect(move |event| {
                 if matches!(event, Ok(BrainEvent::EpochStarted { .. })) {
                     assert!(projection.as_ref().unwrap().latest().is_some());
-                } else if matches!(event, Ok(BrainEvent::Finished)) {
+                } else if matches!(event, Ok(BrainEvent::UtteranceComplete)) {
                     finished.add_permits(1);
                 } else if matches!(event, Ok(BrainEvent::TextDelta(_))) {
                     text_read.add_permits(1);
@@ -4781,7 +3664,7 @@ fn queue_text(duplex: &GatedDuplex, status: &ControlStatus, ids: std::ops::Range
 }
 
 #[tokio::test]
-async fn overflow_nack_follows_all_nine_executed_tools() {
+async fn task_seam_burst_of_ten_tools_preserves_order_without_overflow_nacks() {
     let io = duplex_harness();
     let (duplex, control) = GatedDuplex::start_responsive(io.clone()).await;
     let mut input = duplex.input.lock().unwrap().take().unwrap();
@@ -4801,25 +3684,29 @@ async fn overflow_nack_follows_all_nine_executed_tools() {
     ));
     timeout(Duration::from_secs(2), async {
         assert!(matches!(input.next().await, Some(BrainInput::Text(_))));
-        assert!(matches!(input.next().await, Some(BrainInput::Observation { .. })));
+        assert!(matches!(
+            input.next().await,
+            Some(BrainInput::Observation { .. })
+        ));
         for id in 1..=10 {
             let Some(BrainInput::ToolResult { command_id, result }) = input.next().await else {
                 panic!("missing tool result {id}");
             };
             assert_eq!(command_id, format!("command-{id}"));
-            if id == 10 {
-                assert!(matches!(result, ResultMsg::Nack { reason, .. } if reason == "Too many queued updates"));
-            } else {
-                assert!(matches!(result, ResultMsg::Verified(_)));
-            }
-            assert!(matches!(input.next().await, Some(BrainInput::Observation { .. })));
+            assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
+            assert!(matches!(
+                input.next().await,
+                Some(BrainInput::Observation { .. })
+            ));
         }
-    }).await.unwrap();
-    assert_eq!(io.applied.lock().unwrap().len(), 9);
+    })
+    .await
+    .unwrap();
+    assert_eq!(io.applied.lock().unwrap().len(), 10);
 }
 
 #[tokio::test]
-async fn runaway_queue_pauses_after_32_waiting_tools() {
+async fn task_seam_backpressure_keeps_stop_available_at_32_queued_tools() {
     let io = duplex_harness();
     let (duplex, control) = GatedDuplex::start(io.clone()).await;
     let status = control.status().await.unwrap();
@@ -4828,17 +3715,14 @@ async fn runaway_queue_pauses_after_32_waiting_tools() {
         update: Update::Ready(Action::Text("slow".into())),
     }));
     until_logged(&io, "holding").await;
-    let mut session = control.events().await.unwrap();
-    queue_text(&duplex, &status, 2..=33);
-    duplex.events.push(Ok(BrainEvent::TextDelta("full".into())));
-    duplex.until_text_read().await;
-    queue_text(&duplex, &status, 34..=34);
-    assert!(
-        matches!(timeout(Duration::from_secs(2), session.recv()).await.unwrap(),
-        Ok(SessionEvent::Error(reason)) if reason == "Too many queued updates")
-    );
-    until_state(&control, SessionState::Paused).await;
+    queue_text(&duplex, &status, 2..=35);
+    for _ in 0..40 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    control.stop().await.unwrap();
     assert!(io.tokens.lock().unwrap()[0].is_cancelled());
+    assert!(io.applied.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -4852,8 +3736,8 @@ async fn two_finished_markers_bind_queued_tools_to_turn_three() {
         update: Update::Ready(Action::Text("slow".into())),
     }));
     until_logged(&io, "holding").await;
-    duplex.events.push(Ok(BrainEvent::Finished));
-    duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.events.push(Ok(BrainEvent::UtteranceComplete));
+    duplex.events.push(Ok(BrainEvent::UtteranceComplete));
     queue_text(&duplex, &status, 2..=3);
     for (id, turn_id) in [(2, 3), (3, 2)] {
         duplex.events.push(Ok(BrainEvent::ToolWithdrawn {
@@ -4862,7 +3746,7 @@ async fn two_finished_markers_bind_queued_tools_to_turn_three() {
         }));
     }
     duplex.events.push(Ok(withdraw(first.command_id)));
-    duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.events.push(Ok(BrainEvent::UtteranceComplete));
     duplex.read_single_result().await;
     until_state(&control, SessionState::Listening).await;
     assert!(matches!(io.applied.lock().unwrap().as_slice(),
@@ -4885,7 +3769,7 @@ async fn finished_then_interrupted_binds_the_replacement_tool_to_turn_three() {
         until_logged(&io, "holding").await;
         let token = io.tokens.lock().unwrap().last().unwrap().clone();
         if turn_id == 1 {
-            duplex.events.push(Ok(BrainEvent::Finished));
+            duplex.events.push(Ok(BrainEvent::UtteranceComplete));
             duplex.events.push(Ok(BrainEvent::Interrupted));
         } else {
             duplex.events.push(Ok(BrainEvent::ToolWithdrawn {
@@ -4919,7 +3803,7 @@ async fn late_tool_withdrawal_preserves_newer_playing_and_queued_audio() {
             assert_eq!(next_played(&mut played).await, vec![1]);
             duplex.events.push(Ok(BrainEvent::Audio(vec![11])));
         }
-        duplex.events.push(Ok(BrainEvent::Finished));
+        duplex.events.push(Ok(BrainEvent::UtteranceComplete));
         duplex.events.push(Ok(BrainEvent::Audio(vec![2])));
         if !old_playing {
             assert_eq!(next_played(&mut played).await, vec![2]);
@@ -4934,7 +3818,7 @@ async fn late_tool_withdrawal_preserves_newer_playing_and_queued_audio() {
         duplex.release_audio.add_permits(1);
         assert_eq!(next_played(&mut played).await, vec![3]);
         duplex.release_audio.add_permits(1);
-        duplex.events.push(Ok(BrainEvent::Finished));
+        duplex.events.push(Ok(BrainEvent::UtteranceComplete));
         until_state(&control, SessionState::Listening).await;
         assert!(io.applied.lock().unwrap().is_empty());
     }
@@ -4956,7 +3840,7 @@ async fn withdrawal_flushes_submitted_audio_only_while_its_turn_owns_the_sink() 
         for sample in 1..=playing_turn {
             io.trace.lock().unwrap().clear();
             if sample == 2 {
-                duplex.events.push(Ok(BrainEvent::Finished));
+                duplex.events.push(Ok(BrainEvent::UtteranceComplete));
             }
             duplex.events.push(Ok(BrainEvent::Audio(vec![sample])));
             assert_eq!(next_played(&mut played).await, vec![sample]);
@@ -5002,7 +3886,7 @@ async fn duplex_interruptions_and_brain_errors_preempt_work_and_playback() {
         assert_eq!(
             after.state,
             if is_error {
-                SessionState::Paused
+                SessionState::Listening
             } else {
                 SessionState::Running
             }
@@ -5019,7 +3903,7 @@ async fn duplex_interruptions_and_brain_errors_preempt_work_and_playback() {
 }
 
 #[tokio::test]
-async fn fresh_cancellation_after_barge_in_pauses_before_a_replacement_frame() {
+async fn fresh_cancellation_after_barge_in_works_before_a_replacement_frame() {
     use deskdive::models::{ConnectionId, brain::history::EpochId};
     let io = duplex_harness();
     let (duplex, control) = GatedDuplex::start(io.clone()).await;
@@ -5042,14 +3926,14 @@ async fn fresh_cancellation_after_barge_in_pauses_before_a_replacement_frame() {
         envelope: opening,
         update: Update::Cancelled("cancel".into()),
     }));
-    until_state(&control, SessionState::Paused).await;
+    until_state(&control, SessionState::Listening).await;
     assert!(io.applied.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn brain_stop_and_cancel_preempt_a_held_actuator() {
     for (update, state) in [
-        (Update::Cancelled("cancel".into()), SessionState::Paused),
+        (Update::Cancelled("cancel".into()), SessionState::Listening),
         (Update::Ready(Action::Stop), SessionState::Terminated),
     ] {
         let io = duplex_harness();
@@ -5069,27 +3953,8 @@ async fn brain_stop_and_cancel_preempt_a_held_actuator() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn remote_interruption_cannot_clear_local_review() {
-    let io = duplex_harness();
-    let (duplex, control) = GatedDuplex::start(io.clone()).await;
-    duplex.events.push(Ok(BrainEvent::Update {
-        envelope: envelope(&control.status().await.unwrap()),
-        update: delete(),
-    }));
-    let waiting = until_state(&control, SessionState::Reviewing).await;
-    duplex.events.push(Ok(BrainEvent::Interrupted));
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    assert_eq!(control.status().await.unwrap(), waiting);
-    control
-        .cancel_review(waiting.review_id.unwrap())
-        .await
-        .unwrap();
-    assert!(io.applied.lock().unwrap().is_empty());
-}
-
 #[tokio::test]
-async fn cancellation_of_reviewed_delete_matches_only_the_original_tool_and_frame() {
+async fn cancellation_during_actuation_checks_frame_and_scene() {
     let io = duplex_harness();
     let control = io.start().await;
     control.command("manage files".into()).await.unwrap();
@@ -5100,20 +3965,12 @@ async fn cancellation_of_reviewed_delete_matches_only_the_original_tool_and_fram
     events
         .unbounded_send(BrainEvent::Update {
             envelope: origin.clone(),
-            update: delete(),
+            update: Update::Ready(Action::Text("slow".into())),
         })
         .unwrap();
-    let review = until_state(&control, SessionState::Reviewing).await;
-    let held = io.actuator.lock().await;
-    io.confirm(review.review_id.unwrap());
-    let active = until_state(&control, SessionState::Running).await;
-    assert_ne!(active.observation_id, origin.observation_id);
+    until_logged(&io, "holding").await;
     let cancel = Update::Cancelled("cancel".into());
     for wrong in [
-        Envelope {
-            command_id: "other".into(),
-            ..origin.clone()
-        },
         Envelope {
             observation_id: Some(999),
             ..origin.clone()
@@ -5137,8 +3994,7 @@ async fn cancellation_of_reviewed_delete_matches_only_the_original_tool_and_fram
     timeout(Duration::from_secs(2), ctx.cancellation_token.cancelled())
         .await
         .unwrap();
-    drop(held);
-    until_state(&control, SessionState::Paused).await;
+    until_state(&control, SessionState::Listening).await;
     assert!(io.applied.lock().unwrap().is_empty());
 }
 
@@ -5187,7 +4043,7 @@ async fn full_brain_input_allows_barge_in_and_prioritizes_feedback_over_recent_a
             assert!(matches!(
                 input.next().await,
                 Some(BrainInput::ToolResult {
-                    result: ResultMsg::Executed { .. },
+                    result: ResultMsg::AppliedUnverified { .. },
                     ..
                 })
             ));
@@ -5250,7 +4106,9 @@ async fn simultaneous_finished_and_speech_keep_the_recognizer_and_start_a_new_tu
         until_inputs(&io, 2).await;
         let mic = io.microphones.lock().unwrap()[0].clone();
         let (ctx, events) = io.brains.lock().unwrap()[0].clone();
-        events.unbounded_send(BrainEvent::Finished).unwrap();
+        events
+            .unbounded_send(BrainEvent::UtteranceComplete)
+            .unwrap();
         mic.unbounded_send(if final_text { vec![3] } else { voiced_onset() })
             .unwrap();
         timeout(Duration::from_secs(2), async {
@@ -5322,7 +4180,7 @@ async fn terminal_deferred_withdrawal_preserves_only_already_completed_steps() {
                     update: Update::Cancelled("withdrawn".into()),
                 }
             }));
-            duplex.events.push(Ok(BrainEvent::Finished));
+            duplex.events.push(Ok(BrainEvent::UtteranceComplete));
             timeout(Duration::from_secs(2), duplex.finished.acquire())
                 .await
                 .unwrap()
@@ -5354,7 +4212,7 @@ async fn withdrawal_cancels_an_inflight_dry_run_preview() {
     let io = Arc::new(Harness::default());
     let control = io
         .start_with_config(ControlConfig {
-            execution_mode: ExecutionMode::DryRun,
+            task_kind: TaskKind::Plan,
             ..config()
         })
         .await;
@@ -5378,7 +4236,7 @@ async fn withdrawal_cancels_an_inflight_dry_run_preview() {
         .unwrap();
     until_logged(&io, "preview queued").await;
     brain.unbounded_send(withdraw(header.command_id)).unwrap();
-    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    brain.unbounded_send(BrainEvent::UtteranceComplete).unwrap();
     drop(held);
     let outcome = timeout(Duration::from_secs(2), terminal)
         .await
@@ -5396,7 +4254,7 @@ async fn withdrawing_a_committed_preview_allows_the_next_turn_before_ack() {
     let io = Arc::new(Harness::default());
     let control = io
         .start_with_config(ControlConfig {
-            execution_mode: ExecutionMode::DryRun,
+            task_kind: TaskKind::Plan,
             ..config()
         })
         .await;
@@ -5416,7 +4274,7 @@ async fn withdrawing_a_committed_preview_allows_the_next_turn_before_ack() {
     // Queue the second turn while the first receipt is still outstanding.
     let second = envelope(&control.status().await.unwrap());
     io.trace.lock().unwrap().clear();
-    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    brain.unbounded_send(BrainEvent::UtteranceComplete).unwrap();
     brain.unbounded_send(preview(second.clone(), 0.75)).unwrap();
     brain.unbounded_send(withdraw(first.command_id)).unwrap();
     until_logged(&io, "release").await;
@@ -5467,68 +4325,6 @@ async fn terminal_stop_during_an_inflight_job_is_stopped() {
 }
 
 #[tokio::test]
-async fn terminal_interrupted_post_click_capture_preserves_the_review_receipt() {
-    for stop in [false, true] {
-        let io = Arc::new(Harness::default());
-        let control = io
-            .start_with_config(ControlConfig {
-                execution_mode: ExecutionMode::StepConfirm,
-                ..config()
-            })
-            .await;
-        let handle = control.clone();
-        let terminal = tokio::spawn(async move {
-            handle
-                .command_with_origin(CommandOrigin::Cli, "inspect".into())
-                .await
-        });
-        until_inputs(&io, 2).await;
-        let (_, brain) = io.brains.lock().unwrap()[0].clone();
-        let header = envelope(&control.status().await.unwrap());
-        brain
-            .unbounded_send(BrainEvent::Update {
-                envelope: header.clone(),
-                update: query_click("inbox"),
-            })
-            .unwrap();
-        let review = until_state(&control, SessionState::Reviewing).await;
-        let mut outcomes = control.review_outcomes();
-        let held = io.actuator.lock().await;
-        io.confirm(review.review_id.unwrap());
-        until_state(&control, SessionState::Running).await;
-        io.stall_capture.store(true, Ordering::Relaxed);
-        drop(held);
-        until_logged(&io, "capturing").await;
-        if stop {
-            control.stop().await.unwrap();
-        } else {
-            brain.unbounded_send(withdraw(header.command_id)).unwrap();
-            brain.unbounded_send(BrainEvent::Finished).unwrap();
-        }
-        let result = timeout(Duration::from_secs(2), terminal)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(result, CommandOutcome::AppliedUnverified);
-        let (id, result) = timeout(Duration::from_secs(2), outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(Some(id), review.review_id);
-        let message = result.unwrap();
-        assert_eq!(message.wire_payload()["retryable"], false);
-        assert!(
-            matches!(message, ResultMsg::AppliedUnverified { receipt, .. }
-            if receipt.observation_id == io.applied.lock().unwrap()[0].0)
-        );
-        assert_eq!(io.applied.lock().unwrap().len(), 1);
-        assert_eq!(control.status().await.unwrap().observation_id, None);
-        assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
-    }
-}
-
-#[tokio::test]
 async fn stop_during_client_post_click_capture_returns_non_retryable_receipt() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
@@ -5568,7 +4364,7 @@ async fn terminal_withdrawal_of_sole_active_tool_is_cancelled() {
         .unwrap();
     until_logged(&io, "holding").await;
     brain.unbounded_send(withdraw(header.command_id)).unwrap();
-    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    brain.unbounded_send(BrainEvent::UtteranceComplete).unwrap();
     assert_eq!(
         timeout(Duration::from_secs(2), outcome)
             .await
@@ -5614,7 +4410,7 @@ async fn terminal_stream_cancellation_and_failure_have_distinct_outcomes() {
                 .unwrap(),
             expected
         );
-        assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+        assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
     }
 }
 
@@ -5630,7 +4426,7 @@ async fn terminal_retirement_does_not_wait_for_unread_microphone_audio() {
         .events
         .push(Ok(BrainEvent::TextDelta("heard".into())));
     duplex.until_text_read().await;
-    duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.events.push(Ok(BrainEvent::UtteranceComplete));
     until_state(&control, SessionState::Listening).await;
     assert!(matches!(input.next().await, Some(BrainInput::Audio(pcm)) if pcm == [9]));
 }
@@ -5644,7 +4440,7 @@ async fn terminal_feedback_must_be_consumed_even_without_backpressure() {
         let mut events = control.events().await.unwrap();
         let held = io.actuator.lock().await;
         queue_text(&duplex, &control.status().await.unwrap(), 1..=1);
-        duplex.events.push(Ok(BrainEvent::Finished));
+        duplex.events.push(Ok(BrainEvent::UtteranceComplete));
         duplex.finished.acquire().await.unwrap().forget();
         drop(held);
         until_logged(&io, "apply").await;
@@ -5691,7 +4487,7 @@ async fn terminal_output_only_waits_for_playback_to_drain() {
     duplex.events.push(Ok(BrainEvent::Audio(vec![1])));
     duplex.release_audio.add_permits(1);
     until_logged(&io, "audio submitted").await;
-    duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.events.push(Ok(BrainEvent::UtteranceComplete));
     duplex.finished.acquire().await.unwrap().forget();
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
     assert!(!terminal.is_finished());
@@ -5719,7 +4515,7 @@ async fn finished_waits_for_backpressured_feedback_until_delivery_or_disconnect(
             mic.unbounded_send(vec![9]).unwrap();
         }
         queue_text(&duplex, &status, 1..=1);
-        duplex.events.push(Ok(BrainEvent::Finished));
+        duplex.events.push(Ok(BrainEvent::UtteranceComplete));
         timeout(Duration::from_secs(2), duplex.finished.acquire())
             .await
             .unwrap()
@@ -5745,7 +4541,7 @@ async fn finished_waits_for_backpressured_feedback_until_delivery_or_disconnect(
                 assert!(matches!(
                     input.next().await,
                     Some(BrainInput::ToolResult {
-                        result: ResultMsg::Executed { .. },
+                        result: ResultMsg::AppliedUnverified { .. },
                         ..
                     })
                 ));
@@ -5769,7 +4565,7 @@ async fn finished_socket_still_handles_interruption_during_playback() {
     duplex.events.push(Ok(BrainEvent::Audio(vec![4])));
     assert_eq!(next_played(&mut played).await, vec![4]);
     io.trace.lock().unwrap().clear();
-    duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.events.push(Ok(BrainEvent::UtteranceComplete));
     duplex.events.push(Ok(BrainEvent::Interrupted));
     until_logged(&io, "flush").await;
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
@@ -5804,7 +4600,7 @@ async fn duplex_finished_waits_for_work_and_playback_in_either_order() {
         duplex
             .events
             .push(Ok(BrainEvent::TextDelta("queued".into())));
-        duplex.events.push(Ok(BrainEvent::Finished));
+        duplex.events.push(Ok(BrainEvent::UtteranceComplete));
         duplex.until_text_read().await;
         // Reading the text proves both tools arrived. Allow the owner to check
         // for an immediately queued withdrawal before dispatching the first one.
@@ -5881,7 +4677,7 @@ async fn duplex_finished_waits_for_work_and_playback_in_either_order() {
             assert!(matches!(
                 input.next().await,
                 Some(BrainInput::ToolResult {
-                    result: ResultMsg::Executed { .. },
+                    result: ResultMsg::AppliedUnverified { .. },
                     ..
                 })
             ));
@@ -6109,126 +4905,6 @@ async fn instant_commands_use_the_desktop_and_leave_brain_for_other_prompts() {
     );
 }
 
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn instant_urls_use_the_native_launcher_and_require_destructive_review() {
-    use std::{env, fs, os::unix::fs::PermissionsExt};
-
-    const LOG: &str = "DESKDIVE_TEST_INSTANT_URL_LOG";
-    let Some(log) = env::var_os(LOG) else {
-        // Give only this test process a fake xdg-open, with no browser or network.
-        let dir = tempfile::tempdir().unwrap();
-        let launcher = dir.path().join("xdg-open");
-        fs::write(
-            &launcher,
-            concat!(
-                "#!/bin/sh\n",
-                "[ \"$#\" -eq 1 ] || exit 1\n",
-                "[ \"$1\" != \"https://example.com/delete/fail\" ] || exit 7\n",
-                "printf '%s\\n' \"$1\" >> \"$DESKDIVE_TEST_INSTANT_URL_LOG\"\n",
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-        let output = tokio::process::Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "instant_urls_use_the_native_launcher_and_require_destructive_review",
-                "--nocapture",
-            ])
-            .env("PATH", dir.path())
-            .env(LOG, dir.path().join("urls"))
-            .output()
-            .await
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    };
-
-    let io = duplex_harness();
-    let control = io.start().await;
-    control
-        .command("open https://example.com".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        control.status().await.unwrap().state,
-        SessionState::Listening
-    );
-    control
-        .command("open https://example.com/delete".into())
-        .await
-        .unwrap();
-    let waiting = control.status().await.unwrap();
-    assert_eq!(waiting.state, SessionState::Reviewing);
-    assert!(
-        click_confirm(&io, &control, waiting.review_id.unwrap() + 1)
-            .await
-            .is_err()
-    );
-    assert_eq!(control.status().await.unwrap(), waiting);
-    assert_eq!(fs::read_to_string(&log).unwrap(), "https://example.com\n");
-    assert!(matches!(
-        control.command("clear".into()).await,
-        Err(ControlError::Blocked(SessionState::Reviewing))
-    ));
-    io.confirm(waiting.review_id.unwrap());
-    until_state(&control, SessionState::Listening).await;
-    assert_eq!(
-        fs::read_to_string(&log).unwrap(),
-        "https://example.com\nhttps://example.com/delete\n"
-    );
-    control
-        .command("open https://example.com/delete/fail".into())
-        .await
-        .unwrap();
-    let waiting = control.status().await.unwrap();
-    let mut events = control.events().await.unwrap();
-    io.confirm(waiting.review_id.unwrap());
-    timeout(Duration::from_secs(2), async {
-        let mut failed = false;
-        loop {
-            match events.recv().await.unwrap() {
-                SessionEvent::Error(message) => {
-                    assert!(message.contains("open_url failed"), "{message}");
-                    failed = true;
-                }
-                SessionEvent::State(SessionState::Listening) => {
-                    assert!(failed);
-                    break;
-                }
-                _ => {}
-            }
-        }
-    })
-    .await
-    .unwrap();
-    // A matching id does not authorize a different foreground window.
-    control
-        .command("open https://example.com/pay".into())
-        .await
-        .unwrap();
-    let review = control.status().await.unwrap().review_id.unwrap();
-    io.window.store(1, Ordering::Relaxed);
-    assert_eq!(
-        click_confirm(&io, &control, review).await.unwrap(),
-        ResultMsg::Failed(ERR_DRIFT_CANCELLED.into())
-    );
-    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-    assert_eq!(
-        fs::read_to_string(&log).unwrap(),
-        "https://example.com\nhttps://example.com/delete\n"
-    );
-    assert!(io.brains.lock().unwrap().is_empty());
-    assert!(io.goals.lock().unwrap().is_empty());
-    assert!(io.checks.lock().unwrap().is_empty());
-}
-
 #[tokio::test]
 async fn closing_brain_input_does_not_suppress_interruption_during_a_held_job() {
     let io = duplex_harness();
@@ -6284,25 +4960,25 @@ async fn trailing_silence_after_voiced_pcm_does_not_restart_a_finished_dialogue(
     mic.unbounded_send(vec![0; 4_800]).unwrap();
     until_inputs(&io, 4).await;
     let (_, events) = io.brains.lock().unwrap()[0].clone();
-    events.unbounded_send(BrainEvent::Finished).unwrap();
+    events
+        .unbounded_send(BrainEvent::UtteranceComplete)
+        .unwrap();
     until_state(&control, SessionState::Listening).await;
     assert_eq!(io.brains.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn cancelling_a_queued_or_stale_other_tool_leaves_the_confirmed_action_running() {
+async fn cancelling_a_queued_or_stale_other_tool_leaves_the_active_action_running() {
     let io = duplex_harness();
     let (duplex, control) = GatedDuplex::start(io.clone()).await;
     let mut input = duplex.input.lock().unwrap().take().unwrap();
+    let held = io.actuator.lock().await;
     let mut origin = envelope(&control.status().await.unwrap());
     origin.command_id = "tool-a".into();
     duplex.events.push(Ok(BrainEvent::Update {
         envelope: origin.clone(),
         update: delete(),
     }));
-    let review = until_state(&control, SessionState::Reviewing).await;
-    let held = io.actuator.lock().await;
-    io.confirm(review.review_id.unwrap());
     until_state(&control, SessionState::Running).await;
 
     let mut queued = origin.clone();
@@ -6323,7 +4999,7 @@ async fn cancelling_a_queued_or_stale_other_tool_leaves_the_confirmed_action_run
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
 
     drop(held);
-    duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.events.push(Ok(BrainEvent::UtteranceComplete));
     assert!(
         matches!(timeout(Duration::from_secs(2), session.recv()).await.unwrap(), Ok(SessionEvent::Text(text)) if text == "still-running")
     );
@@ -6338,7 +5014,7 @@ async fn cancelling_a_queued_or_stale_other_tool_leaves_the_confirmed_action_run
             input.next().await,
             Some(BrainInput::ToolResult {
                 command_id,
-                result: ResultMsg::Executed { .. },
+                result: ResultMsg::AppliedUnverified { .. },
             }) if command_id == "tool-a"
         ));
         assert!(matches!(
@@ -6382,7 +5058,7 @@ async fn cancelling_a_fragmented_queued_tool_after_finished_drops_all_fragments_
             update,
         }));
     }
-    duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.events.push(Ok(BrainEvent::UtteranceComplete));
     timeout(Duration::from_secs(2), duplex.finished.acquire())
         .await
         .unwrap()
@@ -6425,7 +5101,7 @@ async fn cancelling_the_last_deferred_live_call_after_job_completion_finishes_th
     let status = control.status().await.unwrap();
     let held = io.actuator.lock().await;
     queue_text(&duplex, &status, 1..=2);
-    duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.events.push(Ok(BrainEvent::UtteranceComplete));
     timeout(Duration::from_secs(2), duplex.finished.acquire())
         .await
         .unwrap()
@@ -6497,7 +5173,7 @@ impl deskdive::models::Brain for WakingBrain {
                 .compare_exchange(3, 4, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                return Poll::Ready(Some(Ok(BrainEvent::Finished)));
+                return Poll::Ready(Some(Ok(BrainEvent::UtteranceComplete)));
             }
             ordinary_polls.fetch_add(1, Ordering::SeqCst);
             Poll::Pending
@@ -6633,7 +5309,7 @@ impl deskdive::models::Brain for CoopBrain {
                 {
                     tx.try_send(Ok(cancel.lock().unwrap().take().expect("withdrawal")))
                         .unwrap();
-                    tx.try_send(Ok(BrainEvent::Finished)).unwrap();
+                    tx.try_send(Ok(BrainEvent::UtteranceComplete)).unwrap();
                     while tokio::task::coop::has_budget_remaining() {
                         match brx.poll_recv(cx) {
                             Poll::Ready(Some(())) => {}
@@ -6759,44 +5435,21 @@ async fn exhausted_coop_budget_cancellation_still_beats_draining_a_queued_tool()
 }
 
 #[tokio::test]
-async fn excess_unconsumed_tool_feedback_emits_error_and_pauses() {
+async fn task_seam_feedback_drains_without_a_task_step_cap() {
     let io = duplex_harness();
     let (duplex, control) = GatedDuplex::start_responsive(io.clone()).await;
-    let _input = duplex.input.lock().unwrap().take().unwrap();
-    let mut session = control.events().await.unwrap();
+    let mut input = duplex.read_opening().await;
     let base = control.status().await.unwrap();
-    timeout(Duration::from_secs(4), async {
-        for seq in 1..=96 {
-            if control.status().await.unwrap().state == SessionState::Paused {
-                break;
-            }
-            let mut header = envelope(&base);
-            header.observation_id = None;
-            header.seq = seq;
-            header.command_id = format!("cmd-{seq}");
-            duplex.events.push(Ok(BrainEvent::Update {
-                envelope: header,
-                update: Update::Ready(Action::Text(format!("t-{seq}"))),
-            }));
-            while io.applied.lock().unwrap().len() < seq as usize
-                && control.status().await.unwrap().state != SessionState::Paused
-            {
-                tokio::task::yield_now().await;
-            }
+    queue_text(&duplex, &base, 1..=100);
+    timeout(Duration::from_secs(10), async {
+        for id in 1..=100 {
+            assert!(matches!(input.next().await, Some(BrainInput::ToolResult { command_id, result: ResultMsg::Verified(_) })
+                if command_id == format!("command-{id}")));
+            assert!(matches!(input.next().await, Some(BrainInput::Observation { .. })));
         }
-        loop {
-            match session.recv().await.unwrap() {
-                SessionEvent::Error(reason) => {
-                    assert_eq!(reason, "Too many pending responses");
-                    break;
-                }
-                _ => continue,
-            }
-        }
-    })
-    .await
-    .unwrap();
-    until_state(&control, SessionState::Paused).await;
+    }).await.unwrap();
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    assert_eq!(io.applied.lock().unwrap().len(), 100);
 }
 
 #[tokio::test]
@@ -6871,7 +5524,7 @@ async fn ambient_noise_adapts_speech_onset_floor_and_real_speech_opens_brain() {
 }
 
 #[tokio::test]
-async fn interrupted_or_failed_brain_during_review_flushes_playback_while_preserving_review() {
+async fn interrupted_or_failed_brain_during_dispatch_flushes_playback() {
     for fail in [false, true] {
         let io = duplex_harness();
         let (duplex, control) = GatedDuplex::start(io.clone()).await;
@@ -6883,9 +5536,9 @@ async fn interrupted_or_failed_brain_during_review_flushes_playback_while_preser
         let status = control.status().await.unwrap();
         duplex.events.push(Ok(BrainEvent::Update {
             envelope: envelope(&status),
-            update: delete(),
+            update: Update::Ready(Action::Text("slow".into())),
         }));
-        let review = until_state(&control, SessionState::Reviewing).await;
+        until_logged(&io, "holding").await;
 
         io.trace.lock().unwrap().clear();
         if fail {
@@ -6898,12 +5551,15 @@ async fn interrupted_or_failed_brain_during_review_flushes_playback_while_preser
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(
             control.status().await.unwrap().state,
-            SessionState::Reviewing
+            if fail {
+                SessionState::Listening
+            } else {
+                SessionState::Running
+            }
         );
         assert!(played.try_recv().is_err());
 
-        io.confirm(review.review_id.unwrap());
-        until_state(&control, SessionState::Paused).await;
+        assert!(io.tokens.lock().unwrap()[0].is_cancelled());
         assert!(io.applied.lock().unwrap().is_empty());
     }
 }
@@ -6918,7 +5574,7 @@ async fn dialogue_stays_alive_for_barge_in_while_audio_is_playing_after_finished
 
     duplex.playing.store(true, Ordering::Relaxed);
     duplex.release_audio.add_permits(1);
-    duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.events.push(Ok(BrainEvent::UtteranceComplete));
     timeout(Duration::from_secs(2), duplex.finished.acquire())
         .await
         .unwrap()
@@ -6973,7 +5629,7 @@ async fn excessive_queued_audio_fails_turn_and_flushes_playback() {
     })
     .await
     .unwrap();
-    until_state(&control, SessionState::Paused).await;
+    until_state(&control, SessionState::Listening).await;
     assert!(io.trace.lock().unwrap().contains(&"flush"));
 }
 
@@ -6988,7 +5644,7 @@ async fn first_voiced_packets_after_playback_drain_are_not_lost_to_retiring_dial
 
     duplex.playing.store(true, Ordering::Relaxed);
     duplex.release_audio.add_permits(1);
-    duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.events.push(Ok(BrainEvent::UtteranceComplete));
     timeout(Duration::from_secs(2), duplex.finished.acquire())
         .await
         .unwrap()
@@ -7183,23 +5839,17 @@ async fn voice_tab_switch_from_listening_retires_generation() {
 }
 
 #[tokio::test]
-async fn review_deferred_audio_stays_fifo_when_new_audio_arrives_during_confirmed_job() {
+async fn audio_stays_fifo_when_new_audio_arrives_during_a_job() {
     let io = duplex_harness();
     let (duplex, control) = GatedDuplex::start(io.clone()).await;
     let mut played = duplex.played.stream();
+    let held = io.actuator.lock().await;
     let status = control.status().await.unwrap();
     duplex.events.push(Ok(BrainEvent::Update {
         envelope: envelope(&status),
         update: delete(),
     }));
-    let review = until_state(&control, SessionState::Reviewing).await;
-
     duplex.events.push(Ok(BrainEvent::Audio(vec![1])));
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    assert!(played.try_recv().is_err());
-
-    let held = io.actuator.lock().await;
-    io.confirm(review.review_id.unwrap());
     until_state(&control, SessionState::Running).await;
 
     duplex.events.push(Ok(BrainEvent::Audio(vec![2])));
@@ -7209,7 +5859,7 @@ async fn review_deferred_audio_stays_fifo_when_new_audio_arrives_during_confirme
 
     drop(held);
     duplex.release_audio.add_permits(1);
-    duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.events.push(Ok(BrainEvent::UtteranceComplete));
     duplex.read_single_result().await;
     until_state(&control, SessionState::Listening).await;
 }
@@ -7310,21 +5960,6 @@ async fn windows_browser_classes_require_a_browser_title_for_local_shortcuts() {
     }
 }
 
-async fn click_confirm(
-    io: &support::Harness,
-    control: &ControlHandle,
-    id: u64,
-) -> Result<ResultMsg, Arc<deskdive::control::ControlError>> {
-    let mut outcomes = control.review_outcomes();
-    io.confirm(id);
-    let (attempt, result) = tokio::time::timeout(Duration::from_secs(3), outcomes.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(attempt, id);
-    result
-}
-
 #[tokio::test]
 async fn switching_to_standard_during_dry_run_admission_never_actuates_the_tail() {
     let key = ActionBlockStep::PressKey {
@@ -7337,18 +5972,14 @@ async fn switching_to_standard_during_dry_run_admission_never_actuates_the_tail(
         let io = Arc::new(Harness::default());
         let control = io
             .start_with_config(ControlConfig {
-                action_block_enabled: true,
-                execution_mode: ExecutionMode::DryRun,
+                task_kind: TaskKind::Plan,
                 ..config()
             })
             .await;
         io.stall_capture.store(true, Ordering::Relaxed);
         let switch = async {
             until_logged(&io, "capturing").await;
-            control
-                .set_execution_mode(ExecutionMode::Standard)
-                .await
-                .unwrap();
+            control.set_task_kind(TaskKind::Run).await.unwrap();
             io.stall_capture.store(false, Ordering::Relaxed);
             io.resume_capture.notify_one();
         };
@@ -7370,7 +6001,7 @@ async fn dry_run_locates_and_returns_the_numbered_hud_preview_without_actuating(
     io.capture_only.store(true, Ordering::Relaxed);
     let control = io
         .start_with_config(ControlConfig {
-            execution_mode: ExecutionMode::DryRun,
+            task_kind: TaskKind::Plan,
             ..config()
         })
         .await;
@@ -7385,7 +6016,7 @@ async fn dry_run_locates_and_returns_the_numbered_hud_preview_without_actuating(
     assert_eq!(preview.step_index.unwrap().get(), 1);
     assert_eq!(
         io.preview_surface.presentation(),
-        HudPresentation::DryRun(vec![preview])
+        HudPresentation::Plan(vec![preview])
     );
     assert!(matches!(
         io.goals.lock().unwrap().as_slice(),
@@ -7414,7 +6045,7 @@ async fn dry_run_locates_and_returns_the_numbered_hud_preview_without_actuating(
         ));
         assert_eq!(
             io.preview_surface.presentation(),
-            HudPresentation::DryRun(vec![])
+            HudPresentation::Plan(vec![])
         );
     }
     assert!(io.applied.lock().unwrap().is_empty());
@@ -7422,20 +6053,13 @@ async fn dry_run_locates_and_returns_the_numbered_hud_preview_without_actuating(
 }
 
 #[tokio::test]
-async fn changed_pixels_or_invalid_locations_cannot_authorize_a_query() {
+async fn invalid_locations_cannot_authorize_a_query() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
-    let id = review(&control, query_click("Delete")).await;
-    io.pixel.store(200, Ordering::Relaxed);
-    assert_eq!(
-        click_confirm(&io, &control, id).await.unwrap(),
-        ResultMsg::Failed(ERR_DRIFT_CANCELLED.into())
-    );
-    assert_eq!(io.goals.lock().unwrap().len(), 1);
-    control.resume().await.unwrap();
+    let before = control.observe(Default::default()).await.unwrap();
     *io.motor_events.lock().unwrap() = Some(vec![
         MotorEvent::Target {
-            observation_id: 3,
+            observation_id: before.observation_id,
             point: NormPoint { x: 1.1, y: 0.5 },
             bounds: None,
         },
@@ -7449,50 +6073,6 @@ async fn changed_pixels_or_invalid_locations_cannot_authorize_a_query() {
     ));
     assert!(control.status().await.unwrap().review_id.is_none());
     assert!(io.applied.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn review_listens_for_early_stop_but_spoken_confirmation_has_no_authority() {
-    use deskdive::models::SpeechEvent::*;
-    let recorder = Recorder::listening(false);
-    let control = recorder.start().await;
-    review(&control, delete()).await;
-    recorder.recognition.push(Ok(Partial("confirm".into())));
-    recorder.recognition.push(Ok(Final("confirm".into())));
-    recorder.recognition.push(Ok(Partial("stop".into())));
-    until_state(&control, SessionState::Terminated).await;
-    assert!(recorder.io.applied.lock().unwrap().is_empty());
-    assert!(recorder.io.brains.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn russian_speech_can_stop_or_pause_review_but_never_approve_it() {
-    use SessionState::{Paused, Terminated};
-    use deskdive::models::SpeechEvent::{Final, Partial};
-
-    for (event, expected) in [
-        (Partial("СТОП!".into()), Terminated),
-        (Final("Остановись.".into()), Terminated),
-        (Partial("ЭКСТРЕННАЯ ОСТАНОВКА".into()), Terminated),
-        (Final("отмена".into()), Paused),
-        (Partial("ОТМЕНИ".into()), Paused),
-        (Final("Отменить!".into()), Paused),
-    ] {
-        let recorder = Recorder::listening(false);
-        let control = recorder.start().await;
-        let id = review(&control, delete()).await;
-        for word in ["подтвердить", "подтверждаю", "да"] {
-            recorder.recognition.push(Ok(Partial(word.into())));
-            recorder.recognition.push(Ok(Final(word.into())));
-        }
-        tokio::task::yield_now().await;
-        assert_eq!(control.status().await.unwrap().review_id, Some(id));
-        recorder.recognition.push(Ok(event));
-        let status = until_state(&control, expected).await;
-        assert!(status.review_id.is_none());
-        assert!(recorder.io.applied.lock().unwrap().is_empty());
-        assert!(recorder.io.brains.lock().unwrap().is_empty());
-    }
 }
 
 #[tokio::test]
@@ -7697,9 +6277,6 @@ async fn streaming_previews_skip_addressability_and_only_finals_reach_the_decide
         fn verify_frames(&self, ctx: Ctx, input: VerifyFramesInput) -> Decision<Verdict> {
             NoopDecider.verify_frames(ctx, input)
         }
-        fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation> {
-            NoopDecider.risk_escalation(ctx, input)
-        }
         fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict> {
             NoopDecider.rerank_candidates(ctx, input)
         }
@@ -7793,7 +6370,7 @@ async fn streaming_previews_skip_addressability_and_only_finals_reach_the_decide
             && line.label(deskdive::i18n::Locale::En).is_some_and(|s| !s.is_empty() && s.chars().count() <= 96))));
     io.brains.lock().unwrap()[0]
         .1
-        .unbounded_send(BrainEvent::Finished)
+        .unbounded_send(BrainEvent::UtteranceComplete)
         .unwrap();
     until_state(&control, SessionState::Listening).await;
     // Local verbatim input never becomes a user message for addressability.
@@ -7917,9 +6494,6 @@ async fn standalone_transcript_distinguishes_ignored_failed_and_retired_speech()
         }
         fn verify_frames(&self, ctx: Ctx, input: VerifyFramesInput) -> Decision<Verdict> {
             NoopDecider.verify_frames(ctx, input)
-        }
-        fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation> {
-            NoopDecider.risk_escalation(ctx, input)
         }
         fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict> {
             NoopDecider.rerank_candidates(ctx, input)
@@ -8047,7 +6621,7 @@ async fn wake_words_with_local_decider_do_not_drop_stripped_command() {
         BrainInput::Text(text) if text == "click Save"
     ));
     recorder.recognition.push(Ok(Final("取消".into())));
-    until_state(&control, SessionState::Paused).await;
+    until_state(&control, SessionState::Listening).await;
 }
 
 async fn aggregate_control(
@@ -8172,124 +6746,44 @@ async fn hud_editing_remember_returns_to_active_state() {
 }
 
 #[tokio::test]
-async fn noop_overlay_refuses_confirmation_gated_actions_outside_mcp() {
-    use deskdive::{overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
-
+async fn noop_overlay_does_not_change_native_or_model_authority() {
     let io = Arc::new(Harness::default());
     let control = io
-        .start_with_overlay(
-            ControlConfig {
-                action_block_enabled: true,
-                ..config()
-            },
-            Arc::new(NoopOverlay::new()),
-        )
+        .start_with_overlay(config(), Arc::new(deskdive::overlay::NoopOverlay::new()))
         .await;
-
-    // Direct non-MCP submission fails fast before entering Reviewing.
     let direct = submit(&control, delete()).await.unwrap();
-    assert_eq!(direct, ResultMsg::Failed(ERR_REVIEW_UNAVAILABLE.into()));
+    assert!(matches!(direct, ResultMsg::AppliedUnverified { .. }));
     let status = control.status().await.unwrap();
     assert_eq!(status.state, SessionState::Ready);
     assert!(status.review_id.is_none());
-
-    // Action block containing a destructive step aborts cleanly with the same error.
-    let block = ActionBlock::new(vec![ActionBlockStep::PressKey {
-        chord: vec!["Delete".into()],
-    }])
-    .unwrap();
-    let block_result = submit(&control, Update::Block(block)).await.unwrap();
-    assert!(matches!(
-        block_result,
-        ResultMsg::Block(BlockOutcome::Aborted {
-            completed_steps: 0,
-            planned_steps: 1,
-            state: SessionState::Ready,
-            ref reason,
-        }) if reason == ERR_REVIEW_UNAVAILABLE
-    ));
-    assert!(control.status().await.unwrap().review_id.is_none());
-
-    // Non-MCP Brain turn tool call also receives Failed instead of entering Reviewing.
-    control.command("remove it".into()).await.unwrap();
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    control.command("manage files".into()).await.unwrap();
     until_inputs(&io, 2).await;
-    let offset = io.brain_inputs.lock().unwrap().len();
-    let id = queue_brain_update(&io, &control, delete()).await;
-    until_inputs(&io, offset + 1).await;
     assert!(matches!(
-        &io.brain_inputs.lock().unwrap()[offset],
-        BrainInput::ToolResult {
-            command_id,
-            result: ResultMsg::Failed(reason),
-        } if command_id == &id && reason == ERR_REVIEW_UNAVAILABLE
+        brain_submit(&io, &control, delete()).await,
+        ResultMsg::AppliedUnverified { .. }
     ));
-    let status = control.status().await.unwrap();
-    assert_ne!(status.state, SessionState::Reviewing);
-    assert!(status.review_id.is_none());
-    assert!(io.applied.lock().unwrap().is_empty());
-
-    // Subsequent safe action still executes normally.
-    let safe = submit(&control, Update::Ready(Action::Text("safe".into())))
-        .await
-        .unwrap();
-    assert!(matches!(safe, ResultMsg::AppliedUnverified { .. }));
-    assert!(matches!(
-        io.applied.lock().unwrap().as_slice(),
-        [(_, Primitive::Text(text))] if text == "safe"
-    ));
-    control.stop().await.unwrap();
+    assert_eq!(io.applied.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
-async fn noop_overlay_step_confirm_refuses_safe_action_without_entering_reviewing() {
-    use deskdive::{overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
+async fn noop_overlay_allows_verified_followups_in_the_same_block() {
+    use deskdive::overlay::NoopOverlay;
 
-    let io = Arc::new(Harness::default());
+    let io = Arc::new(Harness {
+        timestamp_on_capture: true,
+        ..Default::default()
+    });
     let control = io
-        .start_with_overlay(
-            ControlConfig {
-                execution_mode: ExecutionMode::StepConfirm,
-                ..config()
-            },
-            Arc::new(NoopOverlay::new()),
-        )
+        .start_with_overlay(config(), Arc::new(NoopOverlay::new()))
         .await;
     let mut events = control.events().await.unwrap();
-
-    let result = submit(&control, Update::Ready(Action::Text("safe".into())))
-        .await
-        .unwrap();
-    assert_eq!(result, ResultMsg::Failed(ERR_REVIEW_UNAVAILABLE.into()));
-    let status = control.status().await.unwrap();
-    assert_eq!(status.state, SessionState::Ready);
-    assert!(status.review_id.is_none());
-    assert!(io.applied.lock().unwrap().is_empty());
-    while let Ok(event) = events.try_recv() {
-        assert!(!matches!(
-            event,
-            SessionEvent::State(SessionState::Reviewing)
-        ));
+    let frame = io.observe(Default::default()).await.unwrap();
+    for i in 1..=4 {
+        let mut sample = frame.clone();
+        Arc::make_mut(&mut sample.frame).get_pixel_mut(31, 23).0[1] = i * 50;
+        io.observations.lock().unwrap().push_back(sample);
     }
-    control.stop().await.unwrap();
-}
-
-#[tokio::test]
-async fn noop_overlay_mixed_action_block_aborts_on_destructive_step_without_reviewing() {
-    use deskdive::{overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
-
-    let io = Arc::new(Harness::default());
-    let control = io
-        .start_with_overlay(
-            ControlConfig {
-                action_block_enabled: true,
-                ..config()
-            },
-            Arc::new(NoopOverlay::new()),
-        )
-        .await;
-    let mut events = control.events().await.unwrap();
-    control.observe(Default::default()).await.unwrap();
-    io.pixel.store(37, Ordering::Relaxed);
 
     let block = ActionBlock::new(vec![
         ActionBlockStep::TypeText {
@@ -8306,16 +6800,11 @@ async fn noop_overlay_mixed_action_block_aborts_on_destructive_step_without_revi
     let result = submit(&control, Update::Block(block)).await.unwrap();
     assert!(matches!(
         result,
-        ResultMsg::Block(BlockOutcome::Aborted {
-            completed_steps: 1,
-            planned_steps: 2,
-            state,
-            ref reason,
-        }) if state != SessionState::Reviewing && reason == ERR_REVIEW_UNAVAILABLE
+        ResultMsg::Block(BlockOutcome::Completed { completed_steps: 3 })
     ));
     assert!(matches!(
         io.applied.lock().unwrap().as_slice(),
-        [(_, Primitive::Text(text))] if text == "first"
+        [(_, Primitive::Text(text)), (_, Primitive::Key { .. }), (_, Primitive::Text(tail))] if text == "first" && tail == "tail"
     ));
     let status = control.status().await.unwrap();
     assert_eq!(status.state, SessionState::Ready);
@@ -8330,91 +6819,22 @@ async fn noop_overlay_mixed_action_block_aborts_on_destructive_step_without_revi
 }
 
 #[tokio::test]
-async fn noop_overlay_refusal_does_not_leave_stale_review_observation() {
-    use deskdive::{desktop::FakeDesktop, overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
-
+async fn noop_overlay_still_rejects_stale_observations() {
     let io = Arc::new(Harness::default());
-    let desktop = Arc::new(FakeDesktop::new());
-    desktop.set_active_window(None);
-    let control = start_control(
-        config(),
-        desktop.clone(),
-        Arc::new(NoopOverlay::new()),
-        Some(io.clone()),
-        ModelBundle {
-            decider: Arc::new(NoopDecider),
-            speech: io.clone(),
-            brain: io.clone(),
-            motor: io.clone(),
-            verify: io.clone(),
-            capabilities: io.capabilities,
-        },
-    )
-    .await
-    .unwrap();
-
-    control.command("edit".into()).await.unwrap();
-    until_inputs(&io, 2).await;
-    let refused_obs = control.status().await.unwrap().observation_id;
-    assert_eq!(refused_obs, Some(1));
-
-    // FakeDesktop has no active window, so single Backspace captures frame 2 before refusal.
-    let offset = io.brain_inputs.lock().unwrap().len();
-    let backspace_id = queue_brain_update(
-        &io,
-        &control,
-        Update::Ready(Action::Key {
-            chord: vec!["Backspace".into()],
-        }),
-    )
-    .await;
-    until_inputs(&io, offset + 2).await;
+    let control = io
+        .start_with_overlay(config(), Arc::new(deskdive::overlay::NoopOverlay::new()))
+        .await;
+    control.observe(Default::default()).await.unwrap();
+    let old = envelope(&control.status().await.unwrap());
     assert!(matches!(
-        &io.brain_inputs.lock().unwrap()[offset],
-        BrainInput::ToolResult {
-            command_id,
-            result: ResultMsg::Failed(reason),
-        } if command_id == &backspace_id && reason == ERR_REVIEW_UNAVAILABLE
+        control.submit(old.clone(), delete()).await.unwrap(),
+        ResultMsg::AppliedUnverified { .. }
     ));
-    let after_refusal = control.status().await.unwrap();
-    assert_ne!(after_refusal.observation_id, refused_obs);
-    assert!(desktop.recorded().is_empty());
-
-    // Action::Wait bypasses admission, keeping review_observation untouched if it had leaked.
-    let wait_envelope = envelope(&after_refusal);
-    let brain = io.brains.lock().unwrap().last().unwrap().1.clone();
-    brain
-        .unbounded_send(BrainEvent::Update {
-            envelope: wait_envelope.clone(),
-            update: Update::Ready(Action::Wait(Duration::from_secs(60))),
-        })
-        .unwrap();
-    timeout(Duration::from_secs(2), async {
-        while control.status().await.unwrap().next_seq <= wait_envelope.seq {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let stale_cancel = Envelope {
-        observation_id: refused_obs,
-        ..wait_envelope
-    };
-    brain
-        .unbounded_send(BrainEvent::Update {
-            envelope: stale_cancel.clone(),
-            update: Update::Cancelled("cancel".into()),
-        })
-        .unwrap();
-    assert!(matches!(
-        control
-            .submit(stale_cancel, Update::Cancelled("cancel".into()))
-            .await
-            .unwrap(),
-        ResultMsg::Nack { ref reason, .. } if reason == "Stale observation"
-    ));
-    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
-    control.stop().await.unwrap();
+    assert!(
+        matches!(control.submit(old, delete()).await.unwrap(), ResultMsg::Nack { reason, .. }
+        if reason == "Stale observation")
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
 }
 
 struct FocusDesktopWrapper {
@@ -8951,62 +7371,6 @@ async fn focus_window_recaptures_when_focus_shifts_during_window_enumeration() {
     assert_eq!(observed_ids, ["0x10", "0x20", "0x10"]);
 }
 
-#[tokio::test(start_paused = true)]
-async fn slow_capture_and_card_presentation_leave_the_full_physical_review_window() {
-    use deskdive::overlay::{Overlay, OverlayError, PresentationSlot, Scene};
-    struct SlowHud(Arc<Harness>);
-    impl Overlay for SlowHud {
-        fn presentation_slot(&self) -> &PresentationSlot {
-            self.0.presentation_slot()
-        }
-        fn supports_confirmation(&self) -> bool {
-            true
-        }
-        fn present(&self, scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>> {
-            Box::pin(async move {
-                if matches!(scene.pill, PillState::Reviewing(_))
-                    && self
-                        .0
-                        .scenes
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .all(|s| !matches!(s.pill, PillState::Reviewing(_)))
-                {
-                    tokio::time::sleep(Duration::from_secs(6)).await;
-                }
-                self.0.present(scene).await
-            })
-        }
-        fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>> {
-            Overlay::events(&*self.0)
-        }
-        fn hide_for_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
-            Box::pin(async {
-                tokio::time::sleep(Duration::from_secs(6)).await;
-                Ok(())
-            })
-        }
-        fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
-            self.0.restore_after_capture()
-        }
-    }
-    let io = Arc::new(Harness::default());
-    let control = io
-        .start_with_overlay(config(), Arc::new(SlowHud(io.clone())))
-        .await;
-    let id = review(&control, delete()).await;
-    assert_eq!(
-        io.last_review().deadline,
-        Instant::now() + config().review_timeout
-    );
-    tokio::time::advance(config().review_timeout - Duration::from_millis(1)).await;
-    assert_eq!(control.status().await.unwrap().review_id, Some(id));
-    tokio::time::advance(Duration::from_millis(1)).await;
-    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-    assert!(io.applied.lock().unwrap().is_empty());
-}
-
 mod m1 {
     use super::*;
     use deskdive::{
@@ -9078,66 +7442,26 @@ mod m1 {
     }
 
     #[tokio::test]
-    async fn unattended_dispatches_both_bands_without_a_review_or_approval() {
+    async fn repeat_refusal_batch_and_screen_progress_limits_are_separate() {
+        let cfg = config();
         let io = Arc::new(Harness::default());
-        let mut cfg = settings();
-        cfg.review_policy = ReviewPolicy::Unattended;
-        assert!(cfg.policy.allowed_apps.is_empty());
-        let control = io.start_with_config(cfg).await;
-        let outcomes = control.review_outcomes();
-        let enter = Update::Ready(Action::Key {
-            chord: vec!["Enter".into()],
-        });
-        for update in [enter, delete()] {
-            let result = submit(&control, update).await.unwrap();
-            assert!(
-                matches!(result, ResultMsg::AppliedUnverified { .. }),
-                "{result:?}"
-            );
-            assert_eq!(control.status().await.unwrap().review_id, None);
-        }
-        assert_eq!(io.applied.lock().unwrap().len(), 2);
-        assert!(outcomes.is_empty());
-        assert!(
-            !io.scenes
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|s| matches!(s.pill, PillState::Reviewing(_)))
-        );
-        let mut dispatched = 0;
-        for fact in facts(&control).await {
-            match fact {
-                Fact::ReviewSettled { .. } => panic!("unexpected review"),
-                Fact::ActuationSettled {
-                    dispatch, evidence, ..
-                } => {
-                    assert_eq!(dispatch, DispatchDisposition::Dispatched);
-                    assert_eq!(evidence.reviewed, None);
-                    assert_eq!(evidence.rechecked, None);
-                    dispatched += 1;
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(dispatched, 2);
-    }
-
-    #[tokio::test]
-    async fn unattended_keeps_repeat_refusal_batch_and_screen_progress_limits_separate() {
-        let cfg = ControlConfig {
-            review_policy: ReviewPolicy::Unattended,
-            ..config()
-        };
-        let io = Arc::new(Harness::default());
-        let control = start(cfg.clone(), Arc::new(AdvancingDesktop(io.clone())), &io).await;
+        let control = start(
+            cfg.clone(),
+            Arc::new(CornerTickDesktop::new(io.clone())),
+            &io,
+        )
+        .await;
         control.command("repeat".into()).await.unwrap();
         until_inputs(&io, 2).await;
-        let action = delete();
+        let action = Update::Ready(Action::Click {
+            target: Target::Point(NormPoint { x: 0.25, y: 0.5 }),
+            button: MouseButton::Left,
+            count: 1,
+        });
         let mut refused = 0;
         for _ in 0..3 {
             let result = brain_submit(&io, &control, action.clone()).await;
-            assert!(matches!(result, ResultMsg::Verified(_)));
+            assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
             ResultMsg::check_refused_batch(&mut refused, [(&action, &result)]).unwrap();
         }
         let read = Update::Ready(Action::Inspect { target: None });
@@ -9158,7 +7482,7 @@ mod m1 {
         assert_eq!(io.applied.lock().unwrap().len(), 3);
         assert_eq!(control.status().await.unwrap().state, SessionState::Running);
 
-        // Three distinct dispatched actions with identical frames pause the Owner.
+        // A run of ineffective inputs never pauses the Session.
         let io = Arc::new(Harness::default());
         let control = io.start_with_config(cfg).await;
         let mut refused = 0;
@@ -9173,8 +7497,8 @@ mod m1 {
         assert_eq!(refused, 0);
         assert_eq!(io.applied.lock().unwrap().len(), 3);
         let status = control.status().await.unwrap();
-        assert_eq!(status.state, SessionState::Paused);
-        assert_eq!(status.pause_cause, Some(PauseCause::NoProgress));
+        assert_eq!(status.state, SessionState::Ready);
+        assert_eq!(status.pause_cause, None);
     }
 
     #[derive(Default)]
@@ -9433,11 +7757,13 @@ mod m1 {
     async fn streaming_drag_checks_the_action_and_pickup_before_moving() {
         for rule in ["denied_actions", "denied_apps", "allowed_apps"] {
             let mut cfg = settings();
-            cfg.review_policy = ReviewPolicy::Unattended;
             match rule {
-                "denied_actions" => cfg.policy.denied_actions.push(policy::ActionClass::Drag),
-                "denied_apps" => cfg.policy.denied_apps.push("Editor".into()),
-                _ => cfg.policy.allowed_apps.push("Files".into()),
+                "denied_actions" => cfg
+                    .boundaries
+                    .blocked_actions
+                    .push(policy::ActionClass::Drag),
+                "denied_apps" => cfg.boundaries.blocked_apps.push("Editor".into()),
+                _ => cfg.boundaries.only_apps.push("Files".into()),
             }
             let (desktop, _, playing) = sampled_cross_app_drag(cfg).await;
             assert_eq!(
@@ -9562,29 +7888,18 @@ mod m1 {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn sampled_drag_cannot_bypass_denied_or_reviewed_scroll() {
-        for review in [false, true] {
-            let mut cfg = settings();
-            cfg.review_policy = ReviewPolicy::Unattended;
-            let actions = if review {
-                &mut cfg.policy.review_actions
-            } else {
-                &mut cfg.policy.denied_actions
-            };
-            actions.push(policy::ActionClass::Scroll);
-            let (desktop, control, playing) = sampled_cross_app_drag(cfg).await;
-            let _ = playing.await.unwrap();
-            assert!(matches!(
-                desktop.io.applied.lock().unwrap().last(),
-                Some((_, Primitive::Release { .. }))
-            ));
-            let expected = if review {
-                RefusalCode::ConfirmationUnavailable
-            } else {
-                RefusalCode::PolicyDenied
-            };
-            assert!(facts(&control).await.iter().any(|fact| matches!(fact, Fact::ActuationSettled {reason: Some(code), ..} if *code == expected)));
-        }
+    async fn sampled_drag_cannot_bypass_denied_scroll() {
+        let mut cfg = settings();
+        let actions = &mut cfg.boundaries.blocked_actions;
+        actions.push(policy::ActionClass::Scroll);
+        let (desktop, control, playing) = sampled_cross_app_drag(cfg).await;
+        let _ = playing.await.unwrap();
+        assert!(matches!(
+            desktop.io.applied.lock().unwrap().last(),
+            Some((_, Primitive::Release { .. }))
+        ));
+        let expected = RefusalCode::PolicyDenied;
+        assert!(facts(&control).await.iter().any(|fact| matches!(fact, Fact::ActuationSettled {reason: Some(code), ..} if *code == expected)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -9594,8 +7909,7 @@ mod m1 {
 
     async fn denied_travel(bursts: &[usize]) {
         let mut cfg = settings();
-        cfg.review_policy = ReviewPolicy::Unattended;
-        cfg.policy.denied_apps.push("Files".into());
+        cfg.boundaries.blocked_apps.push("Files".into());
         let (desktop, control, playing) = drag_bursts(cfg, bursts, 500, Duration::ZERO).await;
         let result = playing.await.unwrap();
         assert_eq!(
@@ -9638,9 +7952,8 @@ mod m1 {
         ] {
             let desktop = Arc::new(DragDesktop::default());
             let mut cfg = settings();
-            cfg.review_policy = ReviewPolicy::Unattended;
-            cfg.policy.allowed_apps = allowed.iter().map(|app| app.to_string()).collect();
-            cfg.policy.denied_apps = denied.iter().map(|app| app.to_string()).collect();
+            cfg.boundaries.only_apps = allowed.iter().map(|app| app.to_string()).collect();
+            cfg.boundaries.blocked_apps = denied.iter().map(|app| app.to_string()).collect();
             let owner = start(cfg, desktop.clone(), &desktop.io).await;
             let result = submit(&owner, cross_app_drag()).await.unwrap();
             if should_dispatch {
@@ -9668,37 +7981,6 @@ mod m1 {
                 )));
             }
         }
-    }
-
-    #[tokio::test]
-    async fn cross_app_drag_rechecks_the_destination_even_with_unchanged_pixels() {
-        let desktop = Arc::new(DragDesktop::default());
-        let mut cfg = settings();
-        cfg.execution_mode = ExecutionMode::StepConfirm;
-        cfg.review_policy = ReviewPolicy::Unattended;
-        // Both destinations are permitted, but only Files was presented for review.
-        cfg.policy.allowed_apps = vec!["Editor".into(), "Files".into(), "Mail".into()];
-        let owner = start(cfg, desktop.clone(), &desktop.io).await;
-        let id = review(&owner, cross_app_drag()).await;
-        let mut outcomes = owner.review_outcomes();
-        desktop.swapped.store(true, Ordering::SeqCst);
-        desktop.io.confirm(id);
-        let (_, result) = timeout(Duration::from_secs(2), outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            result.unwrap(),
-            ResultMsg::Failed(ERR_DRIFT_CANCELLED.into())
-        );
-        assert!(desktop.io.applied.lock().unwrap().is_empty());
-        assert!(facts(&owner).await.iter().any(|f| matches!(
-            f,
-            Fact::ActuationSettled {
-                dispatch: DispatchDisposition::NotDispatched,
-                ..
-            }
-        )));
     }
 
     async fn interrupted_double_click() -> (ControlHandle, Arc<FakeDesktop>) {
@@ -9776,12 +8058,7 @@ mod m1 {
             .lock()
             .unwrap()
             .extend([CheckResult::Matched, CheckResult::Changed]);
-        let c = io
-            .start_with_config(ControlConfig {
-                action_block_enabled: true,
-                ..settings()
-            })
-            .await;
+        let c = io.start_with_config(ControlConfig { ..settings() }).await;
         let block = ActionBlock::new(vec![
             ActionBlockStep::Move {
                 target: Target::Point(POINT),
@@ -9821,104 +8098,26 @@ mod m1 {
         );
     }
 
-    #[tokio::test]
-    async fn moved_review_target_preserves_pause_cause_and_zero_presses() {
-        let io = Arc::new(Harness::default());
-        let c = io
-            .start_with_config(ControlConfig {
-                execution_mode: ExecutionMode::StepConfirm,
-                ..settings()
-            })
-            .await;
-        let id = review(&c, click(1)).await;
-        io.pixel.store(255, Ordering::Relaxed);
-        let result = click_confirm(&io, &c, id).await.unwrap();
-        assert!(matches!(result, ResultMsg::Failed(_)));
-        assert_eq!(
-            c.status().await.unwrap().pause_cause,
-            Some(PauseCause::Review(ReviewRejection::TargetChanged))
-        );
-        assert!(io.applied.lock().unwrap().is_empty());
-    }
-
     #[tokio::test(start_paused = true)]
-    async fn motion_restarts_at_review_acceptance_even_with_the_card_visible() {
+    async fn task_seam_motion_and_keys_after_release_do_not_interrupt_capture() {
         let io = Arc::new(Harness::default());
         let c = io.start_with_config(settings()).await;
-        c.command("manage files".into()).await.unwrap();
-        until_inputs(&io, 2).await;
-        let edge = || io.physical(InputKind::Motion { dx: 6., dy: 0. });
-        edge();
-        queue_brain_update(&io, &c, delete()).await;
-        let review = until_state(&c, SessionState::Reviewing).await;
-        io.retain_card.store(true, Ordering::Relaxed);
-        edge();
-        edge();
-        assert_eq!(c.status().await.unwrap().state, SessionState::Reviewing);
+        c.observe(Default::default()).await.unwrap();
         io.stall_capture.store(true, Ordering::Relaxed);
-        io.confirm(review.review_id.unwrap());
+        let active = c.clone();
+        let submitted = tokio::spawn(async move { submit(&active, delete()).await });
         until_logged(&io, "capturing").await;
-        // Motion at the release instant belongs to the confirmation gesture.
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
         tokio::time::advance(Duration::from_millis(1)).await;
-        edge();
-        assert_eq!(c.status().await.unwrap().state, SessionState::Reviewing);
-        io.physical(InputKind::Motion { dx: 1., dy: 0. });
-        assert_eq!(
-            until_state(&c, SessionState::Paused).await.pause_cause,
-            Some(PauseCause::PhysicalTakeover)
-        );
+        io.physical(InputKind::Motion { dx: 35., dy: 0. });
+        io.physical(key("a"));
+        assert_eq!(c.status().await.unwrap().state, SessionState::Running);
         io.resume_capture.notify_one();
-        assert!(io.applied.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn motion_during_either_accepted_recheck_revokes_immediately_with_visible_card() {
-        for capture in 1..=2 {
-            let io = Arc::new(Harness::default());
-            let c = io.start_with_config(settings()).await;
-            let status = c.status().await.unwrap();
-            c.submit_with_owner(GrantOwner::Mcp, envelope(&status), delete())
-                .await
-                .unwrap();
-            let review = c.status().await.unwrap();
-            assert_eq!(review.grant_owner, Some(GrantOwner::Mcp));
-            io.retain_card.store(true, Ordering::Relaxed);
-            io.physical(InputKind::Motion { dx: 9., dy: 0. });
-            assert_eq!(c.status().await.unwrap().state, SessionState::Reviewing);
-            io.stall_capture.store(true, Ordering::Relaxed);
-            let mut outcomes = c.review_outcomes();
-            io.confirm(review.review_id.unwrap());
-            until_logged(&io, "capturing").await;
-            if capture == 2 {
-                io.trace.lock().unwrap().clear();
-                io.resume_capture.notify_one();
-                until_logged(&io, "capturing").await;
-            }
-            io.physical(InputKind::Button {
-                button: MouseButton::Left,
-                pressed: false,
-                on_overlay: false,
-            });
-            assert_eq!(c.status().await.unwrap().state, SessionState::Reviewing);
-            io.physical(InputKind::Motion { dx: 7., dy: 0. });
-            let paused = until_state(&c, SessionState::Paused).await;
-            assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
-            assert_eq!(paused.grant_owner, None);
-            assert!(paused.execution_epoch > review.execution_epoch);
-            assert!(deskdive::overlay::Overlay::active_trusted(io.as_ref()).is_some());
-            io.resume_capture.notify_one();
-            let (settled_review, outcome) = timeout(Duration::from_secs(1), outcomes.recv())
-                .await
-                .expect("taken-over review did not settle")
-                .unwrap();
-            assert_eq!(Some(settled_review), review.review_id);
-            assert!(!matches!(
-                outcome,
-                Ok(ResultMsg::Executed { .. } | ResultMsg::Verified(_))
-            ));
-            assert!(io.trace.lock().unwrap().contains(&"release"));
-            assert!(io.applied.lock().unwrap().is_empty());
-        }
+        assert!(matches!(
+            submitted.await.unwrap(),
+            Ok(ResultMsg::AppliedUnverified { .. })
+        ));
+        assert_eq!(c.status().await.unwrap().state, SessionState::Ready);
     }
 
     #[tokio::test(start_paused = true)]
@@ -9930,7 +8129,8 @@ mod m1 {
                 c.resume().await.unwrap();
             }
             let activated = Instant::now();
-            c.command("look at the screen".into()).await.unwrap();
+            io.trace.lock().unwrap().clear();
+            stall_input(&io, &c).await;
             let target = activated + Duration::from_millis(1950);
             tokio::time::advance(target.saturating_duration_since(Instant::now())).await;
             assert_eq!(Instant::now(), target);
@@ -9983,40 +8183,6 @@ mod m1 {
         );
         assert!(io.trace.lock().unwrap().contains(&"release"));
         assert!(io.applied.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn r3_confirming_release_does_not_cancel_accepted_review() {
-        let io = Arc::new(Harness::default());
-        let c = io.start_with_config(settings()).await;
-        let id = review(&c, delete()).await;
-        let mut outcomes = c.review_outcomes();
-        io.retain_card.store(true, Ordering::Relaxed);
-        io.stall_capture.store(true, Ordering::Relaxed);
-        io.physical(InputKind::Button {
-            button: MouseButton::Left,
-            pressed: true,
-            on_overlay: true,
-        });
-        io.confirm(id);
-        until_logged(&io, "capturing").await;
-        io.physical(InputKind::Button {
-            button: MouseButton::Left,
-            pressed: false,
-            on_overlay: false,
-        });
-        assert_eq!(c.status().await.unwrap().state, SessionState::Reviewing);
-        io.retain_card.store(false, Ordering::Relaxed);
-        io.stall_capture.store(false, Ordering::Relaxed);
-        io.resume_capture.notify_one();
-        let (settled, outcome) = timeout(Duration::from_secs(2), outcomes.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(settled, id);
-        assert!(matches!(outcome, Ok(ResultMsg::AppliedUnverified { .. })));
-        assert_eq!(io.applied.lock().unwrap().len(), 1);
-        assert_ne!(c.status().await.unwrap().state, SessionState::Paused);
     }
 
     #[tokio::test]
@@ -10073,7 +8239,7 @@ mod m1 {
             Arc::new(FakeDesktop::with_monitors(vec![left.clone(), monitor(0, "right")]).unwrap());
         let c = start(
             ControlConfig {
-                execution_mode: ExecutionMode::Guide,
+                task_kind: TaskKind::Guide,
                 ..settings()
             },
             d.clone(),
@@ -10083,6 +8249,7 @@ mod m1 {
         let capture = |id: &str| CaptureRequest {
             monitor_id: Some(id.into()),
             max_size: None,
+            full_desktop: false,
         };
         c.observe(capture("left")).await.unwrap();
         io.stall_canvas.store(true, Ordering::Relaxed);
@@ -10419,6 +8586,7 @@ mod m1 {
                 roi: None,
                 max_size: None,
                 since_observation_id: None,
+                full_desktop: false,
             })
             .await
             .unwrap()
@@ -10449,7 +8617,7 @@ mod m1 {
         use deskdive::host::SubmissionOutcome;
         let io = Arc::new(Harness::default());
         let mut cfg = settings();
-        cfg.execution_mode = ExecutionMode::DryRun;
+        cfg.task_kind = TaskKind::Plan;
         let c = start(cfg, io.clone(), &io).await;
         let ExternalReply::Registered(caps) = c.request(R::RegisterClient).await.unwrap() else {
             panic!()
@@ -10467,7 +8635,7 @@ mod m1 {
         let request = act(client, 1, observe(&c, client).await, workflow.clone());
         // Queue both controls in order before Owner polls the first step's job.
         let (result, switched) = tokio::join!(biased;
-            c.request(request), c.set_execution_mode(ExecutionMode::Standard)
+            c.request(request), c.set_task_kind(TaskKind::Run)
         );
         switched.unwrap();
         assert!(io.applied.lock().unwrap().is_empty());
@@ -10476,6 +8644,7 @@ mod m1 {
             if reply.outcome == SubmissionOutcome::Block(BlockOutcome::Planned { planned_steps: 2 }))
         );
         let fresh = act(client, 2, observe(&c, client).await, workflow);
+        io.pixel.store(100, Ordering::Relaxed);
         assert!(
             matches!(c.request(fresh).await.unwrap(), ExternalReply::Workflow { reply, .. }
             if reply.outcome == SubmissionOutcome::Block(BlockOutcome::Completed { completed_steps: 2 }))
@@ -10514,16 +8683,11 @@ mod m1 {
     }
 
     #[tokio::test]
-    async fn correlated_block_settles_landed_steps_before_no_progress_pause() {
+    async fn correlated_block_retains_landed_steps_at_the_task_limit() {
         use deskdive::host::SubmissionOutcome;
 
         let io = Arc::new(Harness::default());
-        let c = io
-            .start_with_config(ControlConfig {
-                action_block_enabled: true,
-                ..settings()
-            })
-            .await;
+        let c = io.start_with_config(ControlConfig { ..settings() }).await;
         let ExternalReply::Registered(caps) = c.request(R::RegisterClient).await.unwrap() else {
             panic!("expected registration")
         };
@@ -10537,7 +8701,7 @@ mod m1 {
             .unwrap(),
             ExternalReply::Result(RequestState::Begun(_))
         ));
-        // One unchanged action makes the pause fall in the middle of this block.
+        // One unchanged action reaches the task limit in the middle of this block.
         let first = ExternalAction::Update(Update::Ready(Action::Text("first".into())));
         assert!(matches!(
             c.request(act(client, 2, observe(&c, client).await, first)).await.unwrap(),
@@ -10561,10 +8725,7 @@ mod m1 {
             ExternalAction::Update(Update::Block(block)),
         );
         let result = c.request(request).await.unwrap();
-        assert_eq!(
-            c.status().await.unwrap().pause_cause,
-            Some(PauseCause::NoProgress)
-        );
+        assert_eq!(c.status().await.unwrap().pause_cause, None);
         let ExternalReply::Result(RequestState::Submitted(reply)) = &result else {
             panic!("expected a settled block, got {result:?}")
         };
@@ -10573,7 +8734,7 @@ mod m1 {
             SubmissionOutcome::Block(BlockOutcome::Aborted {
                 completed_steps: 2,
                 planned_steps: 1,
-                state: SessionState::Paused,
+                state: SessionState::Ready,
                 ..
             })
         ));
@@ -10791,7 +8952,7 @@ mod m1 {
                 assert!(!d.pressed.load(Ordering::SeqCst));
                 assert_eq!(d.releases.load(Ordering::SeqCst), 2);
             } else {
-                assert!(shutdown.elapsed() >= Duration::from_millis(250));
+                assert!(shutdown.elapsed() < Duration::from_millis(100));
                 assert_eq!(hold, HoldState::ReleasePending);
                 assert_eq!(d.releases.load(Ordering::SeqCst), 1);
             }
@@ -10831,7 +8992,14 @@ mod m1 {
         let shutdown = std::time::Instant::now();
         d.down.notify_one();
         c.stop().await.unwrap();
-        assert!(shutdown.elapsed() < Duration::from_millis(450));
+        assert!(shutdown.elapsed() < Duration::from_millis(100));
+        timeout(Duration::from_millis(450), async {
+            while d.releases.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(d.releases.load(Ordering::SeqCst), 2);
         assert_eq!(
             c.status().await.unwrap().supervision.unwrap().hold,
@@ -10856,7 +9024,9 @@ mod m1 {
                 }
             });
             result.unwrap();
-            assert!(shutdown.elapsed() < Duration::from_millis(250));
+            assert!(shutdown.elapsed() < Duration::from_millis(100));
+            tokio::time::advance(Duration::from_millis(50)).await;
+            tokio::task::yield_now().await;
             assert_eq!(d.releases.load(Ordering::SeqCst), 2);
             assert_eq!(
                 c.status().await.unwrap().supervision.unwrap().hold,
@@ -10907,7 +9077,7 @@ mod m1 {
             })
         };
         assert!(matches!(
-            c.request(act(client, 2, observation, hold(251)))
+            c.request(act(client, 2, observation, hold(1001)))
                 .await
                 .unwrap(),
             ExternalReply::Result(RequestState::Refused(_))
@@ -10987,49 +9157,21 @@ mod m1 {
         assert!(io.applied.lock().unwrap().is_empty());
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn policy_review_source_and_reason_reach_operator_status() {
-        let io = Arc::new(Harness::default());
-        let mut cfg = settings();
-        cfg.policy.external = Some(deskdive::config::ExternalPolicy {
-            program: "/bin/sh".into(),
-            args: vec![
-                "-c".into(),
-                r#"read -r request && echo '{"verdict":"require_review"}'"#.into(),
-            ],
-        });
-        let c = io.start_with_config(cfg).await;
-        submit(&c, click(1)).await.unwrap();
-        let status = c.status().await.unwrap();
-        assert_eq!(status.state, SessionState::Reviewing);
-        let supervision = status.supervision.unwrap();
-        assert_eq!(
-            serde_json::to_value(supervision.policy_reason).unwrap(),
-            serde_json::json!({"source":"external_evaluator","reason":"evaluator_requested"})
-        );
-        assert_eq!(
-            supervision.messages().next(),
-            Some(deskdive::i18n::MsgKey::PolicyReviewEvaluatorRequested)
-        );
-    }
-
-    #[tokio::test]
-    async fn policy_entry_floors_and_headless_refusal() {
+    async fn explicit_app_boundary_and_headless_input_authority() {
         let io = Arc::new(Harness {
             entry: Some(TextEntryEvidence::Unavailable),
             ..Default::default()
         });
         let mut cfg = settings();
-        cfg.policy.require_verified_non_protected_entry = true;
-        cfg.policy.allowed_apps = vec!["Other".into()];
+        cfg.boundaries.only_apps = vec!["Other".into()];
         let c = io.start_with_config(cfg).await;
         let paste = Update::Ready(Action::Key {
             chord: vec!["Shift".into(), "Insert".into()],
         });
         assert_eq!(
             submit(&c, paste).await.unwrap(),
-            ResultMsg::Failed("entry_evidence_required".into())
+            ResultMsg::Failed("policy_denied".into())
         );
         assert_eq!(
             submit(&c, click(1)).await.unwrap(),
@@ -11045,14 +9187,15 @@ mod m1 {
         let c = io
             .start_with_overlay(settings(), Arc::new(deskdive::overlay::NoopOverlay::new()))
             .await;
-        let failure = submit(&c, delete()).await.unwrap().wire_payload();
-        assert_eq!(failure["code"], "confirmation_unavailable");
-        assert_eq!(failure["executed"], false);
+        assert!(matches!(
+            submit(&c, delete()).await.unwrap(),
+            ResultMsg::AppliedUnverified { .. }
+        ));
         assert!(facts(&c).await.iter().any(|f| matches!(
             f,
             Fact::ActuationSettled {
-                dispatch: DispatchDisposition::NotDispatched,
-                reason: Some(RefusalCode::ConfirmationUnavailable),
+                dispatch: DispatchDisposition::Dispatched,
+                reason: None,
                 ..
             }
         )));
@@ -11083,7 +9226,7 @@ mod m1 {
             .collect();
         assert_eq!(proposals.len(), 1);
         assert!(events.iter().any(|f| matches!(f,
-            Fact::PolicyEvaluated { step, decision: PolicyDecision::Pass, .. } if step == proposals[0]
+            Fact::PolicyEvaluated { step, decision: BoundaryDecision::Allow, .. } if step == proposals[0]
         )));
         c.stop().await.unwrap();
 
@@ -11262,17 +9405,12 @@ mod m1 {
             Some(PauseCause::MonitorLost)
         );
         c.reconnect_monitor().await.unwrap();
-        assert!(c.resume().await.is_err());
-        edge();
         c.resume().await.unwrap();
         c.command("continue".into()).await.unwrap();
         edge();
         assert_eq!(c.status().await.unwrap().state, SessionState::Running);
         d.inject_physical(InputKind::Motion { dx: 1., dy: 0. });
-        assert_eq!(
-            c.status().await.unwrap().pause_cause,
-            Some(PauseCause::PhysicalTakeover)
-        );
+        assert_eq!(c.status().await.unwrap().pause_cause, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -11384,10 +9522,7 @@ mod m1 {
         d.inject_physical(InputKind::Motion { dx: 6., dy: 0. });
         assert_eq!(c.status().await.unwrap().state, SessionState::Running);
         d.inject_physical(InputKind::Motion { dx: 1., dy: 0. });
-        assert_eq!(
-            c.status().await.unwrap().pause_cause,
-            Some(PauseCause::PhysicalTakeover)
-        );
+        assert_eq!(c.status().await.unwrap().pause_cause, None);
         assert!(d.recorded().is_empty());
     }
 }
@@ -11417,14 +9552,58 @@ async fn third_clap_stops_a_non_brain_job_without_polling_the_recognizer() {
 }
 
 #[tokio::test]
-async fn brain_no_progress_preserves_the_pause_cause() {
+async fn task_seam_protected_entry_requires_local_resume_after_capture_drains() {
+    let io = Arc::new(Harness {
+        entry: Some(TextEntryEvidence::Protected),
+        ..Default::default()
+    });
+    let control = io.start().await;
+    let result = submit(&control, Update::Ready(Action::Text("private".into())))
+        .await
+        .unwrap();
+    assert!(matches!(result, ResultMsg::Failed(reason) if reason == "protected_entry"));
+    let paused = until_state(&control, SessionState::Paused).await;
+    assert!(
+        paused
+            .supervision
+            .unwrap()
+            .handoff
+            .unwrap()
+            .local_resume_required
+    );
+    assert!(paused.observation_id.is_none() && io.applied.lock().unwrap().is_empty());
+    assert!(control.resume().await.is_err());
+    timeout(Duration::from_secs(2), async {
+        while control
+            .status()
+            .await
+            .unwrap()
+            .supervision
+            .unwrap()
+            .handoff
+            .unwrap()
+            .handoff_ready
+            != Some(true)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(control.resume().await.is_err());
+    control.resume_local().await.unwrap();
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+}
+
+#[tokio::test]
+async fn task_seam_brain_no_progress_leaves_the_session_listening() {
     let io = duplex_harness();
     let (duplex, control) = GatedDuplex::connect(io).await;
     control.command("find the editor".into()).await.unwrap();
     duplex
         .events
         .push(Err(ModelError::NoProgress("refused".into())));
-    let status = until_state(&control, SessionState::Paused).await;
-    assert_eq!(status.pause_cause, Some(PauseCause::NoProgress));
+    let status = until_state(&control, SessionState::Listening).await;
+    assert_eq!(status.pause_cause, None);
     assert!(!status.error_pause);
 }

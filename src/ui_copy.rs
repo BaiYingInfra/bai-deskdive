@@ -25,3 +25,11 @@ pub const PHASE_DRAGGING: &str = "Dragging...";
 pub const PHASE_SCROLLING: &str = "Scrolling...";
 pub const PHASE_TYPING: &str = "Typing...";
 pub const PHASE_CHECKING: &str = "Checking...";
+pub const HINT_MCP_MOTION_EXEMPT: &str = "Pure pointer motion exempt during MCP Grant";
+pub const HINT_OBS_ALLOWLIST: &str =
+    "Observation allowlist active (desktop and taskbar default off)";
+pub const HINT_OBS_COVERAGE_INCOMPLETE: &str =
+    "Observation coverage incomplete on this platform. Capture withheld.";
+pub const HINT_DISPLAY_SWITCHED: &str = "Display changed. Refresh observations before acting.";
+pub const HINT_REVIEW_ENTER_LOCAL: &str =
+    "Bare Enter requires local confirmation under Standard policy.";

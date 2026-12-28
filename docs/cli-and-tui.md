@@ -1,20 +1,20 @@
 # CLI, TUI Console, MCP, and Foreground Agent Guide
 
-DeskDive `v0.5.0` provides an interactive terminal console (`deskdive ui`), scriptable CLI subcommands (including `events --jsonl` and `--json`), native MCP integration, and foreground agent sessions.
+DeskDive `v0.6.0` provides an interactive terminal console (`deskdive ui`), scriptable CLI subcommands (including `events --jsonl` and `--json`), native MCP integration, and foreground agent sessions.
 
 ## 1. Terminal console (`deskdive ui`)
 
 Run `deskdive ui` in any terminal (local or over SSH):
 
 - **First-run wizard** (when no `deskdive.toml` exists yet):
-  1. Choose interface language (auto-selects from your system locale across 8 languages: `en`, `zh-cn`, `ja`, `ko`, `es`, `pt-br`, `ru`, `de`).
+  1. Choose interface language (auto-selects from your system locale across 9 languages: `en`, `zh-cn`, `ja`, `ko`, `es`, `pt-br`, `ru`, `de`, `tr`).
   2. Pick a model provider preset or skip configuration for now.
   3. Choose an [execution mode](configuration.md#options-reference) (`Standard`, `Confirm each step`, `Dry run` or `Guide`). Press `c` to cycle through [pacing settings](configuration.md#pacing-grounding-and-hud-settings) and `Enter` to save.
 - **Four console views** (switch with `1`-`4` or `Tab`, exit with `q`):
   - **`1 Live`**: Resident daemon status, `[s] Start daemon`, typed pause reason when paused, active route, execution defaults, local recording toggle (`v`), transient path-free still-export notices, and most recent run.
   - **`2 Models`**: Manage named providers, assign the 5 roles (`Brain`, `Decide`, `Motor`, `Verify`, `Speech`), set credentials, and test reachability. When a shared provider omits a provider-level `model`, the detail pane displays `Model override`.
   - **`3 Activity`**: Recent 7-day execution history (`u` opens usage and estimated cost).
-  - **`4 System`**: Persistent preferences (8 locales, desktop HUD style/anchor/skin, execution mode, pacing, recording settings), memory browser (`g`), diagnostics (`h`), and session reset (`x`).
+  - **`4 System`**: Persistent preferences (9 locales, desktop HUD style/anchor/skin, execution mode, pacing, recording settings), memory browser (`g`), diagnostics (`h`), and session reset (`x`).
 
 The console shows the effective review policy, app scope and strict entry setting in a read-only summary, with the config path and a restart hint. Edit the [policy lists](./configuration.md#policy-rules-in-toml-v1) in a separate text editor. The TUI has no embedded TOML editor. An attached console can tighten execution mode but cannot relax review or provide a trusted local Resume.
 
@@ -117,9 +117,9 @@ deskdive config migrate --preview
 
 In `deskdive daemon status --json`, look for `status.instance.protocol_version` (`2`) and `status.session.supervision`. The latter reports `hud_visible`, `confirmation_available`, `frame_tap`, `hold` (`free` when idle) and `surface` (`native`, `external_capture` or `external_control`).
 
-The optional [`review` object](./host-protocol.md#review-status-in-ipc-v2) there shows `review_policy`, `app_scope`, `require_verified_non_protected_entry`, `local_resume_required` and `handoff_ready`. A missing object means unknown. Check again after an interruption. `hud_visible` alone does not imply `confirmation_available`.
+The optional compatibility [`handoff/review` object](./host-protocol.md#handoff-status-in-ipc-v2) exposes `handoff_ready`, `local_resume_required`, and `app_scope`. A missing object means unknown. Check again after an interruption.
 
-When an action requires local approval while trusted confirmation is unavailable, DeskDive fails closed with `confirmation_unavailable` rather than waiting indefinitely or weakening local review. Policy denials and evaluator reviews report typed reasons (`PolicyReason` / `ReviewSource` / `ReviewReason`). Note that while structured status JSON preserves `source` and `reason` verbatim, compact HUD/TUI badges may render generic reviewing text during active escalation.
+Boundary denials report typed `PolicyReason` values verbatim in structured status JSON. Use `deskdive stop` (or `SIGUSR1` on Unix) to halt active work immediately from another terminal.
 
 ## 4. Foreground agent sessions
 
@@ -150,17 +150,17 @@ DeskDive keeps the 6-tool MCP surface while enforcing `ExternalHost` registratio
 | `session_resume` | Read-only check that local control has resumed. It cannot clear a pause, stop, edit or pending review. |
 | `session_stop` | Halt automation, release held inputs immediately, and flush pending audio. |
 
-Use `--headless` to hide the HUD or `--hud auto` to tolerate a missing overlay. A headless Owner cannot confirm actions. With no usable display, Linux MCP can still offer tool discovery. See the [runtime matrix](./configuration.md#runtime-matrix).
+Use `--headless` to hide the HUD or `--hud auto` to tolerate a missing overlay. In headless mode, stop active work via `deskdive stop`, `SIGUSR1` (Unix), or physical `Esc` twice. With no usable display, Linux MCP can still offer tool discovery. See the [runtime matrix](./configuration.md#runtime-matrix).
 
 ### Single-acting lock (`runtime.lock`) and multi-directory hosts
 
-DeskDive allows at most one acting process per [runtime scope](./wayland.md#display-scoped-runtime) via a non-blocking advisory file lock at `~/.config/deskdive/run/runtime.lock` (or `run/x11-<display>/runtime.lock` on display-scoped local X11; `DesktopClaim`) so a single owner controls OS pointer/keyboard actuation and local safety gates. Non-acting execution modes (`dry_run` and `guide`) skip acquiring `runtime.lock`.
+DeskDive allows at most one acting process per [runtime scope](./wayland.md#display-scoped-runtime) via a non-blocking advisory file lock at `~/.config/deskdive/run/runtime.lock` (or `run/x11-<display>/runtime.lock` on display-scoped local X11; `DesktopClaim`) so a single owner controls OS pointer/keyboard actuation and explicit boundaries. Non-acting task kinds (`plan` and `guide`) skip acquiring `runtime.lock`.
 
 - **Standalone collision in multi-directory hosts**: When no resident `deskdive daemon` is running, `deskdive mcp` runs standalone without binding the local IPC listener and acquires `runtime.lock` directly. Multi-directory hosts that spawn separate stdio `deskdive mcp` processes per open workspace (for example, hosts without connection pooling or manual configs missing `"pool": true` or a fixed `cwd`) will collide on `runtime.lock`: the first acting process acquires the lock and extra instances fail fast with exit code `5` (`blocked`) and `DeskDive: Another acting DeskDive process already holds <path>/runtime.lock`.
 - **MCP `2026-07-28` pooling & legacy fallback**: `deskdive mcp` supports stateless `2026-07-28` (`server/discover`, opaque per-client `state_handle` returned by `desktop_observe`) alongside legacy `initialize` (`2024-11-05`, `2025-03-26`, `2025-06-18`, defaulting to `2025-11-25`). For new OpenCode registrations, `deskdive connect opencode` sets `"pool": true` and fixes `cwd` to the directory containing the DeskDive executable. [Sharing a stdio process across projects](https://opencode.ai/docs/mcp-servers/) requires both settings and the `2026-07-28` protocol. Existing `deskdive` entries are left unchanged.
 - **Recommended setups**:
   - **Use the resident daemon (`deskdive daemon start`)**: Start the daemon before opening multiple workspaces. If an acting standalone client is already open, close it first (otherwise `deskdive daemon start` fails busy at `desktop_init` with exit code `5`); do not delete `runtime.lock` manually, as closing the client releases the advisory lock. The daemon holds `runtime.lock` and listens on local IPC v2, so each `deskdive mcp` process attaches over IPC instead of contending for `runtime.lock`, while the single-writer `Owner` continues to serialize active turns and desktop mutations.
-  - **Shared daemon session**: All attached stdio MCP clients share that daemon's single session (the same session ID and local pause/resume state). The daemon keeps its own configured execution mode (a per-client `--config` execution mode does not override it) and stays running after attached MCP clients disconnect. After a local pause, attached stdio clients exit (`0`) and must be reconnected; reconnecting does not resume the session.
+  - **Shared daemon session**: All attached stdio MCP clients share that daemon's single session (the same session ID and local pause/resume state). The daemon keeps its own configured task kind and boundaries (a per-client `--config` cannot override them) and stays running after attached MCP clients disconnect. After a local pause, attached stdio clients exit (`0`) and must be reconnected; reconnecting does not resume the session.
   - **Standalone mode**: Without a resident daemon or host-side `2026-07-28` pooling, keep one active standalone MCP workspace/process at a time, or configure `deskdive mcp` per project instead of globally across concurrent directories.
 
 ## DSH official manual recipes

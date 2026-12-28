@@ -213,7 +213,7 @@ pub enum CaptureStrategy {
 #[derive(Clone, Debug, Default)]
 pub struct HudContext {
     pub frame_tap: FrameTapState,
-    pub review: Option<crate::control::ReviewStatus>,
+    pub handoff: Option<crate::control::HandoffStatus>,
     pub handoff_stop_failed: bool,
     /// Retain ownership and lifecycle when presenting a Guide scene.
     pub annotations: Option<std::sync::Arc<AnnotationLayer>>,
@@ -237,20 +237,15 @@ pub struct HudTarget {
     pub bounds: Option<Rect>,
 }
 
-/// Only one surface owns the trusted slot. Dry-run steps carry no activation.
+/// Numbered plan steps have no input authority.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum HudPresentation {
     #[default]
     None,
-    Trusted(TrustedPresentation),
-    DryRun(Vec<ConfirmPreview>),
+    Plan(Vec<PlanPreview>),
 }
 
 impl HudContext {
-    fn review_messages(&self) -> impl Iterator<Item = crate::i18n::MsgKey> {
-        crate::control::ReviewStatus::messages(self.review, self.handoff_stop_failed)
-    }
-
     pub fn sharing(&self) -> bool {
         self.frame_tap == FrameTapState::Sharing
     }
@@ -272,23 +267,6 @@ impl HudContext {
                 .map(|hint| hint.point)
         })
     }
-
-    pub fn review_target(&self) -> Option<HudTarget> {
-        let HudPresentation::Trusted(TrustedPresentation::DesktopReview {
-            preview: Some(preview),
-            ..
-        }) = &self.presentation
-        else {
-            return None;
-        };
-        Some(match preview.geometry {
-            PreviewGeometry::Target(target) => target,
-            PreviewGeometry::Drag { to, .. } => HudTarget {
-                point: to,
-                bounds: None,
-            },
-        })
-    }
 }
 
 /// A ring at the pinned physical pixel with an optional box, or a drag vector.
@@ -299,13 +277,13 @@ pub enum PreviewGeometry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConfirmPreview {
+pub struct PlanPreview {
     pub geometry: PreviewGeometry,
     pub label: Option<String>,
     pub step_index: Option<std::num::NonZeroUsize>,
 }
 
-impl ConfirmPreview {
+impl PlanPreview {
     pub fn target(target: HudTarget) -> Self {
         Self {
             geometry: PreviewGeometry::Target(target),
@@ -380,7 +358,6 @@ struct InputShape {
 enum FaceKind {
     Pill,
     Companion,
-    Trusted,
 }
 
 pub(crate) const RECORDING_TILE_EDGE: usize = 128;
@@ -445,20 +422,26 @@ trait Surfaces {
     fn clean_recording(&self) -> bool {
         false
     }
-    fn supports_confirmation(&self) -> bool {
+    fn supports_text_entry(&self) -> bool {
         true
     }
-    fn supports_text_entry(&self) -> bool {
-        self.supports_confirmation()
+    // Existing platform adapters may still implement these hooks. No surface
+    // receives a button or scroll target.
+    #[allow(dead_code)]
+    fn supports_confirmation(&self) -> bool {
+        false
     }
     #[cfg(target_os = "linux")]
     fn set_visibility_hook(&mut self, _hook: crate::desktop::x11::HideHook) -> ResultOf<()> {
         Ok(())
     }
+    #[allow(dead_code)]
     fn review_scroll_hit(&mut self, _hit: Option<(u64, Rect)>) {}
+    #[allow(dead_code)]
     fn confirms_on_release(&self) -> bool {
         false
     }
+    #[allow(dead_code)]
     fn confirmation_hit(&mut self, _hit: Option<(&ReviewPrompt, Rect, Instant)>) {}
     fn editor_draft(&mut self, _draft: &str, _marked: Option<&native::ImeEdit>) {}
     /// Server-clock barrier for input generated before a changed layout.
@@ -539,13 +522,9 @@ trait Surfaces {
     fn poll(&mut self) -> ResultOf<Vec<UiInput>>;
 }
 
-/// Independent of a review ID. Previews also need an identity, and retrying
-/// the same review must never revive its cancelled worker request.
+/// Binds a queued Plan draw to its requesting future.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct PresentationTicket {
-    id: u64,
-    dry_run: bool,
-}
+pub struct PresentationTicket(u64);
 
 #[derive(Default)]
 enum SlotState {
@@ -566,10 +545,7 @@ struct Reservation<'a> {
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         let mut state = self.slot.0.lock().unwrap();
-        // A preview belongs to its future until acknowledgement or cancellation.
-        // A committed trusted card belongs to the display until explicit dismissal.
-        if matches!(*state, SlotState::Pending(ticket) if ticket == self.ticket)
-            || matches!(*state, SlotState::Active(ticket) if ticket == self.ticket && ticket.dry_run)
+        if matches!(*state, SlotState::Pending(ticket) | SlotState::Active(ticket) if ticket == self.ticket)
         {
             *state = SlotState::Empty;
         }
@@ -577,17 +553,14 @@ impl Drop for Reservation<'_> {
 }
 
 impl PresentationSlot {
-    fn reserve(&self, presentation: &HudPresentation) -> Option<Reservation<'_>> {
+    fn reserve(&self) -> Option<Reservation<'_>> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut state = self.0.lock().unwrap();
         if !matches!(*state, SlotState::Empty) {
             return None;
         }
-        let ticket = PresentationTicket {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            dry_run: matches!(presentation, HudPresentation::DryRun(_)),
-        };
+        let ticket = PresentationTicket(NEXT.fetch_add(1, Ordering::Relaxed));
         *state = SlotState::Pending(ticket);
         Some(Reservation { slot: self, ticket })
     }
@@ -622,11 +595,7 @@ fn present_exclusive<O: Overlay + ?Sized>(
     scene: Scene,
     context: HudContext,
 ) -> BoxFuture<'_, ResultOf<()>> {
-    let Some(claim) = overlay
-        .presentation_slot()
-        .reserve(&context.presentation)
-        .filter(|_| overlay.active_trusted().is_none())
-    else {
+    let Some(claim) = overlay.presentation_slot().reserve() else {
         return Box::pin(async {
             Err(OverlayError::Unavailable(
                 "Presentation slot is busy".into(),
@@ -666,51 +635,27 @@ pub trait Overlay: Send + Sync {
         self.present_hud(scene, context)
     }
 
-    fn present_trusted(
-        &self,
-        mut scene: Scene,
-        mut context: HudContext,
-        card: TrustedPresentation,
-    ) -> BoxFuture<'_, Result<(), OverlayError>> {
-        match &card {
-            TrustedPresentation::DesktopReview { prompt, .. } => {
-                scene.pill = PillState::Reviewing(prompt.clone())
-            }
-        }
-        scene.shapes.clear();
-        context.annotations = None;
-        context.presentation = HudPresentation::Trusted(card);
-        present_exclusive(self, scene, context)
-    }
-
     fn present_dry_run(
         &self,
         scene: Scene,
         mut context: HudContext,
-        mut steps: Vec<ConfirmPreview>,
+        mut steps: Vec<PlanPreview>,
     ) -> BoxFuture<'_, Result<(), OverlayError>> {
-        if matches!(scene.pill, PillState::Reviewing(_)) {
-            return Box::pin(async {
-                Err(OverlayError::Unavailable(
-                    "Trusted presentation already active".into(),
-                ))
-            });
-        }
         for (index, step) in steps.iter_mut().enumerate() {
             if step.step_index.is_none() {
                 step.step_index = std::num::NonZeroUsize::new(index + 1);
             }
         }
-        context.presentation = HudPresentation::DryRun(steps);
+        context.presentation = HudPresentation::Plan(steps);
         present_exclusive(self, scene, context)
     }
 
-    /// Only interactive adapters that can attest the origin of a click opt in.
+    /// Kept for existing Overlay implementations. HUD controls never approve actions.
     fn supports_confirmation(&self) -> bool {
         false
     }
     fn is_visible_surface(&self) -> bool {
-        self.supports_confirmation()
+        false
     }
     /// Revoke outstanding transport writes as soon as the indicator disappears.
     fn bind_frame_tap(&self, _connection: crate::surface::LocalConnection) {}
@@ -771,10 +716,6 @@ pub trait Overlay: Send + Sync {
     }
     fn hud_diagnostics(&self) -> Option<(f32, CaptureStrategy)> {
         None
-    }
-
-    fn clear_trusted(&self, _presentation_id: u64) -> BoxFuture<'_, Result<(), OverlayError>> {
-        Box::pin(async { Ok(()) })
     }
 
     fn present(&self, scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>>;
@@ -858,92 +799,14 @@ pub enum PillState {
     Terminated,
 }
 
+// Compatibility with existing overlay adapters. These values have no rendering
+// or activation path. Never retain a prompt summary in the HUD.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ReviewAction {
-    StillExport,
-    Move,
-    Click {
-        button: crate::desktop::MouseButton,
-        count: u8,
-    },
-    Drag,
-    Scroll {
-        delta: i32,
-    },
-    Key {
-        chord: Vec<String>,
-    },
-    Text {
-        characters: usize,
-    },
-    Paste {
-        characters: Option<usize>,
-    },
-    Wait {
-        ms: u64,
-    },
-    LaunchApp,
-    OpenUrl,
-    FocusWindow,
-    Block {
-        steps: usize,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReviewDetails {
-    pub action: ReviewAction,
-    pub target: Option<String>,
-    pub application: Option<String>,
-    pub display: Option<u32>,
-    pub effect: Option<String>,
-}
+pub struct ReviewDetails;
 
 impl ReviewDetails {
-    pub fn from_summary(summary: impl Into<String>) -> std::sync::Arc<Self> {
-        let summary = summary.into();
-        std::sync::Arc::new(Self {
-            action: ReviewAction::Click {
-                button: crate::desktop::MouseButton::Left,
-                count: 1,
-            },
-            target: (!summary.trim().is_empty()).then_some(summary),
-            application: None,
-            display: None,
-            effect: None,
-        })
-    }
-
-    pub fn fallback_summary(&self) -> String {
-        if let Some(effect) = self.effect.as_deref().filter(|s| !s.trim().is_empty()) {
-            return effect.to_owned();
-        }
-        if let Some(target) = self.target.as_deref().filter(|s| !s.trim().is_empty()) {
-            return target.to_owned();
-        }
-        match &self.action {
-            ReviewAction::StillExport => "Save screenshot".into(),
-            ReviewAction::Move => "Move pointer".into(),
-            ReviewAction::Click { count: 2, .. } => "Double click".into(),
-            ReviewAction::Click {
-                button: crate::desktop::MouseButton::Right,
-                ..
-            } => "Right click".into(),
-            ReviewAction::Click { .. } => "Click".into(),
-            ReviewAction::Drag => "Drag".into(),
-            ReviewAction::Scroll { delta } => format!("Scroll ({delta})"),
-            ReviewAction::Key { chord } => format!("Press {}", chord.join("+")),
-            ReviewAction::Text { characters } => format!("Type text ({characters} chars)"),
-            ReviewAction::Paste { characters } => match characters {
-                Some(n) => format!("Paste text ({n} chars)"),
-                None => "Paste".into(),
-            },
-            ReviewAction::Wait { ms } => format!("Wait ({ms} ms)"),
-            ReviewAction::LaunchApp => "Launch application".into(),
-            ReviewAction::OpenUrl => "Open URL".into(),
-            ReviewAction::FocusWindow => "Focus window".into(),
-            ReviewAction::Block { steps } => format!("Action block ({steps} steps)"),
-        }
+    pub fn from_summary(_: impl Into<String>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self)
     }
 }
 
@@ -955,21 +818,12 @@ pub struct ReviewPrompt {
     pub deadline: Instant,
 }
 
-/// The trusted desktop review slot is separate from Quick Panel actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrustedPresentation {
     DesktopReview {
         prompt: ReviewPrompt,
-        preview: Option<ConfirmPreview>,
+        preview: Option<PlanPreview>,
     },
-}
-
-impl TrustedPresentation {
-    pub fn presentation_id(&self) -> u64 {
-        match self {
-            Self::DesktopReview { prompt, .. } => prompt.presentation_id,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

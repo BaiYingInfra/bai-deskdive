@@ -1,29 +1,30 @@
 use super::{DesktopError, RefusalCode, TextEntryEvidence};
-use std::cell::RefCell;
 use tokio_util::sync::CancellationToken;
 
 tokio::task_local! {
-    static REVIEWED_FOCUS: RefCell<Option<TextEntryEvidence>>;
+    // Identity from admission, used only to detect a switch before a key down.
+    static ENTRY_TARGET: TextEntryEvidence;
 }
 
-#[cfg_attr(test, allow(dead_code))]
-pub(crate) async fn with_reviewed_focus<T>(
+// Keep the shared Work call site source-compatible.
+#[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(unused_imports))]
+pub(crate) use with_entry_target as with_reviewed_focus;
+
+pub(crate) async fn with_entry_target<T>(
     focus: TextEntryEvidence,
     action: impl Future<Output = T>,
 ) -> T {
-    REVIEWED_FOCUS
-        .scope(RefCell::new(Some(focus)), action)
-        .await
+    ENTRY_TARGET.scope(focus, action).await
 }
 
-// The press runs independently of the Hold timer. A parent task's
-// reviewed focus is not inherited across tokio::spawn.
+// A Hold press runs on a separate task and needs its own target binding.
 pub(crate) fn spawn_press<T: Send + 'static>(
     entry: Option<TextEntryEvidence>,
     press: impl Future<Output = T> + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
     if let Some(focus @ TextEntryEvidence::UnknownFocus { .. }) = entry {
-        tokio::spawn(with_reviewed_focus(focus, press))
+        tokio::spawn(with_entry_target(focus, press))
     } else {
         tokio::spawn(press)
     }
@@ -157,34 +158,25 @@ pub fn is_protected_key_down(key: &str, cmd_held: bool) -> bool {
     }
 }
 
-pub fn require_clear(evidence: TextEntryEvidence) -> Result<(), DesktopError> {
-    let allowed = REVIEWED_FOCUS
-        .try_with(|focus| {
-            let mut original = focus.borrow_mut();
-            if matches!(evidence, TextEntryEvidence::UnknownFocus { .. })
-                && original.as_ref() == Some(&evidence)
-            {
-                return true;
-            }
-            // Even a subsequent return to the same window needs fresh assent.
-            *original = None;
-            false
-        })
-        .unwrap_or(evidence == TextEntryEvidence::Clear);
-    if allowed {
-        return Ok(());
-    }
-    let reason = match evidence {
-        TextEntryEvidence::Clear => "FocusChanged",
-        TextEntryEvidence::Protected => {
-            return Err(DesktopError::Preflight(RefusalCode::ProtectedEntry));
+pub fn check_entry(evidence: TextEntryEvidence) -> Result<(), DesktopError> {
+    match &evidence {
+        TextEntryEvidence::Protected => Err(DesktopError::Preflight(RefusalCode::ProtectedEntry)),
+        TextEntryEvidence::Unavailable => Err(DesktopError::Unavailable(
+            "Text entry blocked because AX focus could not be verified".into(),
+        )),
+        TextEntryEvidence::UnknownFocus {
+            application,
+            window_id,
+        } if application.trim().is_empty()
+            || !window_id.parse::<u32>().is_ok_and(|id| id > 0)
+            || ENTRY_TARGET
+                .try_with(|target| target != &evidence)
+                .unwrap_or(false) =>
+        {
+            Err(DesktopError::Preflight(RefusalCode::StaleTarget))
         }
-        TextEntryEvidence::UnknownFocus { .. } => "UnknownFocus",
-        TextEntryEvidence::Unavailable => "Unavailable",
-    };
-    Err(DesktopError::Unavailable(format!(
-        "Text entry blocked ({reason})"
-    )))
+        TextEntryEvidence::Clear | TextEntryEvidence::UnknownFocus { .. } => Ok(()),
+    }
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -194,7 +186,7 @@ pub(crate) async fn type_text<F: Future<Output = Result<TextEntryEvidence, Deskt
     mut post: impl FnMut(char) -> Result<(), DesktopError>,
 ) -> Result<(), DesktopError> {
     for ch in text.chars() {
-        require_clear(probe().await?)?;
+        check_entry(probe().await?)?;
         post(ch)?;
     }
     Ok(())
@@ -215,13 +207,12 @@ pub(crate) async fn guard_key_down(
     if !is_protected_key_down(key, command) {
         return Ok(());
     }
-    // Only the AX query may outlive cancellation. Check reviewed focus
-    // on the applying task, where the task-local authorization lives.
+    // Only the AX query may outlive cancellation.
     tokio::select! {
         biased;
         _ = token.cancelled() => Err(DesktopError::Cancelled),
         _ = interrupted.cancelled() => Err(DesktopError::Cancelled),
-        evidence = probe => require_clear(evidence?),
+        evidence = probe => check_entry(evidence?),
     }
 }
 
@@ -362,20 +353,29 @@ mod tests {
     use ProtectedEntryReason::QueryFailed;
 
     #[tokio::test]
-    async fn hold_press_task_uses_only_the_reviewed_focus() {
+    async fn hold_press_rechecks_the_target_and_honors_positive_protection() {
         let focus = TextEntryEvidence::UnknownFocus {
             application: "Editor".into(),
             window_id: "42".into(),
         };
-        let reviewed = focus.clone();
+        let expected = focus.clone();
         spawn_press(Some(focus.clone()), async move {
-            require_clear(reviewed.clone()).unwrap();
-            assert!(require_clear(TextEntryEvidence::Protected).is_err());
-            assert!(require_clear(reviewed).is_err());
+            check_entry(expected).unwrap();
+            assert!(matches!(
+                check_entry(TextEntryEvidence::Protected),
+                Err(DesktopError::Preflight(RefusalCode::ProtectedEntry))
+            ));
+            assert!(
+                check_entry(TextEntryEvidence::UnknownFocus {
+                    application: "Other".into(),
+                    window_id: "42".into(),
+                })
+                .is_err()
+            );
         })
         .await
         .unwrap();
-        assert!(require_clear(focus).is_err());
+        check_entry(focus).unwrap();
     }
 
     #[tokio::test]

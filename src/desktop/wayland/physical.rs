@@ -96,6 +96,9 @@ const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
+const ABS_X: u16 = 0;
+const ABS_Y: u16 = 1;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
 const SYN_REPORT: u16 = 0;
 const SYN_DROPPED: u16 = 3;
 const KEY_ESC: u16 = 1;
@@ -120,7 +123,7 @@ struct Device {
     file: File,
     group: String,
     escape: bool,
-    buttons_only: bool,
+    touchpad: bool,
 }
 
 fn evdev(path: &Path) -> io::Result<Option<Device>> {
@@ -142,14 +145,13 @@ fn evdev(path: &Path) -> io::Result<Option<Device>> {
     let bitmap = |name| Bitmap::parse(&attr(name)?, libc::c_ulong::BITS);
     let keys = bitmap("capabilities/key")?;
     let escape = keys.has(KEY_ESC.into());
-    // Pure EV_ABS multitouch does not supply relative displacement. A verified
-    // clickpad can still report physical buttons, but finger motion alone on
-    // these devices cannot trigger pointer takeover.
-    let buttons_only = !escape && {
+    // Use relative events when available. Never infer cursor motion from
+    // a touchscreen or count the same motion from two axis protocols.
+    let touchpad = !escape && {
         let rel = bitmap("capabilities/rel")?;
         ![0, 1, 6, 8].into_iter().any(|axis| rel.has(axis))
     };
-    if buttons_only && !clickpad(&bitmap("capabilities/ev")?, &keys, &bitmap("properties")?) {
+    if touchpad && !clickpad(&bitmap("capabilities/ev")?, &keys, &bitmap("properties")?) {
         return Ok(None);
     }
     // Composite HID interfaces share a physical port but differ in /inputN.
@@ -174,7 +176,7 @@ fn evdev(path: &Path) -> io::Result<Option<Device>> {
         file,
         group: group.to_owned(),
         escape,
-        buttons_only,
+        touchpad,
     }))
 }
 
@@ -219,10 +221,18 @@ impl Dedup {
     }
 }
 
+// One accumulator per file descriptor. The single-contact compatibility
+// axes are in device units. Never subtract positions from different fingers.
+#[derive(Default)]
+struct Motion {
+    delta: (f64, f64),
+    contact: Option<[Option<i32>; 2]>,
+}
+
 fn read_sample(
     mut reader: impl Read,
-    buttons_only: bool,
-    motion: &mut (f64, f64),
+    touchpad: bool,
+    motion: &mut Motion,
 ) -> io::Result<Option<Sample>> {
     let mut bytes = [0; size_of::<libc::input_event>()];
     if reader.read(&mut bytes)? != bytes.len() {
@@ -261,9 +271,34 @@ fn read_sample(
             pressed: value == 1,
             on_overlay: false,
         },
-        _ if buttons_only => return Ok(None),
-        // Ignore contact flags and ABS_MT_* coordinates. They describe touch
-        // slots, not EV_REL pointer movement, even when axis codes coincide.
+        (EV_SYN, SYN_REPORT, _) if motion.delta != (0., 0.) => {
+            let (dx, dy) = std::mem::take(&mut motion.delta);
+            InputKind::Motion { dx, dy }
+        }
+        (EV_KEY, BTN_TOUCH, 0 | 1) if touchpad => {
+            motion.contact = (value == 1).then_some([None; 2]);
+            return Ok(None);
+        }
+        (EV_ABS, ABS_MT_TRACKING_ID, _) if touchpad => {
+            if let Some(axes) = &mut motion.contact {
+                *axes = [None; 2];
+            }
+            return Ok(None);
+        }
+        (EV_ABS, ABS_X | ABS_Y, position) if touchpad => {
+            if let Some(axes) = &mut motion.contact
+                && let Some(previous) = axes[usize::from(code)].replace(position)
+            {
+                let distance = f64::from(position) - f64::from(previous);
+                if code == ABS_X {
+                    motion.delta.0 += distance;
+                } else {
+                    motion.delta.1 += distance;
+                }
+            }
+            return Ok(None);
+        }
+        _ if touchpad => return Ok(None),
         (EV_KEY, BTN_TOUCH | 0x140..=0x148 | 0x14d..=0x14f, _) => return Ok(None),
         (EV_KEY, _, 0 | 1) => InputKind::Key {
             key: match code {
@@ -276,17 +311,12 @@ fn read_sample(
         },
         (EV_REL, _, 0) => return Ok(None),
         (EV_REL, 0, dx) => {
-            motion.0 += f64::from(dx);
+            motion.delta.0 += f64::from(dx);
             return Ok(None);
         }
         (EV_REL, 1, dy) => {
-            motion.1 += f64::from(dy);
+            motion.delta.1 += f64::from(dy);
             return Ok(None);
-        }
-        (EV_SYN, SYN_REPORT, _) if *motion != (0., 0.) => {
-            // SYN_REPORT timestamps the complete vector for mirrored-feed deduplication.
-            let (dx, dy) = std::mem::take(motion);
-            InputKind::Motion { dx, dy }
         }
         (EV_REL, 6 | 8, delta) => InputKind::Scroll { delta },
         _ => return Ok(None),
@@ -444,16 +474,16 @@ impl Monitor {
             };
             let file = register(device.file)?;
             let group = Arc::<str>::from(device.group);
-            let buttons_only = device.buttons_only;
+            let touchpad = device.touchpad;
             has_escape |= device.escape;
             self.active.insert(path, ino);
             self.feeds.push(
                 stream::try_unfold(
-                    (file, group, (0., 0.)),
+                    (file, group, Motion::default()),
                     move |(file, group, mut motion)| async move {
                         let sample = file
                             .async_io(Interest::READABLE, |f| {
-                                read_sample(f, buttons_only, &mut motion)
+                                read_sample(f, touchpad, &mut motion)
                             })
                             .await?;
                         let item = (group.clone(), file.as_raw_fd(), sample);
@@ -588,7 +618,7 @@ mod tests {
     use super::*;
 
     fn read_event(reader: impl Read) -> io::Result<Option<Sample>> {
-        read_sample(reader, false, &mut (0., 0.))
+        read_sample(reader, false, &mut Motion::default())
     }
 
     pub(super) fn record(us: u64, ty: u16, code: u16, value: i32) -> Vec<u8> {
@@ -719,7 +749,7 @@ mod tests {
     fn identical_motion_on_one_feed_is_real_but_a_mirrored_sample_is_not() {
         let mut mouse = Dedup::default();
         let report = || {
-            let mut motion = (0., 0.);
+            let mut motion = Motion::default();
             for (code, delta) in [(0, -1), (1, 2)] {
                 assert!(
                     read_sample(record(100, 2, code, delta).as_slice(), false, &mut motion)
@@ -731,7 +761,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(sample.event.kind, InputKind::Motion { dx: -1., dy: 2. });
-            assert_eq!(motion, (0., 0.));
+            assert_eq!(motion.delta, (0., 0.));
             sample
         };
         assert!(mouse.accept(4, report()).is_some());
@@ -775,6 +805,49 @@ mod tests {
     }
 
     #[test]
+    fn clickpad_reports_signed_displacement_only_within_a_contact() {
+        let mut motion = Motion::default();
+        let mut feed = |ty, code, value| {
+            read_sample(record(1234, ty, code, value).as_slice(), true, &mut motion)
+                .unwrap()
+                .map(|s| s.event.kind)
+        };
+        for (ty, code, value) in [
+            (EV_ABS, 0, 90),
+            (EV_KEY, BTN_TOUCH, 1),
+            (EV_ABS, 0, 500),
+            (EV_ABS, 1, 40),
+            (EV_SYN, SYN_REPORT, 0),
+            (EV_ABS, 0, 491),
+            (EV_ABS, 1, 42),
+            (EV_ABS, 0x35, 99),
+        ] {
+            assert_eq!(feed(ty, code, value), None);
+        }
+        assert_eq!(
+            feed(EV_SYN, SYN_REPORT, 0),
+            Some(InputKind::Motion { dx: -9., dy: 2. })
+        );
+        assert_eq!(feed(EV_ABS, 1, 39), None);
+        assert_eq!(
+            feed(EV_SYN, SYN_REPORT, 0),
+            Some(InputKind::Motion { dx: 0., dy: -3. })
+        );
+        for (ty, code, value) in [
+            (EV_KEY, BTN_TOUCH, 0),
+            (EV_ABS, 0, 10),
+            (EV_KEY, BTN_TOUCH, 1),
+            (EV_ABS, 0, 710),
+            (EV_SYN, SYN_REPORT, 0),
+            (EV_ABS, 0x39, 7),
+            (EV_ABS, 0, 15),
+            (EV_SYN, SYN_REPORT, 0),
+        ] {
+            assert_eq!(feed(ty, code, value), None);
+        }
+    }
+
+    #[test]
     fn pure_ev_abs_multitouch_touchpad_is_ignored() {
         // Contact coordinates alone cannot supply a relative takeover vector.
         const EV_ABS: u16 = 3;
@@ -788,9 +861,15 @@ mod tests {
         // ABS_X and ABS_Y share their numeric codes with REL_X and REL_Y.
         bytes.extend(record(100, EV_ABS, 0, 120));
         bytes.extend(record(100, EV_ABS, 1, 80));
+        bytes.extend(record(100, EV_SYN, SYN_REPORT, 0));
         let mut input = bytes.as_slice();
+        let mut motion = Motion::default();
         while !input.is_empty() {
-            assert!(read_event(&mut input).unwrap().is_none());
+            assert!(
+                read_sample(&mut input, true, &mut motion)
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
@@ -825,14 +904,14 @@ mod tests {
                     file,
                     group: "keyboard".into(),
                     escape: true,
-                    buttons_only: false,
+                    touchpad: false,
                 }
             } else {
                 Device {
                     file,
                     group: "clickpad".into(),
                     escape: false,
-                    buttons_only: true,
+                    touchpad: true,
                 }
             }))
         };

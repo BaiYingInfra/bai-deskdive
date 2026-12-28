@@ -128,7 +128,8 @@ pub async fn run_local_self_check(
     hud: HudOptions,
 ) -> Result<HudSelfCheck, Box<dyn std::error::Error + Send + Sync>> {
     let desktop = platform_desktop()?;
-    desktop.configure_exclusions(&config.privacy.excluded_apps)?;
+    desktop.configure_visibility(&config.privacy)?;
+    desktop.configure_boundaries(&config.boundaries);
     let catalog = I18nCatalog::new(hud.locale);
     let overlay = platform_overlay_with_options(hud)?;
     // The platform factory also serves capture-only sessions with a no-op overlay.
@@ -207,6 +208,16 @@ pub enum ProbeFailure {
     WebSocketStatus(u16),
 }
 
+/// Retain protocol information while resolving an unauthenticated diagnostic URL.
+pub fn public_probe_url(profile: &crate::models::ProfileConfig) -> Result<Url, ModelError> {
+    let mut url = profile.probe_url()?;
+    url.set_query(None);
+    if profile.adapter == "ollama" {
+        url = models_url(&url, Some("ollama"));
+    }
+    Ok(url)
+}
+
 // Resolve once and pin a single address. Neither redirects nor the HTTP client's
 // protocol retries may turn a failed attempt into a successful diagnostic.
 pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
@@ -221,6 +232,14 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
     {
         return Err(Endpoint);
     }
+    let path = url.path().trim_end_matches('/');
+    let catalog = (matches!(url.scheme(), "http" | "https")
+        && (url.port() == Some(11434)
+            || ["/api", "/api/chat", "/api/tags"]
+                .iter()
+                .any(|suffix| path.ends_with(suffix))))
+    .then(|| models_url(url, Some("ollama")));
+    let url = catalog.as_ref().unwrap_or(url);
     let host = url.host_str().ok_or(Endpoint)?.trim_matches(['[', ']']);
     let port = url.port_or_known_default().ok_or(Endpoint)?;
     let addr = timeout(PROBE_TIMEOUT, lookup_host((host, port)))
@@ -257,6 +276,13 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
         .await
         .map_err(|e| http_failure(url, e))?;
     let status = response.status();
+    if catalog.is_some() {
+        return if status.is_success() {
+            Ok(())
+        } else {
+            Err(Status(status.as_u16()))
+        };
+    }
     if status.is_success()
         || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
             && response
@@ -334,6 +360,7 @@ fn models_url(url: &Url, adapter: Option<&str>) -> Url {
         Some("ollama") => {
             let base = path
                 .strip_suffix("/api/chat")
+                .or_else(|| path.strip_suffix("/api/tags"))
                 .or_else(|| path.strip_suffix("/api"))
                 .unwrap_or(path);
             format!("{base}/api/tags")
@@ -524,6 +551,56 @@ mod tests {
             let url = Url::parse(&format!("https://example.test{path}")).unwrap();
             assert_eq!(models_url(&url, Some(adapter)).path(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn ollama_public_and_routed_probes_get_the_same_catalog_only_once() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let store = crate::config::EnvFileStore::new("unused");
+        for (prefix, suffix) in [
+            ("/tenant/team", ""),
+            ("/tenant/team", "/"),
+            ("/tenant/team", "/api"),
+            ("/tenant/team", "/api/chat"),
+            ("/tenant/team", "/api/tags/"),
+            ("", "/api/tags"),
+        ] {
+            let provider = ProviderConfig {
+                kind: "ollama".into(),
+                endpoint: Some(format!(
+                    "http://{}{prefix}{suffix}",
+                    listener.local_addr().unwrap()
+                )),
+                model: Some("selected".into()),
+                ..Default::default()
+            };
+            let serve = || async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                let n = socket.read(&mut request).await.unwrap();
+                assert!(request[..n].starts_with(format!("GET {prefix}/api/tags ").as_bytes()));
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            };
+            let url = public_probe_url(&provider.profile()).unwrap();
+            let ((), result) = tokio::join!(serve(), probe(&url));
+            assert_eq!(result, Err(ProbeFailure::Status(404)));
+            let ((), result) = tokio::join!(serve(), probe_routed(&provider, &store));
+            assert_eq!(result.unwrap().status, 404);
+        }
+        assert!(
+            timeout(std::time::Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

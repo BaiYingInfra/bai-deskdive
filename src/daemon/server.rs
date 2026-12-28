@@ -5,8 +5,8 @@ use crate::{
         persist::save_runtime_settings_patch,
     },
     control::{
-        CommandOrigin, ControlError, ControlHandle, DesktopClaim, ExecutionMode,
-        SessionResetReason, SessionState,
+        CommandOrigin, ControlError, ControlHandle, DesktopClaim, SessionResetReason, SessionState,
+        TaskKind,
     },
     desktop::DesktopBackend,
     host::{ExternalHost, Host, HostError, HostObservation, LocalHost, ObserveResult},
@@ -20,7 +20,7 @@ use crate::{
     telemetry::JsonlLedger,
 };
 use futures::StreamExt;
-use std::{io, path::PathBuf, sync::Arc};
+use std::{collections::VecDeque, io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -30,8 +30,11 @@ mod persistent;
 #[derive(Clone)]
 pub struct DaemonServer(Arc<Resident>);
 
+type PromptResult = watch::Receiver<Option<Arc<IpcResponse>>>;
+
 struct Resident {
     host: LocalHost,
+    prompts: Mutex<VecDeque<(Uuid, PromptResult)>>,
     root: PathBuf,
     active_route: Option<String>,
     overlay: Arc<dyn Overlay>,
@@ -45,7 +48,7 @@ struct Resident {
     instance: InstanceMetadata,
     desktop: Option<Arc<dyn DesktopBackend>>,
     frame_tap: crate::config::FrameTapSettings,
-    privacy: crate::config::PrivacySettings,
+    privacy: crate::config::PrivacyConfig,
     capture: crate::desktop::CaptureRequest,
     tray: Arc<dyn crate::tray::TrayHost>,
     recording: Option<RecordingController>,
@@ -159,6 +162,93 @@ impl From<RecordingError> for IpcResponse {
     }
 }
 
+fn ipc_outcome(outcome: crate::control::TaskOutcome) -> crate::control::TaskOutcome {
+    use crate::control::TaskOutcome::*;
+    match outcome {
+        Incomplete | Blocked => Failed,
+        settled => settled,
+    }
+}
+
+// IPC v2 has no negotiation for the new boundary and task variants.
+fn project_ipc_v2(reply: &mut IpcResponse) {
+    use crate::{
+        control::{BlockOutcome, BoundaryDecision, PolicyReason, PolicyRestriction, RefusalCode},
+        host::{Assessment, ExternalReply, Rejection, RequestState, SubmissionOutcome},
+        session_events::SessionFact,
+    };
+
+    fn project_reason(reason: &mut PolicyReason) {
+        *reason = match *reason {
+            PolicyReason::RegionBlocked => PolicyReason::ActionNotAllowed,
+            PolicyReason::BoundaryUnresolved => PolicyReason::IdentityUnavailable,
+            other => other,
+        };
+    }
+
+    fn project_submission(outcome: &mut SubmissionOutcome) {
+        let reason = match outcome {
+            SubmissionOutcome::Rejected(
+                Rejection::Failed(reason)
+                | Rejection::Invalid(reason)
+                | Rejection::Nack { reason, .. },
+            )
+            | SubmissionOutcome::Block(BlockOutcome::Aborted { reason, .. })
+            | SubmissionOutcome::Applied {
+                verification: Assessment::Unavailable(reason),
+                ..
+            } => reason,
+            _ => return,
+        };
+        if matches!(reason.as_str(), "region_blocked" | "boundary_unresolved") {
+            *reason = RefusalCode::PolicyDenied.label().into();
+        }
+    }
+
+    match reply {
+        IpcResponse::Status(status) => {
+            if let Some(PolicyRestriction::Deny(reason)) = status
+                .session
+                .supervision
+                .as_mut()
+                .and_then(|s| s.policy_reason.as_mut())
+            {
+                project_reason(reason);
+            }
+        }
+        IpcResponse::SessionEvents(events)
+        | IpcResponse::External(ExternalReply::Events(events)) => {
+            for event in events {
+                match &mut event.fact {
+                    SessionFact::PolicyEvaluated {
+                        decision: BoundaryDecision::Deny(reason),
+                        ..
+                    } => project_reason(reason),
+                    SessionFact::ActuationSettled {
+                        reason: Some(code), ..
+                    } if *code == RefusalCode::BoundaryUnresolved => {
+                        *code = RefusalCode::PolicyDenied
+                    }
+                    SessionFact::TurnClosed { outcome, .. } => *outcome = ipc_outcome(*outcome),
+                    _ => {}
+                }
+            }
+        }
+        IpcResponse::External(ExternalReply::Result(RequestState::Refused(code)))
+            if *code == RefusalCode::BoundaryUnresolved =>
+        {
+            *code = RefusalCode::PolicyDenied
+        }
+        IpcResponse::Submitted(outcome) => project_submission(outcome),
+        IpcResponse::SubmittedWithOptions(r) => project_submission(&mut r.outcome),
+        IpcResponse::External(
+            ExternalReply::Result(RequestState::Submitted(r))
+            | ExternalReply::Workflow { reply: r, .. },
+        ) => project_submission(&mut r.outcome),
+        _ => {}
+    }
+}
+
 impl DaemonServer {
     /// Supply the absolute path of DeskDive's settings file, never a workspace path.
     pub fn new(
@@ -216,7 +306,7 @@ impl DaemonServer {
             .and_then(crate::i18n::Locale::from_tag)
             .unwrap_or_else(crate::i18n::Locale::detect_system);
         let initial = RuntimeSettings {
-            mode: app.control.execution_mode.max(control.min_execution_mode),
+            mode: app.control.task_kind,
             pacing: app.control.pacing,
             motion_trail: app.ui.motion_trail,
             skin: hud_override.map_or_else(|| app.ui.skin.clone(), |h| h.skin.clone()),
@@ -229,7 +319,10 @@ impl DaemonServer {
             frame_tap: app.frame_tap.clone(),
             privacy: app.privacy.clone(),
             capture: crate::control::ControlConfig::from(app).capture,
-            host: LocalHost::new(control).with_monitor(app.control.monitor_id.clone()),
+            host: LocalHost::new(control)
+                .with_monitor(app.control.monitor_id.clone())
+                .with_desktop(desktop.clone()),
+            prompts: Mutex::default(),
             root,
             active_route,
             overlay,
@@ -535,7 +628,7 @@ impl DaemonServer {
             self.publish_panel(Some(QuickPanel {
                 active_route: s.active_route,
                 session_state: Some(s.session.state),
-                review: s.session.supervision.as_ref().and_then(|s| s.review),
+                handoff: s.session.supervision.as_ref().and_then(|s| s.handoff),
                 handoff_stop_failed: false,
                 available_skins,
                 last_trace,
@@ -552,8 +645,8 @@ impl DaemonServer {
             *panel = refreshed;
         }
         // A full refresh may have waited for disk I/O while live data changed.
-        let (review, stop_failed) = *self.control().review_updates.borrow();
-        panel.review = Some(review);
+        let (review, stop_failed) = *self.control().handoff_updates.borrow();
+        panel.handoff = Some(review);
         panel.handoff_stop_failed = stop_failed;
         panel.watch = self.watch_status();
         if let Some(recording) = &self.0.recording {
@@ -619,7 +712,7 @@ impl DaemonServer {
         })
         .await
         .map_err(|_| Failure::Invalid("command_aborted"))??;
-        let outcome = report.outcome;
+        let outcome = ipc_outcome(report.outcome);
         self.0.overlay.set_companion_outcome(outcome);
         Ok(if with_report {
             IpcResponse::PromptReport {
@@ -632,8 +725,72 @@ impl DaemonServer {
         })
     }
 
+    // Completion is independent of each short-lived connection. Keep only
+    // bounded, recent results so a lost read can be repeated without a Start.
+    async fn start_prompt(&self, request_id: Uuid, text: String) -> Response {
+        let mut prompts = self.0.prompts.lock().await;
+        if prompts.iter().any(|(id, _)| *id == request_id) {
+            return Err(Failure::Invalid("duplicate_request"));
+        }
+        if prompts.len() >= 16 {
+            let oldest = prompts
+                .iter()
+                .position(|(_, rx)| rx.borrow().is_some())
+                .ok_or(Failure::Invalid("session_busy"))?;
+            prompts.remove(oldest);
+        }
+        let (tx, rx) = watch::channel(None);
+        prompts.push_back((request_id, rx));
+        let owner = self.clone();
+        tokio::spawn(async move {
+            let reply = owner
+                .run_prompt(GrantOwner::Cli, text, true)
+                .await
+                .unwrap_or_else(Into::into);
+            tx.send_replace(Some(Arc::new(reply)));
+            let resident = Arc::downgrade(&owner.0);
+            drop(owner);
+            if tokio::time::timeout(super::ipc::IPC_CLIENT_TIMEOUT * 2, tx.closed())
+                .await
+                .is_err()
+                && let Some(resident) = resident.upgrade()
+            {
+                let result = tx.subscribe();
+                resident
+                    .prompts
+                    .lock()
+                    .await
+                    .retain(|(_, rx)| !rx.same_channel(&result));
+            }
+        });
+        Ok(IpcResponse::Accepted)
+    }
+
+    async fn read_prompt(&self, request_id: Uuid) -> Response {
+        let mut rx = self
+            .0
+            .prompts
+            .lock()
+            .await
+            .iter()
+            .find(|(id, _)| *id == request_id)
+            .map(|(_, rx)| rx.clone())
+            .ok_or(Failure::Invalid("prompt_outcome_unknown"))?;
+        if rx.borrow_and_update().is_none() {
+            match tokio::time::timeout(Duration::from_secs(2), rx.changed()).await {
+                Err(_) => return Ok(IpcResponse::Accepted),
+                Ok(Err(_)) => return Err(Failure::Invalid("prompt_outcome_unknown")),
+                Ok(Ok(())) => {}
+            }
+        }
+        let result = rx.borrow().as_deref().cloned();
+        result.ok_or(Failure::Invalid("prompt_outcome_unknown"))
+    }
+
     pub async fn request(&self, request: IpcRequest) -> IpcResponse {
-        self.dispatch(request).await.unwrap_or_else(Into::into)
+        let mut reply = self.dispatch(request).await.unwrap_or_else(Into::into);
+        project_ipc_v2(&mut reply);
+        reply
     }
     async fn dispatch(&self, request: IpcRequest) -> Response {
         use IpcRequest::*;
@@ -675,9 +832,26 @@ impl DaemonServer {
                         .as_ref()
                         .is_some_and(|r| r.status().is_active());
                 }
+                // Preserve strict v0.5.x IPC v2 SubmitReply decoding (`deny_unknown_fields`).
+                match &mut reply {
+                    crate::host::ExternalReply::Result(crate::host::RequestState::Submitted(r))
+                    | crate::host::ExternalReply::Workflow { reply: r, .. } => {
+                        r.review_metadata = None;
+                    }
+                    _ => {}
+                }
                 return Ok(IpcResponse::External(reply));
             }
             Prompt { text } => return self.run_prompt(GrantOwner::Cli, text, false).await,
+            StartPrompt { nonce, .. } | ReadPrompt { nonce, .. }
+                if nonce != self.instance().nonce =>
+            {
+                return Err(Failure::Invalid("protocol_mismatch"));
+            }
+            StartPrompt {
+                request_id, text, ..
+            } => return self.start_prompt(request_id, text).await,
+            ReadPrompt { request_id, .. } => return self.read_prompt(request_id).await,
             PromptWithReport { text, nonce } => {
                 let instance = self.instance();
                 if nonce != instance.nonce
@@ -947,15 +1121,12 @@ impl DaemonServer {
             hud_style: p.hud_style.unwrap_or(old.hud_style),
             muted: old.muted,
         };
-        if s.mode < self.control().min_execution_mode {
-            return Err(Failure::Invalid("blocked"));
-        }
-        if !local && s.mode < old.mode {
+        if !local && old.mode.requires_local_change(s.mode) {
             return Err(Failure::Invalid("local_mode_change_required"));
         }
         // Acquire before persisting or exposing a more permissive mode. A
         // failed settings write drops this provisional claim.
-        let entering = if old.mode >= ExecutionMode::DryRun && s.mode < ExecutionMode::DryRun {
+        let entering = if old.mode != TaskKind::Run && s.mode == TaskKind::Run {
             Some(
                 DesktopClaim::try_acquire_paths(crate::runtime_scope::RuntimePaths::resolve()?)
                     .map_err(|e| match e {
@@ -969,7 +1140,7 @@ impl DaemonServer {
         let control = self.control();
         // A config writer may hold the file lock. Suspend incompatible work
         // before waiting on it, even if persistence ultimately fails.
-        if s.mode.is_stricter_than(old.mode)
+        if s.mode != old.mode
             && matches!(
                 control.status().await?.state,
                 SessionState::Running | SessionState::Reviewing
@@ -1009,8 +1180,8 @@ impl DaemonServer {
                 .map_err(|_| Failure::Invalid("settings_unavailable"))??;
         }
         if old.mode != s.mode {
-            control.set_execution_mode(s.mode).await?;
-            if s.mode >= ExecutionMode::DryRun || entering.is_some() {
+            control.set_task_kind(s.mode).await?;
+            if s.mode != TaskKind::Run || entering.is_some() {
                 *claim = entering;
             }
         }
@@ -1152,6 +1323,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ipc_v2_boundary_tokens_match_legacy_readers() {
+        use crate::{
+            control::{
+                BoundaryDecision, ExecutionEpoch, PolicyReason, PolicyRestriction, ProposalOrigin,
+                RefusalCode, StepRef,
+            },
+            session_events::{EventStamp, SessionEvent, SessionFact},
+        };
+        let (local, _) = test_host().await;
+        let session = local.control().status().await.unwrap();
+        let step = StepRef {
+            origin: ProposalOrigin {
+                session_id: session.session_id.clone(),
+                epoch: ExecutionEpoch(1),
+                generation_id: 1,
+                turn_id: 1,
+            },
+            proposal_id: 1,
+            step_index: 0,
+        };
+        let mut status = IpcResponse::Status(
+            serde_json::from_value(serde_json::json!({"session":session})).unwrap(),
+        );
+        for (reason, token) in [
+            (PolicyReason::RegionBlocked, "action_not_allowed"),
+            (PolicyReason::BoundaryUnresolved, "identity_unavailable"),
+        ] {
+            let IpcResponse::Status(s) = &mut status else {
+                unreachable!()
+            };
+            s.session.supervision.as_mut().unwrap().policy_reason =
+                Some(PolicyRestriction::Deny(reason));
+            project_ipc_v2(&mut status);
+            assert_eq!(
+                serde_json::to_value(&status).unwrap()["status"]["session"]["supervision"]["policy_reason"],
+                token
+            );
+            let events: Vec<_> = [BoundaryDecision::Allow, BoundaryDecision::Deny(reason)]
+                .into_iter()
+                .map(|decision| SessionEvent {
+                    stamp: EventStamp {
+                        schema: 1,
+                        instance_id: Uuid::nil(),
+                        sequence: 1,
+                        mono_us: 0,
+                    },
+                    session_id: session.session_id.clone(),
+                    fact: SessionFact::PolicyEvaluated {
+                        step: step.clone(),
+                        decision,
+                        policy_revision: 1,
+                    },
+                })
+                .collect();
+            for mut reply in [
+                IpcResponse::SessionEvents(events.clone()),
+                IpcResponse::External(ExternalReply::Events(events)),
+            ] {
+                project_ipc_v2(&mut reply);
+                let bytes = rmp_serde::to_vec_named(&reply).unwrap();
+                let wire =
+                    serde_json::to_value(rmp_serde::from_slice::<IpcResponse>(&bytes).unwrap())
+                        .unwrap();
+                let batch = wire
+                    .get("session_events")
+                    .unwrap_or(&wire["external"]["events"]);
+                assert_eq!(batch[0]["fact"]["policy_evaluated"]["decision"], "pass");
+                assert_eq!(
+                    batch[1]["fact"]["policy_evaluated"]["decision"]["deny"],
+                    token
+                );
+            }
+        }
+        let mut submitted = IpcResponse::Submitted(crate::host::SubmissionOutcome::Rejected(
+            crate::host::Rejection::Failed("boundary_unresolved".into()),
+        ));
+        project_ipc_v2(&mut submitted);
+        assert_eq!(
+            serde_json::to_value(submitted).unwrap()["submitted"]["rejected"]["failed"],
+            "policy_denied"
+        );
+        let mut refusal = IpcResponse::External(ExternalReply::Result(RequestState::Refused(
+            RefusalCode::BoundaryUnresolved,
+        )));
+        project_ipc_v2(&mut refusal);
+        assert_eq!(
+            serde_json::to_value(refusal).unwrap()["external"]["result"]["refused"],
+            "policy_denied"
+        );
+    }
+
+    #[tokio::test]
     async fn jpeg_bin_v1_is_only_advertised_in_current_status() {
         let (local, _) = test_host().await;
         let dir = tempfile::tempdir().unwrap();
@@ -1239,6 +1502,7 @@ mod tests {
             monitor_id: None,
             roi: None,
             max_size: None,
+            full_desktop: false,
         };
         assert!(matches!(
             ext.request(observe(false, Some(1))).await,

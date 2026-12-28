@@ -9,8 +9,8 @@ use crate::support::{Harness, envelope};
 use deskdive::{
     config::AppConfig,
     control::{
-        Action, ActionPacing, ControlConfig, ControlHandle, ExecutionMode, GrantOwner,
-        ProposalOrigin, Update, start_control,
+        Action, ActionPacing, ControlConfig, ControlHandle, GrantOwner, ProposalOrigin, TaskKind,
+        Update, start_control,
     },
     daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
     desktop::{
@@ -59,9 +59,9 @@ impl std::ops::Deref for LoopbackHost {
     }
 }
 
-pub fn app(mode: ExecutionMode) -> AppConfig {
+pub fn app(mode: TaskKind) -> AppConfig {
     let mut app = AppConfig::default();
-    app.control.execution_mode = mode;
+    app.control.task_kind = mode;
     app.control.pacing = ActionPacing::Fast;
     app.session_events.enabled = true;
     app
@@ -245,17 +245,6 @@ impl Rig {
             .collect()
     }
 
-    pub async fn confirm(&self, review_id: u64) -> deskdive::control::ResultMsg {
-        let mut outcomes = self.owner.review_outcomes();
-        self.io.confirm(review_id);
-        let (id, result) = timeout(WAIT, outcomes.recv())
-            .await
-            .expect("review settlement deadline")
-            .unwrap();
-        assert_eq!(id, review_id);
-        result.unwrap()
-    }
-
     pub async fn close(mut self) {
         self.shutdown().await;
     }
@@ -318,6 +307,7 @@ pub fn observe(client: ClientId) -> R {
         roi: None,
         max_size: None,
         since_observation_id: None,
+        full_desktop: false,
     }
 }
 

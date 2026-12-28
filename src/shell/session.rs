@@ -30,6 +30,7 @@ pub(crate) async fn run(
         }
         let spec = driver.prepare(&run).map_err(|e| e.0)?;
         let pending = run.mcp.is_some();
+        let end_turn = run.end_turn.clone();
         drop(run);
         if Instant::now() >= setup {
             return Err(ShellTimeout);
@@ -56,7 +57,14 @@ pub(crate) async fn run(
             truncated: false,
             reply: None,
         };
-        let outcome = pump.drive(&mut driver);
+        let outcome = pump.drive(&mut driver).and_then(|reply| {
+            if matches!(driver, Driver::Acp(_))
+                && !end_turn.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(ShellProtocolError);
+            }
+            Ok(reply)
+        });
         if let Err(reason) = outcome
             && pump.failure.is_none()
         {

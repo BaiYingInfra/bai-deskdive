@@ -29,10 +29,94 @@ pub(super) fn parse_class(reply: &xproto::GetPropertyReply) -> (Option<String>, 
     if class.as_deref().is_none_or(|name| name.trim().is_empty()) {
         return (None, None);
     }
-    (instance.filter(|name| !name.trim().is_empty()), class)
+    let instance = instance.filter(|name| !name.trim().is_empty());
+    // Some toolkits set a generic class and put the native application ID
+    // in the instance. Keep both names for explicit exclusions.
+    if instance.as_deref().is_some_and(is_password_manager)
+        && !class.as_deref().is_some_and(is_password_manager)
+    {
+        (class, instance)
+    } else {
+        (instance, class)
+    }
 }
 
 impl WindowQuery<'_> {
+    pub(super) fn visibility(
+        &self,
+        id: Window,
+        policy: ObservationAllowlist<'_>,
+        app: Option<&str>,
+        alias: Option<&str>,
+    ) -> XResult<VisibilityOutcome> {
+        let surface = if policy.0.has_allowlist() {
+            self.surface(id)?
+        } else {
+            WindowSurface::Application
+        };
+        Ok(policy.check(app, alias, surface))
+    }
+
+    fn surface(&self, id: Window) -> XResult<WindowSurface> {
+        use WindowSurface::*;
+        let atom = self
+            .conn
+            .intern_atom(true, b"_NET_WM_WINDOW_TYPE")?
+            .reply()?
+            .atom;
+        if atom == x11rb::NONE {
+            return Ok(Application);
+        }
+        let reply = self
+            .conn
+            .get_property(false, id, atom, AtomEnum::ATOM, 0, 32)?
+            .reply()?;
+        if reply.type_ == x11rb::NONE {
+            return Ok(Application);
+        }
+        if reply.type_ != u32::from(AtomEnum::ATOM)
+            || reply.format != 32
+            || reply.bytes_after != 0
+            || reply.value.is_empty()
+        {
+            return Ok(Unverified);
+        }
+        let mut kind = Application;
+        for atom in reply.value32().into_iter().flatten() {
+            let next = match self.conn.get_atom_name(atom)?.reply()?.name.as_slice() {
+                b"_NET_WM_WINDOW_TYPE_DESKTOP" => Desktop,
+                b"_NET_WM_WINDOW_TYPE_DOCK" => {
+                    let bounds = self.window_bounds(id)?;
+                    let monitors = self
+                        .conn
+                        .randr_get_monitors(self.root, true)?
+                        .reply()?
+                        .monitors;
+                    if !monitors.iter().any(|m| {
+                        let area = Rect {
+                            x: m.x.into(),
+                            y: m.y.into(),
+                            width: m.width.into(),
+                            height: m.height.into(),
+                        };
+                        m.primary
+                            && area.overlap_area(bounds)
+                                == u64::from(bounds.width) * u64::from(bounds.height)
+                    }) {
+                        return Ok(Unverified);
+                    }
+                    PrimaryTaskbar
+                }
+                _ => continue,
+            };
+            if kind != Application && kind != next {
+                return Ok(Unverified);
+            }
+            kind = next;
+        }
+        Ok(kind)
+    }
+
     // _NET_ACTIVE_WINDOW can still name a client after it lost keyboard focus.
     pub(super) fn raw_focus_id(&self) -> XResult<Option<Window>> {
         let id = self.conn.get_input_focus()?.reply()?.focus;
@@ -40,22 +124,106 @@ impl WindowQuery<'_> {
     }
 
     pub(super) fn focus_id(&self) -> XResult<Option<Window>> {
-        let c = self.conn;
-        let mut id = c.get_input_focus()?.reply()?.focus;
-        if id <= 1 || id == self.root {
-            let atom = c.intern_atom(true, b"_NET_ACTIVE_WINDOW")?.reply()?.atom;
-            if atom == x11rb::NONE {
-                return Ok(None);
-            }
-            let reply = c
-                .get_property(false, self.root, atom, AtomEnum::WINDOW, 0, 1)?
-                .reply()?;
-            id = reply
-                .value32()
-                .and_then(|mut ids| ids.next())
-                .unwrap_or_default();
+        if let Some(id) = self.raw_focus_id()? {
+            return Ok(Some(id));
         }
-        Ok((id > 1 && id != self.root).then_some(id))
+        // Metadata only. A window manager hint cannot authorize input.
+        Ok(self
+            .property(self.root, b"_NET_ACTIVE_WINDOW", AtomEnum::WINDOW)?
+            .first()
+            .copied()
+            .filter(|&id| id > 1 && id != self.root))
+    }
+
+    fn property(&self, id: Window, name: &[u8], kind: AtomEnum) -> XResult<Vec<u32>> {
+        let atom = self.conn.intern_atom(true, name)?.reply()?.atom;
+        if atom == x11rb::NONE {
+            return Ok(Vec::new());
+        }
+        let reply = self
+            .conn
+            .get_property(false, id, atom, kind, 0, 64)?
+            .reply()?;
+        if reply.type_ != u32::from(kind) || reply.bytes_after != 0 {
+            return Ok(Vec::new());
+        }
+        Ok(reply.value32().into_iter().flatten().collect())
+    }
+
+    pub(super) fn manager_visible(&self, id: Window, app: &str, source: Rect) -> XResult<bool> {
+        let Some(attrs) = skip_missing_window(self.conn.get_window_attributes(id)?.reply())? else {
+            return Ok(false);
+        };
+        if attrs.class != WindowClass::INPUT_OUTPUT || attrs.map_state != MapState::VIEWABLE {
+            return Ok(false);
+        }
+        let hidden = self
+            .conn
+            .intern_atom(true, b"_NET_WM_STATE_HIDDEN")?
+            .reply()?
+            .atom;
+        let minimized = hidden != x11rb::NONE
+            && self
+                .property(id, b"_NET_WM_STATE", AtomEnum::ATOM)?
+                .contains(&hidden);
+        let desktop = self.property(id, b"_NET_WM_DESKTOP", AtomEnum::CARDINAL)?;
+        let cloaked = if let [workspace] = desktop.as_slice()
+            && *workspace != u32::MAX
+        {
+            matches!(self.property(self.root, b"_NET_CURRENT_DESKTOP", AtomEnum::CARDINAL)?.as_slice(),
+                [current] if current != workspace)
+        } else {
+            false
+        };
+        Ok(VisibleWindow {
+            app,
+            bounds: self.window_bounds(id).ok(),
+            visible: true,
+            minimized,
+            cloaked,
+        }
+        .protects(source))
+    }
+
+    pub(super) fn password_manager_visible(&self, source: Rect) -> XResult<bool> {
+        // Include unmanaged windows on bare X servers and clients inside
+        // window manager frames. Pipeline class reads without fetching titles.
+        let mut ids = self.conn.query_tree(self.root)?.reply()?.children;
+        if let Ok(Some(clients)) = self.client_list() {
+            ids.extend(clients);
+        } else {
+            // A non-EWMH window manager can still reparent clients into
+            // decoration frames. Inspect the direct children of those frames.
+            let trees = ids
+                .iter()
+                .map(|&id| self.conn.query_tree(id))
+                .collect::<Result<Vec<_>, _>>()?;
+            for tree in trees {
+                if let Some(frame) = skip_missing_window(tree.reply())? {
+                    ids.extend(frame.children);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let mut classes = Vec::with_capacity(ids.len());
+        for id in ids {
+            classes.push((
+                id,
+                self.conn
+                    .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 4096)?,
+            ));
+        }
+        for (id, class) in classes {
+            if let Some(reply) = skip_missing_window(class.reply())?
+                && let (_, Some(app)) = parse_class(&reply)
+                && is_password_manager(&app)
+                && self.manager_visible(id, &app, source)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn client_list(&self) -> Result<Option<Vec<Window>>, DesktopError> {
@@ -199,7 +367,7 @@ impl X11Desktop {
         let windows = self.windows();
         let clients = windows.client_list()?.unwrap_or_default();
         let managed = path.iter().copied().find(|id| clients.contains(id));
-        let excluded = self.core.excluded_apps();
+        let privacy = self.core.privacy();
         for id in path {
             if managed.is_some_and(|client| client != id) {
                 continue;
@@ -208,10 +376,12 @@ impl X11Desktop {
             if managed.is_none() && class.is_none() {
                 continue;
             }
-            if semantic::app_excluded(excluded, || class.as_deref())
-                || instance
-                    .as_ref()
-                    .is_some_and(|name| semantic::app_excluded(excluded, || Some(name)))
+            if windows.visibility(
+                id,
+                ObservationAllowlist(&privacy),
+                class.as_deref(),
+                instance.as_deref(),
+            )? != VisibilityOutcome::Allowed
             {
                 return Ok(None);
             }
@@ -247,18 +417,16 @@ impl X11Desktop {
         let Some(foreground) = &pin.foreground else {
             return Ok(Unavailable);
         };
-        let expected: Window = foreground.id.parse()?;
+        // A newly mapped window can change source coverage without changing
+        // keyboard focus. Recheck the original source before the input edge.
+        let coverage = self.check_app_exclusion(meta.bounds, &[]);
+        if coverage != CheckResult::Matched {
+            return Ok(coverage);
+        }
+        let focus: Window = foreground.id.parse()?;
         let windows = self.windows();
-        let Some(mut focus) = windows.focus_id()? else {
+        if !windows.focus_within(focus)? {
             return Ok(Changed);
-        };
-        // Focus often belongs to a child widget. Check only its ancestors,
-        // without enumerating clients, titles or accessibility properties.
-        while focus != expected {
-            focus = self.conn.query_tree(focus)?.reply()?.parent;
-            if focus == self.root || focus == x11rb::NONE {
-                return Ok(Changed);
-            }
         }
         let attrs = self.conn.get_window_attributes(focus)?;
         let foreground = windows.identity(focus)?;
@@ -301,11 +469,12 @@ impl X11Desktop {
         Ok(target.check(binding.kind, None, &live, sample.as_ref()))
     }
 
-    pub(super) fn coverage(&self, source: Rect, excluded: &[String]) -> XResult<AppCoverage> {
-        use AppCoverage::{Covered, Excluded, Uncertain};
-        if excluded.is_empty() {
-            return Ok(Covered);
-        }
+    pub(super) fn coverage(
+        &self,
+        source: Rect,
+        policy: ObservationAllowlist<'_>,
+    ) -> XResult<VisibilityOutcome> {
+        use VisibilityOutcome::{Allowed, UnverifiedIdentity};
         let region = IntRect::from_xywh(source.x, source.y, source.width, source.height)
             .ok_or("source bounds")?;
         let c = &self.conn;
@@ -325,7 +494,7 @@ impl X11Desktop {
             while !children.contains(&frame) {
                 frame = c.query_tree(frame)?.reply()?.parent;
                 if frame == self.root || frame == x11rb::NONE {
-                    return Ok(Uncertain);
+                    return Ok(UnverifiedIdentity);
                 }
             }
             framed.push((frame, client));
@@ -341,7 +510,19 @@ impl X11Desktop {
                 pending.push((id, c.get_window_attributes(id)?, c.get_geometry(id)?));
             }
         }
-        let mut result = Covered;
+        // Wallpaper can be drawn directly on the root, with no desktop
+        // client to enumerate. Only proven opaque pixels can hide it.
+        let root = &c.setup().roots[self.screen];
+        let mut gaps = Vec::new();
+        let opacity = if policy.0.has_allowlist() && !policy.0.allow_desktop {
+            gaps.push(region);
+            c.intern_atom(false, b"_NET_WM_WINDOW_OPACITY")?
+                .reply()?
+                .atom
+        } else {
+            x11rb::NONE
+        };
+        let mut result = Allowed;
         for (id, attrs, geom) in pending {
             let attrs = attrs.reply()?;
             if attrs.class != WindowClass::INPUT_OUTPUT || attrs.map_state != MapState::VIEWABLE {
@@ -349,10 +530,18 @@ impl X11Desktop {
             }
             let geom = geom.reply()?;
             if geom.root != self.root {
-                return Ok(Uncertain);
+                return Ok(UnverifiedIdentity);
             }
-            if region.intersect(&window_area(&geom)?).is_none() {
+            let area = window_area(&geom)?;
+            if region.intersect(&area).is_none() {
                 continue;
+            }
+            if !gaps.is_empty() && attrs.visual == root.root_visual && geom.depth == root.root_depth
+            {
+                for rect in capture::contributing_shape(c, opacity, id, &geom, area, region, &gaps)?
+                {
+                    capture::subtract(&mut gaps, rect);
+                }
             }
             let clients = framed
                 .iter()
@@ -364,19 +553,20 @@ impl X11Desktop {
                 // inside it still needs its own identity.
                 if class.is_none() {
                     if client != id || !identified {
-                        result = Uncertain;
+                        result = UnverifiedIdentity;
                     }
                     continue;
                 }
                 identified = true;
-                if class
-                    .iter()
-                    .chain(&instance)
-                    .any(|name| semantic::app_excluded(excluded, || Some(name)))
-                {
-                    return Ok(Excluded);
+                let outcome =
+                    windows.visibility(client, policy, class.as_deref(), instance.as_deref())?;
+                if outcome != Allowed {
+                    return Ok(outcome);
                 }
             }
+        }
+        if result == Allowed && !gaps.is_empty() {
+            return Ok(VisibilityOutcome::NotAllowlisted);
         }
         Ok(result)
     }

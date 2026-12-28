@@ -22,7 +22,10 @@ use super::{
     driver::{Action, Held},
     *,
 };
-use crate::session;
+use crate::{
+    control::policy::{ObservationAllowlist, WindowSurface},
+    session,
+};
 
 pub(crate) use events::PILL_ATOM;
 pub(crate) const CANVAS_ATOM: &[u8] = b"_DESKDIVE_CANVAS";
@@ -301,27 +304,56 @@ pub struct X11Desktop {
 
 impl X11Desktop {
     pub fn new() -> Result<Self, DesktopError> {
+        Self::with_settings(&Default::default())
+    }
+
+    pub fn with_settings(settings: &crate::config::ControlSettings) -> Result<Self, DesktopError> {
         let (conn, screen) =
             session::connect_x11().map_err(|e| DesktopError::Unavailable(e.to_string()))?;
         let conn = Arc::new(conn);
         let root = conn.setup().roots[screen].root;
         let capture = capture::Captures::new(&conn, screen).map_err(backend)?;
         let xkb = keyboard::enable_xkb(&conn);
-        let input = input::Worker::open(root).ok().map(Arc::new);
-        let monitoring = events::XInputSources::query(&conn).is_ok();
+        let input = match input::Worker::open(root) {
+            Ok(worker) => Some(Arc::new(worker)),
+            Err(error) => {
+                tracing::warn!(
+                    target: "deskdive::desktop::x11",
+                    %error,
+                    "X11 XTEST input worker unavailable"
+                );
+                None
+            }
+        };
+        let monitoring = match events::probe() {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "X11 input monitoring unavailable");
+                false
+            }
+        };
+        let windows = WindowQuery { conn: &conn, root };
+        let focus = windows.raw_focus_id().ok().flatten().is_some();
+        tracing::info!(
+            keyboard_focus = focus,
+            window_list = matches!(windows.client_list(), Ok(Some(_))),
+            xtest = input.is_some(),
+            xi2 = monitoring,
+            "X11 capture initialized. Input requires a live target check"
+        );
         let capabilities = Capabilities {
             capture: true,
             capture_exclusion: true, // redirected sources or a synchronized hide
             input_injection: input.is_some(),
             physical_input_monitoring: monitoring,
-            keyboard_confirmation: false,
             intervention: monitoring.then_some(crate::desktop::InterventionCapability {
                 source: crate::desktop::InterventionSource::XInput2,
                 relinquishment_bound: std::time::Duration::from_millis(100),
             }),
+            ..Default::default()
         };
         Ok(Self {
-            core: Arc::default(),
+            core: DesktopCore::with_source(settings.default_capture_source),
             conn,
             root,
             screen,
@@ -337,6 +369,41 @@ impl X11Desktop {
     /// Reports the effective transport, including fallback after an SHM failure.
     pub fn uses_shm(&self) -> bool {
         self.capture.uses_shm()
+    }
+
+    /// Probe the current keyboard target without moving the pointer or reading
+    /// any window titles. A pointer action needs its own hit test later.
+    pub async fn preflight_focus(&self, frame: &Observation) -> CheckResult {
+        let Ok(observation_id) = frame.observation_id.try_into() else {
+            return CheckResult::Unavailable;
+        };
+        let Some(foreground) = self.window_identity(frame) else {
+            return CheckResult::Unavailable;
+        };
+        let Some(geometry) = self.window_geometry(frame.observation_id) else {
+            return CheckResult::Unavailable;
+        };
+        if geometry.outer_bounds.overlap_area(frame.bounds) == 0 {
+            return CheckResult::Unavailable;
+        }
+        let binding = self.binding().reference;
+        self.preflight(&TargetBinding {
+            observation: ObservationRef {
+                surface_id: binding.surface_id,
+                observation_id,
+            },
+            evidence: SurfaceEvidence {
+                binding,
+                topology_revision: 0,
+                layout_revision: 0,
+                source_revision: self.source_revision(frame.observation_id),
+                foreground: Some(foreground),
+                geometry: Some(geometry),
+                hit: None,
+            },
+            anchor: None,
+        })
+        .await
     }
 
     fn displays(&self) -> XResult<Vec<MonitorInfo>> {
@@ -426,6 +493,24 @@ pub(super) async fn foreground(excluded_apps: &[String]) -> Option<(WindowIdenti
             root: conn.setup().roots[screen].root,
         };
         let (info, identity) = windows.focused(&apps, false).ok()??;
+        let policy = driver::semantic_privacy()?;
+        let id = info.id.parse().ok()?;
+        let (instance, class) = windows.wm_class(id).ok()?;
+        if info.app != class
+            || class.as_deref().is_some_and(driver::semantic_protected)
+            || !windows.focus_within(id).ok()?
+            || windows
+                .visibility(
+                    id,
+                    ObservationAllowlist(&policy),
+                    class.as_deref(),
+                    instance.as_deref(),
+                )
+                .ok()?
+                != VisibilityOutcome::Allowed
+        {
+            return None;
+        }
         Some((identity, info.bounds?))
     })
     .await
@@ -442,6 +527,7 @@ pub(super) async fn check_background_windows(
 ) -> Option<()> {
     let apps = excluded_apps.to_vec();
     tokio::task::spawn_blocking(move || {
+        let privacy = driver::semantic_privacy()?;
         let (conn, screen) = session::connect_x11().ok()?;
         let windows = WindowQuery {
             conn: &conn,
@@ -458,8 +544,20 @@ pub(super) async fn check_background_windows(
             }
             let (instance, class) = windows.wm_class(id).ok()?;
             if matched[index]
-                || semantic::app_excluded(&apps, || class)
-                || instance.is_some_and(|name| semantic::app_excluded(&apps, || Some(name)))
+                || class.as_deref().is_some_and(driver::semantic_protected)
+                || windows
+                    .visibility(
+                        id,
+                        ObservationAllowlist(&privacy),
+                        class.as_deref(),
+                        instance.as_deref(),
+                    )
+                    .ok()?
+                    != VisibilityOutcome::Allowed
+                || semantic::app_excluded(&apps, || class.as_deref())
+                || instance
+                    .as_ref()
+                    .is_some_and(|name| semantic::app_excluded(&apps, || Some(name)))
             {
                 return None;
             }
@@ -569,13 +667,20 @@ impl WindowQuery<'_> {
                     continue;
                 }
             }
+            let bounds = self.window_bounds(id)?;
+            if let Some(name) = app.as_deref()
+                && is_password_manager(name)
+                && !self.manager_visible(id, name, bounds)?
+            {
+                return Ok(None);
+            }
             return Ok(Some((
                 WindowInfo {
                     editable: None, // WM_CLASS identifies the client, not its focused widget.
                     id: id.to_string(),
                     title: title.unwrap_or_default(),
                     app: app.clone(),
-                    bounds: Some(self.window_bounds(id)?),
+                    bounds: Some(bounds),
                 },
                 self.client_identity(id, app),
             )));
@@ -728,6 +833,7 @@ fn scale(w: u16, mm_w: u32, h: u16, mm_h: u32) -> f64 {
 }
 
 impl Driver for X11Desktop {
+    const NATIVE_SEMANTICS: bool = true;
     fn core(&self) -> &DesktopCore {
         &self.core
     }
@@ -760,9 +866,32 @@ impl Driver for X11Desktop {
                     .unwrap_or_else(backend)
             })
     }
-    fn probe_app_exclusion(&self, source: Rect, excluded_apps: &[String]) -> AppCoverage {
-        self.coverage(source, excluded_apps)
-            .unwrap_or(AppCoverage::Uncertain)
+    fn probe_app_exclusion(
+        &self,
+        source: Rect,
+        policy: ObservationAllowlist<'_>,
+    ) -> VisibilityOutcome {
+        self.coverage(source, policy)
+            .unwrap_or(VisibilityOutcome::UnverifiedIdentity)
+    }
+    fn password_manager_visible(&self, source: Rect) -> bool {
+        self.windows()
+            .password_manager_visible(source)
+            .unwrap_or(true)
+    }
+    fn window_visibility(
+        &self,
+        policy: ObservationAllowlist<'_>,
+        id: &str,
+        app: Option<&str>,
+        alias: Option<&str>,
+    ) -> VisibilityOutcome {
+        let Ok(id) = id.parse() else {
+            return VisibilityOutcome::UnverifiedIdentity;
+        };
+        self.windows()
+            .visibility(id, policy, app, alias)
+            .unwrap_or(VisibilityOutcome::UnverifiedIdentity)
     }
     fn preflight_target<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
         let desktop = self.clone();
@@ -1129,6 +1258,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn isolated_xvfb_observation_allowlist() -> XResult<()> {
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb("isolated_xvfb_observation_allowlist", "visibility", "");
+        }
+        let d = X11Desktop::new()?;
+        let c = &d.conn;
+        let app = client(c, d.root, b"viewer\0Shared\0")?;
+        c.configure_window(app, &ConfigureWindowAux::new().width(640).height(240))?
+            .check()?;
+        c.set_input_focus(xproto::InputFocus::PARENT, app, x11rb::CURRENT_TIME)?
+            .check()?;
+        let initial = d.visibility_revision();
+        d.configure_visibility(&crate::config::PrivacyConfig {
+            allowed_apps: vec!["Shared".into()],
+            excluded_apps: vec!["private".into()],
+            ..Default::default()
+        })?;
+        assert_ne!(d.visibility_revision(), initial);
+        let frame = d.observe(Default::default()).await?;
+        assert_eq!(frame.bounds, BOUNDS);
+        assert_eq!(frame.active_window.unwrap().app.as_deref(), Some("Shared"));
+        c.configure_window(app, &ConfigureWindowAux::new().width(639))?
+            .check()?;
+        assert!(d.observe(Default::default()).await.is_err());
+        c.configure_window(app, &ConfigureWindowAux::new().width(640))?
+            .check()?;
+        let kind = c.intern_atom(false, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
+        for atom in [
+            b"_NET_WM_WINDOW_TYPE_DESKTOP".as_slice(),
+            b"_NET_WM_WINDOW_TYPE_DOCK",
+        ] {
+            let value = c.intern_atom(false, atom)?.reply()?.atom;
+            c.change_property32(PropMode::REPLACE, app, kind, AtomEnum::ATOM, &[value])?
+                .check()?;
+            assert!(d.observe(Default::default()).await.is_err());
+            #[cfg(any(feature = "tray", feature = "wayland"))]
+            assert!(foreground(&[]).await.is_none());
+        }
+        c.delete_property(app, kind)?.check()?;
+        for class in [b"private\0Shared\0".as_slice(), b"other\0Other\0", b""] {
+            let popup = client(c, d.root, class)?;
+            assert!(d.observe_passive(Default::default()).await.is_err());
+            assert!(d.observe(Default::default()).await.is_err());
+            c.destroy_window(popup)?.check()?;
+        }
+        assert_eq!(d.observe(Default::default()).await?.observation_id, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolated_xvfb_capture_without_xtest_or_focus() -> XResult<()> {
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb(
+                "isolated_xvfb_capture_without_xtest_or_focus",
+                "read-only",
+                "-extension XTEST",
+            );
+        }
+        let d = X11Desktop::new()?;
+        let caps = d.capabilities();
+        assert!(caps.capture && !caps.input_injection && !d.supports_hold());
+        let frame = d.observe(Default::default()).await?;
+        assert_eq!(frame.bounds, BOUNDS);
+        assert!(frame.active_window.is_none());
+        assert_eq!(d.preflight_focus(&frame).await, CheckResult::Unavailable);
+        assert!(d.move_to(10, 10).is_err());
+        d.release_all_inputs().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn isolated_xvfb_app_coverage() -> XResult<()> {
         use AppCoverage::{Covered, Excluded, Uncertain};
         if std::env::var_os(CHILD).is_none() {
@@ -1147,6 +1347,13 @@ mod tests {
         c.change_property32(PropMode::REPLACE, d.root, list, AtomEnum::WINDOW, &[app])?
             .check()?;
         let popup = shaped_popup(c, d.root)?;
+        // Empty exclusions skip all native queries only when the independent
+        // password manager preset has also been disabled.
+        assert_eq!(d.app_coverage(left, &[]), Covered);
+        d.configure_boundaries(&crate::config::BoundariesConfig {
+            protect_password_managers: false,
+            ..Default::default()
+        });
         let seq = c.get_input_focus()?.sequence_number();
         assert_eq!(d.app_coverage(left, &[]), Covered);
         assert_eq!(c.get_input_focus()?.sequence_number(), seq + 1);

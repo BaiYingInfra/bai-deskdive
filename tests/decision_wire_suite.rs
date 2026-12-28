@@ -7,18 +7,16 @@ use std::{sync::Arc, time::Duration};
 
 use deskdive::{
     config::{AppConfig, EnvFileStore},
-    control::{Action, Update},
     desktop::MouseButton,
     models::{
         AddressabilityVerdict, Catalog, ModelBundle, ModelError, MotorEvent, MotorGoal,
-        RerankInput, RerankVerdict, RiskEscalation, RiskInput, RoutePlan, SessionMeter, Target,
-        Verdict, VerifyFramesInput, decider,
+        RerankInput, RerankVerdict, RoutePlan, SessionMeter, Target, Verdict, VerifyFramesInput,
     },
 };
 use fixture::{ctx, observation, profile};
 use futures::{StreamExt, TryStreamExt, stream};
 use serde_json::json;
-use tokio::{io::AsyncWriteExt, net::TcpListener, time::Instant};
+use tokio::{io::AsyncWriteExt, net::TcpListener};
 
 fn routes(
     endpoint: &str,
@@ -54,17 +52,6 @@ fn candidates() -> RerankInput {
     }
 }
 
-fn click(query: &str) -> RiskInput {
-    RiskInput {
-        update: Update::Ready(Action::Click {
-            target: Target::Query(query.into()),
-            button: MouseButton::Left,
-            count: 1,
-        }),
-        frame: None,
-    }
-}
-
 #[tokio::test]
 async fn opencode_jev_keeps_prefix_and_named_text_without_uploading_frames() {
     for (base, path, model) in [
@@ -83,7 +70,6 @@ async fn opencode_jev_keeps_prefix_and_named_text_without_uploading_frames() {
         let (url,requests) = fixture::http(vec![
             json!({"model":model,"answers":{"command":{"type":"noul","noul":0.99}},
                 "usage":{"input_tokens":354,"output_tokens":61,"cost":0,"opencode":{"billing_source":"go"}}}),
-            json!({"model":model,"answers":{"review":{"type":"noul","noul":0.23}}}),
         ]).await;
         let d = routes(
             &format!("{url}{base}"),
@@ -98,14 +84,6 @@ async fn opencode_jev_keeps_prefix_and_named_text_without_uploading_frames() {
                 .await
                 .unwrap(),
             AddressabilityVerdict::Command
-        );
-        let risk = RiskInput {
-            update: Update::Ready(Action::Text("hello".into())),
-            frame: Some(observation(1).frame),
-        };
-        assert_eq!(
-            d.risk_escalation(ctx(), risk).await.unwrap(),
-            RiskEscalation::Review
         );
         assert_eq!(
             d.rerank_candidates(ctx(), candidates()).await.unwrap(),
@@ -133,7 +111,6 @@ async fn opencode_jev_keeps_prefix_and_named_text_without_uploading_frames() {
             json!({"transcript":"that one?","recent_lines":["file menu"]})
         );
         assert_eq!(captured[0].body["questions"]["command"]["type"], "noul");
-        assert_eq!(captured[1].body["questions"]["review"]["type"], "noul");
     }
 }
 
@@ -147,7 +124,6 @@ async fn systemone_uses_ordered_images_and_typed_questions_without_guessing_cand
         json!({"answers":{"candidate":{"type":"choice","choice":"candidate_1","confidence":1,"probabilities":{"candidate_0":1,"candidate_1":1}}}}),
         json!({"answers":{"candidate":{"type":"score","score":0.23,"confidence":0.54,"probabilities":{"0":0.77,"1":0.23}}}}),
         json!({"answers":{"command":{"type":"noul","noul":1.1}}}),
-        json!({"answers":{"review":{"type":"noul","noul":-0.2}}}),
     ]).await;
     let d = routes(
         &url,
@@ -181,10 +157,6 @@ async fn systemone_uses_ordered_images_and_typed_questions_without_guessing_cand
         d.addressability(ctx(), "that one?".into()).await,
         Err(ModelError::Protocol(_))
     ));
-    assert_eq!(
-        d.risk_escalation(ctx(), click("Downloads")).await.unwrap(),
-        RiskEscalation::Review
-    );
     let requests = requests.await.unwrap();
     assert!(requests[0].headers.starts_with("POST /v1/systemone HTTP"));
     let body = &requests[0].body;
@@ -229,16 +201,11 @@ async fn rerank_tracks_same_name_targets_on_the_full_frame_and_never_guesses() {
     ])
     .await;
     let motor = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
-    let allow = json!({"answers":{"review":{"type":"noul","noul":0.0}}});
     let choice = |id: &str, confidence: f64| json!({"answers":{"candidate":{"type":"choice","choice":id,"confidence":confidence}}});
     let (url, requests) = fixture::http(vec![
-        allow.clone(),
         choice("candidate_1", 1.),
-        allow.clone(),
         choice("candidate_0", 1.),
-        allow.clone(),
         choice("candidate_1", 0.5),
-        allow,
         choice("candidate_2", 1.),
     ])
     .await;
@@ -303,7 +270,7 @@ async fn rerank_tracks_same_name_targets_on_the_full_frame_and_never_guesses() {
     let requests = requests.await.unwrap();
     let left = ("0.3, 0.4", "x=25, y=15, w=11, h=11");
     let right = ("0.7, 0.6", "x=65, y=25, w=11, h=11");
-    for (i, positions) in [(1, [left, right]), (3, [right, left])] {
+    for (i, positions) in [(0, [left, right]), (1, [right, left])] {
         let body = &requests[i].body;
         let criteria = &body["questions"]["candidate"]["criteria"];
         for (index, (position, bounds)) in positions.into_iter().enumerate() {
@@ -319,16 +286,13 @@ async fn rerank_tracks_same_name_targets_on_the_full_frame_and_never_guesses() {
 }
 
 #[tokio::test]
-async fn openai_decisions_matches_names_across_reordered_arrays_and_rejects_duplicates() {
+async fn openai_decisions_matches_names_across_reordered_arrays() {
     let (url,requests)=fixture::http(vec![
         json!({"answers":[{"name":"command","type":"predicate","probability":0.5}]}),
-        json!({"answers":[{"name":"review","type":"predicate","probability":0.2}]}),
         json!({"answers":[{"name":"stop","type":"predicate","probability":0.99},{"name":"effect","type":"predicate","probability":0.05}]}),
         json!({"answers":[{"name":"candidate","type":"choice","choice":"candidate_0","confidence":0.91,
             "probabilities":[{"value":"candidate_1","probability":0.09},{"value":"candidate_0","probability":0.91}]}]}),
         json!({"answers":[{"name":"candidate","type":"score","score":0.92}]}),
-        json!({"answers":[{"name":"review","type":"predicate","probability":1},{"name":"review","type":"predicate","probability":0}]}),
-        json!({"answers":[{"name":"review","type":"refusal"}]}),
     ]).await;
     let d = routes(
         &format!("{url}/proxy/v1/decisions/"),
@@ -341,10 +305,6 @@ async fn openai_decisions_matches_names_across_reordered_arrays_and_rejects_dupl
     assert_eq!(
         d.addressability(ctx(), "that one?".into()).await.unwrap(),
         AddressabilityVerdict::Uncertain
-    );
-    assert_eq!(
-        d.risk_escalation(ctx(), click("Downloads")).await.unwrap(),
-        RiskEscalation::Allow
     );
     assert!(matches!(
         d.verify_frames(ctx(), pair()).await.unwrap(),
@@ -360,12 +320,6 @@ async fn openai_decisions_matches_names_across_reordered_arrays_and_rejects_dupl
         d.rerank_candidates(ctx(), one).await.unwrap(),
         RerankVerdict::Selected { index: 0 }
     );
-    for _ in 0..2 {
-        assert_eq!(
-            d.risk_escalation(ctx(), click("Downloads")).await.unwrap(),
-            RiskEscalation::Review
-        );
-    }
     let requests = requests.await.unwrap();
     assert!(
         requests[0]
@@ -373,8 +327,7 @@ async fn openai_decisions_matches_names_across_reordered_arrays_and_rejects_dupl
             .starts_with("POST /proxy/v1/decisions HTTP")
     );
     assert_eq!(requests[0].body["questions"][0]["type"], "predicate");
-    assert_eq!(requests[1].body["questions"][0]["name"], "review");
-    let body = &requests[2].body;
+    let body = &requests[1].body;
     assert_eq!(body["model"], "gpt-6-luna");
     assert_eq!(body["questions"][0]["name"], "effect");
     assert_eq!(body["questions"][1]["name"], "stop");
@@ -384,11 +337,11 @@ async fn openai_decisions_matches_names_across_reordered_arrays_and_rejects_dupl
     assert_eq!(content[2]["type"], "input_image");
     assert_ne!(content[1]["image_url"], content[2]["image_url"]);
     assert_eq!(
-        requests[3].body["questions"][0]["choices"][1],
+        requests[2].body["questions"][0]["choices"][1],
         json!({"value":"candidate_1","description":"Second"})
     );
     assert_eq!(
-        requests[4].body["questions"][0]["levels"]
+        requests[3].body["questions"][0]["levels"]
             .as_array()
             .unwrap()
             .len(),
@@ -397,10 +350,9 @@ async fn openai_decisions_matches_names_across_reordered_arrays_and_rejects_dupl
 }
 
 #[tokio::test]
-async fn implicit_systemone_keeps_both_legacy_endpoints() {
+async fn implicit_systemone_keeps_the_verification_endpoint() {
     for kind in ["vlx", "os_then_vlx", "systemone"] {
         let (url,requests)=fixture::http(vec![
-            json!({"verdict":"allow","reason":"Only navigating"}),
             json!({"answers":{"effect":{"type":"noul","noul":0.8},"stop":{"type":"noul","noul":0.1}},"usage":{"latency_ms":2}})
         ]).await;
         let d = routes(
@@ -411,29 +363,23 @@ async fn implicit_systemone_keeps_both_legacy_endpoints() {
         )
         .unwrap()
         .decider;
-        assert_eq!(
-            d.risk_escalation(ctx(), click("Downloads")).await.unwrap(),
-            RiskEscalation::Allow
-        );
         assert!(matches!(
             d.verify_frames(ctx(), pair()).await.unwrap(),
             Verdict::Confirmed { .. }
         ));
         let requests = requests.await.unwrap();
-        assert!(requests[0].headers.starts_with("POST /v1/decider HTTP"));
-        assert_eq!(requests[0].body["mode"], "risk_escalation");
-        assert!(requests[1].headers.starts_with("POST /v1/systemone HTTP"));
+        assert!(requests[0].headers.starts_with("POST /v1/systemone HTTP"));
         assert_eq!(
-            requests[1].body["questions"]["effect"]["noul"],
+            requests[0].body["questions"]["effect"]["noul"],
             "Build status changed"
         );
-        assert!(requests[1].body.get("images").is_none());
+        assert!(requests[0].body.get("images").is_none());
     }
 }
 
 #[tokio::test]
 async fn generative_routes_accept_rationales_and_use_their_own_image_and_auth_format() {
-    let verdict = r#"{"verdict":"allow","reason":"Only navigating"}"#;
+    let verdict = r#"{"verdict":"confirmed","reason":"Visible change"}"#;
     let chat = json!({"choices":[{"message":{"content":verdict}}]});
     for (kind, base, path, reply) in [
         ("sglang-omni", "/v1", "/v1/chat/completions", chat.clone()),
@@ -472,13 +418,11 @@ async fn generative_routes_accept_rationales_and_use_their_own_image_and_auth_fo
             None,
         )
         .unwrap();
-        let risk = RiskInput {
-            frame: Some(pair().after),
-            ..click("Downloads")
-        };
-        assert_eq!(
-            models.decider.risk_escalation(ctx(), risk).await.unwrap(),
-            RiskEscalation::Allow,
+        assert!(
+            matches!(
+                models.decider.verify_frames(ctx(), pair()).await.unwrap(),
+                Verdict::Confirmed { .. }
+            ),
             "{kind}"
         );
         let request = &requests.await.unwrap()[0];
@@ -571,60 +515,6 @@ async fn decision_and_grounding_share_the_cap_and_chat_settings() {
 }
 
 #[tokio::test]
-async fn remote_risk_failures_require_review_and_preserve_cancellation() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut profile = profile(
-        "openai-compat",
-        Some(format!("http://{}", listener.local_addr().unwrap())),
-    );
-    profile.thinking = Some(true);
-    let d = decider::composite::build(&profile, None, vec![]).unwrap();
-    let server = tokio::spawn(async move {
-        for (status, body) in [
-            ("503 Unavailable", ""),
-            ("401 Unauthorized", ""),
-            ("200 OK", "{\"verdict\":\"unknown\"}"),
-            ("200 OK", ""),
-        ] {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = fixture::request(&mut socket).await;
-            assert!(request.body.get("chat_template_kwargs").is_none());
-            assert!(!request.body.to_string().contains("Delete"));
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-        }
-    });
-    assert_eq!(
-        d.risk_escalation(ctx(), click("Delete account"))
-            .await
-            .unwrap(),
-        RiskEscalation::Review
-    );
-    let cancelled = ctx();
-    cancelled.cancellation_token.cancel();
-    assert!(matches!(
-        d.risk_escalation(cancelled, click("Downloads")).await,
-        Err(ModelError::Cancelled)
-    ));
-    let mut expired = ctx();
-    expired.deadline = Instant::now() - Duration::from_millis(1);
-    assert!(matches!(
-        d.risk_escalation(expired, click("Downloads")).await,
-        Err(ModelError::DeadlineExceeded)
-    ));
-    for _ in 0..4 {
-        assert_eq!(
-            d.risk_escalation(ctx(), click("Downloads")).await.unwrap(),
-            RiskEscalation::Review
-        );
-    }
-    server.await.unwrap();
-}
-
-#[tokio::test]
 async fn incomplete_or_rejected_decisions_never_allow_but_still_settle_reported_usage() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -654,10 +544,7 @@ async fn incomplete_or_rejected_decisions_never_allow_but_still_settle_reported_
         }
     });
     for spent in [5, 10] {
-        assert_eq!(
-            d.risk_escalation(ctx(), click("Downloads")).await.unwrap(),
-            RiskEscalation::Review
-        );
+        assert!(d.verify_frames(ctx(), pair()).await.is_err());
         assert_eq!(meter.known_micro_usd(), spent);
     }
     server.await.unwrap();
@@ -800,204 +687,7 @@ async fn generative_conditions_send_one_frame_in_each_native_format() {
 }
 
 #[tokio::test]
-async fn local_risk_distinguishes_prose_from_commands_and_keys() {
-    use RiskEscalation::{Allow, Review};
-    use deskdive::{
-        control::{ActionBlock, ActionBlockStep},
-        models::{Decider, LocalDecider},
-    };
-
-    let decider = LocalDecider::default();
-    let semantic = |intent: &str, target: &str, effect: &str| Update::SemanticAction {
-        intent: intent.into(),
-        target: target.into(),
-        expected_effect: effect.into(),
-    };
-    let block = |steps| Update::Block(ActionBlock::new(steps).unwrap());
-    let text = |s: &str| ActionBlockStep::TypeText { text: s.into() };
-    let chord = vec!["Ctrl".into(), "DEL".into()];
-    let mut cases = vec![
-        (Update::Ready(Action::Text("del file".into())), Review),
-        (
-            Update::Ready(Action::Key {
-                chord: chord.clone(),
-            }),
-            Review,
-        ),
-        (block(vec![text("Del archivo")]), Review),
-        (block(vec![ActionBlockStep::PressKey { chord }]), Review),
-        (block(vec![text("hello"), text("world")]), Review),
-        (block(vec![text("delta")]), Allow),
-        (semantic("clipboard_paste", "DEL file", "pasted"), Review),
-        (semantic("other", "del", "visible"), Review),
-    ];
-    for intent in ["open_url", "launch_app", "focus_window", "clipboard_paste"] {
-        if intent != "clipboard_paste" {
-            cases.push((semantic(intent, "Mapa del mundo", "visible"), Allow));
-        }
-        cases.push((semantic(intent, "Mapa", "Vista Del mapa"), Allow));
-        cases.push((semantic(intent, " ", "visible"), Review));
-        for effect in ["rm file", "mkfs.ext4", "delete", "删除", "удалить"] {
-            cases.push((semantic(intent, "Mapa", effect), Review));
-        }
-    }
-    for (update, expected) in cases {
-        let input = RiskInput {
-            update: update.clone(),
-            frame: None,
-        };
-        assert_eq!(
-            decider.risk_escalation(ctx(), input).await.unwrap(),
-            expected,
-            "{update:?}"
-        );
-    }
-    let input = RiskInput {
-        update: semantic("focus_window", "Mapa del mundo", "visible"),
-        frame: Some(Arc::new(image::RgbaImage::new(8, 8))),
-    };
-    assert_eq!(decider.risk_escalation(ctx(), input).await.unwrap(), Review);
-}
-
-#[tokio::test]
-async fn standard_shortcuts_need_valid_movement_or_positive_editable_focus() {
-    use deskdive::{control::ExecutionMode, desktop::NormPoint};
-    let (url, requests) = fixture::http(vec![json!({"verdict":"review"}); 3]).await;
-    let d = routes(&url, "kind='openai-compat'\nmodel='local'", "", None)
-        .unwrap()
-        .decider;
-    let point = Target::Point(NormPoint { x: 0.25, y: 0.5 });
-    let risk = |action| RiskInput {
-        update: Update::Ready(action),
-        frame: None,
-    };
-    let movement = risk(Action::Move {
-        target: point.clone(),
-    });
-    let scroll = |delta| {
-        risk(Action::Scroll {
-            target: point.clone(),
-            delta,
-        })
-    };
-    for input in [movement.clone(), scroll(-3)] {
-        assert_eq!(
-            d.risk_escalation(ctx(), input).await.unwrap(),
-            RiskEscalation::Allow
-        );
-    }
-    assert_eq!(
-        d.risk_escalation(ctx(), scroll(21)).await.unwrap(),
-        RiskEscalation::Review
-    );
-    let text = |s: &str| risk(Action::Text(s.into()));
-    assert_eq!(
-        d.risk_escalation_with_focus(ctx(), text("hello"), Some(true))
-            .await
-            .unwrap(),
-        RiskEscalation::Allow
-    );
-    assert_eq!(
-        d.risk_escalation_with_focus(ctx(), text("delete"), Some(true))
-            .await
-            .unwrap(),
-        RiskEscalation::Review
-    );
-    for editable in [None, Some(false)] {
-        assert_eq!(
-            d.risk_escalation_with_focus(ctx(), text("hello"), editable)
-                .await
-                .unwrap(),
-            RiskEscalation::Review
-        );
-    }
-    let strict = deskdive::models::Ctx {
-        execution_mode: ExecutionMode::StepConfirm,
-        ..ctx()
-    };
-    assert_eq!(
-        d.risk_escalation(strict, movement).await.unwrap(),
-        RiskEscalation::Review
-    );
-    assert_eq!(requests.await.unwrap().len(), 3);
-}
-
-#[tokio::test]
-async fn standard_text_admission_skips_a_stalled_check_only_with_fresh_editable_focus() {
-    use deskdive::{
-        control::{Envelope, ResultMsg, SessionState, start_control},
-        desktop::{FakeDesktop, Primitive, WindowInfo},
-        overlay::FakeOverlay,
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let models = routes(&url, "kind='openai-compat'\nmodel='local'", "", None).unwrap();
-    let window = |editable| WindowInfo {
-        id: "editor".into(),
-        title: "Draft".into(),
-        app: None,
-        editable,
-        bounds: None,
-    };
-    for editable in [Some(true), None, Some(false)] {
-        let desktop = Arc::new(FakeDesktop::new());
-        let control = start_control(
-            Default::default(),
-            desktop.clone(),
-            Arc::new(FakeOverlay::default()),
-            None,
-            models.clone(),
-        )
-        .await
-        .unwrap();
-        desktop.set_active_window(Some(window(Some(true))));
-        let frame = control.observe(Default::default()).await.unwrap();
-        desktop.set_active_window(Some(window(editable)));
-        let status = control.status().await.unwrap();
-        let header = Envelope {
-            session_id: status.session_id,
-            generation_id: status.generation_id,
-            scene_revision: status.scene_revision,
-            observation_id: Some(frame.observation_id),
-            seq: status.next_seq,
-            command_id: "literal".into(),
-        };
-        let submit = control.submit(header, Update::Ready(Action::Text("hello".into())));
-        if editable == Some(true) {
-            let result = tokio::select! {
-                result = submit => result.unwrap(),
-                _ = listener.accept() => panic!("editable literal reached the secondary Decider"),
-                _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("editable literal exceeded the secondary check budget"),
-            };
-            assert!(
-                matches!(
-                    &result,
-                    ResultMsg::AppliedUnverified { receipt, .. }
-                        if receipt.observation_id == frame.observation_id
-                ),
-                "{result:?}"
-            );
-            assert_eq!(result.wire_payload()["retryable"], false);
-            assert_eq!(desktop.recorded(), [Primitive::Text("hello".into())]);
-        } else {
-            let (result, _stalled) = tokio::time::timeout(Duration::from_secs(2), async {
-                tokio::join!(submit, listener.accept())
-            })
-            .await
-            .unwrap();
-            assert!(matches!(result.unwrap(), ResultMsg::Nack { .. }));
-            assert_eq!(
-                control.status().await.unwrap().state,
-                SessionState::Reviewing
-            );
-            assert!(desktop.recorded().is_empty());
-        }
-        control.stop().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn stalled_secondary_check_returns_review_and_stalled_condition_is_uncertain() {
+async fn stalled_condition_is_uncertain() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let d = routes(
@@ -1008,13 +698,6 @@ async fn stalled_secondary_check_returns_review_and_stalled_condition_is_uncerta
     )
     .unwrap()
     .decider;
-    let risk = tokio::time::timeout(
-        Duration::from_secs(1),
-        d.risk_escalation(ctx(), click("Downloads")),
-    )
-    .await
-    .unwrap();
-    assert_eq!(risk.unwrap(), RiskEscalation::Review);
     let verdict = tokio::time::timeout(
         Duration::from_secs(2),
         d.assess_condition(ctx(), condition()),
@@ -1034,11 +717,8 @@ async fn m1_singleton_candidates_use_typed_score_and_resolved_target_skips_reran
         desktop::NormPoint,
         models::GroundingCandidate,
     };
-    let allow = json!({"answers":{"review":{"type":"noul","noul":0.0}}});
     let (url, requests) = fixture::http(vec![
-        allow.clone(),
         json!({"answers":{"candidate":{"type":"score","score":0.23}}}),
-        allow,
     ])
     .await;
     let mut models = routes(
@@ -1082,7 +762,7 @@ async fn m1_singleton_candidates_use_typed_score_and_resolved_target_skips_reran
     assert!(matches!(submit().await.unwrap(), ResultMsg::Verified(_)));
     assert_eq!(io.applied.lock().unwrap().len(), 1);
     let requests = requests.await.unwrap();
-    assert_eq!(requests[1].body["questions"]["candidate"]["type"], "score");
+    assert_eq!(requests[0].body["questions"]["candidate"]["type"], "score");
     assert_eq!(
         requests
             .iter()
@@ -1107,11 +787,7 @@ async fn singleton_candidate_requires_valid_score_even_when_it_is_the_only_optio
         (json!({"type":"score","score":1.1}), false),
         (json!({"type":"score","score":1.0}), true),
     ] {
-        let (url, requests) = fixture::http(vec![
-            json!({"answers":{"review":{"type":"noul","noul":0.0}}}),
-            json!({"answers":{"candidate":answer}}),
-        ])
-        .await;
+        let (url, requests) = fixture::http(vec![json!({"answers":{"candidate":answer}})]).await;
         let mut models = routes(
             &url,
             "kind='seppia'\nprotocol='systemone'\nmodel='local'",
@@ -1164,8 +840,8 @@ async fn singleton_candidate_requires_valid_score_even_when_it_is_the_only_optio
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(requests.len(), 2);
-        let body = &requests[1].body;
+        assert_eq!(requests.len(), 1);
+        let body = &requests[0].body;
         assert_eq!(body["questions"]["candidate"]["type"], "score");
         assert_eq!(body["state"]["candidates"].as_array().unwrap().len(), 1);
         assert_eq!(body["images"].as_array().unwrap().len(), 1);
@@ -1203,12 +879,6 @@ async fn singleton_candidate_score_timeout_never_dispatches() {
         }],
     }]);
     let server = tokio::spawn(async move {
-        let (mut review, _) = listener.accept().await.unwrap();
-        let request = fixture::request(&mut review).await;
-        assert_eq!(request.body["questions"]["review"]["type"], "noul");
-        let body = json!({"answers":{"review":{"type":"noul","noul":0.0}}}).to_string();
-        review.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-        drop(review);
         let (mut stalled, _) = listener.accept().await.unwrap();
         let request = fixture::request(&mut stalled).await;
         assert_eq!(request.body["questions"]["candidate"]["type"], "score");
