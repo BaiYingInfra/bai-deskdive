@@ -436,6 +436,7 @@ where
 {
     let mut resample = Converter::new(config.sample_rate, TAP_MIC_RATE_HZ);
     let mut cursor = MicCursor::default();
+    let mut conditioner = MicConditioner::from_env();
     let mut packet = Vec::with_capacity(CAPTURE_SAMPLES);
     let channels = usize::from(config.channels);
     move |data: &[T], info| {
@@ -451,8 +452,11 @@ where
                 packet.push(i16::from_sample(sample));
                 if packet.len() == CAPTURE_SAMPLES {
                     // Never block the hardware callback on a slow consumer.
-                    let complete =
+                    let mut complete =
                         std::mem::replace(&mut packet, Vec::with_capacity(CAPTURE_SAMPLES));
+                    if let Some(cond) = &mut conditioner {
+                        cond.process(&mut complete);
+                    }
                     let interval = cursor.stamp(start_ns, complete.len());
                     start_ns = interval.end_ns;
                     let _ = session.try_capture(&tx, interval, complete);

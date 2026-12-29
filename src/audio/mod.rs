@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -108,6 +108,103 @@ impl PlaybackTiming {
     }
 }
 
+/// Opt-in analog microphone conditioning: removes DC offset, mutes the initial
+/// hardware power-on pop, and applies soft-limited gain for quiet 3.5 mm headsets.
+pub(crate) struct MicConditioner {
+    prev_x: f32,
+    prev_y: f32,
+    warmup_frames: u8,
+    target_gain: f32,
+    gain: f32,
+}
+
+impl MicConditioner {
+    const DC_POLE: f32 = 0.992;
+    const WARMUP_FRAMES: u8 = 15; // 300 ms at 20 ms/frame
+    const DEFAULT_GAIN: f32 = 8.0;
+    const MAX_TARGET_PEAK: f32 = 24_000.0;
+
+    pub(crate) fn from_env() -> Option<Self> {
+        if std::env::var("DESKDIVE_MIC_CONDITION").as_deref() != Ok("1") {
+            return None;
+        }
+        let target_gain = std::env::var("DESKDIVE_MIC_GAIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|g| g.is_finite())
+            .unwrap_or(Self::DEFAULT_GAIN)
+            .clamp(1.0, 24.0);
+        Some(Self {
+            prev_x: 0.0,
+            prev_y: 0.0,
+            warmup_frames: Self::WARMUP_FRAMES,
+            target_gain,
+            gain: target_gain,
+        })
+    }
+
+    pub(crate) fn process(&mut self, samples: &mut [i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        if self.warmup_frames == 0
+            && self.prev_x == 0.0
+            && self.prev_y.abs() < 1e-4
+            && samples.iter().all(|&s| s == 0)
+        {
+            return;
+        }
+        let mut filtered = Vec::with_capacity(samples.len());
+        let mut peak = 0.0_f32;
+        for &raw in samples.iter() {
+            let x = f32::from(raw);
+            let y = x - self.prev_x + Self::DC_POLE * self.prev_y;
+            self.prev_x = x;
+            self.prev_y = y;
+            let abs = y.abs();
+            if abs > peak {
+                peak = abs;
+            }
+            filtered.push(y);
+        }
+        if self.warmup_frames > 0 {
+            self.warmup_frames -= 1;
+            samples.fill(0);
+            return;
+        }
+        let safe_gain = if peak * self.target_gain > Self::MAX_TARGET_PEAK {
+            (Self::MAX_TARGET_PEAK / peak).max(1.0)
+        } else {
+            self.target_gain
+        };
+        let alpha = if safe_gain < self.gain { 0.6 } else { 0.05 };
+        self.gain = (self.gain + alpha * (safe_gain - self.gain)).clamp(1.0, self.target_gain);
+        for (slot, y) in samples.iter_mut().zip(filtered) {
+            *slot = (y * self.gain).clamp(-32_767.0, 32_767.0).round() as i16;
+        }
+    }
+}
+
+fn frame_level_percent(samples: &[i16]) -> u8 {
+    if samples.is_empty() {
+        return 0;
+    }
+    let sum: f64 = samples.iter().map(|&s| f64::from(s)).sum();
+    let mean = sum / samples.len() as f64;
+    let energy: f64 = samples
+        .iter()
+        .map(|&s| {
+            let centered = f64::from(s) - mean;
+            centered * centered
+        })
+        .sum();
+    let rms = (energy / samples.len() as f64).sqrt();
+    if rms < 60.0 {
+        return 0;
+    }
+    (((rms - 50.0) / 3_950.0).clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
 /// Session-local timing and diagnostics are independent of recording.
 #[derive(Default)]
 pub struct AudioSession {
@@ -117,9 +214,15 @@ pub struct AudioSession {
     interrupted: Mutex<Option<PlaybackPosition>>,
     tap: Option<Arc<AudioTap>>,
     playback: OnceLock<broadcast::Sender<PlaybackTiming>>,
+    level_sink: OnceLock<Arc<dyn Fn(u8) + Send + Sync>>,
+    last_level_ms: AtomicU64,
+    last_level: AtomicU8,
 }
 
 impl AudioSession {
+    pub fn set_level_sink(&self, sink: Arc<dyn Fn(u8) + Send + Sync>) {
+        let _ = self.level_sink.set(sink);
+    }
     fn ducked(&self) -> bool {
         self.clock.now_ns() < self.duck_until_ns.load(Ordering::Relaxed)
     }
@@ -163,6 +266,20 @@ impl AudioSession {
         interval: AudioInterval,
         samples: Pcm,
     ) -> Result<(), mpsc::error::TrySendError<CaptureResult>> {
+        if let Some(sink) = self.level_sink.get() {
+            let now_ms = self.clock.now_ns() / 1_000_000;
+            let last_ms = self.last_level_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last_ms) >= 120 {
+                let level = frame_level_percent(&samples);
+                let prev = self.last_level.load(Ordering::Relaxed);
+                let changed = level.abs_diff(prev) >= 2 || (level == 0 && prev != 0);
+                if changed {
+                    self.last_level_ms.store(now_ms, Ordering::Relaxed);
+                    self.last_level.store(level, Ordering::Relaxed);
+                    sink(level);
+                }
+            }
+        }
         if let Some(tap) = &self.tap {
             tap.try_push_mic(self.clock.recording_ns(interval.start_ns), &samples);
         }
@@ -523,3 +640,62 @@ pub enum AudioError {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn prop_mic_conditioner_removes_dc_and_pop_without_clipping() {
+    let rms = |s: &[i16]| -> f64 {
+        let energy: f64 = s.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        (energy / s.len() as f64).sqrt()
+    };
+    let mut cond = MicConditioner {
+        prev_x: 0.0,
+        prev_y: 0.0,
+        warmup_frames: MicConditioner::WARMUP_FRAMES,
+        target_gain: 8.0,
+        gain: 8.0,
+    };
+    // Initial hardware power-on pop frames must be muted.
+    for _ in 0..MicConditioner::WARMUP_FRAMES {
+        let mut pop = vec![-32_768_i16; CAPTURE_SAMPLES];
+        cond.process(&mut pop);
+        assert!(pop.iter().all(|&s| s == 0));
+    }
+    // Settle on constant +200 DC bias.
+    let mut dc = vec![200_i16; CAPTURE_SAMPLES];
+    for _ in 0..40 {
+        dc.fill(200);
+        cond.process(&mut dc);
+    }
+    assert!(rms(&dc) < 5.0, "residual DC rms={}", rms(&dc));
+
+    // Quiet speech (amp 150) on top of +200 DC must easily pass VAD floor (3 * 160 = 480).
+    let mut quiet_rms = 0.0;
+    for block in 0..10 {
+        let mut speech: Vec<i16> = (0..CAPTURE_SAMPLES)
+            .map(|i| {
+                let idx = (block * CAPTURE_SAMPLES + i) as f64;
+                (200.0 + 150.0 * (std::f64::consts::TAU * idx * 300.0 / 16_000.0).sin()).round()
+                    as i16
+            })
+            .collect();
+        cond.process(&mut speech);
+        quiet_rms = rms(&speech);
+    }
+    assert!(quiet_rms > 600.0, "quiet speech rms={quiet_rms}");
+
+    // Loud speech must be attenuated without clipping.
+    let mut loud_peak = 0_i32;
+    for block in 0..10 {
+        let mut loud: Vec<i16> = (0..CAPTURE_SAMPLES)
+            .map(|i| {
+                let idx = (block * CAPTURE_SAMPLES + i) as f64;
+                (10_000.0 * (std::f64::consts::TAU * idx * 300.0 / 16_000.0).sin()).round() as i16
+            })
+            .collect();
+        cond.process(&mut loud);
+        if block >= 4 {
+            loud_peak = loud.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0);
+        }
+    }
+    assert!(loud_peak <= 28_000, "loud peak={loud_peak}");
+}

@@ -304,6 +304,7 @@ async fn read_frames(
     let mut frame = [0; CAPTURE_SAMPLES * 2];
     let mut filled = 0;
     let mut cursor = MicCursor::default();
+    let mut conditioner = MicConditioner::from_env();
     let mut first = true;
     let mut deadline = Instant::now() + PACKET_TIMEOUT;
     loop {
@@ -318,12 +319,15 @@ async fn read_frames(
                 *state.lock().unwrap() = VoiceDeviceState::Healthy;
             }
             if filled >= 2 {
-                let samples: Pcm = frame[..filled]
+                let mut samples: Pcm = frame[..filled]
                     .as_chunks::<2>()
                     .0
                     .iter()
                     .map(|bytes| i16::from_le_bytes(*bytes))
                     .collect();
+                if let Some(cond) = &mut conditioner {
+                    cond.process(&mut samples);
+                }
                 let interval = cursor.ending_at(session.clock.now_ns(), samples.len());
                 // Let an active consumer drain kernel pipe bursts before dropping.
                 for _ in 0..4 {

@@ -385,7 +385,19 @@ async fn launch(
             )
             .await
             {
-                Ok(audio) => Some(audio),
+                Ok(audio) => {
+                    if let (Some(sink), Some(session)) =
+                        (stderr.transcript.clone(), audio.session())
+                        && std::env::var("DESKDIVE_MIC_LEVEL").as_deref() == Ok("1")
+                    {
+                        session.set_level_sink(Arc::new(move |level| {
+                            sink.emit(interactive::transcript::Entry::Notice(&format!(
+                                "Level: {level}"
+                            )));
+                        }));
+                    }
+                    Some(audio)
+                }
                 Err(_) if resident && app.control.microphone.is_none() => {
                     tracing::warn!(target: "deskdive::cli", "daemon_audio_unavailable");
                     None
