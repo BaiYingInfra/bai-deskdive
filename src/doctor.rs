@@ -1,22 +1,23 @@
-//! Public checks send no credentials. Only --auth opens authenticated realtime sessions.
+//! Public checks send no credentials. Only --auth uses the configured transport and keys.
 use std::{
     collections::BTreeSet,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 
-#[cfg(target_os = "linux")]
-use deskdive::desktop::DesktopBackend;
 use deskdive::{
     config::{AppConfig, CredentialsStore, EnvFileStore},
-    desktop::CaptureRequest,
+    desktop::{Capabilities, CaptureRequest},
+    diagnostics::{ModelEvidence, RoutedProbeError, probe_routed},
     i18n::{I18nCatalog, Locale, MsgKey, MsgKey::*},
     models::ModelError,
     overlay::{self, PillState, Scene},
     recording::{self, RecordingErrorCode},
 };
+#[cfg(target_os = "linux")]
+use deskdive::{desktop::DesktopBackend, session::Outcome};
 use futures::{FutureExt, StreamExt};
 use serde::Serialize;
 use tokio::{process::Command, time::timeout};
@@ -45,6 +46,17 @@ impl CheckText {
             key: Some(key),
             arg: None,
         }
+    }
+
+    fn availability(english: impl Into<String>, ok: bool) -> Self {
+        Self::translated(
+            english,
+            if ok {
+                DoctorDetailAvailable
+            } else {
+                DoctorDetailUnavailable
+            },
+        )
     }
 
     fn with_arg(mut self, slot: &'static str, value: impl ToString) -> Self {
@@ -123,7 +135,10 @@ impl Report {
     }
 
     fn print(&self, json: bool, locale: Locale) -> io::Result<()> {
-        let mut out = io::stdout().lock();
+        self.write(io::stdout().lock(), json, locale)
+    }
+
+    fn write(&self, mut out: impl Write, json: bool, locale: Locale) -> io::Result<()> {
         if json {
             let mut next = Vec::new();
             for fix in self.0.iter().filter_map(|c| c.fix.as_deref()) {
@@ -169,58 +184,272 @@ impl Report {
     }
 }
 
-async fn executable(command: &mut Command) -> bool {
+// Consent and working backend capabilities are independent. For example,
+// a portal may still need a session-specific selection after this check.
+fn consent_checks(report: &mut Report, grants: Option<[Option<bool>; 5]>) {
+    let categories = [
+        (
+            "capture",
+            "Screen Recording",
+            "display server or portal session",
+        ),
+        (
+            "accessibility",
+            "Accessibility",
+            "session accessibility bus",
+        ),
+        (
+            "event input control",
+            "Accessibility",
+            "display server or portal session",
+        ),
+        (
+            "input monitoring",
+            "Input Monitoring",
+            "display server or input device permissions",
+        ),
+        (
+            "microphone",
+            "Microphone",
+            "audio server or device permissions",
+        ),
+    ];
+    for (index, (category, setting, scope)) in categories.into_iter().enumerate() {
+        let name = format!("OS consent ({category})");
+        if let Some(grants) = grants {
+            let granted = grants[index];
+            let detail = match granted {
+                Some(true) => "granted",
+                Some(false) => "not granted",
+                None => "unknown (permission not determined)",
+            };
+            report.check(
+                name,
+                granted == Some(true),
+                detail,
+                format!("Check {setting} for the host app in System Settings > Privacy & Security"),
+            );
+        } else if cfg!(windows) && category == "microphone" {
+            report.check(
+                name,
+                false,
+                "unknown (microphone access was not requested)",
+                "Check microphone access for desktop apps in Windows privacy settings",
+            );
+        } else {
+            let scope = if cfg!(windows) {
+                "access depends on the desktop and target process"
+            } else {
+                scope
+            };
+            report.check(
+                name,
+                true,
+                CheckText::translated(
+                    format!("Not applicable ({scope})"),
+                    DoctorDetailNotApplicable,
+                )
+                .with_context(scope),
+                "",
+            );
+        }
+    }
+}
+
+async fn exit_code(command: &mut Command) -> Option<i32> {
     let probe = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .status();
-    matches!(timeout(Duration::from_secs(3), probe).await, Ok(Ok(status)) if status.success())
+    timeout(Duration::from_secs(3), probe)
+        .await
+        .ok()?
+        .ok()?
+        .code()
+}
+
+async fn executable(command: &mut Command) -> bool {
+    exit_code(command).await == Some(0)
+}
+
+const PYTHON_VERSION_MISMATCH: i32 = 42;
+
+fn worker_python(directory: &str, windows: bool) -> PathBuf {
+    // Installed binaries must never probe paths on the build machine.
+    if windows {
+        // cmd treats a forward slash in the executable name as a switch.
+        let base = directory.trim_end_matches(['/', '\\']).replace('/', "\\");
+        if base.is_empty() {
+            PathBuf::from(r"Scripts\python.exe")
+        } else {
+            PathBuf::from(format!(r"{base}\Scripts\python.exe"))
+        }
+    } else {
+        Path::new(directory).join("bin/python")
+    }
 }
 
 async fn worker(report: &mut Report, name: &str, minor: u8, modules: &str) {
     let directory = format!("engine/{name}/.venv");
-    // Installed binaries must never probe paths on the build machine.
-    let python = Path::new(&directory).join(if cfg!(windows) {
-        "Scripts/python.exe"
-    } else {
-        "bin/python"
-    });
+    let python = worker_python(&directory, cfg!(windows));
     // Do not import CUDA or load weights in the diagnostic process.
     let check = format!(
-        "import sys, importlib.util as u; sys.exit(0 if sys.version_info[:2] == (3,{minor}) and all(u.find_spec(m) for m in '{modules}'.split()) else 1)"
+        "import sys, importlib.util as u\n\
+         if sys.version_info[:2] != (3,{minor}): sys.exit({PYTHON_VERSION_MISMATCH})\n\
+         sys.exit(0 if all(u.find_spec(m) for m in '{modules}'.split()) else 1)"
     );
-    let ok = executable(Command::new(&python).args(["-I", "-c", &check])).await;
-    let setup = if python.exists() {
-        String::new()
-    } else if cfg!(windows) {
-        format!("py -3.{minor} -m venv {directory} && ")
-    } else {
-        format!("python3.{minor} -m venv {directory} && ")
-    };
-    let fix = format!(
-        "{setup}{} -m pip install -r engine/{name}/requirements.txt",
+    let code = exit_code(Command::new(&python).args(["-I", "-c", &check])).await;
+    worker_result(report, name, minor, &python, code);
+}
+
+fn worker_result(report: &mut Report, name: &str, minor: u8, python: &Path, code: Option<i32>) {
+    let directory = format!("engine/{name}/.venv");
+    let mismatch = code == Some(PYTHON_VERSION_MISMATCH);
+    let install = format!(
+        "{} -m pip install -r engine/{name}/requirements.txt",
         python.display()
     );
+    let fix = if !mismatch && python.exists() {
+        install
+    } else if cfg!(windows) {
+        // Let cmd handle && even when pasted into Windows PowerShell 5.1.
+        format!(r#"cmd.exe /d /c "py -3.{minor} -m venv {directory} && {install}""#)
+    } else {
+        format!("python3.{minor} -m venv {directory} && {install}")
+    };
+    let mut detail = format!("(optional Python 3.{minor} worker)");
+    let fix = if mismatch {
+        detail.push_str(" Python version mismatch");
+        format!("Move {directory} aside, then run {fix}")
+    } else {
+        fix
+    };
+    let ok = code == Some(0);
+    let context = if mismatch {
+        format!("Python != 3.{minor}")
+    } else {
+        format!("Python 3.{minor}")
+    };
     report.check(
         directory,
         ok,
-        format!("(optional Python 3.{minor} worker)"),
+        CheckText::availability(detail, ok).with_context(context),
         fix,
     );
 }
 
 #[cfg(target_os = "linux")]
-const DISPLAY_FIX: &str = "xvfb-run -a deskdive doctor";
+const DISPLAY_FIX: &str = "Check the X11 session and its extensions on the current DISPLAY";
 #[cfg(not(target_os = "linux"))]
 const DISPLAY_FIX: &str = "deskdive run --headless --text-only";
+const WAYLAND_FIX: &str =
+    "deskdive doctor --session wayland (or sign in on Xorg with --session x11)";
 
 #[cfg(target_os = "linux")]
-fn extensions(report: &mut Report) {
+struct X11SocketEvidence {
+    read_only_mount: Option<bool>,
+    local_x0: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl X11SocketEvidence {
+    fn probe() -> Self {
+        use std::{ffi::CStr, mem::MaybeUninit, os::unix::fs::FileTypeExt};
+
+        fn read_only(path: &CStr) -> io::Result<bool> {
+            let mut st = MaybeUninit::uninit();
+            // SAFETY: The path is NUL-terminated and statvfs fills st on success.
+            let st = unsafe {
+                if libc::statvfs(path.as_ptr(), st.as_mut_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                st.assume_init()
+            };
+            Ok((st.f_flag & libc::ST_RDONLY) != 0)
+        }
+
+        let read_only_mount = match read_only(c"/tmp/.X11-unix") {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => read_only(c"/tmp"),
+            result => result,
+        }
+        .ok();
+        let local_x0 = std::fs::symlink_metadata("/tmp/.X11-unix/X0")
+            .is_ok_and(|meta| meta.file_type().is_socket());
+        Self {
+            read_only_mount,
+            local_x0,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_diagnostic(
+    outcome: Outcome,
+    evidence: X11SocketEvidence,
+) -> Option<(CheckText, &'static str)> {
+    let reason = match outcome {
+        Outcome::Headless => None,
+        Outcome::Unreachable { reason } => Some(reason),
+        _ => return None,
+    };
+    let mount = match evidence.read_only_mount {
+        Some(true) => "/tmp/.X11-unix is on a read-only mount.",
+        Some(false) => "/tmp/.X11-unix is on a read-write mount.",
+        None => "Could not determine whether the X11 socket directory is writable.",
+    };
+    let (hint, fix) = match (evidence.local_x0, evidence.read_only_mount) {
+        (true, _) => (
+            "X0 is a local socket. If access is refused, check the graphical session and X11 access settings.",
+            "DISPLAY=:0 deskdive doctor --session x11",
+        ),
+        (false, Some(false)) => (
+            "If the socket directory is writable, xvfb-run can provide a temporary display.",
+            "xvfb-run -a deskdive doctor",
+        ),
+        (false, _) => (
+            "No local X0 socket found.",
+            "deskdive run --headless --text-only",
+        ),
+    };
+    let note = format!("{mount} {hint}");
+    let detail = match reason {
+        Some(reason) => CheckText::from(format!("{reason} ({note})")),
+        None => {
+            CheckText::translated(format!("unset. {note}"), DoctorDetailMissing).with_context(note)
+        }
+    };
+    Some((detail, fix))
+}
+
+#[cfg(target_os = "linux")]
+fn report_x11_failure(report: &mut Report, name: impl Into<CheckText>, outcome: Outcome) {
+    if let Some((detail, fix)) = x11_diagnostic(outcome, X11SocketEvidence::probe()) {
+        report.check(name, false, detail, fix);
+        for capability in [
+            "X11 capture",
+            "X11 focus",
+            "X11 preflight",
+            "XI2 physical input monitoring",
+        ] {
+            report.check(capability, false, "no reachable X11 display", fix);
+        }
+        input_checks(report, Capabilities::default(), false, false, false, false);
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Returns whether the server is XWayland, which an explicit `--session x11`
+/// does not reveal.
+fn extensions(report: &mut Report, display: &str) -> bool {
     use x11rb::protocol::xproto::ConnectionExt;
-    let Ok((conn, _)) = x11rb::connect(None) else {
-        return;
+    let Ok((conn, _)) = x11rb::connect(Some(display)) else {
+        return false;
+    };
+    let present = |name: &str| {
+        conn.query_extension(name.as_bytes())
+            .is_ok_and(|reply| reply.reply().is_ok_and(|r| r.present))
     };
     for name in [
         "RANDR",
@@ -233,9 +462,7 @@ fn extensions(report: &mut Report) {
         "Composite",
         "XKEYBOARD",
     ] {
-        let available = conn
-            .query_extension(name.as_bytes())
-            .is_ok_and(|reply| reply.reply().is_ok_and(|r| r.present));
+        let available = present(name);
         report.check(
             format!("X11 {name}"),
             available,
@@ -247,22 +474,244 @@ fn extensions(report: &mut Report) {
             DISPLAY_FIX,
         );
     }
+    present("XWAYLAND")
+}
+
+/// XWayland's root holds no native Wayland windows, so its capture can succeed
+/// with nothing in it. On a real X11 server a black screen is a valid frame.
+fn x11_image(report: &mut Report, xwayland: bool, frame: &image::RgbaImage) {
+    if xwayland && deskdive::frame::is_blank(frame) {
+        report.check(
+            "X11 image",
+            false,
+            "the captured XWayland frame is entirely black",
+            "use --session wayland for capture. XWayland cannot see native Wayland windows",
+        );
+    }
+}
+
+fn supervised_actions(report: &mut Report, ready: bool, detail: &str, fix: &str) {
+    report.check(
+        DoctorCheckSupervisedActions,
+        ready,
+        CheckText::availability(detail, ready),
+        fix,
+    );
+}
+
+fn input_checks(
+    report: &mut Report,
+    caps: Capabilities,
+    monitor_live: bool,
+    captured: bool,
+    preflight: bool,
+    xwayland: bool,
+) {
+    let fix = if xwayland {
+        "deskdive doctor --session wayland (or sign in on Xorg)"
+    } else {
+        DISPLAY_FIX
+    };
+    // Preserve the existing wire name and its meaning as a raw backend probe.
+    report.check(
+        DoctorCheckInputInjection,
+        caps.input_injection,
+        if !caps.input_injection {
+            CheckText::availability("unavailable (raw capability)", false)
+        } else if xwayland {
+            CheckText::from("available for XWayland windows only")
+        } else {
+            CheckText::availability("available (raw capability)", true)
+        },
+        fix,
+    );
+    let blocked = if !caps.input_injection {
+        Some("input injection unavailable")
+    } else if !caps.physical_input_monitoring || !monitor_live {
+        Some("physical input monitor unavailable")
+    } else if caps
+        .intervention
+        .is_none_or(|proof| proof.relinquishment_bound > Duration::from_millis(100))
+    {
+        Some("physical takeover within 100 ms unverified")
+    } else if !caps.capture || !captured {
+        Some("desktop capture unavailable")
+    } else if !preflight {
+        Some("focus preflight unavailable on the captured display")
+    } else {
+        None
+    };
+    let ready = if xwayland {
+        "ready for XWayland windows only"
+    } else {
+        "ready"
+    };
+    let fix = if captured && !preflight && !xwayland {
+        "Focus a visible application on the selected display and retry"
+    } else {
+        fix
+    };
+    supervised_actions(report, blocked.is_none(), blocked.unwrap_or(ready), fix);
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+fn remote_desktop(report: &mut Report, types: Option<u32>) {
+    let Some(mask) = types else {
+        report.check(
+            DoctorCheckRemoteDesktop,
+            false,
+            DoctorDetailUnavailable,
+            "busctl --user get-property org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop org.freedesktop.portal.RemoteDesktop AvailableDeviceTypes",
+        );
+        return;
+    };
+    let mut devices = Vec::new();
+    for (bit, name) in [(1, "KEYBOARD"), (2, "POINTER"), (4, "TOUCHSCREEN")] {
+        if mask & bit != 0 {
+            devices.push(name.to_owned());
+        }
+    }
+    // Preserve a reported zero and any bits this version does not recognize.
+    if mask == 0 || mask & !7 != 0 {
+        devices.push(format!("{:#x}", mask & !7));
+    }
+    let devices = devices.join(", ");
+    report.check(
+        DoctorCheckRemoteDesktop,
+        true,
+        CheckText::translated(
+            format!("advertised devices: {devices} (passive query only)"),
+            DoctorDetailDeviceTypes,
+        )
+        .with_arg("{devices}", devices),
+        "",
+    );
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+fn wayland_input_monitor(
+    report: &mut Report,
+    enabled: bool,
+    probe: impl FnOnce() -> io::Result<usize>,
+) {
+    if !enabled {
+        report.check(
+            "Wayland input monitor",
+            false,
+            "evdev disabled (opt-in via [control] wayland_monitor = true)",
+            "Set [control] wayland_monitor = true to check read-only device access",
+        );
+        return;
+    }
+    match probe().and_then(|count| match count {
+        0 => Err(io::Error::other("no verified evdev Escape key")),
+        _ => Ok(count),
+    }) {
+        Ok(count) => {
+            let noun = if count == 1 { "device" } else { "devices" };
+            report.check(
+                "Wayland input monitor",
+                true,
+                format!("{count} readable evdev {noun} (verified Escape key, read-only probe, live takeover unverified)"),
+                "",
+            );
+        }
+        Err(err) => {
+            let fix = if err.kind() == io::ErrorKind::PermissionDenied {
+                "grant read access to /dev/input/event* (for example, add your user to the input group or configure a local udev ACL) for [control] wayland_monitor = true"
+            } else {
+                "attach a physical keyboard readable under /dev/input/event* or set [control] wayland_monitor = false"
+            };
+            report.check(
+                "Wayland input monitor",
+                false,
+                format!("Wayland evdev: {err}"),
+                fix,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_input_checks(report: &mut Report, enabled: bool) {
+    let fix = "use --session x11 to drive XWayland windows only";
+    report.check(
+        "Wayland focus",
+        false,
+        "focused-window metadata cannot verify keyboard ownership",
+        fix,
+    );
+    report.check(
+        "Wayland preflight",
+        false,
+        "foreground lifetime and pointer hit cannot be verified",
+        fix,
+    );
+    report.check(
+        DoctorCheckInputInjection,
+        false,
+        CheckText::availability(
+            "no authorized input channel verified by this read-only probe",
+            false,
+        ),
+        fix,
+    );
+    supervised_actions(
+        report,
+        false,
+        "native Wayland actions unavailable. Readable evdev devices do not prove live takeover",
+        fix,
+    );
+    #[cfg(feature = "wayland")]
+    wayland_input_monitor(
+        report,
+        enabled,
+        deskdive::desktop::wayland::probe_evdev_monitor,
+    );
+    #[cfg(not(feature = "wayland"))]
+    report.check(
+        "Wayland input monitor",
+        false,
+        if enabled {
+            "evdev unavailable in this build"
+        } else {
+            "evdev disabled"
+        },
+        "Wayland input monitoring requires --features wayland and [control] wayland_monitor = true",
+    );
 }
 
 /// Probe the overlay independently, even if capture needs additional tools.
 #[cfg(target_os = "linux")]
-async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result<(), super::Error> {
+async fn wayland_display(
+    report: &mut Report,
+    request: CaptureRequest,
+    config: &AppConfig,
+) -> Result<(), super::Error> {
     use deskdive::session::Session;
+    if !config.privacy.is_default() || !config.boundaries.private_apps.is_empty() {
+        report.check(
+            "Wayland capture",
+            false,
+            "incomplete application visibility coverage",
+            "Use a desktop with verifiable window coverage",
+        );
+        return Ok(());
+    }
     #[cfg(feature = "wayland")]
     {
         use deskdive::desktop::wayland::CaptureTool;
+        remote_desktop(
+            report,
+            deskdive::diagnostics::remote_desktop_device_types().await,
+        );
         let shell = deskdive::desktop::wayland::has_layer_shell();
         let detail = match shell {
             Some(true) => {
                 "zwlr_layer_shell_v1 available for a transparent, click-through Guide overlay"
             }
             Some(false) => {
-                "no zwlr_layer_shell_v1 — capture + terminal/MCP mode only (typical on stock GNOME)"
+                "no zwlr_layer_shell_v1. Use capture with the terminal or MCP on this compositor"
             }
             None => "could not verify zwlr_layer_shell_v1 on the current compositor",
         };
@@ -270,25 +719,63 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
             "Wayland overlay",
             shell == Some(true),
             detail,
-            "use Guide/DryRun preview in the terminal or X11/wlroots for an on-screen overlay",
+            "use the terminal or an X11 or layer-shell desktop for the overlay",
         );
-        if CaptureTool::detect() == CaptureTool::KWin {
-            let registration = deskdive::desktop::kwin::inspect_current();
+        // Both paths can open a ScreenCast chooser, including KWin's fallback.
+        // Only check prerequisites here, without constructing a capture session.
+        let prerequisite = match CaptureTool::detect() {
+            CaptureTool::Portal => Some((
+                "gst-inspect-1.0",
+                "pipewiresrc",
+                "Check the GStreamer PipeWire plugin",
+            )),
+            CaptureTool::KWin => {
+                let registration = deskdive::desktop::kwin::inspect_current();
+                report.check(
+                    "KWin desktop entry",
+                    registration.ok,
+                    registration.detail,
+                    registration.fix.unwrap_or_default(),
+                );
+                if registration.ok {
+                    report.check(
+                        "Wayland capture",
+                        false,
+                        "KWin registered, capture untested",
+                        "Request an observation to verify capture on the selected display",
+                    );
+                    return Ok(());
+                }
+                Some(("spectacle", "--version", "deskdive register"))
+            }
+            _ => None,
+        };
+        if let Some((program, arg, fix)) = prerequisite {
+            let present = executable(Command::new(program).arg(arg)).await;
             report.check(
-                "KWin desktop entry",
-                registration.ok,
-                registration.detail,
-                registration.fix.unwrap_or_default(),
+                "Wayland capture prerequisites",
+                present,
+                format!("{program} {arg}"),
+                fix,
             );
+            report.check(
+                CheckText::translated("Wayland capture", CheckCapture),
+                false,
+                if present {
+                    format!("{program} available, capture untested")
+                } else {
+                    format!("{program} {arg} unavailable")
+                },
+                if present {
+                    "Request an observation to verify screen sharing"
+                } else {
+                    fix
+                },
+            );
+            return Ok(());
         }
     }
-    report.check(
-        DoctorCheckInputInjection,
-        false,
-        "native Wayland is capture-only. Guide cannot click or type",
-        "use --session x11 to drive XWayland windows only",
-    );
-    let fix = "use grim on wlroots, approve ScreenCast monitor sharing on GNOME, or run deskdive register on KDE Plasma";
+    let fix = "check that grim is installed and the compositor supports screen capture";
 
     let desktop = match deskdive::desktop::desktop_for(Session::Wayland) {
         Ok(desktop) => desktop,
@@ -297,6 +784,9 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
             return Ok(());
         }
     };
+    desktop.configure_boundaries(&config.boundaries);
+    let visibility = deskdive::config::effective_visibility(&config.privacy, &config.boundaries);
+    desktop.configure_visibility(&visibility.privacy)?;
     let obs = match desktop.observe(request).await {
         Ok(obs) => obs,
         Err(e) => {
@@ -342,25 +832,22 @@ async fn display(
     report: &mut Report,
     hud: overlay::HudOptions,
     request: CaptureRequest,
+    config: &AppConfig,
 ) -> Result<(), super::Error> {
     #[cfg(target_os = "linux")]
     let (desktop, xwayland) = {
-        use deskdive::session::{self, Outcome, Session};
+        use deskdive::session::{self, Session};
         let xwayland = match session::resolve() {
             Outcome::Headless => {
-                report.check(
+                report_x11_failure(
+                    report,
                     CheckText::translated("DISPLAY", DoctorCheckDisplay).with_context("DISPLAY"),
-                    false,
-                    CheckText::translated(
-                        "unset. Use a graphical session for desktop control.",
-                        DoctorDetailMissing,
-                    ),
-                    DISPLAY_FIX,
+                    Outcome::Headless,
                 );
                 return Ok(());
             }
-            Outcome::Unreachable { reason } => {
-                report.check(DoctorCheckDisplay, false, reason, DISPLAY_FIX);
+            outcome @ Outcome::Unreachable { .. } => {
+                report_x11_failure(report, DoctorCheckDisplay, outcome);
                 return Ok(());
             }
             Outcome::NeedsChoice { reason, .. } => {
@@ -384,6 +871,9 @@ async fn display(
                     reason,
                     "cargo install --locked --features wayland --git https://github.com/lymvista/DeskDive",
                 );
+                if session == Session::Wayland {
+                    wayland_input_checks(report, config.control.wayland_monitor);
+                }
                 return Ok(());
             }
             Outcome::Ready {
@@ -392,35 +882,47 @@ async fn display(
                 control,
             } => {
                 report.check(DoctorCheckDisplay, true, format!("{session}, {how}"), "");
-                if let Some(note) = control.note {
+                if let Some(note) = control.note.filter(|_| session != control.backend) {
                     report.check(DoctorCheckDisplayControl, true, note, "");
                 }
                 if control.backend == Session::Wayland {
-                    return wayland_display(report, request).await;
+                    wayland_input_checks(report, config.control.wayland_monitor);
+                    return wayland_display(report, request, config).await;
                 }
                 session == Session::Wayland && control.backend == Session::X11
             }
         };
-        let display = std::env::var("DISPLAY").unwrap_or_default();
-        if display.is_empty() {
-            report.check(
-                "DISPLAY",
-                false,
-                CheckText::translated(
-                    "unset. Use an X11 session for desktop control.",
-                    DoctorDetailMissing,
-                ),
-                DISPLAY_FIX,
-            );
+        let Some(display) = session::x11_display() else {
+            report_x11_failure(report, "DISPLAY", Outcome::Headless);
             return Ok(());
-        }
-        let desktop = deskdive::desktop::X11Desktop::new()?;
+        };
+        // An explicit --session x11 skips the resolver's reachability check.
+        let desktop = match deskdive::desktop::X11Desktop::with_settings(&config.control) {
+            Ok(desktop) => desktop,
+            Err(e) if xwayland => {
+                report.check(DoctorCheckDesktop, false, e.to_string(), WAYLAND_FIX);
+                return Ok(());
+            }
+            Err(e @ deskdive::desktop::DesktopError::Unavailable(_)) => {
+                report_x11_failure(
+                    report,
+                    DoctorCheckDesktop,
+                    Outcome::Unreachable {
+                        reason: e.to_string(),
+                    },
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
         report.check("DISPLAY", true, display, "");
-        extensions(report);
-        (desktop, xwayland)
+        let xwayland_server = extensions(report, display);
+        (desktop, xwayland || xwayland_server)
     };
     #[cfg(not(target_os = "linux"))]
     let (desktop, xwayland) = (deskdive::desktop::platform_desktop()?, false);
+    desktop.configure_visibility(&config.privacy)?;
+    desktop.configure_boundaries(&config.boundaries);
     let caps = desktop.capabilities();
     let monitoring = caps.physical_input_monitoring
         && !matches!(
@@ -435,32 +937,75 @@ async fn display(
             CheckText::from(DoctorCheckInputMonitor)
         },
         monitoring,
-        if monitoring {
-            DoctorDetailActive
-        } else {
-            DoctorDetailUnavailable
-        },
-        DISPLAY_FIX,
-    );
-    report.check(
-        DoctorCheckInputInjection,
-        caps.input_injection,
-        if caps.input_injection {
-            if xwayland {
-                CheckText::from("available for XWayland windows only")
-            } else {
-                CheckText::from(DoctorDetailAvailable)
-            }
+        if monitoring && cfg!(target_os = "linux") {
+            CheckText::from(DoctorDetailActive)
+                .with_context("XI2 registered, hardware takeover timing untested")
+        } else if monitoring {
+            CheckText::from(DoctorDetailActive)
         } else {
             CheckText::from(DoctorDetailUnavailable)
         },
-        if xwayland {
-            "deskdive doctor --session wayland (or sign in on Xorg)"
-        } else {
-            DISPLAY_FIX
-        },
+        DISPLAY_FIX,
     );
-    let obs = desktop.observe(request.clone()).await?;
+    // A failed screen preflight must not fall through to a window-list or
+    // image request, even when other grants are already in place.
+    if cfg!(target_os = "macos") && !caps.capture {
+        input_checks(report, caps, monitoring, false, false, xwayland);
+        return Err("Screen capture unavailable".into());
+    }
+    let observation = desktop.observe(request.clone()).await;
+    #[cfg(target_os = "linux")]
+    let (captured, preflight) = {
+        let frame = observation.as_ref().ok();
+        let captured =
+            frame.is_some_and(|obs| !(xwayland && deskdive::frame::is_blank(&obs.frame)));
+        let focused = frame.is_some_and(|obs| desktop.window_identity(obs).is_some());
+        let preflight = match frame {
+            Some(obs) if captured && focused => {
+                desktop.preflight_focus(obs).await == deskdive::desktop::CheckResult::Matched
+            }
+            _ => false,
+        };
+        let fix = "Focus a visible application on the selected display and retry";
+        report.check(
+            "X11 capture",
+            captured,
+            if !captured {
+                "no usable frame"
+            } else if desktop.uses_shm() {
+                "via MIT-SHM"
+            } else {
+                "via GetImage"
+            },
+            DISPLAY_FIX,
+        );
+        report.check(
+            "X11 focus",
+            focused,
+            if focused {
+                "foreground metadata available"
+            } else {
+                "no foreground client"
+            },
+            fix,
+        );
+        report.check(
+            "X11 preflight",
+            preflight,
+            if preflight {
+                "keyboard focus matched. Pointer targets are checked at dispatch"
+            } else {
+                "no verified keyboard target on this display"
+            },
+            fix,
+        );
+        (captured, preflight)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (captured, preflight) = (observation.is_ok(), true);
+    input_checks(report, caps, monitoring, captured, preflight, xwayland);
+    let obs = observation?;
+    x11_image(report, xwayland, &obs.frame);
     for m in &obs.monitors {
         let b = m.bounds;
         report.check(
@@ -496,18 +1041,6 @@ async fn display(
     let requested = overlay.hud_diagnostics().map(|(_, strategy)| strategy);
     let capture = desktop.observe(request).await;
     overlay.restore_after_capture().await?;
-    // The guarded read may have retired a failed MIT-SHM segment.
-    #[cfg(target_os = "linux")]
-    report.check(
-        "X11 capture",
-        true,
-        if desktop.uses_shm() {
-            "via MIT-SHM"
-        } else {
-            "via GetImage"
-        },
-        "",
-    );
     let clean = capture?;
     let diag = overlay.hud_diagnostics();
     let mode = if let Some((scale, strategy)) = diag {
@@ -550,7 +1083,6 @@ fn key_fix(key: &str) -> String {
     }
 }
 
-use deskdive::diagnostics::PROBE_TIMEOUT;
 pub use deskdive::diagnostics::{ProbeFailure, probe};
 
 fn probe_detail(error: &ProbeFailure) -> CheckText {
@@ -610,8 +1142,8 @@ pub(crate) async fn models(
     let selected = selected_providers(config, all_routes)?;
     let audio = all_routes || config.routing.speech.provider() != "disabled";
     let mut endpoints = BTreeSet::new();
-    let mut dexter = all_routes;
-    let mut vlx = all_routes;
+    let mut dexter = false;
+    let mut vlx = false;
     for (_, provider) in &selected {
         let profile = provider.profile();
         let key = profile.credential_env();
@@ -643,7 +1175,7 @@ pub(crate) async fn models(
         ) {
             continue;
         }
-        let Ok(url) = profile.probe_url() else {
+        let Ok(url) = deskdive::diagnostics::public_probe_url(&profile) else {
             report.check(
                 DoctorCheckEndpoint,
                 false,
@@ -693,10 +1225,11 @@ pub(crate) async fn models(
         .await;
     }
     if dexter || vlx {
+        let ok = executable(Command::new("nvidia-smi").arg("-L")).await;
         report.check(
             "nvidia-smi",
-            executable(Command::new("nvidia-smi").arg("-L")).await,
-            "CUDA workers",
+            ok,
+            CheckText::availability("CUDA workers", ok).with_context("CUDA"),
             "Check local worker GPU drivers",
         );
     }
@@ -725,10 +1258,55 @@ pub(crate) async fn models(
 
 fn desktop_error_fix(message: &str) -> &'static str {
     if message.contains("GNOME XWayland") || message.contains("--session wayland") {
-        "deskdive doctor --session wayland (or sign in on Xorg with --session x11)"
+        WAYLAND_FIX
     } else {
         DISPLAY_FIX
     }
+}
+
+#[cfg(windows)]
+fn is_app_container() -> Option<bool> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        Security::{GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    let mut token = std::ptr::null_mut();
+    let mut flag = 0u32;
+    let mut returned = 0;
+    let size = size_of::<u32>() as u32;
+    // SAFETY: TokenIsAppContainer returns a DWORD. Both output buffers live
+    // through the call, and we close the owned token even if the query fails.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let ok = GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            (&raw mut flag).cast(),
+            size,
+            &mut returned,
+        );
+        CloseHandle(token);
+        (ok != 0 && returned == size).then_some(flag != 0)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_sandbox(report: &mut Report, app_container: Option<bool>) {
+    let detail = match app_container {
+        Some(false) => return,
+        Some(true) => "This process runs in an AppContainer. Its sandbox may restrict daemon IPC.",
+        None => "Could not read TokenIsAppContainer. A sandbox may restrict daemon IPC.",
+    };
+    report.check(
+        "Windows sandbox",
+        false,
+        detail,
+        "If IPC is denied, check the sandbox settings and use the same Windows account as the daemon",
+    );
 }
 
 pub async fn run_with_options(
@@ -741,11 +1319,21 @@ pub async fn run_with_options(
     config.validate()?;
     let locale = hud.locale;
     let mut report = Report::default();
+    #[cfg(target_os = "macos")]
+    let grants = Some(deskdive::desktop::MacDesktop::consent_status());
+    #[cfg(not(target_os = "macos"))]
+    let grants = None;
+    consent_checks(&mut report, grants);
+    #[cfg(windows)]
+    windows_sandbox(&mut report, is_app_container());
     let request = CaptureRequest {
         monitor_id: config.control.monitor_id.clone(),
+        full_desktop: config.control.monitor_id.is_none()
+            && config.control.default_capture_source
+                == deskdive::config::DefaultCaptureSource::FullDesktop,
         ..Default::default()
     };
-    if let Err(e) = display(&mut report, hud, request).await {
+    if let Err(e) = display(&mut report, hud, request, config).await {
         let message = e.to_string();
         let fix = desktop_error_fix(&message);
         report.check(DoctorCheckDesktop, false, message, fix);
@@ -780,32 +1368,90 @@ pub async fn run(
         all_routes || std::env::var("DESKDIVE_DOCTOR_ALL_ROUTES").as_deref() == Ok("1");
     let store = EnvFileStore::new(path);
     if auth {
-        let selected = selected_providers(config, all_routes)?;
         let mut report = Report::default();
-        for (name, provider) in selected {
-            if !matches!(
-                provider.profile().adapter.as_str(),
-                "gemini-live" | "qwen-omni-realtime" | "openai-realtime"
+        // Never send credentials to inactive providers, even on an all-routes installation.
+        for (name, provider) in selected_providers(config, false)? {
+            let profile = provider.profile();
+            if matches!(
+                profile.adapter.as_str(),
+                "disabled" | "os" | "direct" | "local" | "passthrough"
             ) {
                 continue;
             }
-            let ok = timeout(
-                PROBE_TIMEOUT,
-                deskdive::models::routing::authenticate_realtime(&provider, &store),
-            )
-            .await
-            .unwrap_or(false);
+            let realtime = matches!(
+                profile.adapter.as_str(),
+                "gemini-live" | "qwen-omni-realtime" | "openai-realtime"
+            );
+            let result = probe_routed(&provider, &store).await;
+            let detail = match &result {
+                Ok(probe) => format!("{name} HTTP {}", probe.status),
+                Err(error) => format!("{name} {error}"),
+            };
             report.check(
-                CheckText::translated("realtime_auth", DoctorCheckRealtimeAuth),
-                ok,
-                if ok {
-                    CheckText::translated(format!("{name} authenticated"), CheckPassed)
-                        .with_context(name)
+                CheckText::translated("routed_reachability", DoctorCheckRoutedReachability)
+                    .with_context(name),
+                result.is_ok(),
+                detail,
+                if matches!(result, Err(RoutedProbeError::Credentials)) {
+                    "Check provider credentials"
                 } else {
-                    CheckText::translated(format!("{name} handshake failed"), CheckAuthFailed)
-                        .with_arg("{name}", name)
+                    "Check the configured provider endpoint and network"
                 },
-                "Check the realtime model, endpoint and API key",
+            );
+            let probe = result.ok();
+            let catalog = probe.as_ref().and_then(|p| p.catalog);
+            let model = probe.as_ref().map_or(ModelEvidence::Unknown, |p| p.model);
+            let (authenticated, detail, detail_key) =
+                match probe.as_ref().and_then(|p| p.authenticated) {
+                    Some(true) => (true, "authenticated", DoctorDetailAuthenticated),
+                    Some(false) => (false, "rejected", DoctorDetailRejected),
+                    None if catalog == Some(true) || model == ModelEvidence::SessionAccepted => {
+                        (true, "keyless", DoctorDetailKeyless)
+                    }
+                    None => (false, "unknown", DoctorDetailUnknown),
+                };
+            report.check(
+                if realtime {
+                    CheckText::translated("realtime_auth", DoctorCheckRealtimeAuth)
+                } else {
+                    CheckText::translated("http_auth", DoctorCheckHttpAuth)
+                }
+                .with_context(name),
+                authenticated,
+                CheckText::translated(format!("{name} {detail}"), detail_key).with_context(name),
+                "Check provider authentication",
+            );
+            let (ok, detail, detail_key) = match catalog {
+                Some(true) => (true, "available", DoctorDetailAvailable),
+                Some(false) => (false, "unavailable", DoctorDetailUnavailable),
+                None if realtime || probe.is_some() => {
+                    (true, "not applicable", DoctorDetailNotApplicable)
+                }
+                None => (false, "unknown", DoctorDetailUnknown),
+            };
+            report.check(
+                CheckText::translated("catalog", DoctorCheckCatalog).with_context(name),
+                ok,
+                CheckText::translated(format!("{name} {detail}"), detail_key).with_context(name),
+                "Check the provider model catalog",
+            );
+            let (ok, detail, detail_key) = match model {
+                ModelEvidence::Listed => (true, "listed", DoctorDetailListed),
+                ModelEvidence::NotListed => (false, "not listed", DoctorDetailNotListed),
+                ModelEvidence::SessionAccepted => {
+                    (true, "session accepted", DoctorDetailSessionAccepted)
+                }
+                ModelEvidence::SessionFailed => {
+                    (false, "session failed", DoctorDetailSessionFailed)
+                }
+                ModelEvidence::Unknown => (false, "unknown", DoctorDetailUnknown),
+            };
+            report.check(
+                CheckText::translated("model_capability", DoctorCheckModelCapability)
+                    .with_context(name),
+                ok,
+                CheckText::translated(format!("{name} {detail}"), detail_key).with_context(name),
+                "Check the configured model",
             );
         }
         if report.0.is_empty() {
@@ -824,13 +1470,410 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{DISPLAY_FIX, desktop_error_fix};
+    use super::{DISPLAY_FIX, Path, Url, desktop_error_fix, local, worker_python};
+
+    #[test]
+    fn all_five_consent_checks_survive_missing_grants_in_both_formats() {
+        use super::{Locale, Report, consent_checks};
+        let names = [
+            "OS consent (capture)",
+            "OS consent (accessibility)",
+            "OS consent (event input control)",
+            "OS consent (input monitoring)",
+            "OS consent (microphone)",
+        ];
+        for grants in [
+            None,
+            Some([Some(false); 5]),
+            Some([Some(true), Some(false), Some(true), Some(false), None]),
+        ] {
+            let mut report = Report::default();
+            consent_checks(&mut report, grants);
+            let mut human = Vec::new();
+            let mut json = Vec::new();
+            report.write(&mut human, false, Locale::En).unwrap();
+            report.write(&mut json, true, Locale::En).unwrap();
+            let human = String::from_utf8(human).unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            let checks = report["checks"].as_array().unwrap();
+            assert_eq!(checks.len(), 5);
+            for (i, name) in names.into_iter().enumerate() {
+                let check = &checks[i];
+                assert_eq!(check["name"], name);
+                assert_eq!(check.as_object().unwrap().len(), 4);
+                let detail = check["detail"].as_str().unwrap();
+                assert!(human.contains(&format!("{name} {detail}")));
+                if let Some(grants) = grants {
+                    assert_eq!(check["ok"], grants[i] == Some(true));
+                    assert_eq!(check["fix"].is_null(), grants[i] == Some(true));
+                    match grants[i] {
+                        Some(true) => assert_eq!(detail, "granted"),
+                        Some(false) => assert_eq!(detail, "not granted"),
+                        None => assert!(detail.starts_with("unknown")),
+                    }
+                } else {
+                    assert!(detail.starts_with("Not applicable") || detail.starts_with("unknown"));
+                    assert_eq!(check["ok"], detail.starts_with("Not applicable"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_injection_does_not_imply_supervised_actions() {
+        use super::{Capabilities, Duration, I18nCatalog, Locale, Report, input_checks};
+        use deskdive::desktop::{InterventionCapability, InterventionSource};
+
+        let catalog = I18nCatalog::new(Locale::En);
+        for (raw, monitor, live, bound, capture, ready) in [
+            (true, true, true, Some(100), true, true),
+            (true, true, false, Some(100), true, false),
+            (true, false, true, Some(100), true, false),
+            (true, true, true, None, true, false),
+            (true, true, true, Some(101), true, false),
+            (true, true, true, Some(100), false, false),
+            (false, true, true, Some(100), true, false),
+        ] {
+            let mut report = Report::default();
+            let caps = Capabilities {
+                input_injection: raw,
+                physical_input_monitoring: monitor,
+                intervention: bound.map(|ms| InterventionCapability {
+                    source: InterventionSource::XInput2,
+                    relinquishment_bound: Duration::from_millis(ms),
+                }),
+                capture: true,
+                ..Default::default()
+            };
+            input_checks(&mut report, caps, live, capture, true, false);
+            let checks = serde_json::to_value(&report.0).unwrap();
+            assert_eq!(checks[0]["name"], "Input injection");
+            assert_eq!(checks[0]["ok"], raw);
+            assert_eq!(checks[1]["name"], "Supervised actions");
+            assert_eq!(checks[1]["ok"], ready);
+            assert!(
+                report.0[0]
+                    .detail
+                    .render(catalog)
+                    .contains("raw capability")
+            );
+            assert_eq!(report.0[1].name.render(catalog), "Supervised actions");
+            assert_eq!(report.0[1].detail.render(catalog) == "ready", ready);
+        }
+    }
+
+    #[test]
+    fn only_a_black_xwayland_frame_fails_the_x11_image_check() {
+        use super::{Report, x11_image};
+
+        let black = image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 255]));
+        let mut drawn = black.clone();
+        drawn.put_pixel(7, 7, image::Rgba([0, 0, 1, 255]));
+        for (xwayland, frame, reported) in [
+            (true, &black, true),
+            (true, &drawn, false),
+            (false, &black, false),
+        ] {
+            let mut report = Report::default();
+            x11_image(&mut report, xwayland, frame);
+            assert_eq!(report.0.len(), usize::from(reported));
+            if reported {
+                let check = serde_json::to_value(&report.0[0]).unwrap();
+                assert_eq!(check["name"], "X11 image");
+                assert_eq!(check["ok"], false);
+                assert!(check["fix"].as_str().unwrap().contains("--session wayland"));
+            }
+        }
+    }
+
+    #[test]
+    fn worker_python_uses_windows_scripts_and_unix_bin() {
+        let directory = "engine/dexter/.venv";
+        assert_eq!(
+            worker_python(directory, true),
+            Path::new(r"engine\dexter\.venv\Scripts\python.exe")
+        );
+        assert_eq!(
+            worker_python(directory, false),
+            Path::new("engine/dexter/.venv/bin/python")
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_worker_only_installs_after_venv_creation() {
+        let mut report = super::Report::default();
+        super::worker(&mut report, "missing-worker", 13, "torch").await;
+        let fix = report.0[0].fix.as_deref().unwrap();
+        let expected = if cfg!(windows) {
+            "cmd.exe /d /c \"py -3.13 -m venv engine/missing-worker/.venv && \
+             engine\\missing-worker\\.venv\\Scripts\\python.exe -m pip install -r engine/missing-worker/requirements.txt\""
+        } else {
+            "python3.13 -m venv engine/missing-worker/.venv && \
+             engine/missing-worker/.venv/bin/python -m pip install -r engine/missing-worker/requirements.txt"
+        };
+        assert_eq!(fix, expected);
+    }
+
+    #[test]
+    fn wrong_worker_python_needs_a_fresh_environment_not_just_pip() {
+        let python = tempfile::NamedTempFile::new().unwrap();
+        let mut report = super::Report::default();
+        for code in [super::PYTHON_VERSION_MISMATCH, 1, 0] {
+            super::worker_result(&mut report, "vlx", 12, python.path(), Some(code));
+        }
+        let mismatch = &report.0[0];
+        assert!(!mismatch.ok && mismatch.detail.english.contains("version mismatch"));
+        let catalog = super::I18nCatalog::new(super::Locale::ZhCn);
+        assert!(mismatch.detail.render(catalog).contains("Python != 3.12"));
+        let fix = mismatch.fix.as_deref().unwrap();
+        assert!(fix.starts_with("Move engine/vlx/.venv aside, then run "));
+        assert!(fix.contains("3.12 -m venv engine/vlx/.venv && "));
+        assert!(fix.contains("-m pip install -r engine/vlx/requirements.txt"));
+        let packages = &report.0[1];
+        assert!(!packages.ok && !packages.detail.english.contains("version mismatch"));
+        assert!(packages.detail.render(catalog).contains("(Python 3.12)"));
+        assert_eq!(
+            packages.fix.as_ref().unwrap(),
+            &format!(
+                "{} -m pip install -r engine/vlx/requirements.txt",
+                python.path().display()
+            )
+        );
+        assert!(report.0[2].ok && report.0[2].fix.is_none());
+    }
+
+    #[test]
+    fn only_loopback_endpoints_can_require_local_workers() {
+        for (endpoint, expected) in [
+            ("ws://localhost:8765/ws", true),
+            ("http://127.0.0.1:8000", true),
+            ("http://[::1]:8000", true),
+            ("wss://dexter.example.org/ws", false),
+            ("http://192.168.1.2:8000", false),
+        ] {
+            assert_eq!(
+                local(&Url::parse(endpoint).unwrap()),
+                expected,
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_working_display_or_wayland_selection_takes_precedence_over_x0() {
+        use super::{Outcome, X11SocketEvidence, x11_diagnostic};
+        use deskdive::session::{Control, How, Session};
+
+        for (session, how) in [
+            (
+                Session::X11,
+                How::Detected("DISPLAY=:7 is reachable".into()),
+            ),
+            (Session::Wayland, How::Requested("--session")),
+        ] {
+            let ready = Outcome::Ready {
+                session,
+                how,
+                control: Control {
+                    backend: session,
+                    note: None,
+                },
+            };
+            let evidence = X11SocketEvidence {
+                read_only_mount: Some(true),
+                local_x0: true,
+            };
+            assert!(x11_diagnostic(ready, evidence).is_none());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_and_unreachable_displays_offer_only_local_recovery() {
+        use super::{Outcome, X11SocketEvidence, x11_diagnostic};
+
+        let local = "DISPLAY=:0 deskdive doctor --session x11";
+        let headless = "deskdive run --headless --text-only";
+        for (read_only_mount, local_x0, expected) in [
+            (Some(true), true, local),
+            (Some(false), true, local),
+            (None, true, local),
+            // Missing entries, regular files and symlinks all give local_x0 = false.
+            (Some(true), false, headless),
+            (Some(false), false, "xvfb-run -a deskdive doctor"),
+            (None, false, headless),
+        ] {
+            for outcome in [
+                Outcome::Headless,
+                Outcome::Unreachable {
+                    reason: "DISPLAY=:7 did not answer".into(),
+                },
+            ] {
+                let evidence = X11SocketEvidence {
+                    read_only_mount,
+                    local_x0,
+                };
+                let (detail, fix) = x11_diagnostic(outcome, evidence).unwrap();
+                let detail = detail.english;
+                assert_eq!(fix, expected, "{detail}");
+                assert!(!fix.contains("-listen tcp") && !detail.contains("-listen tcp"));
+                assert_eq!(detail.contains("read-only"), read_only_mount == Some(true));
+                assert_eq!(
+                    detail.contains("Could not determine"),
+                    read_only_mount.is_none()
+                );
+                assert_eq!(
+                    detail.contains("refused") && detail.contains("access settings"),
+                    local_x0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_sandbox_distinguishes_confirmed_and_unknown_token_state() {
+        use super::{Report, windows_sandbox};
+
+        let mut report = Report::default();
+        windows_sandbox(&mut report, Some(false));
+        assert!(report.0.is_empty());
+        for (state, expected) in [
+            (Some(true), "This process runs in an AppContainer"),
+            (None, "Could not read TokenIsAppContainer"),
+        ] {
+            let mut report = Report::default();
+            windows_sandbox(&mut report, state);
+            let check = serde_json::to_value(&report.0[0]).unwrap();
+            assert_eq!(check["name"], "Windows sandbox");
+            assert_eq!(check["ok"], false);
+            let detail = check["detail"].as_str().unwrap();
+            assert!(detail.starts_with(expected) && detail.contains("may restrict"));
+            assert!(check["fix"].as_str().unwrap().contains("If IPC is denied"));
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    #[test]
+    fn remote_desktop_distinguishes_zero_unknown_bits_and_unavailable_metadata() {
+        use super::{I18nCatalog, Locale, Report, remote_desktop};
+
+        let catalog = I18nCatalog::new(Locale::ZhCn);
+        for (types, english, localized) in [
+            (
+                Some(0),
+                "advertised devices: 0x0 (passive query only)",
+                "报告的设备类型 0x0（仅只读查询）",
+            ),
+            (
+                Some(12),
+                "advertised devices: TOUCHSCREEN, 0x8 (passive query only)",
+                "报告的设备类型 TOUCHSCREEN, 0x8（仅只读查询）",
+            ),
+            (None, "unavailable", "不可用"),
+        ] {
+            let mut report = Report::default();
+            remote_desktop(&mut report, types);
+            let [check] = report.0.as_slice() else {
+                panic!("expected one metadata check")
+            };
+            assert_eq!(check.name.render(catalog), "远程桌面设备查询");
+            assert_eq!(check.detail.render(catalog), localized);
+            let json = serde_json::to_value(check).unwrap();
+            assert_eq!(json["name"], "Remote desktop devices");
+            assert_eq!(json["detail"], english);
+            assert_eq!(json["ok"], types.is_some());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    #[test]
+    fn wayland_input_monitor_skips_probe_when_disabled_and_reports_readiness() {
+        use super::{Report, io, wayland_input_monitor};
+
+        let mut report = Report::default();
+        wayland_input_monitor(&mut report, false, || {
+            panic!("disabled wayland_monitor must not touch /dev/input")
+        });
+        let [disabled] = report.0.as_slice() else {
+            panic!("expected one check")
+        };
+        let json = serde_json::to_value(disabled).unwrap();
+        assert_eq!(json["name"], "Wayland input monitor");
+        assert_eq!(json["ok"], false);
+        assert!(
+            json["detail"]
+                .as_str()
+                .unwrap()
+                .contains("wayland_monitor = true")
+        );
+        assert!(
+            json["fix"]
+                .as_str()
+                .unwrap()
+                .contains("wayland_monitor = true")
+        );
+
+        let mut report = Report::default();
+        wayland_input_monitor(&mut report, true, || Ok(0));
+        assert!(!report.0[0].ok);
+
+        for (count, expected_word) in [
+            (1, "1 readable evdev device "),
+            (8, "8 readable evdev devices "),
+        ] {
+            let mut report = Report::default();
+            wayland_input_monitor(&mut report, true, || Ok(count));
+            let json = serde_json::to_value(&report.0[0]).unwrap();
+            assert_eq!(json["ok"], true);
+            assert!(json["detail"].as_str().unwrap().contains(expected_word));
+            assert!(json["fix"].is_null());
+        }
+
+        let mut report = Report::default();
+        wayland_input_monitor(&mut report, true, || {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+        let json = serde_json::to_value(&report.0[0]).unwrap();
+        assert_eq!(json["ok"], false);
+        assert!(
+            json["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("Wayland evdev:")
+        );
+        assert!(json["fix"].as_str().unwrap().contains("input group"));
+
+        let mut report = Report::default();
+        wayland_input_monitor(&mut report, true, || {
+            Err(io::Error::other("no verified evdev Escape key"))
+        });
+        let json = serde_json::to_value(&report.0[0]).unwrap();
+        assert_eq!(json["ok"], false);
+        assert!(
+            json["detail"]
+                .as_str()
+                .unwrap()
+                .contains("no verified evdev Escape key")
+        );
+        assert!(
+            json["fix"]
+                .as_str()
+                .unwrap()
+                .contains("wayland_monitor = false")
+        );
+    }
 
     #[test]
     fn gnome_masked_root_error_avoids_xvfb_suggestion() {
-        let masked = desktop_error_fix("GNOME XWayland returned a blank desktop.");
-        assert!(!masked.contains("xvfb-run"));
-        assert!(masked.contains("--session wayland"));
+        for reason in [
+            "GNOME XWayland returned a blank desktop.",
+            "Use --session wayland for capture.",
+        ] {
+            let fix = desktop_error_fix(reason);
+            assert!(fix.contains("--session wayland"));
+            assert!(!fix.contains("xvfb-run") && !fix.contains("-listen tcp"));
+        }
         assert_eq!(desktop_error_fix("display vanished"), DISPLAY_FIX);
     }
 }

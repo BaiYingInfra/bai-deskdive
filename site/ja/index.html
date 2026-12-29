@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeskDive | あらゆるモデルで動くネイティブ Rust デスクトップ制御</title>
+  <meta name="description" content="Linux (X11/Wayland)、macOS、Windows 向けの単一 <= 25 MiB Rust バイナリ。音声、画面認識、stdio MCP、物理操作による即時停止とローカル Confirm 承認。">
+  <link rel="canonical" href="https://deskdive.dev/ja/">
+  <link rel="icon" type="image/png" href="../assets/favicon.png">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms.txt" title="DeskDive LLM Context">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="stylesheet" href="../assets/fonts/fonts.css">
+  <link rel="stylesheet" href="../styles.css">
+  <meta property="og:title" content="DeskDive | あらゆるモデルで動くネイティブ Rust デスクトップ制御">
+  <meta property="og:description" content="Linux (X11/Wayland)、macOS、Windows 向けの単一 <= 25 MiB Rust バイナリ。音声、画面認識、stdio MCP、物理操作による即時停止とローカル Confirm 承認。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://deskdive.dev/ja/">
+  <meta property="og:image" content="https://deskdive.dev/assets/og.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="DeskDive | あらゆるモデルで動くネイティブ Rust デスクトップ制御">
+  <meta name="twitter:description" content="Linux (X11/Wayland)、macOS、Windows 向けの単一 <= 25 MiB Rust バイナリ。音声、画面認識、stdio MCP、物理操作による即時停止とローカル Confirm 承認。">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
+  <link rel="alternate" hreflang="en" href="https://deskdive.dev/">
+  <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/zh/">
+  <link rel="alternate" hreflang="de" href="https://deskdive.dev/de/">
+  <link rel="alternate" hreflang="ja" href="https://deskdive.dev/ja/">
+  <link rel="alternate" hreflang="ko" href="https://deskdive.dev/ko/">
+  <link rel="alternate" hreflang="es" href="https://deskdive.dev/es/">
+  <link rel="alternate" hreflang="pt-BR" href="https://deskdive.dev/pt-br/">
+  <link rel="alternate" hreflang="ru" href="https://deskdive.dev/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://deskdive.dev/">
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "name": "DeskDive",
+      "url": "https://deskdive.dev/",
+      "logo": "https://deskdive.dev/assets/deskdive-logo-light.png",
+      "sameAs": [
+        "https://github.com/lymvista/DeskDive"
+      ]
+    },
+    {
+      "@type": "WebSite",
+      "name": "DeskDive",
+      "url": "https://deskdive.dev/",
+      "sameAs": [
+        "https://github.com/lymvista/DeskDive"
+      ],
+      "description": "Native Rust open-source desktop control engine for Linux, macOS, and Windows."
+    },
+    {
+      "@type": "SoftwareApplication",
+      "name": "DeskDive",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "Linux, macOS, Windows",
+      "softwareVersion": "0.5.2",
+      "license": [
+        "https://opensource.org/licenses/MIT",
+        "https://opensource.org/licenses/Apache-2.0"
+      ],
+      "url": "https://deskdive.dev/",
+      "sameAs": [
+        "https://github.com/lymvista/DeskDive"
+      ],
+      "downloadUrl": "https://github.com/lymvista/DeskDive/releases",
+      "codeRepository": "https://github.com/lymvista/DeskDive",
+      "description": "Single native Rust binary (<= 25 MiB ceiling) for real-time voice, screen observation, foreground agent shells, and stdio MCP desktop control with any model.",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      }
+    }
+  ]
+}
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand-mark" href="../" aria-label="DeskDive home"><img class="brand-logo" src="../assets/deskdive-logo-light.png" alt="DeskDive" width="152" height="40"></a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../what-leaves-your-computer/">セキュリティ</a>
+        <a href="../inside-deskdive/">構造と計測</a>
+        <a href="../mcp-coding-agents/">MCP</a>
+        <a href="../notes/">ノート</a>
+        <a class="nav-github" href="https://github.com/lymvista/DeskDive">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div role="note" style="background:rgba(217,78,40,.08);border-bottom:1px solid rgba(217,78,40,.22);padding:7px 16px;font-size:13px;line-height:1.45;text-align:center">
+    <div class="wrap">公式サイト：<a href="https://deskdive.dev/">deskdive.dev</a> · <a href="https://github.com/lymvista/DeskDive/releases">github.com/lymvista/DeskDive/releases</a></div>
+  </div>
+
+  <main>
+    <section class="band-hero">
+      <div class="wrap hero-grid">
+        <div>
+          <h1 class="hero-title">あらゆるモデルで動くネイティブ Rust デスクトップ制御。</h1>
+          <p class="hero-lead">Linux (X11 と Wayland)、macOS、Windows 向けの単一 Rust バイナリ (&lt;= 25 MiB 上限)。リアルタイム音声、画面観察、stdio MCP を備え、物理操作で即時一時停止し、危険な操作はローカル確認が必須です。</p>
+        <div class="install-box" data-install-tabs>
+          <div class="install-tabs" role="tablist" aria-label="Install commands">
+            <button class="install-tab" type="button" role="tab" aria-selected="true" aria-controls="ja-hero-agent" id="ja-hero-tab-agent">エージェントで自動導入</button>
+            <button class="install-tab" type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="ja-hero-unix" id="ja-hero-tab-unix">Linux / macOS</button>
+            <button class="install-tab" type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="ja-hero-win" id="ja-hero-tab-win">Windows</button>
+            <button class="install-tab" type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="ja-hero-cargo" id="ja-hero-tab-cargo">Cargo</button>
+          </div>
+          <div class="install-panel install-panel-prompt" role="tabpanel" id="ja-hero-agent" aria-labelledby="ja-hero-tab-agent">
+            <div class="install-panel-head">
+              <span class="install-panel-caption">Claude Code / Codex / OpenCode / Cursor / Antigravity / Copilot CLI に貼り付け（または <code>npx skills add lymvista/DeskDive</code>）</span>
+              <button class="copy-btn" type="button" data-copy-target="ja-hero-cmd-agent" data-copied-label="コピー済み">コピー</button>
+            </div>
+            <pre class="install-prompt-text" id="ja-hero-cmd-agent">https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md を読んで DeskDive をセットアップしてください。バイナリを導入し、`deskdive doctor --json` を実行した上で、既存のプロバイダーや環境変数を変更せずに `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot&gt;` で登録してください。</pre>
+          </div>
+          <div class="install-panel" role="tabpanel" id="ja-hero-unix" aria-labelledby="ja-hero-tab-unix" hidden>
+            <div class="install-cmd"><span class="install-prompt" aria-hidden="true">$</span><span id="ja-hero-cmd-unix">curl -fsSL https://deskdive.dev/install.sh | sh</span></div>
+            <button class="copy-btn" type="button" data-copy-target="ja-hero-cmd-unix" data-copied-label="コピー済み">コピー</button>
+          </div>
+          <div class="install-panel" role="tabpanel" id="ja-hero-win" aria-labelledby="ja-hero-tab-win" hidden>
+            <div class="install-cmd"><span class="install-prompt" aria-hidden="true">PS&gt;</span><span id="ja-hero-cmd-win">irm https://deskdive.dev/install.ps1 | iex</span></div>
+            <button class="copy-btn" type="button" data-copy-target="ja-hero-cmd-win" data-copied-label="コピー済み">コピー</button>
+          </div>
+          <div class="install-panel" role="tabpanel" id="ja-hero-cargo" aria-labelledby="ja-hero-tab-cargo" hidden>
+            <div class="install-cmd"><span class="install-prompt" aria-hidden="true">$</span><span id="ja-hero-cmd-cargo">cargo install --locked --git https://github.com/lymvista/DeskDive</span></div>
+            <button class="copy-btn" type="button" data-copy-target="ja-hero-cmd-cargo" data-copied-label="コピー済み">コピー</button>
+          </div>
+        </div>
+          <p class="hero-meta">
+            <span>MIT OR Apache-2.0</span>
+            <span>main 上の v0.5.2</span>
+            <a href="https://github.com/lymvista/DeskDive/releases/latest">SHA256SUMS とリリース</a>
+            <a href="https://github.com/lymvista/DeskDive/blob/main/skills/deskdive/SKILL.md">SKILL.md</a>
+          </p>
+        </div>
+        <figure class="video-stage" style="margin:0;">
+          <div class="stage-chrome">
+            <span class="chrome-controls" aria-hidden="true"><span></span><span></span><span></span></span>
+            <span>deskdive ui · x11-session</span>
+            <span>1920x1080</span>
+          </div>
+          <div class="stage-viewport">
+            <div class="stage-hud-view" id="stage-hud-view">
+              <div class="stage-hud-top">
+                <span class="hud-pill"><span class="hud-pill-mark" aria-hidden="true"></span>観察中 · X11 · 5.74 ms</span>
+                <span class="hud-hint">Esc 2回で解除</span>
+              </div>
+              <div class="stage-editor-mock">
+                <div class="mock-sidebar" aria-hidden="true">
+                  <div class="mock-bar short"></div>
+                  <div class="mock-bar med"></div>
+                  <div class="mock-bar"></div>
+                  <div class="mock-bar short"></div>
+                </div>
+                <div class="mock-main">
+                  <div class="mock-bar med" aria-hidden="true"></div>
+                  <div class="mock-target">
+                    <span class="mock-tag">対象 #4  フォーム送信</span>
+                    <span>click(642, 418)</span>
+                  </div>
+                  <div class="mock-bar short" aria-hidden="true"></div>
+                </div>
+              </div>
+              <div class="stage-confirm-card">
+                <span>破壊的な操作はローカルでの承認が必要です。</span>
+                <span class="confirm-actions">
+                  <span class="confirm-btn">キャンセル</span>
+                  <span class="confirm-btn primary">承認</span>
+                </span>
+              </div>
+            </div>
+            <img class="stage-gif-view" id="stage-gif-view" src="../assets/deskdive-demo.gif" alt="DeskDive live X11 capture driving Chrome and Excalidraw with click-through HUD exclusion and stop acknowledgement" width="1280" height="720" hidden>
+          </div>
+          <figcaption class="stage-footer-bar">
+            <span>&#9654; デモ動画は準備中 · HUD プレビュー</span>
+            <button class="stage-toggle-btn" id="stage-preview-toggle" type="button" data-gif-label="X11 録画 GIF を表示" data-hud-label="HUD フレームに戻る">X11 録画 GIF を表示</button>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="band-white">
+      <div class="wrap">
+        <h2 class="section-heading">2 つの使い方</h2>
+        <p class="section-sub">音声と端末コンソールとして単体で使うことも、既存のコーディングエージェントにローカルの手と目として接続することもできます。</p>
+        <div class="two-col">
+          <article class="mode-card">
+            <h3>単体の音声・端末コンソール</h3>
+            <p><code>deskdive ui</code> で 4 ビュー構成の TUI、全二重音声、クリックスルー HUD 注釈、8 言語 UI をクラウド依存なしで利用できます。</p>
+            <div class="mini-tui" aria-label="DeskDive terminal console layout preview">
+              <div class="mini-tui-tabs">
+                <span><strong>Live</strong> &nbsp; モデル &nbsp; アクティビティ &nbsp; システム</span>
+                <span>TUI</span>
+              </div>
+              <div class="mini-tui-grid">
+                <div class="mini-tui-cell"><span>音声</span><strong>全二重 · 16 kHz</strong></div>
+                <div class="mini-tui-cell"><span>ポリシー</span><strong>UnknownFocus 遮断</strong></div>
+                <div class="mini-tui-cell"><span>言語</span><strong>JA / EN / 中文 +5</strong></div>
+              </div>
+            </div>
+            <a class="mode-link" href="../local-first/">ローカル優先ガイドを読む</a>
+          </article>
+
+          <article class="mode-card">
+            <h3>コーディングエージェントの手と目</h3>
+            <p><code>deskdive connect</code> で Claude Code、Codex、OpenCode、Cursor、Antigravity、GitHub Copilot CLI に 6 つの stdio MCP ツールを追加します。Confirm は常にローカルに隔離されます。</p>
+            <div class="mcp-flow" aria-label="MCP isolation flow diagram">
+              <span class="flow-node">エージェント</span>
+              <span class="flow-sep" aria-hidden="true">&#8594;</span>
+              <span class="flow-node">6 stdio MCP</span>
+              <span class="flow-sep" aria-hidden="true">&#8594;</span>
+              <span class="flow-node gate">ローカル Confirm</span>
+              <span class="flow-sep" aria-hidden="true">&#8594;</span>
+              <span class="flow-node os">OS デスクトップ</span>
+            </div>
+            <a class="mode-link" href="../mcp-coding-agents/">MCP 連携ガイドを読む</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-stone">
+      <div class="wrap">
+        <h2 class="section-heading">PC の外に出るデータ</h2>
+        <p class="section-sub">バックグラウンド送信、運用ログ、ローカル保存を分けて定義し、再現可能なテストで検証しています。</p>
+        <div class="metric-grid">
+          <div class="metric-card primary-metric">
+            <div class="metric-value">0</div>
+            <div class="metric-label">バックグラウンドテレメトリ</div>
+            <div class="metric-note">解析 SDK やクラッシュ送信機能はありません。</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-value">&lt;100 ms</div>
+            <div class="metric-label">操作引き取り目標</div>
+            <div class="metric-note">マウスやキーボード操作、Esc 2回で即座に権限を解除。</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-value">ローカル限定</div>
+            <div class="metric-label">Confirm ゲート</div>
+            <div class="metric-note">MCP から承認やスキップはできません。</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-value"></div>
+            <div class="metric-label">安全性テスト宣言</div>
+            <div class="metric-note">ログ脱敏、権限、MCP、インストーラの 10 スイート。</div>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>接続モード</th>
+                <th>外部に出るデータ</th>
+                <th>停止タイミング</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>ローカルループバック (Ollama + Whisper)</strong></td>
+                <td><code>127.0.0.1</code> / <code>::1</code> / <code>localhost</code> から出ません。LAN は外部扱いです。</td>
+                <td>停止、一時停止、終了</td>
+              </tr>
+              <tr>
+                <td><strong>設定済み API / Realtime キー</strong></td>
+                <td>割り当てられた役割のプロンプト、対象フレーム、音声のみ送信。</td>
+                <td>停止、物理操作、デーモン終了</td>
+              </tr>
+              <tr>
+                <td><strong>内蔵 CLI (<code>self-check</code>)</strong></td>
+                <td>通信なし。表示、取得、HUD、監視をローカル検査。</td>
+                <td>即時</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="band-note-row">
+          <p>Windows 署名証明書は SignPath Foundation で発行待ちです。公式ビルドは <code>SHA256SUMS</code> で検証してください。</p>
+          <a href="../what-leaves-your-computer/">セキュリティとプライバシーの詳細を読む</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-dark">
+      <div class="wrap">
+        <h2 class="section-heading">DeskDive の内部計測</h2>
+        <p class="section-sub">fat-LTO ストリップ済みビルドと実機での測定値。実行レイテンシとコールド起動を分離して掲載しています。</p>
+        <div class="pipeline-wrap">
+          <img src="../assets/pipeline.svg" alt="Capture to model route to local Confirm policy gate to OS actuation pipeline with physical takeover cutoff branch" width="960" height="220">
+        </div>
+        <div class="dark-metrics-grid">
+          <div class="dark-panel">
+            <div class="dark-panel-head">
+              <strong>実行レイテンシ (0-50 ms スケール)</strong>
+              <span>実測</span>
+            </div>
+            <div class="latency-list">
+              <div>
+                <div class="latency-row-head"><span>OS フォーカス検査 (<code>verify_os</code>)</span><span class="latency-val blue">2.3 us p50 (0.002 ms)</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:1%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Windows 10 QMP HID Esc 解除</span><span class="latency-val ember">2.57 ms</span></div>
+                <div class="bar-track"><div class="bar-fill ember" style="width:5.1%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Linux X11 1080p 取得 (MIT-SHM)</span><span class="latency-val blue">5.74 ms p50</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:11.5%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Apple M4 macOS 操作引き取り (5 例)</span><span class="latency-val blue">5.57-10.63 ms p50</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:21.3%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Linux X11 Stop / Cancel (Chrome)</span><span class="latency-val ember">10.74 ms / 15.89 ms</span></div>
+                <div class="bar-track"><div class="bar-fill ember" style="width:21.5%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Linux Wayland ScreenShot2</span><span class="latency-val blue">21.24 ms 中央値</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:42.5%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Dexter-1-0.8B ポインタ (RTX 4090)</span><span class="latency-val blue">24.83 ms (~40 歩/秒)</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:49.7%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>20 ステップ GUI ループ (<code>os_gui_20</code>)</span><span class="latency-val blue">49.32 ms / ステップ</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:98.6%;"></div></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="dark-panel">
+            <div class="dark-panel-head">
+              <strong>バイナリサイズと補助プロセス</strong>
+              <span>v0.5.0</span>
+            </div>
+            <div class="footprint-stack">
+              <div class="footprint-card">
+                <div class="footprint-num">&lt;= 25 MiB</div>
+                <div class="footprint-desc">単一 Rust バイナリ (&lt;= 25 MiB 上限、Electron なし、CUDA 不要)</div>
+              </div>
+              <div class="footprint-card">
+                <div class="footprint-num">69-73 ms / ~872 ms</div>
+                <div class="footprint-desc">Windows UIA ヘルパー (11.57 MiB) と TUI からのデーモン起動</div>
+              </div>
+              <div class="footprint-card">
+                <div class="footprint-num">403.71 ms / 9.5 ms</div>
+                <div class="footprint-desc">任意の VLX-Decide-1.0-2B (12/12) と d1-2B 判定 (41/46)</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="dark-footer-link"><a href="../inside-deskdive/">アーキテクチャとベンチマーク全文を読む</a></p>
+      </div>
+    </section>
+    <section class="band-models">
+      <div class="wrap models-row">
+        <div class="model-chips" aria-label="Supported model providers">
+          <span class="chip">DeepSeek</span>
+          <span class="chip">Gemini Live</span>
+          <span class="chip">Qwen Omni Realtime</span>
+          <span class="chip">Anthropic</span>
+          <span class="chip">OpenAI 互換</span>
+          <span class="chip">Ollama</span>
+          <span class="chip">ローカル Whisper</span>
+          <span class="chip">任意 CUDA Worker</span>
+        </div>
+        <p class="chip-caption">既定では CUDA 不要です。</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div class="footer-top-row">
+        <div class="footer-links">
+          <a class="footer-brand" href="../">deskdive.dev</a>
+          <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
+          <a href="../what-leaves-your-computer/">Privacy &amp; Security</a>
+          <a href="../inside-deskdive/">Inside DeskDive</a>
+          <a href="../linux/">Linux</a>
+          <a href="../windows/">Windows</a>
+          <a href="../macos/">macOS</a>
+          <a href="../verify-downloads/">Verify Downloads</a>
+          <a href="../media-kit/">Media Kit</a>
+          <a href="../llms.txt">llms.txt</a>
+          <a href="../llms-full.txt">llms-full.txt</a>
+          <a href="../sitemap.xml">sitemap.xml</a>
+          <a href="https://github.com/lymvista/DeskDive/blob/main/skills/deskdive/SKILL.md">SKILL.md</a>
+          <a href="https://github.com/lymvista/DeskDive/blob/main/SECURITY.md">SECURITY.md</a>
+        </div>
+        <span>MIT OR Apache-2.0 · 2026</span>
+      </div>
+      <p style="margin:0;font-size:12px;color:var(--muted,inherit);opacity:.88">公式サイト：<a href="https://deskdive.dev/">deskdive.dev</a> · <a href="https://github.com/lymvista/DeskDive">github.com/lymvista/DeskDive</a></p>
+      <div class="footer-langs" aria-label="Languages">
+        <a href="../">English</a>
+        <a href="../zh/">简体中文</a>
+        <a href="../de/">Deutsch</a>
+        <a href="../ja/">日本語</a>
+        <a href="../ko/">한국어</a>
+        <a href="../es/">Español</a>
+        <a href="../pt-br/">Português</a>
+        <a href="../ru/">Русский</a>
+      </div>
+    </div>
+  </footer>
+  <script src="../site.js" defer></script>
+</body>
+</html>

@@ -11,6 +11,7 @@ use crate::{
     i18n::measure::measure_width,
     overlay::{
         OverlayError,
+        foreground::target_key,
         render::{draw_buffer, face, fill, rounded, stroke},
     },
     recording::{RecordingErrorCode, RecordingState, RecordingStatus},
@@ -67,7 +68,9 @@ impl QuickPanel {
         let catalog = I18nCatalog::new(self.settings.locale);
         if self.recording.is_active() {
             Some((catalog.text(MsgKey::RecStop), PanelAction::StopRecording))
-        } else if self.recording.state == RecordingState::Unavailable {
+        } else if self.recording.state == RecordingState::Unavailable
+            || self.handoff.is_some_and(|h| h.handoff_ready.is_some())
+        {
             None
         } else {
             Some((catalog.text(MsgKey::RecStart), PanelAction::StartRecording))
@@ -138,7 +141,6 @@ impl Label {
 #[derive(Clone, Copy)]
 enum Symbol {
     Status(SessionState),
-    Pending,
     Pause,
     Resume,
     Mic(bool),
@@ -169,15 +171,6 @@ struct Sheet<'a> {
     right: f32,
     y: f32,
     items: Vec<Item>,
-}
-
-fn mode_label(mode: ExecutionMode) -> MsgKey {
-    match mode {
-        ExecutionMode::Guide => MsgKey::ModeGuide,
-        ExecutionMode::DryRun => MsgKey::ModeDryRun,
-        ExecutionMode::StepConfirm => MsgKey::ModeStepConfirm,
-        ExecutionMode::Standard => MsgKey::ModeStandard,
-    }
 }
 
 fn pacing_label(pacing: ActionPacing) -> MsgKey {
@@ -230,19 +223,11 @@ impl Sheet<'_> {
 
     fn header(&mut self, panel: &QuickPanel) {
         let right = self.width - 16.;
-        let jobs = self.label(&panel.jobs(), Type::Hint, (right - 48.) * 0.5);
-        let x = right - jobs.width;
-        let gap = if panel.permission_pending { 24. } else { 12. };
-        let status = self.label(panel.status_label(), Type::Value, x - 38. - gap);
-        let height = status.height.max(jobs.height);
+        let status = self.label(panel.status_label(), Type::Value, right - 38.);
+        let height = status.height;
         let center = 14. + height / 2.;
         self.icon(Symbol::Status(panel.state()), 16., center);
         self.text(status, 38., 14., INK);
-        if panel.permission_pending {
-            self.icon(Symbol::Pending, x - 18., center);
-        }
-        let top = center - jobs.height / 2.;
-        self.text(jobs, x, top, SECONDARY);
         self.y = 18. + height;
         let mut room = right - 38.;
         if let Some(key) = panel.watch.ui_state() {
@@ -284,6 +269,22 @@ impl Sheet<'_> {
             } else {
                 (self.width - 40.) / 2.
             };
+            if action == PanelAction::Resume
+                && panel.handoff.is_some_and(|r| r.local_resume_required)
+            {
+                let hint = format!(
+                    "{} → {}",
+                    self.locale.text(MsgKey::HudPill),
+                    self.locale.text(MsgKey::BtnResume)
+                );
+                let hint = self.label(&hint, Type::Hint, width - 12.);
+                height = height.max(hint.height + 12.);
+                let x = left + (width - hint.width) / 2.;
+                let top = self.y + (height - hint.height) / 2.;
+                self.text(hint, x, top, SECONDARY);
+                left += width + 8.;
+                continue;
+            }
             if label.width + 24. > width {
                 label = self.label(self.locale.text(key), Type::Value, width - 24.);
             }
@@ -320,7 +321,12 @@ impl Sheet<'_> {
         let disclosure = matches!(
             target,
             Some(
-                PanelTarget::Mode | PanelTarget::Pacing | PanelTarget::Language | PanelTarget::Skin
+                PanelTarget::Mode
+                    | PanelTarget::Pacing
+                    | PanelTarget::Language
+                    | PanelTarget::Skin
+                    | PanelTarget::Destination
+                    | PanelTarget::Assistant
             )
         );
         let x = if back { 44. } else { 24. };
@@ -414,19 +420,10 @@ impl Sheet<'_> {
         use PanelTarget::*;
         let l = self.locale;
         let settings = &model.settings;
-        if model.permission_pending {
-            self.row(
-                l.text(MsgKey::PanelOpenPerm),
-                None,
-                Some(Action(PanelAction::ShowAgentPermission)),
-                false,
-                None,
-            );
-        }
         self.divider();
         self.row(
             l.text(MsgKey::PanelMode),
-            Some(l.text(mode_label(settings.mode))),
+            Some(l.text(settings.mode.label())),
             Some(Mode),
             false,
             None,
@@ -508,18 +505,13 @@ impl Sheet<'_> {
         let settings = &model.settings;
         match picker {
             Mode => {
-                for (mode, desc) in [
-                    (ExecutionMode::Guide, MsgKey::ModeGuideDesc),
-                    (ExecutionMode::DryRun, MsgKey::ModeDryRunDesc),
-                    (ExecutionMode::StepConfirm, MsgKey::ModeStepDesc),
-                    (ExecutionMode::Standard, MsgKey::ModeStdDesc),
-                ] {
+                for mode in [TaskKind::Guide, TaskKind::Plan, TaskKind::Run] {
                     self.row(
-                        l.text(mode_label(mode)),
+                        l.text(mode.label()),
                         None,
                         Some(Action(SetMode(mode))),
                         mode == settings.mode,
-                        Some(l.text(desc)),
+                        mode.description().map(|key| l.text(key)),
                     );
                 }
             }
@@ -576,7 +568,15 @@ impl Sheet<'_> {
     }
 }
 
-fn position(style: HudStyle, anchor: Rect, host: Rect, width: u32, height: u32, s: f32) -> Rect {
+fn position(
+    style: HudStyle,
+    anchor: Rect,
+    host: Rect,
+    width: u32,
+    height: u32,
+    min_height: u32,
+    s: f32,
+) -> Rect {
     let gap = (8. * s).round() as i32;
     let right = host.x + host.width as i32;
     let bottom = host.y + host.height as i32;
@@ -605,7 +605,7 @@ fn position(style: HudStyle, anchor: Rect, host: Rect, width: u32, height: u32, 
         let below = bottom - under;
         let up = below < height as i32 && above > below;
         let space = above.max(below);
-        if space as f32 >= 160. * s {
+        if space >= min_height as i32 {
             height = height.min(space as u32);
         }
         y = if up {
@@ -671,15 +671,91 @@ impl Popover {
         let mut bounds;
         loop {
             if let Some((picker, _, _)) = &self.picker {
-                sheet.choices(model, picker, self.skin_notice);
+                match picker {
+                    PanelTarget::Destination => {
+                        if let Some(view) = &self.foreground {
+                            for choice in [PromptTarget::LocalBrain, PromptTarget::AgentShell] {
+                                let idle = matches!(
+                                    model.state(),
+                                    SessionState::Ready | SessionState::Listening
+                                );
+                                sheet.row(
+                                    locale.text(target_key(choice)),
+                                    None,
+                                    idle.then_some(PanelTarget::SelectTarget(choice)),
+                                    choice == view.target,
+                                    (choice == PromptTarget::AgentShell)
+                                        .then(|| locale.text(MsgKey::ShellScopeDisclosure)),
+                                );
+                            }
+                        }
+                    }
+                    PanelTarget::Assistant => {
+                        if let Some(reply) = self.foreground.as_ref().and_then(|v| v.reply.as_ref())
+                        {
+                            sheet.row(
+                                locale.text(MsgKey::ShellAssistant),
+                                None,
+                                None,
+                                false,
+                                Some(reply.text()),
+                            );
+                        }
+                    }
+                    _ => sheet.choices(model, picker, self.skin_notice),
+                }
             } else {
+                for (key, ink) in
+                    crate::control::HandoffStatus::notices(model.handoff, model.handoff_stop_failed)
+                        .map(|key| (key, PAUSE))
+                        .chain(model.handoff.map(|h| (h.app_scope.label(), SECONDARY)))
+                        .chain(
+                            [
+                                self.pause_cause.map(|cause| (cause.message_key(), PAUSE)),
+                                self.sharing_annotations
+                                    .then_some((MsgKey::ShareAnnotationsActive, SECONDARY)),
+                            ]
+                            .into_iter()
+                            .flatten(),
+                        )
+                {
+                    let label = sheet.label(locale.text(key), Type::Hint, sheet.right - 32.);
+                    let y = sheet.y + 6.;
+                    sheet.y = y + label.height + 2.;
+                    sheet.text(label, 24., y, ink);
+                }
+                if let Some(view) = &self.foreground {
+                    let idle =
+                        matches!(model.state(), SessionState::Ready | SessionState::Listening);
+                    sheet.row(
+                        locale.text(MsgKey::ShellDestination),
+                        Some(locale.text(target_key(view.target))),
+                        idle.then_some(PanelTarget::Destination),
+                        false,
+                        (view.target == PromptTarget::AgentShell).then(|| locale.text(view.notice)),
+                    );
+                    if let Some(reply) = &view.reply {
+                        sheet.row(
+                            locale.text(MsgKey::ShellAssistant),
+                            None,
+                            Some(PanelTarget::Assistant),
+                            false,
+                            Some(reply.preview()),
+                        );
+                    }
+                }
                 sheet.main(model, style, self.last_visible);
             }
-            let height = px(sheet.y + 16.);
-            bounds = position(style, anchor, host, width, height, s);
+            let height = px(sheet.y) + px(16.);
+            // The first enabled row follows the measured header, posture and any notices.
+            let min_height = sheet.items[split..]
+                .iter()
+                .find(|item| matches!(item.content, Content::Target(..)))
+                .map_or(height, |item| px(item.rect[1] + item.rect[3]) + px(16.));
+            bounds = position(style, anchor, host, width, height, min_height, s);
             if let Some((_, old_y, _)) = self.picker {
                 let bottom = host.y + host.height as i32;
-                let min_height = px(128.).min(bounds.height);
+                let min_height = min_height.min(bounds.height);
                 bounds.y = old_y.clamp(host.y, bottom - min_height as i32);
                 bounds.height = bounds.height.min((bottom - bounds.y) as u32);
             }
@@ -853,7 +929,6 @@ impl Symbol {
                 line(dst, &[(8., 6.), (8., 10.)], INK, 2.);
             }
             Self::Status(_) => stroke(dst, &circle(5.), INK, 1.6 * s),
-            Self::Pending => fill(dst, &circle(3.), VERMILION),
             Self::Stop => {
                 let inset = (3. * s).round() as i32;
                 let side = (10. * s).round() as u32;

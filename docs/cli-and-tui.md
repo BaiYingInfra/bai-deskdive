@@ -1,38 +1,79 @@
-# CLI, TUI Console, MCP, and Local ACP Guide
+# CLI, TUI Console, MCP, and Foreground Agent Guide
 
-DeskDive `v0.4.1` gives you three interchangeable ways to work: an interactive terminal console (`deskdive ui`), 19 scriptable CLI subcommands (all supporting `--json`), and native MCP / local ACP integrations.
+DeskDive `v0.6.0` provides an interactive terminal console (`deskdive ui`), scriptable CLI subcommands (including `events --jsonl` and `--json`), native MCP integration, and foreground agent sessions.
 
 ## 1. Terminal console (`deskdive ui`)
 
-Run `deskdive ui` in any terminal (works locally and over SSH):
+Run `deskdive ui` in any terminal (local or over SSH):
 
 - **First-run wizard** (when no `deskdive.toml` exists yet):
-  1. Choose interface language (auto-selects from your system locale across 7 languages, including Russian).
-  2. Pick a model provider preset, select an auto-detected local ACP CLI tool, or skip for later.
-  3. Choose execution mode (`Standard`, `Confirm all`, `Dry run`) and pacing.
-- **Four console views** (switch with `1`–`4` or `Tab`, exit with `q`):
-  - **`1 Live`**: Resident daemon status, `[s] Start daemon`, active route, execution defaults, local recording toggle (`v`), and most recent run.
+  1. Choose interface language (auto-selects from your system locale across 9 languages: `en`, `zh-cn`, `ja`, `ko`, `es`, `pt-br`, `ru`, `de`, `tr`).
+  2. Pick a model provider preset or skip configuration for now.
+  3. Choose a [task kind](configuration.md#task-kinds-and-boundaries) and pacing, then press `Enter` to save.
+- **Four console views** (switch with `1`-`4` or `Tab`, exit with `q`):
+  - **`1 Live`**: Resident daemon status, `[s] Start daemon`, typed pause reason when paused, active route, execution defaults, local recording toggle (`v`), transient path-free still-export notices, and most recent run.
   - **`2 Models`**: Manage named providers, assign the 5 roles (`Brain`, `Decide`, `Motor`, `Verify`, `Speech`), set credentials, and test reachability. When a shared provider omits a provider-level `model`, the detail pane displays `Model override`.
   - **`3 Activity`**: Recent 7-day execution history (`u` opens usage and estimated cost).
-  - **`4 System`**: Persistent preferences (language, desktop HUD style/anchor/skin, execution mode, pacing, recording settings), memory browser (`g`), diagnostics (`h`), and session reset (`x`).
+  - **`4 System`**: Persistent preferences (9 locales, desktop HUD style/anchor/skin, execution mode, pacing, recording settings), memory browser (`g`), diagnostics (`h`), and session reset (`x`).
 
-![DeskDive v0.4 terminal console Models view](../assets/deskdive-tui-models.png)
+The console shows the active task kind and boundaries. Edit [boundary rules](configuration.md#task-kinds-and-boundaries) in the configuration file. Switching to Run requires an available desktop claim.
 
-## 2. Full CLI reference (19 commands)
+On narrow terminals (including 79 columns), the layout switches to a single-column view with compact tabs and printable ASCII fallbacks for Windows Console compatibility.
 
-Every command accepts `--json` for scripting and agent callers, plus `--config <TOML>`, `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, `--skin`, and `--session <wayland|x11>`.
+[DeskDive v0.5 terminal console Models view](../assets/deskdive-tui-models.png)
+
+## 2. Full CLI reference
+
+Most commands accept `--json` for machine-readable output (always English), plus global flags: `--config <TOML>`, `--log <SPEC>`, `--log-format <text|jsonl>`, `--log-file <PATH>`, `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, `--hud-top-offset`, `--hud auto`, `--hud-monitor <ID>`, `--skin`, and on Linux `--session <wayland|x11>` / `--forget-session`.
 
 | Group | Commands | Purpose |
 | --- | --- | --- |
-| **Console & interactive** | `deskdive ui`<br>`deskdive run [--prompt TEXT] [--text-only] [--headless]` | Open the terminal console or start a direct voice/text session. |
-| **Daemon, session & recording** | `deskdive daemon start\|stop\|status\|run\|logs`<br>`deskdive session status\|pause\|resume\|stop\|reset`<br>`deskdive record start\|status\|stop` | Manage the single-writer background service, inspect or control the live session, or toggle default-off local screen recording. |
+| **Console & interactive** | `deskdive ui`<br>`deskdive run [--prompt TEXT] [--text-only] [--headless] [--task-kind KIND] [--dev] [--transcript]` | Open the terminal console or start a direct voice/text session. `--dev` writes redacted model diagnostics to `stderr`. Both diagnostic flags require a standalone session and conflict with `--json`. |
+| **Daemon, session & recording** | `deskdive daemon start\|stop\|status\|run\|logs`<br>`deskdive session status\|pause\|resume\|stop\|reset`<br>`deskdive record start\|status\|stop` | Manage the single-writer background service, read bounded rotated operational logs (`daemon logs`), inspect or control the live session (including `confirmation_unavailable`, `hold`, `frame_tap`, `hud_visible`, and `error_pause` fields), or toggle default-off local screen recording. |
+| **Events** | `deskdive events --jsonl [--after N]` | Read a one-shot cursor batch of Schema `1` read-only `SessionFact` JSON lines from the daemon ring buffer after sequence `N` (requires `[session_events] enabled = true`). |
 | **Config & models** | `deskdive config show\|migrate`<br>`deskdive provider list\|add\|edit\|remove\|route\|test`<br>`deskdive credential list\|set\|remove` | Inspect/migrate `deskdive.toml`, wire named providers to roles, test reachability without leaking secrets, and store keys privately via stdin. |
-| **Host integration & MCP** | `deskdive connect <claude-code\|codex\|opencode\|cursor>`<br>`deskdive disconnect <host>`<br>`deskdive mcp [--headless] [--print-config]` | Register/remove DeskDive cleanly in coding agent configs, or serve the 6 desktop tools over JSON-RPC stdio. |
-| **Local ACP uplinks** | `deskdive uplink list\|prompt\|cancel\|steer\|progress` | List auto-detected local ACP CLI agents, send jobs, steer active jobs, inspect cursor-based progress, or cancel running work. |
-| **Memory & diagnostics** | `deskdive memory list\|add\|forget\|edit\|reload`<br>`deskdive self-check`<br>`deskdive doctor [--all-routes] [--auth]` | Manage private persistent memory, test local capture/HUD/input monitoring, and check environment health. |
+| **Host integration & MCP** | `deskdive connect <claude-code\|codex\|opencode\|cursor\|antigravity\|github-copilot>`<br>`deskdive disconnect <host>`<br>`deskdive mcp [--headless] [--print-config]` | Register or remove DeskDive in coding agent configs, or serve the 6 desktop tools over JSON-RPC stdio. For DeepSeek Harness, use the [manual DSH recipes](#dsh-official-manual-recipes). |
+| **Memory & diagnostics** | `deskdive memory list\|add\|forget\|edit\|reload`<br>`deskdive self-check`<br>`deskdive doctor [--all-routes] [--auth]` | Manage private persistent memory, verify local capture/HUD/input monitoring, and check environment health. |
+| **Local audio** | `deskdive doctor --list-microphones`<br>`deskdive doctor --test-microphone [DEVICE]` | List input IDs or measure the selected input locally. |
 | **Records & benchmarks** | `deskdive usage [--days N]`<br>`deskdive history [--days N]`<br>`deskdive bench --output <DIR> [--gui]`<br>`deskdive register [--overwrite]` | Summarize token usage and cost, list recorded runs, benchmark capture/models, or register KWin Wayland desktop authorization. |
 
-> **Note**: Changing and persisting UI/pacing preferences (`locale`, `hud_style`, `hud_anchor`, `skin`, `execution_mode`, `pacing`) is currently done in `deskdive ui` (`4 System`) or by editing `deskdive.toml`. CLI flags apply per invocation.
+For management commands with `--json`, invalid arguments produce a single English error object on stdout and exit code `2`. The error omits argument values. Help and version requests still exit with code `0`. MCP reserves stdout for JSON-RPC. Invalid MCP arguments send a redacted diagnostic to stderr even when an invalid global option precedes `mcp`.
+
+### Choosing a task kind
+
+Use `deskdive run --task-kind plan` to preview actions, `guide` for annotations or `run` for execution. A protected-entry handoff requires local Resume after capture has stopped and sensitive input is complete. See [manual credential handoff](configuration.md#d-manual-credential-handoff).
+
+### Voice diagnostics
+
+Use `deskdive doctor --list-microphones` to find an input ID. Run `deskdive doctor --test-microphone` to test the configured microphone or system default, or add an ID to override it for this test. The report includes the device, sample rate, packet count, peak and status. A `silent` input delivers packets with zero amplitude. `no_packets` and `stalled` indicate missing or interrupted delivery. Both commands run locally without contacting models, uploading audio, saving recordings or starting an audio tap.
+
+Run `deskdive run --headless --transcript` to check what the recognizer heard. The optional `--transcript` flag also works with the HUD. It prints speech text to `stderr` as `Draft`, `Final` and `Ignored` with a reason. For example, `not_addressed` can indicate a missed wake word, while `check_failed` and `check_timed_out` identify problems checking who was addressed. A new command can supersede a pending check.
+
+The transcript is off by default. It can display private speech, so take care when redirecting `stderr`. Output is bounded and may drop lines if the reader falls behind. DeskDive keeps these diagnostic entries out of logs, history, IPC, MCP and session events.
+
+The HUD has a separate opt-in setting, `[ui] voice_transcript = true`. A listening indicator covers ambiguous speech. A classified command can appear briefly. Dictation, typed text and agent output stay out of this line. A recording that can see the line must wait for the HUD to clear it.
+
+### Route diagnostics
+
+By default, `deskdive doctor` checks active endpoints directly without sending credentials. Use `deskdive doctor --auth` to test active routes with their configured credentials, proxy settings, `NO_PROXY` and trusted certificates. If a routed request fails, DeskDive reports the failure without retrying directly.
+
+On Linux, `Input injection` reports the raw backend capability. Check `Supervised actions` for live input monitoring, capture and a verified takeover bound of at most 100 ms. A successful injection probe alone cannot authorize control.
+
+The report separates reachability, HTTP or realtime authentication, catalog availability and model capability. A catalog listing shows that the provider advertises the model. Realtime session acceptance requires a protocol acknowledgement. JSON uses stable English names including `realtime_auth`.
+
+### Host config BOM handling (`deskdive connect`)
+
+`deskdive connect` uses a compiled descriptor table covering standard JSON hosts, GitHub Copilot CLI JSON, OpenCode JSON, and Codex TOML. When Windows PowerShell or other editors write JSON configuration files with a leading UTF-8 BOM (`EF BB BF`), DeskDive parses the file cleanly, updates only its own entry via atomic replacement, and preserves the original BOM header on disk.
+
+> **GitHub Copilot CLI**: `deskdive connect github-copilot` (alias `copilot`) writes `mcpServers.deskdive` as `{"type":"local","command":"<absolute path>","args":["mcp"],"tools":["*"]}` to the user-level `~/.copilot/mcp-config.json`. If `COPILOT_HOME` is set it must be an absolute directory (blank is treated as unset, relative paths are rejected) and the file moves to `$COPILOT_HOME/mcp-config.json`. `--host-config <PATH>` overrides both. `deskdive disconnect github-copilot` removes only that exact entry; a customized `tools`, `env`, or `args` is left untouched. VS Code workspace config (`.vscode/mcp.json`) is not covered.
+
+> **Codex on Linux**: Codex does not pass display variables to MCP servers by default, so `deskdive connect codex` also writes `env_vars` with the names DeskDive needs (`WAYLAND_DISPLAY`, `DISPLAY`, `XDG_RUNTIME_DIR` and similar, never their values). Without them DeskDive starts with no display, and `session_status` reports `observe` and `act` as `false`. To fix an entry written by an earlier version, run `deskdive connect codex` again: it adds the list and reports `updated`. Entries you customized are left untouched.
+
+### `--hud auto` and `--hud-monitor`
+
+- `--hud auto` tries to create an overlay. If the overlay is unavailable, the Owner can continue with `hud_visible: false` and `confirmation_available: false`. A missing display has [separate limits](./configuration.md#runtime-matrix).
+- `--hud-monitor <ID>` pins HUD rendering to a specific display independently of the display being observed, overriding `[ui] hud_monitor` for that command.
+- `deskdive mcp --print-config` preserves `--session`, `--hud-monitor`, and `--hud auto` flags in the printed command.
 
 ### Common CLI examples
 
@@ -40,42 +81,110 @@ Every command accepts `--json` for scripting and agent callers, plus `--config <
 # Check host readiness in JSON
 deskdive doctor --json
 
+# Read a one-shot cursor batch of Schema 1 session facts starting from sequence 0
+deskdive events --jsonl --after 0
+
 # Add an OpenAI-compatible provider (explicit --model required) and route brain to it
 deskdive provider add local_vllm --kind openai-compat --endpoint http://127.0.0.1:8000/v1 --model my-model
 deskdive provider route brain local_vllm
 
 # Store a secret via stdin without placing it in shell argv
-printf '%s\n' "$MY_API_KEY" | deskdive credential set work
+printf '%s\n' "$MY_API_KEY" | deskdive credential set work --stdin
 
-# Register DeskDive inside Claude Code without touching other settings
-deskdive connect claude-code
+# Register DeskDive inside a coding agent host (preserves UTF-8 BOM if present)
+deskdive connect opencode
 
-# Preview v0.3 -> v0.4 config migration before applying
-deskdive config migrate
+# Preview legacy settings as a v2 configuration
+deskdive config migrate --preview
 ```
 
-## 3. What local ACP uplinks are (`deskdive uplink`)
+## 3. Compact status and refusal output
 
-**ACP (Agent Client Protocol)** lets DeskDive talk to local command-line agents over stdin/stdout JSON-RPC without asking you to configure a separate API key.
+In `deskdive daemon status --json`, look for `status.instance.protocol_version` (`2`) and `status.session.supervision`. The latter reports `hud_visible`, `confirmation_available`, `frame_tap`, `hold` (`free` when idle) and `surface` (`native`, `external_capture` or `external_control`).
 
-During first-run setup, DeskDive checks `PATH` for five supported local CLIs:
-- `codex-acp`
-- `claude-agent-acp`
-- `qwen` (invoked with `--acp`)
-- `gemini` (invoked with `--acp`)
-- `qodercli` (invoked with `--acp`)
+The optional compatibility [`handoff/review` object](./host-protocol.md#handoff-status-in-ipc-v2) exposes `handoff_ready`, `local_resume_required`, and `app_scope`. A missing object means unknown. Check again after an interruption.
 
-If any are found, DeskDive lists them dynamically under setup step 2 (machines without them do not see those entries). Choosing one adds an `[uplinks.<name>]` entry so you can dispatch jobs via `deskdive uplink prompt` while permission requests route through DeskDive's native desktop approval card.
+Boundary denials report typed `PolicyReason` values verbatim in structured status JSON. Use `deskdive stop` (or `SIGUSR1` on Unix) to halt active work immediately from another terminal.
 
-## 4. MCP desktop tools (`deskdive mcp`)
+## 4. Foreground agent sessions
+
+Configure an installed agent in [the settings file](./configuration.md#foreground-destination-and-local-aliases). In the Live view, press `t` to choose the local Brain or a configured profile and `e` to enter a prompt. Wait for the Owner to confirm the selection. The HUD also lets you switch between the local Brain and the selected agent. Changes apply to this session while idle. Use `routing.prompt_target` to set the startup destination.
+
+```sh
+deskdive run --text-only --prompt "Summarize the current workspace"
+```
+
+One agent runs at a time. It receives the prompt and can use its own tools and account permissions. DeskDive supervises actions that pass through DeskDive. A desktop-enabled agent must attach to the existing Owner. An attachment failure ends the request. ACP can grant a single use of a verified DeskDive tool during the active request. Resume uses negotiated ACP capabilities. An agent without resume or load support returns `shell_resume_unavailable`. Use Stop to interrupt the active session.
+
+A [relay refusal](host-protocol.md#foreground-agent-requests) explains which setting to change. The CLI exits with code `3`. If the acknowledgement is lost, the console checks the original request ID without resending the prompt.
+
+The initiating console can read its final response. Status omits the prompt, tool stream and reply text. Session reset clears continuation state. Use a fresh prompt after changing profiles.
+
+### Operational logging flags
+
+Start and query a daemon on the same [display server](./wayland.md#display-scoped-runtime). Bare log filenames follow that server. Use `--log <SPEC>` (for example `warn,control=debug`), `--log-format text|jsonl`, and `--log-file <PATH>` to control operational logs. `deskdive daemon logs` reads the bounded rotated log without opening a writer lock. Management and interactive client commands (`ui`, `daemon stop`, `daemon status`, `session`, `record`, and `mcp`) default to `stderr` unless `--log-file` is passed explicitly, so they do not seize the daemon's configured log lock, and `daemon stop` falls back to `stderr` if opening a requested log file fails.
+
+## 5. MCP desktop tools (`deskdive mcp`)
+
+DeskDive keeps the 6-tool MCP surface while enforcing `ExternalHost` registration, `ObservationViewport`, idempotency, and capability negotiation underneath (see [`host-protocol.md`](./host-protocol.md)):
 
 | Tool | Purpose |
 | --- | --- |
-| `desktop_observe` | Capture a HUD-excluded screenshot and display geometry (`monitor_id`, `max_size` optional). |
-| `desktop_act` | Submit one pointer/key/wait action or semantic update (`envelope` fences stale coordinates; risky clicks wait at `Confirm`). |
-| `overlay_annotate` | Draw click-through highlights (`circle`, `box`, `arrow`, `label`) or clear with an empty list. |
-| `session_status` | Read current state (`Active`, `Paused`, `Reviewing`, etc.) and revision counters. |
-| `session_resume` | Resume a paused or stopped session explicitly. |
-| `session_stop` | Halt automation, release held inputs, and flush pending audio immediately. |
+| `desktop_observe` | Capture a clean HUD-excluded observation (`monitor_id`, `roi`, `max_size`, or semantic-only `include_image = false` where supported; image selectors are rejected when `include_image = false`). |
+| `desktop_act` | Submit one `action`, `update` or [guarded workflow](./host-protocol.md#guarded-desktop-workflows). `client_managed` is limited to point moves, clicks and scrolls. `return_observation` also supports drags, text, keys and actuating sequences on capable hosts. |
+| `overlay_annotate` | Draw click-through Guide-mode highlights (`circle`, `box`, `arrow`, `label`, `normalized_rect`) that retain source bounds across repaints and monitor switches, support hover-to-clear when configured, and clear with an empty list. |
+| `session_status` | Read the current state, handoff status, capabilities, Hold state and revision counters. |
+| `session_resume` | Read-only check that local control has resumed. It cannot clear a pause, stop, edit or protected handoff. |
+| `session_stop` | Halt automation, release held inputs immediately, and flush pending audio. |
 
-Pass `--headless` to keep desktop tools available without rendering the floating HUD pill.
+Use `--headless` to hide the HUD or `--hud auto` to tolerate a missing overlay. In headless mode, stop active work via `deskdive stop`, `SIGUSR1` (Unix), or physical `Esc` twice. With no usable display, Linux MCP can still offer tool discovery. See the [runtime matrix](./configuration.md#runtime-matrix).
+
+### Single-acting lock (`runtime.lock`) and multi-directory hosts
+
+DeskDive allows at most one acting process per [runtime scope](./wayland.md#display-scoped-runtime) via a non-blocking advisory file lock at `~/.config/deskdive/run/runtime.lock` (or `run/x11-<display>/runtime.lock` on display-scoped local X11; `DesktopClaim`) so a single owner controls OS pointer/keyboard actuation and explicit boundaries. Non-acting task kinds (`plan` and `guide`) skip acquiring `runtime.lock`.
+
+- **Standalone collision in multi-directory hosts**: When no resident `deskdive daemon` is running, `deskdive mcp` runs standalone without binding the local IPC listener and acquires `runtime.lock` directly. Multi-directory hosts that spawn separate stdio `deskdive mcp` processes per open workspace (for example, hosts without connection pooling or manual configs missing `"pool": true` or a fixed `cwd`) will collide on `runtime.lock`: the first acting process acquires the lock and extra instances fail fast with exit code `5` (`blocked`) and `DeskDive: Another acting DeskDive process already holds <path>/runtime.lock`.
+- **MCP `2026-07-28` pooling & legacy fallback**: `deskdive mcp` supports stateless `2026-07-28` (`server/discover`, opaque per-client `state_handle` returned by `desktop_observe`) alongside legacy `initialize` (`2024-11-05`, `2025-03-26`, `2025-06-18`, defaulting to `2025-11-25`). For new OpenCode registrations, `deskdive connect opencode` sets `"pool": true` and fixes `cwd` to the directory containing the DeskDive executable. [Sharing a stdio process across projects](https://opencode.ai/docs/mcp-servers/) requires both settings and the `2026-07-28` protocol. Existing `deskdive` entries are left unchanged.
+- **Recommended setups**:
+  - **Use the resident daemon (`deskdive daemon start`)**: Start the daemon before opening multiple workspaces. If an acting standalone client is already open, close it first (otherwise `deskdive daemon start` fails busy at `desktop_init` with exit code `5`); do not delete `runtime.lock` manually, as closing the client releases the advisory lock. The daemon holds `runtime.lock` and listens on local IPC v2, so each `deskdive mcp` process attaches over IPC instead of contending for `runtime.lock`, while the single-writer `Owner` continues to serialize active turns and desktop mutations.
+  - **Shared daemon session**: All attached stdio MCP clients share that daemon's single session (the same session ID and local pause/resume state). The daemon keeps its own configured task kind and boundaries (a per-client `--config` cannot override them) and stays running after attached MCP clients disconnect. After a local pause, attached stdio clients exit (`0`) and must be reconnected; reconnecting does not resume the session.
+  - **Standalone mode**: Without a resident daemon or host-side `2026-07-28` pooling, keep one active standalone MCP workspace/process at a time, or configure `deskdive mcp` per project instead of globally across concurrent directories.
+
+## DSH official manual recipes
+
+Use one of these two methods for DeepSeek Harness (DSH). Ensure `deskdive` is on the DSH host's `PATH`. Both methods start `deskdive mcp` over stdio. An existing DeskDive daemon retains its review policy. The configuration contract is documented upstream. End-to-end verification of DeskDive with DSH on Windows, macOS and Linux is still pending.
+
+### Option 1. Web or Desktop Connectors
+
+In DSH Web or Desktop, open **Plugins**. If needed, enable **Connectors** under **Experimental**. In **Connectors**, select **+** and **Add MCP server**, then choose a local command (stdio). Use these values in the [Connectors form](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/experimental/client-ui-connectors/README.md).
+
+| Field | Value |
+| --- | --- |
+| Server name | `deskdive` |
+| Command | `deskdive` |
+| Arguments | `mcp` as one argument |
+
+Save the server. If you later use the patch below, remove the duplicate server from the profile first.
+
+### Option 2. Standalone Cordis patch
+
+Save the following [DSH MCP client patch](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/mcp-memory.md#bring-another-mcp-server) as `deskdive.cordis.yml` in a working directory. Leave existing profile files intact.
+
+```yaml
+- insert:
+    - id: mcp-deskdive
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: deskdive
+        transport: stdio
+        command: deskdive
+        args: [mcp]
+```
+
+Launch DSH from that directory.
+
+```sh
+dsh web --patch ./deskdive.cordis.yml
+```
+
+For either method, wait for tool discovery and try `mcp__deskdive__session_status` first. It reads session state without requesting an image or sending input. Keep server stdout reserved for JSON-RPC.

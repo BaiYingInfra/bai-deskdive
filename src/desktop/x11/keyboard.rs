@@ -5,6 +5,7 @@ use std::sync::{
 };
 use x11rb::{
     connection::RequestConnection,
+    errors::ReplyError,
     protocol::xkb::{self, ConnectionExt as _},
 };
 
@@ -33,6 +34,7 @@ fn repeat_gap_ms(previous: Option<u8>, code: u8) -> u64 {
 }
 
 const SHIFT: u32 = 0xffe1;
+const F8: u32 = 0xffc5;
 pub(crate) const ESCAPE: u32 = 0xff1b;
 pub(crate) const RETURN: u32 = 0xff0d;
 pub(crate) const BACKSPACE: u32 = 0xff08;
@@ -184,56 +186,148 @@ impl Map {
     }
 }
 
-pub(super) fn escape(conn: &RustConnection) -> XResult<u8> {
-    Map::read(conn)?
-        .lookup(ESCAPE)
-        .map(|v| v.0)
-        .ok_or_else(|| "XK_Escape".into())
+/// The core mapping alone does not identify the active XKB group.
+enum Layout {
+    Core(Map),
+    Xkb {
+        first: u8,
+        group: u8,
+        keys: Vec<xkb::KeySymMap>,
+        shift: bool,
+    },
 }
 
-fn send(conn: &RustConnection, code: u8, pressed: bool) -> XResult<()> {
-    let event = if pressed {
-        xproto::KEY_PRESS_EVENT
-    } else {
-        xproto::KEY_RELEASE_EVENT
-    };
-    conn.xtest_fake_input(event, code, 0, x11rb::NONE, 0, 0, 0)?
-        .check()?;
-    Ok(())
+impl Layout {
+    fn read(conn: &RustConnection, xkb: bool) -> XResult<Self> {
+        if !xkb {
+            return Ok(Self::Core(Map::read(conn)?));
+        }
+        let first = conn.setup().min_keycode;
+        let state = conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into())?;
+        let keys = keysyms(conn, first, conn.setup().max_keycode - first + 1)?;
+        let state = state.reply()?;
+        Ok(Self::Xkb {
+            first,
+            group: state.group.into(),
+            keys,
+            shift: state.mods.contains(xproto::ModMask::SHIFT),
+        })
+    }
+
+    fn lookup(&self, sym: u32) -> Option<(u8, bool)> {
+        match self {
+            Self::Core(map) => map.lookup(sym),
+            Self::Xkb {
+                first, group, keys, ..
+            } => keys.iter().enumerate().find_map(|(i, k)| {
+                let level = levels(k, *group).iter().position(|&s| s == sym)?;
+                Some((first + i as u8, level == 1))
+            }),
+        }
+    }
+
+    fn strokes(&self, key: &str) -> Result<(Option<u8>, u8), DesktopError> {
+        let (code, shifted) = symbol(key)
+            .and_then(|sym| self.lookup(sym))
+            .ok_or_else(|| DesktopError::InvalidInput(format!("keysym {key}")))?;
+        let modifier = if shifted && !matches!(self, Self::Xkb { shift: true, .. }) {
+            Some(self.lookup(SHIFT).ok_or_else(|| backend("XK_Shift_L"))?.0)
+        } else {
+            None
+        };
+        Ok((modifier, code))
+    }
 }
 
-pub(super) fn key(conn: &RustConnection, key: &str, pressed: bool) -> Result<(), DesktopError> {
-    let map = Map::read(conn).map_err(backend)?;
-    let (code, _) = symbol(key)
-        .and_then(|sym| map.lookup(sym))
-        .ok_or_else(|| DesktopError::InvalidInput(format!("keysym {key}")))?;
-    send(conn, code, pressed).map_err(backend)
+#[derive(PartialEq, Eq)]
+enum Mapping {
+    Core {
+        first: u8,
+        per_code: u8,
+        syms: Vec<u32>,
+    },
+    Xkb {
+        first: u8,
+        group: u8,
+        keys: Vec<(u8, Vec<u32>)>,
+    },
 }
 
-fn latch(conn: &RustConnection, delta: i16) -> XResult<()> {
+impl From<&Layout> for Mapping {
+    fn from(layout: &Layout) -> Self {
+        match layout {
+            Layout::Core(map) => Self::Core {
+                first: map.first,
+                per_code: map.reply.keysyms_per_keycode,
+                syms: map.reply.keysyms.clone(),
+            },
+            Layout::Xkb {
+                first, group, keys, ..
+            } => Self::Xkb {
+                first: *first,
+                group: *group,
+                keys: keys.iter().map(|k| (k.width, k.syms.clone())).collect(),
+            },
+        }
+    }
+}
+
+pub(super) struct LayoutState {
+    pub(super) escape: u8,
+    pub(super) f8: Option<u8>,
+    mapping: Mapping,
+}
+
+impl LayoutState {
+    pub(super) fn read(conn: &RustConnection, xkb: bool) -> XResult<Self> {
+        let layout = Layout::read(conn, xkb)?;
+        Self::from_layout(&layout)
+    }
+
+    fn from_layout(layout: &Layout) -> XResult<Self> {
+        let escape = layout.lookup(ESCAPE).ok_or("XK_Escape")?.0;
+        let f8 = layout
+            .lookup(F8)
+            .and_then(|(code, shifted)| (!shifted).then_some(code));
+        Ok(Self {
+            escape,
+            f8,
+            mapping: Mapping::from(layout),
+        })
+    }
+
+    pub(super) fn changed(&self, next: &Self) -> bool {
+        self.mapping != next.mapping
+    }
+}
+
+pub(super) fn strokes(desktop: &X11Desktop, key: &str) -> Result<(Option<u8>, u8), DesktopError> {
+    Layout::read(&desktop.conn, desktop.xkb)
+        .map_err(backend)?
+        .strokes(key)
+}
+
+fn latch(conn: &RustConnection, delta: i16) -> Result<(), ReplyError> {
     conn.send_trait_request_without_reply(xkb::LatchLockStateRequest {
         device_spec: xkb::ID::USE_CORE_KBD.into(),
         latch_group: true,
         group_latch: delta as u16,
         ..Default::default()
     })?
-    .check()?;
-    Ok(())
+    .check()
 }
 
-fn tap(conn: &RustConnection, code: u8, delta: i16) -> XResult<()> {
-    // A relative latch is consumed by the next key press without changing
-    // the user's group lock. Never yield between the latch and that press.
-    if delta != 0 {
-        latch(conn, delta)?;
-    }
-    if let Err(e) = send(conn, code, true) {
-        if delta != 0 {
-            let _ = latch(conn, -delta);
-        }
-        return Err(e);
-    }
-    send(conn, code, false)
+// A failed up must remain releasable by keycode without retaining typed text.
+const TEXT_KEY: &str = "X11 text";
+
+// The server normalizes keysyms, so read back the installed row while we
+// still own the grab. Flush the ungrab even on an early error.
+fn edit_mapping<T>(conn: &RustConnection, edit: impl FnOnce() -> XResult<T>) -> XResult<T> {
+    let guard = x11rb::wrapper::GrabServer::grab(conn)?;
+    let result = edit();
+    drop(guard);
+    conn.flush()?;
+    result
 }
 
 // X11 sends a keycode, not the keysym. Clients may decode several queued
@@ -242,13 +336,13 @@ fn tap(conn: &RustConnection, code: u8, delta: i16) -> XResult<()> {
 struct TemporaryKeys<'a> {
     conn: &'a RustConnection,
     available: Vec<u8>,
-    active: Vec<(u32, u8)>,
+    active: Vec<(u8, Vec<u32>)>,
     width: u8,
 }
 
 impl TemporaryKeys<'_> {
     async fn bind(&mut self, sym: u32) -> XResult<u8> {
-        if let Some((_, code)) = self.active.iter().find(|(s, _)| *s == sym) {
+        if let Some((code, _)) = self.active.iter().find(|(_, row)| row[0] == sym) {
             return Ok(*code);
         }
         if self.active.len() == self.available.len() {
@@ -258,12 +352,19 @@ impl TemporaryKeys<'_> {
             .available
             .get(self.active.len())
             .ok_or("X11 NoSymbol")?;
-        let mut row = vec![0; usize::from(self.width)];
-        row[0] = sym;
-        self.conn
-            .change_keyboard_mapping(1, code, self.width, &row)?
-            .check()?;
-        self.active.push((sym, code));
+        edit_mapping(self.conn, || {
+            let mut row = self.conn.get_keyboard_mapping(code, 1)?.reply()?;
+            if row.keysyms_per_keycode != self.width || row.keysyms.iter().any(|&v| v != 0) {
+                return Err("X11 keyboard mapping changed".into());
+            }
+            row.keysyms[0] = sym;
+            self.conn
+                .change_keyboard_mapping(1, code, self.width, &row.keysyms)?
+                .check()?;
+            let installed = self.conn.get_keyboard_mapping(code, 1)?.reply()?;
+            self.active.push((code, installed.keysyms));
+            Ok(())
+        })?;
         Ok(code)
     }
 
@@ -283,22 +384,27 @@ impl TemporaryKeys<'_> {
         if self.active.is_empty() {
             return Ok(());
         }
-        let current = Map::read(self.conn)?;
-        let blank = vec![0; usize::from(self.width)];
-        let mut error = None;
-        for (sym, code) in self.active.drain(..) {
-            // Do not overwrite a concurrent keyboard layout change.
-            if current.entries().any(|(c, row)| c == code && row[0] == sym)
-                && let Err(e) = self
-                    .conn
-                    .change_keyboard_mapping(1, code, self.width, &blank)?
-                    .check()
-            {
-                error = Some(e);
+        let pending = edit_mapping(self.conn, || {
+            let current = Map::read(self.conn)?;
+            let blank = vec![0; usize::from(self.width)];
+            let mut requests = Vec::new();
+            for (code, installed) in self.active.drain(..) {
+                if usize::from(current.reply.keysyms_per_keycode) == installed.len()
+                    && current
+                        .entries()
+                        .any(|(c, row)| c == code && row == installed)
+                {
+                    requests.push(
+                        self.conn
+                            .change_keyboard_mapping(1, code, self.width, &blank)?,
+                    );
+                }
             }
-        }
-        if let Some(e) = error {
-            return Err(e.into());
+            Ok(requests)
+        })?;
+        // All writes precede the ungrab. Wait for replies outside it.
+        for request in pending {
+            request.check()?;
         }
         Ok(())
     }
@@ -310,8 +416,20 @@ impl Drop for TemporaryKeys<'_> {
     }
 }
 
-pub(super) async fn type_text(conn: &RustConnection, root: Window, text: &str) -> XResult<()> {
-    let map = Map::read(conn)?;
+pub(super) async fn type_text(
+    desktop: &X11Desktop,
+    text: &str,
+    edge: &Action<'_, X11Desktop>,
+) -> Result<(), DesktopError> {
+    use crate::control::RefusalCode::{PreflightUnavailable, StaleTarget};
+    let conn = &*desktop.conn;
+    let client = edge
+        .text_window()?
+        .id
+        .parse()
+        .map_err(|_| DesktopError::Preflight(PreflightUnavailable))?;
+    let pinned = edge.target().is_some();
+    let map = Map::read(conn).map_err(backend)?;
     let mut temporary = TemporaryKeys {
         conn,
         available: map
@@ -323,9 +441,14 @@ pub(super) async fn type_text(conn: &RustConnection, root: Window, text: &str) -
         active: Vec::new(),
         width: map.reply.keysyms_per_keycode,
     };
-    let (keys, active, caps) = if enable_xkb(conn) {
-        let state = conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into())?.reply()?;
-        let keys = keysyms(conn, map.first, conn.setup().max_keycode - map.first + 1)?;
+    let (keys, active, caps) = if desktop.xkb {
+        let state = conn
+            .xkb_get_state(xkb::ID::USE_CORE_KBD.into())
+            .map_err(backend)?
+            .reply()
+            .map_err(backend)?;
+        let keys =
+            keysyms(conn, map.first, conn.setup().max_keycode - map.first + 1).map_err(backend)?;
         (
             Some(keys),
             u8::from(state.group),
@@ -333,8 +456,10 @@ pub(super) async fn type_text(conn: &RustConnection, root: Window, text: &str) -
         )
     } else {
         let caps = conn
-            .query_pointer(root)?
-            .reply()?
+            .query_pointer(desktop.root)
+            .map_err(backend)?
+            .reply()
+            .map_err(backend)?
             .mask
             .contains(KeyButMask::LOCK);
         (None, 0, caps)
@@ -349,7 +474,11 @@ pub(super) async fn type_text(conn: &RustConnection, root: Window, text: &str) -
         };
         let (code, shift, delta) = match stroke {
             Some((code, shift, delta)) => (code, shift ^ (ch.is_alphabetic() && caps), delta),
-            None => (temporary.bind(char_symbol(ch)).await?, false, 0),
+            None => (
+                temporary.bind(char_symbol(ch)).await.map_err(backend)?,
+                false,
+                0,
+            ),
         };
         // X clients can coalesce adjacent release/press pairs as autorepeat.
         // Wait before pressing Shift so cancellation cannot strand a modifier.
@@ -358,18 +487,46 @@ pub(super) async fn type_text(conn: &RustConnection, root: Window, text: &str) -
             tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
         }
         previous = Some(code);
-        if shift {
-            let (modifier, _) = map.lookup(SHIFT).ok_or("XK_Shift_L")?;
-            send(conn, modifier, true)?;
-            let result = tap(conn, code, delta);
-            send(conn, modifier, false)?;
-            result?;
+        let modifier = if shift {
+            Some(map.lookup(SHIFT).ok_or_else(|| backend("XK_Shift_L"))?.0)
         } else {
-            tap(conn, code, delta)?;
+            None
+        };
+        edge.check()?;
+        let check = if pinned {
+            // A preceding character can change the window or its display.
+            edge.preflight().await
+        } else {
+            match desktop.windows().focus_within(client) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(DesktopError::Preflight(StaleTarget)),
+                Err(_) => Err(DesktopError::Preflight(PreflightUnavailable)),
+            }
+        };
+        edge.check()?;
+        if let Err(error) = check {
+            let _ = temporary.finish_batch().await;
+            return Err(error);
         }
+        let worker = desktop.input()?;
+        if delta != 0 {
+            latch(conn, delta).map_err(backend)?;
+        }
+        let result = edge.check().and_then(|()| {
+            edge.dispatched();
+            worker.tap(TEXT_KEY, modifier, code)
+        });
+        if result.is_err() && delta != 0 {
+            let _ = latch(conn, -delta);
+        }
+        if result.is_err() && desktop.key_needs_release(TEXT_KEY) {
+            desktop.core.retain_key(TEXT_KEY);
+        }
+        result?;
         tokio::task::yield_now().await;
     }
-    temporary.finish_batch().await
+    edge.check()?;
+    temporary.finish_batch().await.map_err(backend)
 }
 
 /// Resolve the key right when the editor receives it, including remapped
@@ -405,6 +562,24 @@ fn editor_level(row: &[u32], state: KeyButMask) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn layout(first: u8) -> Result<Layout, DesktopError> {
+        Ok(Layout::Core(Map {
+            first,
+            reply: xproto::GetKeyboardMappingReply {
+                keysyms_per_keycode: 2,
+                keysyms: vec![SHIFT, 0, '1' as u32, '!' as u32],
+                ..Default::default()
+            },
+        }))
+    }
+
+    #[test]
+    fn shifted_strokes_follow_the_active_mapping() {
+        assert_eq!(layout(50).unwrap().strokes("!").unwrap(), (Some(50), 51));
+        assert_eq!(layout(70).unwrap().strokes("!").unwrap(), (Some(70), 71));
+    }
+
     #[test]
     fn pacing_only_applies_to_adjacent_equal_keycodes() {
         assert_eq!(repeat_gap_ms(None, 38), 0);
@@ -447,5 +622,33 @@ mod tests {
         ] {
             assert_eq!(symbol_char(editor_level(ru, state)), Some(expected));
         }
+    }
+
+    #[test]
+    fn layout_state_ignores_shift_press_and_detects_group_or_remap_changes() {
+        let state = |group, syms: Vec<u32>, shift| {
+            LayoutState::from_layout(&Layout::Xkb {
+                first: 9,
+                group,
+                keys: vec![
+                    xkb::KeySymMap {
+                        width: 1,
+                        syms: vec![ESCAPE],
+                        ..Default::default()
+                    },
+                    xkb::KeySymMap {
+                        width: 1,
+                        syms,
+                        ..Default::default()
+                    },
+                ],
+                shift,
+            })
+            .unwrap()
+        };
+        let base = state(0, vec![b'a' as u32], false);
+        assert!(!base.changed(&state(0, vec![b'a' as u32], true)));
+        assert!(base.changed(&state(1, vec![b'a' as u32], false)));
+        assert!(base.changed(&state(0, vec![b'b' as u32], false)));
     }
 }

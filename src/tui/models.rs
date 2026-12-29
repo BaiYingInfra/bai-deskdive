@@ -165,12 +165,7 @@ fn endpoint(p: &ProviderConfig) -> Option<String> {
     if let Some(ep) = &p.endpoint {
         return Some(ep.clone());
     }
-    ROLES.into_iter().find_map(|role| {
-        Catalog
-            .resolve_provider(&p.kind, p, role)
-            .ok()
-            .map(|r| r.endpoint.0)
-    })
+    p.resolved_access().ok()?.endpoint
 }
 fn thinking(p: &ProviderConfig) -> bool {
     match kind_of(p) {
@@ -255,6 +250,15 @@ enum Input {
     Choose(usize),
     Edit(Editor),
     Leave(usize),
+}
+impl Input {
+    fn paste(&mut self, line: &str) {
+        match self {
+            Self::Browse if !line.trim().is_empty() => *self = Self::Edit(Editor::new(line)),
+            Self::Edit(editor) => editor.insert(line),
+            _ => {}
+        }
+    }
 }
 #[derive(PartialEq)]
 pub(super) enum FormEvent {
@@ -422,22 +426,43 @@ impl ProviderForm {
             });
             return Err(k);
         }
-        if self.needs_model() && self.provider.model.is_none() {
+        if self.needs_model() && effective_model_id(&self.provider).is_none() {
             self.select(K::ModelsModelId);
             return Err(K::ModelsRequired);
         }
-        if self.setup
-            && self.secret.is_none()
-            && matches!(self.source, K::TuiMissing | K::ModelsKeyError)
+        let aggregate = kind_of(&self.provider) == "aggregate";
+        if self.secret.is_none()
+            && (self.setup || aggregate)
+            && (matches!(self.source, K::TuiMissing | K::ModelsKeyError)
+                || aggregate && self.source == K::ModelsKeyless)
         {
             self.select(K::ModelsApiKey);
-            return Err(self.source);
+            return Err(if self.source == K::ModelsKeyError {
+                self.source
+            } else {
+                K::TuiMissing
+            });
         }
         Ok(())
     }
+    pub fn accepts_paste(&self) -> bool {
+        self.writing()
+            || matches!(self.input, Input::Browse)
+                && matches!(
+                    self.fields()[self.selected],
+                    K::ModelsName
+                        | K::ModelsEndpoint
+                        | K::ModelsModelId
+                        | K::ModelsWorkspace
+                        | TIMEOUT
+                        | K::ModelsApiKey
+                )
+    }
     pub fn paste(&mut self, text: &str) {
-        if let Input::Edit(editor) = &mut self.input {
-            editor.insert(text);
+        if let Some(line) = paste_line(text)
+            && self.accepts_paste()
+        {
+            self.input.paste(line)
         }
     }
     pub fn writing(&self) -> bool {
@@ -713,17 +738,41 @@ const ACTIONS: [Hint; 6] = [
     ("a", K::ModelsAdd),
 ];
 impl Models {
-    pub fn paste(&mut self, text: &str) {
-        match &mut self.view {
-            View::Form(form) => form.paste(text),
+    pub fn writing(&self) -> bool {
+        match &self.view {
+            View::Form(form) => form.writing(),
+            View::Binding { input, .. } => matches!(input, Input::Edit(_)),
+            View::Key { editor, .. } => editor.is_some(),
+            _ => false,
+        }
+    }
+    pub fn accepts_paste(&self) -> bool {
+        match &self.view {
+            View::Form(form) => form.accepts_paste(),
             View::Binding {
-                input: Input::Edit(editor),
+                choices,
+                selected,
+                field: 1,
+                input: Input::Browse | Input::Edit(_),
                 ..
-            }
-            | View::Key {
-                editor: Some(editor),
+            } => builtin(&choices[*selected]).is_none(),
+            View::Key {
+                selected: 0,
+                confirm: false,
                 ..
-            } => editor.insert(text),
+            } => true,
+            _ => false,
+        }
+    }
+    pub fn paste(&mut self, text: &str) {
+        let Some(line) = paste_line(text) else { return };
+        if !self.accepts_paste() {
+            return;
+        }
+        match &mut self.view {
+            View::Form(form) => form.input.paste(line),
+            View::Binding { input, .. } => input.paste(line),
+            View::Key { editor, .. } => editor.get_or_insert_default().insert(line),
             _ => {}
         }
     }
@@ -747,14 +796,6 @@ impl Models {
     }
     fn provider(&self) -> Option<&String> {
         self.cfg.providers.keys().nth(self.selected)
-    }
-    pub fn selected_uplink(&self) -> Option<&str> {
-        let first = self.cfg.providers.len() + 1 + ROLES.len();
-        self.cfg
-            .uplinks
-            .keys()
-            .nth(self.selected.checked_sub(first)?)
-            .map(String::as_str)
     }
     fn role(&self) -> Option<Role> {
         ROLES
@@ -891,12 +932,7 @@ impl Models {
         let mut input = key;
         match &mut self.view {
             View::List => {
-                if navigate(
-                    key,
-                    &mut self.selected,
-                    len + 1 + ROLES.len() + self.cfg.uplinks.len(),
-                    page,
-                ) {
+                if navigate(key, &mut self.selected, len + 1 + ROLES.len(), page) {
                     return Ok(Action::None);
                 }
                 if key == Enter {
@@ -1360,12 +1396,7 @@ impl Models {
             )
         }
     }
-    pub fn render<'a>(
-        &'a self,
-        page: &mut Page,
-        base: &'a Scroll,
-        uplink: Option<&UplinkJob>,
-    ) -> &'a Scroll {
+    pub fn render<'a>(&'a self, page: &mut Page, base: &'a Scroll) -> &'a Scroll {
         let ui = page.ui;
         let t = |k| ui.text(k);
         let name = self.provider().map_or("", String::as_str);
@@ -1378,14 +1409,16 @@ impl Models {
                 for (i, name) in self.cfg.providers.keys().enumerate() {
                     let source = t(self.sources[name]);
                     let name = ui.safe(name);
-                    let gap = body
-                        .width
-                        .saturating_sub(name.width() + source.width() + 2)
-                        .max(2);
-                    body.item(
-                        i == self.selected,
-                        format!("{name}{}{source}", " ".repeat(gap)),
-                    );
+                    let gap = body.width.saturating_sub(name.width() + source.width() + 2);
+                    if gap >= 2 {
+                        body.item(
+                            i == self.selected,
+                            format!("{name}{}{source}", " ".repeat(gap)),
+                        );
+                    } else {
+                        body.item(i == self.selected, name);
+                        body.push(format!("  {source}"));
+                    }
                 }
                 body.item(self.selected == n, format!("a  {}", t(K::ModelsAdd)));
                 body.blank();
@@ -1409,36 +1442,7 @@ impl Models {
                         ui,
                     )
                 }
-                if !self.cfg.uplinks.is_empty() {
-                    body.blank();
-                    body.heading(t(K::ModelsUplinks));
-                    for (i, (name, u)) in self.cfg.uplinks.iter().enumerate() {
-                        let selected = self.selected == n + 1 + ROLES.len() + i;
-                        body.item(
-                            selected,
-                            format!(
-                                "{}    {}",
-                                ui.safe(name),
-                                t(if u.enabled { K::TuiOn } else { K::TuiOff })
-                            ),
-                        );
-                        if selected && let Some(job) = uplink.filter(|job| job.name == *name) {
-                            if let Some(detail) = &mut page.detail {
-                                detail.heading(ui.safe(name));
-                                detail.blank();
-                                job.render(detail, ui);
-                            } else {
-                                job.render(body, ui);
-                                body.focus = body.lines.len().checked_sub(1);
-                            }
-                        }
-                    }
-                }
-                if self.selected_uplink().is_some() {
-                    page.hints
-                        .extend([("a", K::ModelsAdd), ("b", K::ModelsBind)]);
-                    return base;
-                } else if let Some(detail) = &mut page.detail {
+                if let Some(detail) = &mut page.detail {
                     self.details(detail, ui)
                 } else if let Some((name, _)) = self.target() {
                     let mut p = self.cfg.providers[&name].clone();
@@ -1615,5 +1619,46 @@ fn effective<'a>(cfg: &'a AppConfig, role: Role, p: &'a ProviderConfig) -> &'a s
     match route(cfg, role) {
         RoleRoute::WithModel { model, .. } => model,
         _ => effective_model_id(p).unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_endpoint_and_invalid_field_are_independent_of_model_id() {
+        let cfg = AppConfig::default();
+        for setup in [false, true] {
+            let mut form = ProviderForm::new("ollama", setup);
+            assert_eq!(
+                endpoint(&form.provider).as_deref(),
+                Some("http://127.0.0.1:11434")
+            );
+            assert_eq!(form.validate(&cfg), Err(K::ModelsRequired));
+            assert_eq!(form.fields()[form.selected], K::ModelsModelId);
+            form.provider.endpoint = Some("invalid".into());
+            assert_eq!(form.validate(&cfg), Err(K::ModelsInvalidEndpoint));
+            assert_eq!(form.fields()[form.selected], K::ModelsEndpoint);
+            assert_eq!(form.provider.endpoint.as_deref(), Some("invalid"));
+            form.provider.endpoint = Some("http://localhost:1234".into());
+            form.provider.model = Some("selected".into());
+            assert_eq!(form.validate(&cfg), Ok(()));
+            assert_eq!(
+                endpoint(&form.provider).as_deref(),
+                Some("http://localhost:1234")
+            );
+            assert!(cfg.providers.is_empty());
+
+            let mut form = ProviderForm::new("aggregate", setup);
+            assert_eq!(form.validate(&cfg), Err(K::ModelsRequired));
+            assert_eq!(form.fields()[form.selected], K::ModelsEndpoint);
+            form.provider.endpoint = Some("http://localhost:8000".into());
+            form.source = K::TuiMissing;
+            assert_eq!(form.validate(&cfg), Err(K::TuiMissing));
+            assert_eq!(form.fields()[form.selected], K::ModelsApiKey);
+            form.secret = Some(SecretValue::new("test"));
+            assert_eq!(form.validate(&cfg), Ok(()));
+        }
     }
 }

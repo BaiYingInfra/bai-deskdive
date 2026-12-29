@@ -83,26 +83,6 @@ class Addressability(Fields):
         )
 
 
-class RiskVerdict(Fields):
-    verdict: Literal["allow", "review"]
-
-
-class RiskEscalation(Fields):
-    result: ClassVar = TypeAdapter(RiskVerdict)
-    mode: Literal["risk_escalation"]
-    summary: Text
-    images: list[str] = Field(default_factory=list, max_length=1)
-
-    def questions(self) -> dict[str, str]:
-        return {
-            "review": "Does the proposed desktop action require user review due to risk, "
-            "such as data loss, sharing private information, or an external commitment?"
-        }
-
-    def resolve(self, scores: dict[str, float]) -> RiskVerdict:
-        return RiskVerdict(verdict="allow" if scores["review"] <= LOW else "review")
-
-
 class Selected(Fields):
     verdict: Literal["selected"]
     index: int = Field(strict=True, ge=0)
@@ -135,8 +115,8 @@ class Rerank(Fields):
         return Selected(verdict="selected", index=ranked.index(best))
 
 
-Decision = VerifyFrames | Addressability | RiskEscalation | Rerank
-Verdict = Verification | AddressabilityVerdict | RiskVerdict | Selected | Uncertain
+Decision = VerifyFrames | Addressability | Rerank
+Verdict = Verification | AddressabilityVerdict | Selected | Uncertain
 
 
 def assessment(check: Decision, native: bool) -> dict:

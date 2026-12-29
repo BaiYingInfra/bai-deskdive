@@ -3,308 +3,414 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="google-site-verification" content="wHbsq7w4wn-YlZV2hksGELLNplgXBqSD2l8nhXQEMdk" />
-  <meta name="msvalidate.01" content="5C8EDDE38680F1A76D1F06BD2ED7DEDF" />
-  <title>DeskDive | Native Rust Open-Source Alternative to OpenAI Skydive</title>
-  <meta name="description" content="Single ~10–14 MB native Rust binary for real-time voice and screen desktop control. Use any model (DeepSeek, Gemini 4 Live, Ollama, OpenAI-compatible APIs, or local CUDA workers) with instant cursor takeover pause and local confirmation.">
-  <link rel="canonical" href="https://lymvista.github.io/DeskDive/">
-  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms.txt" title="LLM Context Index">
-  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
+  <title>DeskDive | Native Rust Desktop Control for Any Model</title>
+  <meta name="description" content="Single <= 25 MiB native Rust binary for Linux (X11 and Wayland), macOS, and Windows. Real-time voice, screen observation, and stdio MCP with physical takeover pause and local Confirm gating.">
+  <link rel="canonical" href="https://deskdive.dev/">
+  <link rel="icon" type="image/png" href="assets/favicon.png">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms.txt" title="DeskDive LLM Context">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
   <link rel="stylesheet" href="assets/fonts/fonts.css">
-  <link rel="stylesheet" href="showcase.css">
-
-  <meta property="og:title" content="DeskDive | Native Rust Open-Source Alternative to OpenAI Skydive">
-  <meta property="og:description" content="~10–14 MB native Rust desktop control agent with click-through annotations, any-model routing, and local safety confirmation.">
+  <link rel="stylesheet" href="styles.css">
+  <meta property="og:title" content="DeskDive | Native Rust Desktop Control for Any Model">
+  <meta property="og:description" content="Single <= 25 MiB native Rust binary for Linux (X11 and Wayland), macOS, and Windows. Real-time voice, screen observation, and stdio MCP with physical takeover pause and local Confirm gating.">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="https://lymvista.github.io/DeskDive/">
-  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:url" content="https://deskdive.dev/">
+  <meta property="og:image" content="https://deskdive.dev/assets/og.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
-
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="DeskDive | Native Rust Open-Source Alternative to OpenAI Skydive">
-  <meta name="twitter:description" content="~10–14 MB Rust binary. Bring any model. Instant cursor takeover pause and local destructive confirmation.">
-  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
-
+  <meta name="twitter:title" content="DeskDive | Native Rust Desktop Control for Any Model">
+  <meta name="twitter:description" content="Single <= 25 MiB native Rust binary for Linux (X11 and Wayland), macOS, and Windows. Real-time voice, screen observation, and stdio MCP with physical takeover pause and local Confirm gating.">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
+  <meta name="google-site-verification" content="wHbsq7w4wn-YlZV2hksGELLNplgXBqSD2l8nhXQEMdk">
+  <meta name="msvalidate.01" content="5C8EDDE38680F1A76D1F06BD2ED7DEDF">
+  <link rel="alternate" hreflang="en" href="https://deskdive.dev/">
+  <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/zh/">
+  <link rel="alternate" hreflang="de" href="https://deskdive.dev/de/">
+  <link rel="alternate" hreflang="ja" href="https://deskdive.dev/ja/">
+  <link rel="alternate" hreflang="ko" href="https://deskdive.dev/ko/">
+  <link rel="alternate" hreflang="es" href="https://deskdive.dev/es/">
+  <link rel="alternate" hreflang="pt-BR" href="https://deskdive.dev/pt-br/">
+  <link rel="alternate" hreflang="ru" href="https://deskdive.dev/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://deskdive.dev/">
   <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@graph": [
-      {
-        "@type": "WebSite",
-        "name": "DeskDive",
-        "url": "https://lymvista.github.io/DeskDive/",
-        "description": "Native Rust open-source alternative to OpenAI Skydive."
-      },
-      {
-        "@type": "SoftwareApplication",
-        "name": "DeskDive",
-        "applicationCategory": "DeveloperApplication",
-        "operatingSystem": "Linux, macOS, Windows",
-        "softwareVersion": "0.4.1",
-        "license": "https://opensource.org/licenses/MIT",
-        "url": "https://github.com/lymvista/DeskDive",
-        "downloadUrl": "https://github.com/lymvista/DeskDive/releases/tag/v0.4.1",
-        "description": "Single ~10–14 MB Rust binary for real-time voice and screen desktop control with any model, click-through screen annotations, cursor takeover pause, and stdio MCP integration.",
-        "offers": {
-          "@type": "Offer",
-          "price": "0",
-          "priceCurrency": "USD"
-        }
-      },
-      {
-        "@type": "FAQPage",
-        "mainEntity": [
-          {
-            "@type": "Question",
-            "name": "What is DeskDive?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "DeskDive is an MIT OR Apache-2.0 native Rust open-source alternative to OpenAI Skydive for Linux (X11 and Wayland), macOS, and Windows. It ships as a single ~10–14 MB binary with any-model 5-role routing, a 4-view terminal console, 19 JSON-capable CLI commands, physical takeover pause, local confirmation gating, and MCP integration."
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "Which AI models can I use with DeskDive?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "DeskDive routes across 5 swappable roles using DeepSeek, Google Gemini 4 Live, Qwen Omni Realtime, Anthropic, OpenAI-compatible HTTP endpoints, local Ollama, local Whisper STT, or optional CUDA workers (Dexter-1-0.8B, VLX-Decide-1.0-2B, strands-decider-E2B). Default motor and verification run with zero CUDA."
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "Does DeskDive require a ChatGPT Pro subscription or specific OS?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "No. While OpenAI Skydive requires the macOS or Windows ChatGPT desktop app (no Linux) and a ChatGPT Pro ($100–$500/mo) or Business Premium ($125/mo) plan (with a 1 hr/week promo for eligible Plus and Business Standard users through Jan 2, 2027), DeskDive ships standalone v0.4.1 builds for Linux (X11 and Wayland), Windows, and macOS using $0 local inference or your own API keys."
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "How fast is DeskDive on real hardware?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "DeskDive measures 5.74 ms p50 1080p capture and 10.74 ms Stop acknowledgement on Linux X11 (i9-14900KF + RTX 4090), 21.24 ms median ScreenShot2 capture on virtual KWin Wayland, 5.57–10.63 ms p50 hardware takeover release on Apple M4 macOS, and ~872 ms daemon start from the terminal console on Windows 10."
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "How does DeskDive handle safety and native Wayland?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "Physical mouse or keyboard input pauses execution immediately, double Escape or Stop halts the session, and risky actions require a local physical Confirm click unreachable via MCP. Official Linux releases include --features wayland; where a Wayland compositor does not verify physical input origin, confirmation stays fail-closed (Unavailable), and XWayland (--session x11) provides full interactive confirmation."
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "Can coding agents control DeskDive over MCP?",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "Yes. Run deskdive connect claude-code (or codex, opencode, cursor) to register DeskDive's 6 stdio MCP tools cleanly without modifying existing providers or environment variables, or point your agent to skills/deskdive/SKILL.md."
-            }
-          }
-        ]
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "name": "DeskDive",
+      "url": "https://deskdive.dev/",
+      "logo": "https://deskdive.dev/assets/deskdive-logo-light.png",
+      "sameAs": [
+        "https://github.com/lymvista/DeskDive"
+      ]
+    },
+    {
+      "@type": "WebSite",
+      "name": "DeskDive",
+      "url": "https://deskdive.dev/",
+      "sameAs": [
+        "https://github.com/lymvista/DeskDive"
+      ],
+      "description": "Native Rust open-source desktop control engine for Linux, macOS, and Windows."
+    },
+    {
+      "@type": "SoftwareApplication",
+      "name": "DeskDive",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "Linux, macOS, Windows",
+      "softwareVersion": "0.5.2",
+      "license": [
+        "https://opensource.org/licenses/MIT",
+        "https://opensource.org/licenses/Apache-2.0"
+      ],
+      "url": "https://deskdive.dev/",
+      "sameAs": [
+        "https://github.com/lymvista/DeskDive"
+      ],
+      "downloadUrl": "https://github.com/lymvista/DeskDive/releases",
+      "codeRepository": "https://github.com/lymvista/DeskDive",
+      "description": "Single native Rust binary (<= 25 MiB ceiling) for real-time voice, screen observation, foreground agent shells, and stdio MCP desktop control with any model.",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
       }
-    ]
-  }
+    }
+  ]
+}
   </script>
 </head>
 <body>
-  <div id="stage-loader" aria-hidden="true"></div>
-
-  <header id="corner-header" class="is-light-scene" inert>
-    <button id="brand-home" class="brand-mark" type="button" aria-label="DeskDive top">DESKDIVE</button>
-    <div class="header-actions">
-      <a class="hdr-btn hdr-ghost hdr-notes" href="notes/">Notes</a>
-      <a class="hdr-btn hdr-ghost" href="https://github.com/lymvista/DeskDive">GitHub</a>
-      <button class="hdr-btn hdr-solid" type="button" data-open-install="windows">Download</button>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand-mark" href="" aria-label="DeskDive home"><img class="brand-logo" src="assets/deskdive-logo-light.png" alt="DeskDive" width="152" height="40"></a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="what-leaves-your-computer/">Security</a>
+        <a href="inside-deskdive/">Inside</a>
+        <a href="mcp-coding-agents/">MCP</a>
+        <a href="notes/">Notes</a>
+        <a class="nav-github" href="https://github.com/lymvista/DeskDive">GitHub ↗</a>
+      </nav>
     </div>
   </header>
 
-  <main id="stage" aria-label="DeskDive Interactive Showcase">
-    <div class="stage-canvas" id="stage-canvas">
-      <!-- Scene 1: Morning Limestone Studio (p = 0.00..0.16) -->
-      <section class="scene-layer" id="scene-1" aria-label="Introduction">
-        <img id="s1-scene" class="layer-img z-scene" src="assets/layers/s1-scene-3840.webp" alt="Minimalist sunlit limestone design studio wall" width="3840" height="2160">
-        <h1 id="cover-title" class="cover-title">DESKDIVE</h1>
-        <img id="s1-mid" class="layer-img z-mid" src="assets/layers/s1-mid-3840.webp" alt="Machined anodized aluminum desktop console silhouette" width="3840" height="2160">
-        <img id="s1-near" class="layer-img z-near" src="assets/layers/s1-near-3840.webp" alt="Near-lens studio lamp arm and walnut edge" width="3840" height="2160">
-      </section>
+  <div role="note" style="background:rgba(217,78,40,.08);border-bottom:1px solid rgba(217,78,40,.22);padding:7px 16px;font-size:13px;line-height:1.45;text-align:center">
+    <div class="wrap">Official site &amp; downloads ONLY at <a href="https://deskdive.dev/">deskdive.dev</a> and <a href="https://github.com/lymvista/DeskDive/releases">github.com/lymvista/DeskDive/releases</a>. <code>deskdive.org</code> is an unofficial third-party site not affiliated with DeskDive.</div>
+  </div>
 
-      <!-- Transition 1: Brushed Aluminum Architectural Pier (p = 0.16..0.22) -->
-      <img id="wipe-1" class="layer-img z-wipe" src="assets/layers/w1-pier-3840.webp" alt="" width="3840" height="2160">
-
-      <!-- Scene 2: Charcoal Screening Room (p = 0.22..0.38) -->
-      <section class="scene-layer" id="scene-2" aria-label="Live Demonstrations">
-        <img id="s2-scene" class="layer-img z-scene" src="assets/layers/s2-scene-3840.webp" alt="Matte charcoal acoustic demonstration room" width="3840" height="2160">
-        <img id="s2-mid" class="layer-img z-mid" src="assets/layers/s2-mid-3840.webp" alt="Anodized dark console plinth" width="3840" height="2160">
-        <img id="s2-near-left" class="layer-img z-near" src="assets/layers/s2-near-left-3840.webp" alt="" width="3840" height="2160">
-        <img id="s2-near-right" class="layer-img z-near" src="assets/layers/s2-near-right-3840.webp" alt="" width="3840" height="2160">
-      </section>
-
-      <!-- Transition 2: Parting Steel Studio Doors (p = 0.38..0.44) -->
-      <img id="wipe-2-left" class="layer-img z-wipe" src="assets/layers/w2-door-left-3840.webp" alt="" width="3840" height="2160">
-      <img id="wipe-2-right" class="layer-img z-wipe" src="assets/layers/w2-door-right-3840.webp" alt="" width="3840" height="2160">
-
-      <!-- Scene 3: Warm Afternoon Plaster Safety Studio (p = 0.44..0.60) -->
-      <section class="scene-layer" id="scene-3" aria-label="Physical Takeover and Confirm Gate">
-        <img id="s3-scene" class="layer-img z-scene" src="assets/layers/s3-scene-3840.webp" alt="Afternoon sunlight across pale plaster studio wall" width="3840" height="2160">
-        <img id="s3-mid" class="layer-img z-mid" src="assets/layers/s3-mid-3840.webp" alt="Matte rust-vermilion tactile cutoff switch beside matte wireless mouse on walnut desk" width="3840" height="2160">
-        <img id="s3-near" class="layer-img z-near" src="assets/layers/s3-near-3840.webp" alt="Architectural window reveal and glass prism framing" width="3840" height="2160">
-      </section>
-
-      <!-- Transition 3: Walnut Desk Slab Ledge (p = 0.60..0.66) -->
-      <img id="wipe-3" class="layer-img z-wipe" src="assets/layers/w3-ledge-3840.webp" alt="" width="3840" height="2160">
-
-      <!-- Scene 4: Dusk Slate Terminal & Any-Model Studio (p = 0.66..0.82) -->
-      <section class="scene-layer" id="scene-4" aria-label="Speed, Any Model, and MCP">
-        <img id="s4-scene" class="layer-img z-scene" src="assets/layers/s4-scene-3840.webp" alt="Dusk charcoal-slate architectural room with warm walnut desk pool" width="3840" height="2160">
-        <img id="s4-mid" class="layer-img z-mid" src="assets/layers/s4-mid-3840.webp" alt="Low-profile mechanical keyboard edge with anodized copper rotary dial" width="3840" height="2160">
-        <img id="s4-near" class="layer-img z-near" src="assets/layers/s4-near-3840.webp" alt="Steel shelf upright along left margin" width="3840" height="2160">
-      </section>
-
-      <!-- Transition 4: Limestone and Steel Doorway Mullion (p = 0.82..0.88) -->
-      <img id="wipe-4" class="layer-img z-wipe" src="assets/layers/w4-mullion-3840.webp" alt="" width="3840" height="2160">
-
-      <!-- Scene 5: Overcast Architectural Terrace Finale (p = 0.88..1.00) -->
-      <section class="scene-layer" id="scene-5" aria-label="Download and Documentation">
-        <img id="s5-scene" class="layer-img z-scene" src="assets/layers/s5-scene-3840.webp" alt="Open overcast coastal horizon above honed limestone terrace" width="3840" height="2160">
-        <img id="s5-mid" class="layer-img z-mid" src="assets/layers/s5-mid-3840.webp" alt="Wide honed limestone terrace ledge" width="3840" height="2160">
-        <img id="s5-near-left" class="layer-img z-near" src="assets/layers/s5-near-left-3840.webp" alt="" width="3840" height="2160">
-        <img id="s5-near-right" class="layer-img z-near" src="assets/layers/s5-near-right-3840.webp" alt="" width="3840" height="2160">
-      </section>
-    </div>
-
-    <div class="copy-stage">
-      <article class="copy-beat copy-light copy-left" id="copy-1">
-        <h2>One ~10–14 MB binary runs your desktop.</h2>
-        <p>Open source under MIT and Apache-2.0 for Windows, macOS, and Linux. Bring your own model instead of paying $100 to $500 a month for a capped subscription with no Linux support.</p>
-      </article>
-
-      <article class="copy-beat copy-dark copy-center demo-beat" id="copy-2">
-        <h2>See it run on a real desktop.</h2>
-        <p>Live X11 capture driving Google Chrome and Excalidraw with click-through HUD exclusion, local Confirm gating, and 10.7 ms Stop.</p>
-        <div class="stage-screen-wrap">
-          <img id="inline-preview-gif" src="assets/deskdive-demo.gif" alt="DeskDive live X11 capture driving Google Chrome and Excalidraw with click-through HUD exclusion, Confirm gate, and instant stop" width="1280" height="720">
+  <main>
+    <section class="band-hero">
+      <div class="wrap hero-grid">
+        <div>
+          <h1 class="hero-title">Native Rust desktop control for any model.</h1>
+          <p class="hero-lead">Single stripped Rust binary (&lt;= 25 MiB ceiling) for Linux (X11 and Wayland), macOS, and Windows. Real-time voice, screen observation, and stdio MCP with physical takeover pause and local Confirm gating.</p>
+        <div class="install-box" data-install-tabs>
+          <div class="install-tabs" role="tablist" aria-label="Install commands">
+            <button class="install-tab" type="button" role="tab" aria-selected="true" aria-controls="en-hero-agent" id="en-hero-tab-agent">Coding Agent</button>
+            <button class="install-tab" type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="en-hero-unix" id="en-hero-tab-unix">Linux / macOS</button>
+            <button class="install-tab" type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="en-hero-win" id="en-hero-tab-win">Windows</button>
+            <button class="install-tab" type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="en-hero-cargo" id="en-hero-tab-cargo">Cargo</button>
+          </div>
+          <div class="install-panel install-panel-prompt" role="tabpanel" id="en-hero-agent" aria-labelledby="en-hero-tab-agent">
+            <div class="install-panel-head">
+              <span class="install-panel-caption">Paste into Claude Code, Codex, OpenCode, Cursor, Antigravity, or Copilot CLI (or run <code>npx skills add lymvista/DeskDive</code>)</span>
+              <button class="copy-btn" type="button" data-copy-target="en-hero-cmd-agent" data-copied-label="Copied">Copy</button>
+            </div>
+            <pre class="install-prompt-text" id="en-hero-cmd-agent">Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive doctor --json`, and register it with `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot&gt;` without changing existing providers or environment variables.</pre>
+          </div>
+          <div class="install-panel" role="tabpanel" id="en-hero-unix" aria-labelledby="en-hero-tab-unix" hidden>
+            <div class="install-cmd"><span class="install-prompt" aria-hidden="true">$</span><span id="en-hero-cmd-unix">curl -fsSL https://deskdive.dev/install.sh | sh</span></div>
+            <button class="copy-btn" type="button" data-copy-target="en-hero-cmd-unix" data-copied-label="Copied">Copy</button>
+          </div>
+          <div class="install-panel" role="tabpanel" id="en-hero-win" aria-labelledby="en-hero-tab-win" hidden>
+            <div class="install-cmd"><span class="install-prompt" aria-hidden="true">PS&gt;</span><span id="en-hero-cmd-win">irm https://deskdive.dev/install.ps1 | iex</span></div>
+            <button class="copy-btn" type="button" data-copy-target="en-hero-cmd-win" data-copied-label="Copied">Copy</button>
+          </div>
+          <div class="install-panel" role="tabpanel" id="en-hero-cargo" aria-labelledby="en-hero-tab-cargo" hidden>
+            <div class="install-cmd"><span class="install-prompt" aria-hidden="true">$</span><span id="en-hero-cmd-cargo">cargo install --locked --git https://github.com/lymvista/DeskDive</span></div>
+            <button class="copy-btn" type="button" data-copy-target="en-hero-cmd-cargo" data-copied-label="Copied">Copy</button>
+          </div>
         </div>
-        <div class="beat-actions">
-          <button class="btn-action btn-vermilion" type="button" data-open-install="windows">Download v0.4.1</button>
-          <a class="btn-action btn-outline-light" href="notes/v0-4-architecture/">Read v0.4.0 Notes</a>
+          <p class="hero-meta">
+            <span>MIT OR Apache-2.0</span>
+            <span>v0.5.2 on main</span>
+            <a href="https://github.com/lymvista/DeskDive/releases/latest">SHA256SUMS &amp; releases</a>
+            <a href="https://github.com/lymvista/DeskDive/blob/main/skills/deskdive/SKILL.md">SKILL.md</a>
+          </p>
         </div>
-      </article>
+        <figure class="video-stage" style="margin:0;">
+          <div class="stage-chrome">
+            <span class="chrome-controls" aria-hidden="true"><span></span><span></span><span></span></span>
+            <span>deskdive ui · x11-session</span>
+            <span>1920x1080</span>
+          </div>
+          <div class="stage-viewport">
+            <div class="stage-hud-view" id="stage-hud-view">
+              <div class="stage-hud-top">
+                <span class="hud-pill"><span class="hud-pill-mark" aria-hidden="true"></span>Observing · X11 · 5.74 ms</span>
+                <span class="hud-hint">Esc x2 to release</span>
+              </div>
+              <div class="stage-editor-mock">
+                <div class="mock-sidebar" aria-hidden="true">
+                  <div class="mock-bar short"></div>
+                  <div class="mock-bar med"></div>
+                  <div class="mock-bar"></div>
+                  <div class="mock-bar short"></div>
+                </div>
+                <div class="mock-main">
+                  <div class="mock-bar med" aria-hidden="true"></div>
+                  <div class="mock-target">
+                    <span class="mock-tag">TARGET #4  Submit Form</span>
+                    <span>click(642, 418)</span>
+                  </div>
+                  <div class="mock-bar short" aria-hidden="true"></div>
+                </div>
+              </div>
+              <div class="stage-confirm-card">
+                <span>Confirm locally before executing destructive action.</span>
+                <span class="confirm-actions">
+                  <span class="confirm-btn">Cancel</span>
+                  <span class="confirm-btn primary">Confirm</span>
+                </span>
+              </div>
+            </div>
+            <img class="stage-gif-view" id="stage-gif-view" src="assets/deskdive-demo.gif" alt="DeskDive live X11 capture driving Chrome and Excalidraw with click-through HUD exclusion and stop acknowledgement" width="1280" height="720" hidden>
+          </div>
+          <figcaption class="stage-footer-bar">
+            <span>&#9654; Interactive walkthroughs and live X11 demo GIF below · Preview HUD</span>
+            <button class="stage-toggle-btn" id="stage-preview-toggle" type="button" data-gif-label="Show X11 capture GIF" data-hud-label="Show HUD frame">Show X11 capture GIF</button>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
 
-      <article class="copy-beat copy-light copy-left" id="copy-3">
-        <h2>Move your mouse, and you are back in charge.</h2>
-        <p>Physical input pauses automation on contact, and double-tapping Escape stops execution in 10.7 ms. Risky actions open a local Confirm dialog that no model or MCP client can skip.</p>
-      </article>
+    <section class="band-white">
+      <div class="wrap">
+        <h2 class="section-heading">Two ways to run DeskDive</h2>
+        <p class="section-sub">Use DeskDive directly as a voice and terminal console, or wire it into an existing coding agent as its local desktop eyes and hands.</p>
+        <div class="two-col">
+          <article class="mode-card">
+            <h3>Standalone voice and console</h3>
+            <p>Launch <code>deskdive ui</code> for a 4-view terminal console, full-duplex voice, click-through HUD annotations, and 8 UI languages with zero cloud lock-in.</p>
+            <div class="mini-tui" aria-label="DeskDive terminal console layout preview">
+              <div class="mini-tui-tabs">
+                <span><strong>Live</strong> &nbsp; Models &nbsp; Activity &nbsp; System</span>
+                <span>TUI</span>
+              </div>
+              <div class="mini-tui-grid">
+                <div class="mini-tui-cell"><span>Voice</span><strong>Duplex · 16 kHz</strong></div>
+                <div class="mini-tui-cell"><span>Policy</span><strong>UnknownFocus block</strong></div>
+                <div class="mini-tui-cell"><span>Locales</span><strong>EN / 中文 / DE +5</strong></div>
+              </div>
+            </div>
+            <a class="mode-link" href="local-first/">Read local-first setup</a>
+          </article>
 
-      <article class="copy-beat copy-dark copy-right" id="copy-4">
-        <h2>Fast on the metal, ready for any model.</h2>
-        <p>Capture runs in 5.7 ms with no CUDA required by default. Run Ollama locally for $0, DeepSeek for pennies an hour, Gemini Live for voice, or wire all 6 MCP tools into Claude Code and Codex.</p>
-      </article>
-
-      <article class="copy-beat copy-light copy-center finale-beat" id="copy-5">
-        <h2>One binary, sixty seconds to first run.</h2>
-        <p>Download the prebuilt release for Windows, macOS, or Linux, or inspect the source and measured benchmarks directly.</p>
-        <div class="beat-actions">
-          <button class="btn-action btn-vermilion" type="button" data-open-install="windows">Download DeskDive</button>
-          <a class="btn-action btn-outline-dark" href="notes/v0-4-architecture/">Read v0.4.0 Notes</a>
+          <article class="mode-card">
+            <h3>Hands and eyes for your coding agent</h3>
+            <p>Run <code>deskdive connect</code> for Claude Code, Codex, OpenCode, Cursor, Antigravity, or GitHub Copilot CLI to expose 6 stdio MCP tools while local Confirm stays isolated.</p>
+            <div class="mcp-flow" aria-label="MCP isolation flow diagram">
+              <span class="flow-node">Coding Agents</span>
+              <span class="flow-sep" aria-hidden="true">&#8594;</span>
+              <span class="flow-node">6 stdio MCP</span>
+              <span class="flow-sep" aria-hidden="true">&#8594;</span>
+              <span class="flow-node gate">Local Confirm</span>
+              <span class="flow-sep" aria-hidden="true">&#8594;</span>
+              <span class="flow-node os">OS Desktop</span>
+            </div>
+            <a class="mode-link" href="mcp-coding-agents/">Read MCP integration guide</a>
+          </article>
         </div>
-        <nav class="finale-links" aria-label="Comparison and Reference Pages">
-          <a href="notes/">Notes</a>
-          <a href="openai-skydive-alternative/">vs Skydive</a>
-          <a href="skydive-cost-math/">Cost Math</a>
-          <a href="local-first/">Local-First</a>
-          <a href="openai-skydive-alternative-eu-uk/">EU and UK</a>
-          <a href="zh/">简体中文</a>
-          <a href="https://github.com/lymvista/DeskDive">GitHub</a>
-        </nav>
-      </article>
-    </div>
+      </div>
+    </section>
+
+    <section class="band-stone">
+      <div class="wrap">
+        <h2 class="section-heading">What leaves your computer</h2>
+        <p class="section-sub">Separate guarantees for background reporting, operational logs, and on-disk storage, backed by reproducible source tests.</p>
+        <div class="metric-grid">
+          <div class="metric-card primary-metric">
+            <div class="metric-value">0</div>
+            <div class="metric-label">Background telemetry</div>
+            <div class="metric-note">No analytics SDK or crash uploader. Usage stays local.</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-value">&lt;100 ms</div>
+            <div class="metric-label">Takeover target</div>
+            <div class="metric-note">Physical input or Esc twice revokes authority and releases holds.</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-value">Local-only</div>
+            <div class="metric-label">Confirm gate</div>
+            <div class="metric-note">No MCP tool can approve or skip a destructive review.</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-value"></div>
+            <div class="metric-label">Safety test declarations</div>
+            <div class="metric-note">Across 10 targeted logging, authority, MCP, and installer suites.</div>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Connection mode</th>
+                <th>What leaves your computer</th>
+                <th>When sharing stops</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Local loopback (Ollama + Whisper)</strong></td>
+                <td>Nothing leaves this machine (<code>127.0.0.1</code> / <code>::1</code> / <code>localhost</code>). LAN hosts are external.</td>
+                <td>Stop, pause, or exit</td>
+              </tr>
+              <tr>
+                <td><strong>Configured API or Realtime key</strong></td>
+                <td>Only prompts, eligible frames, or audio for the assigned role. Zero silent failover to unrelated providers.</td>
+                <td>Stop, physical pause, or daemon exit</td>
+              </tr>
+              <tr>
+                <td><strong>Built-in CLI (<code>self-check</code>)</strong></td>
+                <td>No network call. Inspects display, capture, HUD, and monitor locally.</td>
+                <td>Immediate</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="band-note-row">
+          <p>Windows release signing certificate is currently pending issuance from SignPath Foundation. Official builds verify via <code>SHA256SUMS</code> from public GitHub Actions.</p>
+          <a href="what-leaves-your-computer/">Read Security and Privacy guide</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-dark">
+      <div class="wrap">
+        <h2 class="section-heading">Inside DeskDive</h2>
+        <p class="section-sub">Measured on stripped fat-LTO builds and real desktops, keeping runtime latency separate from cold startup.</p>
+        <div class="pipeline-wrap">
+          <img src="assets/pipeline.svg" alt="Capture to model route to local Confirm policy gate to OS actuation pipeline with physical takeover cutoff branch" width="960" height="220">
+        </div>
+        <div class="dark-metrics-grid">
+          <div class="dark-panel">
+            <div class="dark-panel-head">
+              <strong>Runtime latency (0-50 ms scale)</strong>
+              <span>measured</span>
+            </div>
+            <div class="latency-list">
+              <div>
+                <div class="latency-row-head"><span>OS focus check (<code>verify_os</code>, 0 VRAM)</span><span class="latency-val blue">2.3 us p50 (0.002 ms)</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:1%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Windows 10 QMP HID Escape release</span><span class="latency-val ember">2.57 ms</span></div>
+                <div class="bar-track"><div class="bar-fill ember" style="width:5.1%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Linux X11 1080p capture (MIT-SHM)</span><span class="latency-val blue">5.74 ms p50</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:11.5%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Apple M4 macOS takeover release (5 cases)</span><span class="latency-val blue">5.57-10.63 ms p50</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:21.3%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Linux X11 Stop / Cancel ack (Chrome)</span><span class="latency-val ember">10.74 ms / 15.89 ms</span></div>
+                <div class="bar-track"><div class="bar-fill ember" style="width:21.5%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Linux Wayland KWin ScreenShot2 capture</span><span class="latency-val blue">21.24 ms median</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:42.5%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Dexter-1-0.8B cached pointer step (RTX 4090)</span><span class="latency-val blue">24.83 ms (~40 steps/s)</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:49.7%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>20-step isolated GUI loop (<code>os_gui_20</code>)</span><span class="latency-val blue">49.32 ms / step (~20/s)</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:98.6%;"></div></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="dark-panel">
+            <div class="dark-panel-head">
+              <strong>Footprint, helpers, and verifiers</strong>
+              <span>v0.5.0</span>
+            </div>
+            <div class="footprint-stack">
+              <div class="footprint-card">
+                <div class="footprint-num">&lt;= 25 MiB</div>
+                <div class="footprint-desc">Stripped single Rust binary across macOS, Windows, and Linux (&lt;= 25 MiB ceiling, zero Electron, zero CUDA default)</div>
+              </div>
+              <div class="footprint-card">
+                <div class="footprint-num">69-73 ms / ~872 ms</div>
+                <div class="footprint-desc">Windows 10 UIA helper (11.57 MiB peak WS) and cold daemon start from TUI</div>
+              </div>
+              <div class="footprint-card">
+                <div class="footprint-num">403.71 ms / 9.5 ms</div>
+                <div class="footprint-desc">Optional VLX-Decide-1.0-2B (12/12 verdict) and d1-2B text decider (41/46 fixture)</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="dark-footer-link"><a href="inside-deskdive/">Read full architecture and benchmark breakdown</a></p>
+      </div>
+    </section>
+    <section class="band-models">
+      <div class="wrap models-row">
+        <div class="model-chips" aria-label="Supported model providers">
+          <span class="chip">DeepSeek</span>
+          <span class="chip">Gemini Live</span>
+          <span class="chip">Qwen Omni Realtime</span>
+          <span class="chip">Anthropic</span>
+          <span class="chip">OpenAI-compatible</span>
+          <span class="chip">Ollama</span>
+          <span class="chip">Local Whisper</span>
+          <span class="chip">Optional CUDA workers</span>
+        </div>
+        <p class="chip-caption">Zero CUDA required by default.</p>
+      </div>
+    </section>
   </main>
 
-  <div id="scroll-track" aria-hidden="true"></div>
-
-  <dialog id="install-dialog" class="studio-dialog dialog-light" aria-labelledby="install-title">
-    <div class="dialog-shell">
-      <div class="dialog-topbar">
-        <h3 id="install-title">Install DeskDive</h3>
-        <button class="dialog-close" type="button" data-close-dialog="install-dialog" aria-label="Close install dialog">Close</button>
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div class="footer-top-row">
+        <div class="footer-links">
+          <a class="footer-brand" href="">deskdive.dev</a>
+          <a href="openai-skydive-alternative/">vs OpenAI Skydive</a>
+          <a href="what-leaves-your-computer/">Privacy &amp; Security</a>
+          <a href="inside-deskdive/">Inside DeskDive</a>
+          <a href="linux/">Linux</a>
+          <a href="windows/">Windows</a>
+          <a href="macos/">macOS</a>
+          <a href="verify-downloads/">Verify Downloads</a>
+          <a href="media-kit/">Media Kit</a>
+          <a href="llms.txt">llms.txt</a>
+          <a href="llms-full.txt">llms-full.txt</a>
+          <a href="sitemap.xml">sitemap.xml</a>
+          <a href="https://github.com/lymvista/DeskDive/blob/main/skills/deskdive/SKILL.md">SKILL.md</a>
+          <a href="https://github.com/lymvista/DeskDive/blob/main/SECURITY.md">SECURITY.md</a>
+        </div>
+        <span>MIT OR Apache-2.0 · 2026</span>
       </div>
-
-      <div class="tab-strip" role="tablist" aria-label="Platform Installer Tabs">
-        <button class="tab-btn is-active" type="button" role="tab" aria-selected="true" data-os="windows">Windows</button>
-        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-os="macos">macOS</button>
-        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-os="linux">Linux</button>
-        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-os="mcp">Coding Agent MCP</button>
-        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-os="source">Cargo Source</button>
-      </div>
-
-      <div class="os-panels">
-        <div class="os-panel is-active" data-os-panel="windows">
-          <div class="code-box">
-            <pre id="cmd-win">irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex</pre>
-            <button class="copy-chip" type="button" data-copy-target="cmd-win">Copy</button>
-          </div>
-          <p class="panel-note">Direct archive: <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-pc-windows-msvc.zip">deskdive-x86_64-pc-windows-msvc.zip</a> and <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/SHA256SUMS">SHA256SUMS</a>. Binaries are unsigned at this stage: click More info then Run anyway if SmartScreen prompts.</p>
-        </div>
-
-        <div class="os-panel" data-os-panel="macos" hidden>
-          <div class="code-box">
-            <pre id="cmd-mac">curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh</pre>
-            <button class="copy-chip" type="button" data-copy-target="cmd-mac">Copy</button>
-          </div>
-          <p class="panel-note">Direct downloads: <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-apple-darwin.tar.gz">Apple Silicon</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-apple-darwin.tar.gz">Intel x86_64</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/SHA256SUMS">SHA256SUMS</a>. Clear quarantine with <code>xattr -d com.apple.quarantine</code> and review the <a href="https://github.com/lymvista/DeskDive/blob/main/docs/macos.md">macOS permissions guide</a>.</p>
-        </div>
-
-        <div class="os-panel" data-os-panel="linux" hidden>
-          <div class="code-box">
-            <pre id="cmd-lin">curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh</pre>
-            <button class="copy-chip" type="button" data-copy-target="cmd-lin">Copy</button>
-          </div>
-          <p class="panel-note">Direct downloads: <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-unknown-linux-gnu.tar.gz">Linux x86_64</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-unknown-linux-gnu.tar.gz">Linux ARM64</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.1/SHA256SUMS">SHA256SUMS</a>. Release archives include --features wayland; see the <a href="https://github.com/lymvista/DeskDive/blob/main/docs/wayland.md">Wayland guide</a>.</p>
-        </div>
-
-        <div class="os-panel" data-os-panel="mcp" hidden>
-          <div class="code-box">
-            <pre id="cmd-mcp-agent">Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive doctor --json`, and register it with `deskdive connect &lt;claude-code|codex|opencode|cursor&gt;` without changing existing providers or environment variables.</pre>
-            <button class="copy-chip" type="button" data-copy-target="cmd-mcp-agent">Copy</button>
-          </div>
-          <p class="panel-note">Exposes 6 stdio JSON-RPC tools: <code>desktop_observe</code>, <code>desktop_act</code>, <code>overlay_annotate</code>, <code>session_status</code>, <code>session_resume</code>, and <code>session_stop</code>.</p>
-        </div>
-
-        <div class="os-panel" data-os-panel="source" hidden>
-          <div class="code-box">
-            <pre id="cmd-cargo">cargo install --locked --git https://github.com/lymvista/DeskDive</pre>
-            <button class="copy-chip" type="button" data-copy-target="cmd-cargo">Copy</button>
-          </div>
-          <p class="panel-note">Requires Rust 1.89+. After installing, verify hardware readiness without any API keys using <code>deskdive doctor --json</code> and <code>deskdive bench --output runs/local --json</code>.</p>
-        </div>
-      </div>
-
-      <div class="dialog-sublinks">
-        <a href="https://github.com/lymvista/DeskDive/releases">All Releases</a>
-        <a href="notes/">Notes</a>
-        <a href="openai-skydive-alternative/">DeskDive vs OpenAI Skydive</a>
-        <a href="skydive-cost-math/">Cost Breakdown</a>
-        <a href="local-first/">Local-First Architecture</a>
+      <p style="margin:0;font-size:12px;color:var(--muted,inherit);opacity:.88">Official site: <a href="https://deskdive.dev/">deskdive.dev</a> · <a href="https://github.com/lymvista/DeskDive">github.com/lymvista/DeskDive</a></p>
+      <div class="footer-langs" aria-label="Languages">
+        <a href="">English</a>
         <a href="zh/">简体中文</a>
-        <a href="llms.txt">llms.txt</a>
-        <a href="llms-full.txt">llms-full.txt</a>
-        <a href="sitemap.xml">sitemap.xml</a>
-        <a href="https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md">SKILL.md</a>
+        <a href="de/">Deutsch</a>
+        <a href="ja/">日本語</a>
+        <a href="ko/">한국어</a>
+        <a href="es/">Español</a>
+        <a href="pt-br/">Português</a>
+        <a href="ru/">Русский</a>
       </div>
     </div>
-  </dialog>
-
-  <noscript>
-    <section style="max-width:760px;margin:48px auto;padding:24px;color:#141518;background:#F4F1EA;font-family:sans-serif;">
-      <h1>DeskDive: Native Rust Open-Source Alternative to OpenAI Skydive</h1>
-      <p>Single ~10–14 MB binary for Windows, macOS, and Linux. Bring any model with cursor takeover pause, Escape kill switch, and local Confirm gating.</p>
-      <p><a href="https://github.com/lymvista/DeskDive">GitHub Repository</a> | <a href="notes/">Notes</a> | <a href="openai-skydive-alternative/">Comparison</a> | <a href="zh/">Chinese</a></p>
-    </section>
-  </noscript>
-
-  <script src="showcase.js"></script>
+  </footer>
+  <script src="site.js" defer></script>
 </body>
 </html>

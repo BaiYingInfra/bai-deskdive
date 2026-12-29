@@ -73,6 +73,13 @@ static NSMutableDictionary<NSNumber *, DDFilterEntry *> *filters;
 static NSMapTable<NSNumber *, DDFilterEntry *> *evictedFilters;
 static uint64_t nextBatchID;
 
+// A timed-out batch can still have both content and image callbacks in flight.
+static _Atomic(size_t) pendingCallbacks;
+
+bool dd_screenshots_idle(void) {
+    return atomic_load(&pendingCallbacks) == 0;
+}
+
 static void restore_filter(DDFilterEntry *entry) {
     NSNumber *number = @(entry.key.display);
     @synchronized ([DDFilterEntry class]) {
@@ -322,16 +329,26 @@ int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excl
                     return;
                 }
                 if (![batch canSubmit:YES]) return;
+                atomic_fetch_add(&pendingCallbacks, 1);
                 [SCScreenshotManager captureImageWithFilter:entry.filter configuration:config
                     completionHandler:^(CGImageRef image, NSError *error) {
+                    // The callback image is borrowed. Only accepted images are retained.
                     [batch complete:i image:image error:error filter:entry batchID:batchID];
+                    atomic_fetch_sub(&pendingCallbacks, 1);
                 }];
             }
         };
         // A HUD window can be ordered out between the snapshot and this lookup.
         if (!missing) submit(nil, nil);
-        else [SCShareableContent getShareableContentExcludingDesktopWindows:excluded_count == 0
-            onScreenWindowsOnly:excluded_count == 0 completionHandler:submit];
+        else {
+            atomic_fetch_add(&pendingCallbacks, 1);
+            [SCShareableContent getShareableContentExcludingDesktopWindows:excluded_count == 0
+                onScreenWindowsOnly:excluded_count == 0
+                completionHandler:^(SCShareableContent *content, NSError *error) {
+                    submit(content, error);
+                    atomic_fetch_sub(&pendingCallbacks, 1);
+                }];
+        }
 
         size_t submitted = 0;
         int64_t status = [batch waitForImagesWithFailure:failure submitted:&submitted];

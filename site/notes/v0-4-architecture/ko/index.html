@@ -5,46 +5,47 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DeskDive v0.4.0 아키텍처 변경, 업그레이드 및 향후 계획 | DeskDive</title>
   <meta name="description" content="DeskDive v0.4.0의 4개 플랫폼 분리와 5역할 추론 라우터, v0.3 마이그레이션, 실측 결과와 현재 한계, 향후 계획.">
-  <link rel="canonical" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ko/">
-  <link rel="alternate" hreflang="en" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/">
-  <link rel="alternate" hreflang="zh-CN" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/zh-cn/">
-  <link rel="alternate" hreflang="ja" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ja/">
-  <link rel="alternate" hreflang="ko" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ko/">
-  <link rel="alternate" hreflang="es" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/es/">
-  <link rel="alternate" hreflang="pt-BR" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/pt-br/">
-  <link rel="alternate" hreflang="x-default" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/">
-  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="canonical" href="https://deskdive.dev/notes/v0-4-architecture/ko/">
+  <link rel="alternate" hreflang="en" href="https://deskdive.dev/notes/v0-4-architecture/">
+  <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/notes/v0-4-architecture/zh-cn/">
+  <link rel="alternate" hreflang="ja" href="https://deskdive.dev/notes/v0-4-architecture/ja/">
+  <link rel="alternate" hreflang="ko" href="https://deskdive.dev/notes/v0-4-architecture/ko/">
+  <link rel="alternate" hreflang="es" href="https://deskdive.dev/notes/v0-4-architecture/es/">
+  <link rel="alternate" hreflang="pt-BR" href="https://deskdive.dev/notes/v0-4-architecture/pt-br/">
+  <link rel="alternate" hreflang="ru" href="https://deskdive.dev/notes/v0-4-architecture/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://deskdive.dev/notes/v0-4-architecture/">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
   <link rel="stylesheet" href="../../../styles.css">
 
   <meta property="og:title" content="DeskDive v0.4.0 아키텍처 변경, 업그레이드 및 향후 계획">
   <meta property="og:description" content="DeskDive v0.4.0의 4개 플랫폼 분리와 5역할 추론 라우터, v0.3 마이그레이션, 실측 결과와 현재 한계, 향후 계획.">
   <meta property="og:type" content="article">
-  <meta property="og:url" content="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ko/">
-  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:url" content="https://deskdive.dev/notes/v0-4-architecture/ko/">
+  <meta property="og:image" content="https://deskdive.dev/assets/og.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="DeskDive v0.4.0 아키텍처 변경, 업그레이드 및 향후 계획">
   <meta name="twitter:description" content="DeskDive v0.4.0의 4개 플랫폼 분리와 5역할 추론 라우터, v0.3 마이그레이션, 실측 결과와 현재 한계, 향후 계획.">
-  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
 
   <script type="application/ld+json">
   {
-    "@context": "https://schema.org",
-    "@type": "TechArticle",
-    "headline": "DeskDive v0.4.0 아키텍처 변경, 업그레이드 및 향후 계획",
-    "inLanguage": "ko",
-    "datePublished": "2026-12-19",
-    "dateModified": "2026-12-19",
-    "mainEntityOfPage": "https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ko/",
-    "image": "https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png",
-    "author": {
-      "@type": "Person",
-      "name": "lymvista"
-    },
-    "description": "DeskDive v0.4.0의 4개 플랫폼 분리와 5역할 추론 라우터, v0.3 마이그레이션, 실측 결과와 현재 한계, 향후 계획."
-  }
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "DeskDive v0.4.0 아키텍처 변경, 업그레이드 및 향후 계획",
+  "inLanguage": "ko",
+  "datePublished": "2026-12-19",
+  "dateModified": "2026-12-19",
+  "mainEntityOfPage": "https://deskdive.dev/notes/v0-4-architecture/ko/",
+  "image": "https://deskdive.dev/assets/og.png",
+  "author": {
+    "@type": "Person",
+    "name": "lymvista"
+  },
+  "description": "DeskDive v0.4.0의 4개 플랫폼 분리와 5역할 추론 라우터, v0.3 마이그레이션, 실측 결과와 현재 한계, 향후 계획."
+}
   </script>
 </head>
 <body>
@@ -75,6 +76,7 @@
           <a class="lang-link" href="./" aria-current="page">한국어</a>
           <a class="lang-link" href="../es/">Español</a>
           <a class="lang-link" href="../pt-br/">Português</a>
+          <a class="lang-link" href="../ru/">Русский</a>
         </nav>
       </header>
 
@@ -123,7 +125,7 @@
       <text x="532" y="40" class="cs">Pill / Tray</text>
     </g>
 
-    <text x="440" y="114" text-anchor="middle" class="arr">local IPC v2 (0700 Unix socket with SUN_LEN fallback / SID-locked Named Pipe)</text>
+    <text x="440" y="114" text-anchor="middle" class="arr">local IPC v2 (0600 Unix socket in 0700 dir with SUN_LEN fallback / SID-locked Named Pipe)</text>
 
     <rect x="24" y="124" width="832" height="82" rx="12" fill="#FFFFFF" stroke="#D94E28" stroke-width="2"/>
     <text x="44" y="152" class="num">LAYER 02 · CORE</text>
@@ -196,14 +198,14 @@
 </figure>
         <ul>
           <li><strong>진입점 계층</strong>: <code>deskdive ui</code>(3단계 마법사와 4개 화면), 18개 <code>--json</code> CLI, <code>deskdive connect</code>(Claude Code / Codex / OpenCode / Cursor), 로컬 ACP 연동, 네이티브 HUD/트레이가 같은 IPC 경로를 사용합니다.</li>
-          <li><strong>상주 데몬과 안전 게이트</strong>: <code>runtime.lock</code> 단일 작성자 제어, <code>0700</code> Unix 소켓(<code>SUN_LEN</code> 초과 시 폴백) 및 현재 SID 제한 Windows Named Pipe. 물리 입력 일시 정지, 실행 모드, <code>Calm</code> 300 ms 가드는 모델과 MCP 외부에 있습니다.</li>
+          <li><strong>상주 데몬과 안전 게이트</strong>: <code>runtime.lock</code> 단일 작성자 제어, <code>0700</code> 디렉터리 내 <code>0600</code> Unix 소켓(<code>SUN_LEN</code> 초과 시 폴백) 및 현재 SID 제한 Windows Named Pipe. 물리 입력 일시 정지, 실행 모드, <code>Calm</code> 300 ms 가드는 모델과 MCP 외부에 있습니다.</li>
           <li><strong>5역할 추론 라우터</strong>: <code>version = 1</code> 설정에서 <code>Speech</code> / <code>Brain</code> / <code>Decide</code> / <code>Motor</code> / <code>Verify</code>를 해석합니다. <code>Brain</code>만 필수이며 기본 <code>direct</code> / <code>os</code>는 CUDA가 필요 없습니다.</li>
           <li><strong>4개 OS 백엔드</strong>: X11, Wayland, macOS, Windows가 동일 계약을 구현하고 미지원 안전 속성은 오류로 반환합니다.</li>
         </ul>
 
         <h2>v0.3 업그레이드</h2>
         <ul>
-          <li>기존 <code>v0.3</code> 설정(<code>[profiles.*]</code>)은 자동으로 로드됩니다. <code>deskdive config migrate</code>로 차이를 확인하고 <code>--apply</code>로 백업 후 변환할 수 있습니다.</li>
+          <li>기존 <code>v0.3</code> 설정(<code>[profiles.*]</code>)은 자동으로 로드됩니다. <code>deskdive config migrate --preview</code>로 차이를 확인하고 <code>--apply</code>로 백업 후 변환할 수 있습니다.</li>
           <li><code>deskdive run</code>, <code>deskdive mcp</code>(6개 도구), <code>deskdive doctor</code>는 호환됩니다. 새 기능은 선택 사항입니다.</li>
           <li><code>openai-compat</code>, <code>openai-responses</code>, <code>anthropic</code>, <code>gemini-http</code>, <code>ollama</code>, <code>openai-transcribe</code>, <code>cerebras</code>는 <code>model</code>을 명시해야 합니다.</li>
         </ul>
@@ -213,7 +215,7 @@
           <li><strong>바이너리 크기</strong>: Linux x86_64 <strong>18.1 MiB</strong>(Wayland 포함), macOS Apple Silicon <strong>13.4 MiB</strong>, Windows x64 <strong>14.8 MiB</strong>.</li>
           <li><strong>Linux X11</strong>: 5.74 ms 1080p 캡처, 2.3 us 포커스 확인, 10.74 ms Stop, 24.83 ms Dexter, TUI 72/72.</li>
           <li><strong>Linux Wayland</strong>: 공식 Linux 빌드에 포함. KWin <code>ScreenShot2</code> 21.24 ms, Sway 스케일 전환, GNOME Portal 266.5 ms. <strong>한계</strong>: GNOME은 <code>wlr-layer-shell</code> 미지원이며, 물리 입력 출처를 확인할 수 없는 Wayland에서는 Confirm/ACP 카드가 <code>Unavailable</code>을 반환합니다(<code>--session x11</code>로 XWayland 사용 가능).</li>
-          <li><strong>macOS Apple M4</strong>: 250/250 + 113/113 테스트 통과, <code>ScreenCaptureKit</code> HUD 제외, 5개 시나리오 <strong>5.57–10.63 ms p50</strong> 제어권 해제, Calm 3 px 취소.</li>
+          <li><strong>macOS Apple M4</strong>: 250/250 + 113/113 테스트 통과, <code>ScreenCaptureKit</code> HUD 제외, 5개 시나리오 <strong>5.57-10.63 ms p50</strong> 제어권 해제, Calm 3 px 취소.</li>
           <li><strong>Windows 10/11</strong>: 54/54 테스트 통과, 100%/150% DPI HUD, 트레이 복구, UTF-8 입력, <code>dry_run</code>, TUI에서 ~872 ms 시작. <strong>한계</strong>: 동시 혼합 DPI 멀티 모니터는 미검증입니다.</li>
           <li><strong>Decider(RTX 4090, 46건)</strong>: <code>d1-2B</code> 41/46, <code>strands-decider-E2B</code> 40/46(Apache-2.0), <code>VLX-Decide-1.0-2B</code> 38/46. SystemOne 호스팅 경로는 텍스트 28/28(이미지 거부).</li>
         </ul>

@@ -1,43 +1,44 @@
-use std::collections::VecDeque;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
+use deskdive::cli::{StartupCode, StartupFailure, StartupStage};
 use deskdive::{
     audio, bench,
     cli::{
-        Cli, Command, DaemonCommand, DaemonProcess, ExitStatusCode, bare_command, dispatch_config,
-        dispatch_credentials, dispatch_management, dispatch_provider, dispatch_record,
-        dispatch_session, dispatch_uplink, ipc_error_exit, ipc_output, machine_error,
-        print_result_localized,
+        Cli, Command, DaemonCommand, DaemonProcess, ExitStatusCode, ManagementError, TaskOptions,
+        bare_command, dispatch_config, dispatch_credentials, dispatch_management,
+        dispatch_provider, dispatch_record, dispatch_session, ipc_error_exit,
+        ipc_management_output, ipc_permission_denied_error, machine_error, print_result_localized,
     },
-    config::{AppConfig, CredentialsStore, EnvFileStore, MemoryStore, default_config_dir},
-    control::{self, ControlHandle, ControlRuntime, DesktopClaim, ExecutionMode},
+    config::{
+        AppConfig, CredentialsStore, EnvFileStore, MemoryStore, RoleRoutes, default_config_dir,
+    },
+    control::{self, ControlHandle, ControlRuntime, DesktopClaim, TaskKind},
     daemon::{
-        DaemonIpc, DaemonServer, IpcRequest, IpcResponse, LocalIpcClient, default_ipc_endpoint,
+        DaemonIpc, DaemonServer, IpcRequest, IpcResponse, LocalIpcClient, spawn_ipc_listeners,
         spawn_ipc_server, watch::Watcher,
     },
     desktop::{self, DesktopBackend},
-    host::{HostError, IpcHost},
+    host::{HostError, IpcHost, ShellRouteError},
     i18n::{I18nCatalog, Locale, MsgKey},
+    logging::{self, LogOverrides, LoggingSettings, ProcessRole},
     mcp,
-    models::{
-        BrainPlan, Catalog, DecisionPlan, ModelBundle, ModelError, RoutePlan, SessionMeter,
-        routing::RoutingConfig,
-    },
+    models::{BrainPlan, Catalog, DecisionPlan, ModelBundle, ModelError, RoutePlan, SessionMeter},
     overlay::{self, Overlay},
     recording,
+    runtime_scope::RuntimePaths,
     telemetry::JsonlLedger,
     tui,
 };
-use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 mod doctor;
 #[cfg(target_os = "linux")]
 mod headless;
 mod interactive;
+use interactive::Stderr;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -53,82 +54,58 @@ fn needs_appkit(cli: &Cli) -> bool {
         Some(Command::Mcp {
             print_config,
             headless,
-        }) => !print_config && !headless,
-        Some(Command::Run { headless, .. }) => !headless,
-        Some(Command::Doctor { .. })
-        | Some(Command::SelfCheck)
-        | Some(Command::Daemon(deskdive::cli::DaemonCommand::Run)) => true,
+            attach_only,
+        }) => !print_config && !headless && !attach_only,
+        Some(Command::Run { options, .. } | Command::Plan(options) | Command::Guide(options)) => {
+            !options.headless
+        }
+        Some(Command::Doctor {
+            auth,
+            list_microphones,
+            test_microphone,
+            ..
+        }) => !auth && !list_microphones && test_microphone.is_none(),
+        Some(Command::SelfCheck) | Some(Command::Daemon(deskdive::cli::DaemonCommand::Run)) => true,
         Some(Command::Bench { gui, .. }) => *gui,
         _ => false,
     }
 }
 
-fn cli_routes(cli: &Cli) -> Result<RoutingConfig, Error> {
-    let text_only = matches!(
-        cli.command,
+fn cli_app_config(cli: &Cli) -> Result<AppConfig, Error> {
+    if let Some(path) = &cli.config {
+        // Keep a missing explicit file distinct from an invalid document.
+        std::fs::symlink_metadata(path)?;
+    }
+    let (loaded, _) = deskdive::config::load(cli.config.as_deref())?;
+    let mut config = match &cli.command {
         Some(Command::Run {
-            text_only: true,
-            ..
-        })
-    );
-    let mut config = match &cli.config {
-        Some(file) => RoutingConfig::from_file(file)?,
-        None if matches!(
-            cli.command,
-            Some(Command::Run { .. } | Command::Doctor { .. })
-        ) =>
-        {
-            RoutingConfig::interactive(text_only)
+            task_kind, options, ..
+        }) => {
+            let mut app = loaded.interactive(options.text_only)?;
+            if let Some(kind) = task_kind {
+                app.control.task_kind = *kind;
+            }
+            app
         }
-        None => RoutingConfig::default(),
+        Some(Command::Doctor { .. }) => loaded.interactive(false)?,
+        _ => loaded.app,
     };
-    if text_only {
+    if matches!(cli.command, Some(Command::Bench { .. })) {
         config.routing.speech = "disabled".into();
     }
     Ok(config)
 }
 
-fn cli_app_config(cli: &Cli) -> Result<AppConfig, Error> {
-    let text_only = matches!(
-        cli.command,
-        Some(Command::Run {
-            text_only: true,
-            ..
-        })
-    );
-    let mut config = if let Some(file) = &cli.config {
-        AppConfig::from_toml_str(&std::fs::read_to_string(file)?)?
-    } else if let Ok(default_file) = default_toml_path()
-        && default_file.exists()
-    {
-        AppConfig::from_file(&default_file)?
-    } else {
-        deskdive::config::legacy::normalize_v03(&cli_routes(cli)?)?
-    };
-    if text_only || matches!(cli.command, Some(Command::Bench { .. })) {
-        config.routing.speech = deskdive::config::RoleRoute::Named("disabled".into());
-    }
-    Ok(config)
-}
-
 fn management_app_config(cli: &Cli) -> Result<(PathBuf, AppConfig), Error> {
-    if let Some(file) = &cli.config {
-        let abs = std::path::absolute(file)?;
-        return Ok((abs.clone(), AppConfig::from_file(&abs)?));
-    }
-    let path = default_toml_path()?;
-    let app = if path.exists() {
-        AppConfig::from_file(&path)?
-    } else {
-        AppConfig::default()
+    let path = match &cli.config {
+        Some(file) => std::path::absolute(file)?,
+        None => default_toml_path()?,
     };
-    Ok((path, app))
+    Ok((path, deskdive::cli::owner_settings(cli.config.as_deref())?))
 }
 
 fn run_dir() -> io::Result<PathBuf> {
-    Ok(default_config_dir()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "run directory"))?
-        .join("run"))
+    Ok(RuntimePaths::resolve()?.scoped.clone())
 }
 
 fn sanitized_id(value: &str) -> String {
@@ -150,26 +127,30 @@ fn sanitized_id(value: &str) -> String {
 }
 
 fn desktop_claim(app: &AppConfig) -> Result<Option<DesktopClaim>, Error> {
-    if app.control.execution_mode >= ExecutionMode::DryRun {
+    if app.control.task_kind != TaskKind::Run {
         return Ok(None);
     }
-    let dir = run_dir()?;
-    fs_ensure_private_dir(&dir)?;
-    Ok(Some(DesktopClaim::try_acquire(&dir)?))
+    Ok(Some(DesktopClaim::try_acquire_paths(
+        RuntimePaths::resolve()?,
+    )?))
 }
 
 /// A tool server has no speech or Brain turns. The resident host can also
 /// supervise local work while an optional cloud route is unconfigured.
 fn configure_host_roles(
-    app: &mut AppConfig,
+    app: &AppConfig,
     store: &EnvFileStore,
-    mcp: bool,
-) -> Result<(), ModelError> {
-    if mcp {
-        app.routing.speech = "disabled".into();
-        app.routing.brain = "disabled".into();
-    }
+    command: &Command,
+) -> Result<RoleRoutes, ModelError> {
+    let mcp = matches!(command, Command::Mcp { .. });
+    let host = mcp || matches!(command, Command::Daemon(DaemonCommand::Run));
+    let shell = matches!(command, Command::Run { .. })
+        && app.routing.prompt_target == deskdive::config::PromptTarget::AgentShell;
     let mut routing = app.routing.clone();
+    if mcp {
+        routing.speech = "disabled".into();
+        routing.brain = "disabled".into();
+    }
     for (role, route, fallback) in [
         ("brain", &mut routing.brain, "disabled"),
         ("speech", &mut routing.speech, "disabled"),
@@ -177,33 +158,33 @@ fn configure_host_roles(
         ("motor", &mut routing.motor, "direct"),
         ("verify", &mut routing.verify, "os"),
     ] {
+        // A shell can run without credentials for the dormant native Brain.
+        if !(host || role == "decide" || shell && role == "brain") {
+            continue;
+        }
         let Some(provider) = app.active_provider(role, route)? else {
             continue;
         };
         match store.resolve(&provider) {
             Ok(_) => continue,
             Err(ModelError::MissingEnv { .. }) => {
-                tracing::warn!(
+                tracing::warn!(target: "deskdive::cli",
                     role,
                     fallback,
                     "Missing credential, using built-in route for this session"
                 );
                 *route = fallback.into();
-                if role == "decide" {
-                    // Losing a configured remote risk check cannot relax admission.
-                    app.control.execution_mode =
-                        app.control.execution_mode.max(ExecutionMode::StepConfirm);
-                }
             }
             Err(error) => return Err(error),
         }
     }
-    app.routing = routing;
-    if app.routing.brain.provider() == "disabled" && app.routing.speech.provider() == "passthrough"
+    if (host || shell)
+        && routing.brain.provider() == "disabled"
+        && routing.speech.provider() == "passthrough"
     {
-        app.routing.speech = "disabled".into();
+        routing.speech = "disabled".into();
     }
-    Ok(())
+    Ok(routing)
 }
 
 fn bind_runtime(
@@ -216,7 +197,7 @@ fn bind_runtime(
     meter.set_usage_sink(deskdive::telemetry::usage::auxiliary_usage_sink(
         ledger.clone(),
     ));
-    let mut models = plan.bind(app, store, Some(meter.clone()))?;
+    let mut models = plan.bind_with_pending(app, store, &meter, &app.shell_pending())?;
     models.speech =
         deskdive::models::speech::with_eot(models.speech, app.control.speech_eot.as_ref())?;
     let (provider, model, tariff) = match &plan.brain {
@@ -228,6 +209,11 @@ fn bind_runtime(
         BrainPlan::Disabled => ("disabled", "unknown", None),
     };
     let runtime = ControlRuntime {
+        voice_output: deskdive::models::voice_output::build_with_store(
+            &app.voice_output,
+            store,
+            meter.clone(),
+        )?,
         pricing: Some(Arc::new(move |usage| {
             tariff.map(|rate| rate.quote_micro_usd(&usage))
         })),
@@ -242,6 +228,24 @@ struct DesktopRuntime {
     desktop: Arc<dyn DesktopBackend>,
     models: ModelBundle,
     server: Option<DaemonServer>,
+    timeline: Option<bench::ControlTimeline>,
+    startup: String,
+}
+
+/// Bind the full policy before the watcher, Owner or Frame Tap sees the desktop.
+/// Only this launch's config carries the merged exclusions. The backend owns the revision.
+fn bind_visibility(
+    desktop: &dyn DesktopBackend,
+    app: AppConfig,
+) -> Result<(AppConfig, u64), desktop::DesktopError> {
+    let visibility = desktop::effective_visibility(&app.privacy, &app.boundaries);
+    desktop.configure_visibility(&visibility.privacy)?;
+    desktop.configure_boundaries(&app.boundaries);
+    let app = AppConfig {
+        privacy: visibility.privacy,
+        ..app
+    };
+    Ok((app, desktop.visibility_revision()))
 }
 
 /// Acquire exclusive input ownership before constructing any acting Owner.
@@ -252,63 +256,138 @@ async fn launch(
     hud: overlay::HudOptions,
     config_path: PathBuf,
     attached: bool,
+    auto_hud: bool,
+    stderr: &Stderr,
 ) -> Result<DesktopRuntime, Error> {
+    let external = app.surface.source == deskdive::config::SurfaceSource::External;
     let resident = matches!(command, Command::Daemon(DaemonCommand::Run));
     let local = !attached && !matches!(command, Command::Bench { gui: false, .. });
-    let claim = if local { desktop_claim(&app)? } else { None };
     let root = default_config_dir().ok_or("Home directory unavailable")?;
     let store = EnvFileStore::new(root.join("env"));
-    let mcp = matches!(command, Command::Mcp { .. });
-    if resident || mcp {
-        configure_host_roles(&mut app, &store, mcp)?;
+    if local {
+        app.bind_shell_routes(&store);
+        if matches!(
+            command,
+            Command::Run { .. } | Command::Daemon(DaemonCommand::Run)
+        ) && app.routing.prompt_target == deskdive::config::PromptTarget::AgentShell
+            && let Some(profile) = app
+                .shell
+                .selected
+                .as_ref()
+                .and_then(|id| app.shells.get(id))
+        {
+            profile.validate_route(&app, &store)?;
+        }
     }
+    let claim = if local { desktop_claim(&app)? } else { None };
+    let native = local
+        .then(|| configure_host_roles(&app, &store, command))
+        .transpose()?;
     #[cfg(target_os = "linux")]
     if let Some(gap_ms) = app.control.x11_repeat_key_gap_ms {
         deskdive::desktop::X11Desktop::set_repeat_key_gap_ms(gap_ms);
     }
-    #[cfg(target_os = "linux")]
-    let desktop = if resident {
-        desktop::platform_desktop()?
+    let desktop: Arc<dyn DesktopBackend> = if external {
+        let mut settings = app.surface.external.clone().ok_or("adapter_unavailable")?;
+        settings.allow_control &= local && claim.is_some();
+        let dir = run_dir()?;
+        fs_ensure_private_dir(&dir)?;
+        let target = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("surface.lock"))?;
+        deskdive::surface::external::AdapterDesktop::launch(
+            &settings,
+            deskdive::config::HARD_MAX_HOLD_MS,
+            target,
+        )
+        .await?
     } else {
-        linux_desktop(command)?
+        #[cfg(target_os = "linux")]
+        let native = linux_desktop(command, &app.control, stderr)?;
+        #[cfg(not(target_os = "linux"))]
+        let native = desktop::platform_desktop()?;
+        native
     };
-    #[cfg(not(target_os = "linux"))]
-    let desktop = desktop::platform_desktop()?;
-    if !local {
+    let (mut app, visibility_revision) = bind_visibility(&*desktop, app)?;
+    let Some(native) = native else {
         let models = deskdive::models::routing::build_models_for_app(&app, &store)?;
         return Ok(DesktopRuntime {
             desktop,
             models,
             server: None,
+            timeline: None,
+            startup: String::new(),
         });
-    }
+    };
+    // Shell admission uses the configured routes. Fallbacks apply only to native adapters.
+    let owner = control::ControlConfig::from(&app);
+    app.routing = native;
     let ledger = Arc::new(JsonlLedger::new(root.join("telemetry"))?);
-    let (models, runtime, decision) = bind_runtime(&app, &store, ledger.clone())?;
+    let (mut models, mut runtime, decision) = bind_runtime(&app, &store, ledger.clone())?;
+    let timeline = matches!(command, Command::Bench { .. })
+        .then(|| bench::ControlTimeline::new(app.routing.brain.provider(), false));
+    runtime.timeline = timeline.as_ref().map(bench::ControlTimeline::sink);
+    if let Some(sink) = stderr.transcript.clone() {
+        use control::TranscriptEntry;
+        use interactive::transcript::Entry;
+        runtime.transcript = Some(Arc::new(move |entry| {
+            sink.emit(match entry {
+                TranscriptEntry::Partial(text) => Entry::Partial(text),
+                TranscriptEntry::Final(text) => Entry::Final(text),
+                TranscriptEntry::Ignored { reason, text } => Entry::Ignored { reason, text },
+            });
+        }));
+    }
+    if matches!(command, Command::Run { dev: true, .. }) {
+        let stderr = stderr.clone();
+        models.brain =
+            deskdive::models::brain::with_standalone_trace_sink(models.brain, move |line| {
+                stderr.line(line)
+            });
+    }
     let headless = match command {
         Command::Mcp { headless, .. } => *headless || !desktop.capabilities().capture,
-        Command::Run { headless, .. } => *headless,
+        Command::Run { options, .. } => options.headless,
         _ => false,
     };
     let overlay: Arc<dyn Overlay> = if headless {
         Arc::new(overlay::NoopOverlay::new())
     } else {
-        overlay::platform_overlay_with_options(hud.clone())?
+        match overlay::platform_overlay_with_options(hud.clone()) {
+            Ok(overlay) => overlay,
+            Err(overlay::OverlayError::Unavailable(_)) if auto_hud || external => {
+                Arc::new(overlay::NoopOverlay::new())
+            }
+            Err(error) => return Err(error.into()),
+        }
     };
     let (audio, recording) = if resident || matches!(command, Command::Run { .. }) {
         let audio_tap = audio::AudioTap::new();
         let audio = if !matches!(
             command,
             Command::Run {
-                text_only: true,
+                options: TaskOptions {
+                    text_only: true,
+                    ..
+                },
                 ..
             }
         ) && (models.capabilities.speech_input
-            || models.capabilities.brain_audio_output)
+            || models.capabilities.brain_audio_output
+            || runtime.voice_output.is_some())
         {
-            match audio::platform_audio_with_tap(Some(audio_tap.clone())) {
+            match audio::platform_audio_with_microphone(
+                app.control.microphone.as_deref(),
+                Some(audio_tap.clone()),
+            )
+            .await
+            {
                 Ok(audio) => Some(audio),
-                Err(e) if resident => {
-                    tracing::warn!("Daemon audio unavailable: {e}");
+                Err(_) if resident && app.control.microphone.is_none() => {
+                    tracing::warn!(target: "deskdive::cli", "daemon_audio_unavailable");
                     None
                 }
                 Err(e) => return Err(e.into()),
@@ -325,7 +404,7 @@ async fn launch(
     } else {
         (None, None)
     };
-    let watcher = (resident && app.watch.enabled).then(|| {
+    let watcher = (resident && app.watch.enabled && !external).then(|| {
         Watcher::new(
             &app,
             decision,
@@ -336,7 +415,7 @@ async fn launch(
         )
     });
     let control = ControlHandle::start_with_runtime(
-        control::ControlConfig::from(&app),
+        owner,
         desktop.clone(),
         overlay.clone(),
         audio.clone(),
@@ -344,11 +423,42 @@ async fn launch(
         runtime,
     )
     .await?;
-    // Standalone sessions use the same panel dispatcher and guarded mode
-    // changes as the daemon, without binding IPC or hosting external agents.
-    if !resident {
-        app.uplinks.clear();
+    if desktop.visibility_revision() != visibility_revision {
+        let _ = control.stop().await;
+        return Err("Desktop visibility changed during initialization".into());
     }
+    if auto_hud && !overlay.is_visible_surface() {
+        stderr.line(I18nCatalog::new(hud.locale).text(MsgKey::HudAutoHidden));
+    }
+    let caps = desktop.capabilities();
+    let mut channels = vec!["Ctrl+C"];
+    if matches!(command, Command::Run { .. }) || resident {
+        channels.push("deskdive stop");
+    }
+    if caps.physical_input_monitoring {
+        channels.push("double-Esc");
+    }
+    if overlay.is_visible_surface() {
+        channels.push("HUD Stop");
+    }
+    #[cfg(unix)]
+    channels.push("SIGUSR1");
+    let b = &app.boundaries;
+    let startup = format!(
+        "task_kind={} private_apps={} blocked_apps={} blocked_regions={} only_apps={} open_url_hosts={} blocked_actions={} protect_password_managers={} capture={} input={} monitor={} stop=[{}]",
+        interactive::task_name(app.control.task_kind),
+        b.private_apps.len(),
+        b.blocked_apps.len(),
+        b.blocked_regions.len(),
+        b.only_apps.len(),
+        b.open_url_hosts.len(),
+        b.blocked_actions.len(),
+        b.protect_password_managers,
+        caps.capture,
+        caps.input_injection,
+        caps.physical_input_monitoring,
+        channels.join(", ")
+    );
     let mut server = DaemonServer::new_with_options(
         control,
         overlay,
@@ -358,7 +468,7 @@ async fn launch(
         Some(&hud),
         (!headless).then(deskdive::tray::platform_tray),
         claim,
-        resident.then(|| desktop.clone()),
+        Some(desktop.clone()),
     )?;
     if let Some(recording) = recording {
         server = server.with_recording(recording);
@@ -373,35 +483,197 @@ async fn launch(
         desktop,
         models,
         server: Some(server),
+        timeline,
+        startup,
     })
 }
 
-fn read_daemon_logs() -> io::Result<Vec<String>> {
-    let log_path = run_dir()?.join("daemon.log");
-    let file = match std::fs::File::open(log_path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let mut lines = VecDeque::with_capacity(200);
-    for line in io::BufReader::new(file).lines() {
-        let line = line?;
-        if lines.len() == 200 {
-            lines.pop_front();
+// Register before publishing readiness. This task never waits on a model,
+// terminal read, or IPC prompt before dispatching the Owner stop.
+#[cfg(unix)]
+fn priority_stop(server: &DaemonServer) -> io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut usr1 = signal(SignalKind::user_defined1())?;
+    let server = server.clone();
+    let cancel = server.cancellation_token();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                Some(()) = usr1.recv() => {
+                    if let IpcResponse::Error { code, .. } = server.request(IpcRequest::Stop).await {
+                        tracing::error!(%code, "stop_failed");
+                    }
+                }
+            }
         }
-        lines.push_back(line);
+    });
+    Ok(())
+}
+
+fn read_daemon_logs(
+    mut settings: LoggingSettings,
+    overrides: &LogOverrides,
+) -> io::Result<Vec<String>> {
+    // Disabling writes does not preclude explicit reads of an earlier run.
+    settings.max_file_bytes = LoggingSettings::default().max_file_bytes;
+    let path = logging::resolve_target_path(&settings, overrides, ProcessRole::Daemon)?
+        .expect("daemon log path");
+    logging::tail(&path, 200)
+}
+
+fn log_overrides(cli: &Cli) -> Result<LogOverrides, logging::InitError> {
+    Ok(LogOverrides {
+        level: cli.log.clone(),
+        format: cli.log_format.as_deref().map(str::parse).transpose()?,
+        file: cli.log_file.clone(),
+        base_dir: cli
+            .config
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from),
+        run_dir: run_dir().ok(),
+    })
+}
+
+fn log_override_args(cli: &Cli) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::new();
+    if let Some(level) = &cli.log {
+        args.push(format!("--log={level}").into());
     }
-    Ok(lines.into_iter().collect())
+    if let Some(format) = &cli.log_format {
+        args.push(format!("--log-format={format}").into());
+    }
+    if let Some(path) = &cli.log_file {
+        let mut arg = std::ffi::OsString::from("--log-file=");
+        arg.push(path);
+        args.push(arg);
+    }
+    args
+}
+
+const BOOTSTRAP: &str = "DESKDIVE_DAEMON_BOOTSTRAP";
+
+/// Only this private, non-inheritable duplicate can reach the parent. Ordinary
+/// diagnostics (including those from libraries) never go to the bootstrap pipe.
+#[derive(Default)]
+struct Bootstrap(Option<std::fs::File>);
+
+impl Bootstrap {
+    fn detach() -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsFd, AsRawFd};
+            let writer = io::stderr().as_fd().try_clone_to_owned()?;
+            let null = std::fs::File::create("/dev/null")?;
+            // SAFETY: null stays open for dup2, which atomically replaces fd 2.
+            if unsafe { libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(Some(writer.into())))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsHandle, AsRawHandle, IntoRawHandle};
+            use windows_sys::Win32::{
+                Foundation::CloseHandle,
+                System::Console::{STD_ERROR_HANDLE, SetStdHandle},
+            };
+            let stderr = io::stderr();
+            let writer = stderr.as_handle().try_clone_to_owned()?;
+            let null = std::fs::File::create("NUL")?;
+            // SAFETY: single-threaded child. Transfer NUL to the process and
+            // close only the original pipe handle, never the owned duplicate.
+            let old = stderr.as_raw_handle();
+            if unsafe { SetStdHandle(STD_ERROR_HANDLE, null.as_raw_handle()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _ = null.into_raw_handle();
+            unsafe {
+                CloseHandle(old);
+            }
+            Ok(Self(Some(writer.into())))
+        }
+    }
+
+    fn fail(&mut self, stage: StartupStage, err: &(dyn std::error::Error + 'static)) {
+        let Some(mut writer) = self.0.take() else {
+            return;
+        };
+        let io = err
+            .downcast_ref::<io::Error>()
+            .or_else(|| err.source()?.downcast_ref::<io::Error>());
+        let code = if matches!(stage, StartupStage::Config)
+            || matches!(
+                err.downcast_ref::<ModelError>(),
+                Some(ModelError::Config(_))
+            ) {
+            StartupCode::InvalidConfig
+        } else if io.is_some_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::AddrInUse | io::ErrorKind::AlreadyExists
+            )
+        }) || matches!(
+            err.downcast_ref::<control::ClaimError>(),
+            Some(control::ClaimError::Busy(_))
+        ) {
+            StartupCode::Busy
+        } else if matches!(stage, StartupStage::DesktopInit | StartupStage::IpcBind) {
+            StartupCode::Unavailable
+        } else {
+            StartupCode::Failed
+        };
+        let report = StartupFailure {
+            stage,
+            code,
+            os_error: io.and_then(io::Error::raw_os_error),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&report) {
+            let _ = writer.write_all(&bytes);
+        }
+    }
+}
+
+// Forward only CLI overrides. The process that owns the HUD reads its own
+// config and detects its own locale when the user omitted an option.
+fn hud_override_args(cli: &Cli) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(monitor) = &cli.hud_monitor {
+        args.push(format!("--hud-monitor={monitor}"));
+    }
+    if cli.hud.is_some() {
+        args.extend(["--hud".into(), "auto".into()]);
+    }
+    if let Some(locale) = cli.locale {
+        args.extend(["--locale".into(), locale.tag().into()]);
+    }
+    for (flag, value) in [
+        ("--hud-anchor", serde_json::to_value(cli.hud_anchor)),
+        ("--hud-style", serde_json::to_value(cli.hud_style)),
+    ] {
+        if let Ok(serde_json::Value::String(value)) = value {
+            args.extend([flag.into(), value]);
+        }
+    }
+    if let Some(skin) = &cli.skin {
+        // Skin IDs can start with a dash. Keep the value attached to its flag.
+        args.push(format!("--skin={}", skin.as_str()));
+    }
+    if cli.hud_top_offset != overlay::DEFAULT_TOP_OFFSET {
+        args.extend(["--hud-top-offset".into(), cli.hud_top_offset.to_string()]);
+    }
+    if let Some(scale) = cli.hud_scale {
+        args.extend(["--hud-scale".into(), scale.to_string()]);
+    }
+    args
 }
 
 struct LocalDaemonProcess {
     config: Option<PathBuf>,
-    locale: Option<deskdive::i18n::Locale>,
-    hud_anchor: Option<deskdive::config::HudAnchor>,
-    hud_style: Option<deskdive::config::HudStyle>,
-    skin: Option<deskdive::config::SkinId>,
-    hud_top_offset: u32,
-    hud_scale: Option<f32>,
+    hud_args: Vec<String>,
+    log_args: Vec<std::ffi::OsString>,
     #[cfg(target_os = "linux")]
     session: Option<deskdive::session::Session>,
     hud: overlay::HudOptions,
@@ -413,12 +685,8 @@ impl LocalDaemonProcess {
     fn from_cli(cli: &Cli, app: AppConfig, config_path: PathBuf) -> Self {
         Self {
             config: cli.config.clone(),
-            locale: cli.locale,
-            hud_anchor: cli.hud_anchor,
-            hud_style: cli.hud_style,
-            skin: cli.skin.clone(),
-            hud_top_offset: cli.hud_top_offset,
-            hud_scale: cli.hud_scale,
+            hud_args: hud_override_args(cli),
+            log_args: log_override_args(cli),
             #[cfg(target_os = "linux")]
             session: cli.session,
             hud: cli.hud_options(&app),
@@ -427,17 +695,38 @@ impl LocalDaemonProcess {
         }
     }
 
-    async fn run_until_signal(&self) -> Result<Option<ExitStatusCode>, Error> {
+    async fn run_until_signal(
+        &self,
+        bootstrap: &mut Bootstrap,
+    ) -> Result<Option<ExitStatusCode>, Error> {
         let session = launch(
             &Command::Daemon(DaemonCommand::Run),
             self.app.clone(),
             self.hud.clone(),
             self.config_path.clone(),
             false,
+            self.hud_args.iter().any(|arg| arg == "--hud"),
+            &Stderr::default(),
         )
-        .await?;
-        let server = session.server.expect("daemon owns its local session");
-        let mut task = spawn_ipc_server(default_ipc_endpoint(), server.clone())?;
+        .await
+        .inspect_err(|e| bootstrap.fail(StartupStage::DesktopInit, e.as_ref()))?;
+        let server = session
+            .server
+            .expect("daemon owns its local session")
+            .with_config_explicit(self.config.is_some());
+        #[cfg(unix)]
+        priority_stop(&server)?;
+        let mut task = match spawn_ipc_server(&RuntimePaths::resolve()?.endpoint, server.clone()) {
+            Ok(task) => task,
+            Err(error) => {
+                bootstrap.fail(StartupStage::IpcBind, &error);
+                let _ = server.host().control().stop().await;
+                return Err(error.into());
+            }
+        };
+        Stderr::default().line(session.startup);
+        drop(bootstrap.0.take());
+        tracing::info!(target: "deskdive::daemon", "daemon_ready");
         let shutdown = async {
             #[cfg(unix)]
             {
@@ -472,7 +761,9 @@ impl LocalDaemonProcess {
 impl DaemonProcess for LocalDaemonProcess {
     fn run(&self) -> futures::future::BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
-            self.run_until_signal().await.map_err(io::Error::other)?;
+            self.run_until_signal(&mut Bootstrap::default())
+                .await
+                .map_err(io::Error::other)?;
             Ok(())
         })
     }
@@ -481,45 +772,20 @@ impl DaemonProcess for LocalDaemonProcess {
         let exe = std::env::current_exe()?;
         let dir = run_dir()?;
         fs_ensure_private_dir(&dir)?;
-        let log_path = dir.join("daemon.log");
-        let log_out = open_private_log(&log_path)?;
-        let log_err = log_out.try_clone()?;
         let mut cmd = std::process::Command::new(exe);
         if let Some(cfg) = &self.config {
             cmd.args(["--config"]).arg(cfg);
         }
-        if let Some(locale) = self.locale {
-            cmd.args(["--locale", locale.tag()]);
-        }
-        if let Some(anchor) = self.hud_anchor
-            && let Ok(v) = serde_json::to_value(anchor)
-            && let Some(s) = v.as_str()
-        {
-            cmd.args(["--hud-anchor", s]);
-        }
-        if let Some(style) = self.hud_style
-            && let Ok(v) = serde_json::to_value(style)
-            && let Some(s) = v.as_str()
-        {
-            cmd.args(["--hud-style", s]);
-        }
-        if let Some(skin) = &self.skin {
-            cmd.args(["--skin", skin.as_str()]);
-        }
-        if self.hud_top_offset != overlay::DEFAULT_TOP_OFFSET {
-            cmd.args(["--hud-top-offset", &self.hud_top_offset.to_string()]);
-        }
-        if let Some(scale) = self.hud_scale {
-            cmd.args(["--hud-scale", &scale.to_string()]);
-        }
+        cmd.args(&self.hud_args).args(&self.log_args);
         #[cfg(target_os = "linux")]
         if let Some(session) = self.session {
             cmd.args(["--session", session.id()]);
         }
         cmd.args(["daemon", "run"])
             .stdin(std::process::Stdio::null())
-            .stdout(log_out)
-            .stderr(log_err);
+            .env(BOOTSTRAP, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -545,6 +811,17 @@ impl DaemonProcess for LocalDaemonProcess {
             cmd.creation_flags(0x0800_0000 | 0x0000_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         }
         let mut child = cmd.spawn()?;
+        let pipe = child.stderr.take().expect("piped bootstrap");
+        let (send, report) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if pipe.take(4096).read_to_end(&mut bytes).is_ok()
+                && bytes.len() < 4096
+                && let Ok(failure) = serde_json::from_slice::<StartupFailure>(&bytes)
+            {
+                let _ = send.send(failure);
+            }
+        });
         let pid = child.id();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let probe = std::thread::spawn(move || -> io::Result<()> {
@@ -554,10 +831,13 @@ impl DaemonProcess for LocalDaemonProcess {
             let client = LocalIpcClient::connect_default();
             while std::time::Instant::now() < deadline {
                 if let Some(status) = child.try_wait()? {
+                    if let Ok(failure) = report.recv_timeout(std::time::Duration::from_millis(200))
+                    {
+                        return Err(io::Error::other(failure));
+                    }
                     return Err(io::Error::other(format!("daemon exited early ({status})")));
                 }
-                if let Ok(IpcResponse::Status(status)) =
-                    rt.block_on(client.request(IpcRequest::Status))
+                if let Ok(IpcResponse::Status(status)) = rt.block_on(client.status())
                     && status.instance.as_ref().is_some_and(|meta| {
                         meta.pid == pid
                             && meta.protocol_version == deskdive::host::IPC_PROTOCOL_VERSION
@@ -581,7 +861,13 @@ impl DaemonProcess for LocalDaemonProcess {
     }
 
     fn logs(&self) -> io::Result<Vec<String>> {
-        read_daemon_logs()
+        read_daemon_logs(
+            self.app.logging.clone(),
+            &LogOverrides {
+                base_dir: self.config_path.parent().map(PathBuf::from),
+                ..Default::default()
+            },
+        )
     }
 }
 
@@ -600,24 +886,6 @@ fn fs_ensure_private_dir(dir: &std::path::Path) -> io::Result<()> {
     }
 }
 
-fn open_private_log(path: &std::path::Path) -> io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)
-}
-
-/// Whether a question may be put to the user. `deskdive mcp` never asks, even
-/// on a terminal: stdin carries the protocol, so a prompt would corrupt it.
-#[cfg(target_os = "linux")]
-fn may_ask(command: &Command, stdin_is_terminal: bool, stderr_is_terminal: bool) -> bool {
-    !matches!(command, Command::Mcp { .. }) && stdin_is_terminal && stderr_is_terminal
-}
-
 /// What to do about the session decision. Free of I/O so the policy can be tested.
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
@@ -626,9 +894,7 @@ enum Plan {
     Connect,
     /// Carry on without a display: conversation and tool discovery only.
     NoDisplay(String),
-    /// Ask the user which display server this is.
-    Ask(String),
-    /// Nobody can be asked, so use what the session itself declares.
+    /// Resolve the session declared by the desktop.
     Assume(deskdive::session::Session, String),
     Fail(String),
 }
@@ -637,17 +903,10 @@ enum Plan {
 const HOW_TO_CHOOSE: &str =
     "Choose with --session wayland or --session x11, or set DESKDIVE_SESSION.";
 
-/// `optional_display`: the command is useful without a desktop (`mcp`,
-/// `run --headless`). `explicit`: the user named the session with `--session`
-/// or `DESKDIVE_SESSION`, so a problem with it is theirs to hear about rather
-/// than something to work around. `may_ask`: a question can safely be put.
+/// Headless commands can continue without a display unless the user explicitly
+/// requested an unsupported backend.
 #[cfg(target_os = "linux")]
-fn plan(
-    outcome: &deskdive::session::Outcome,
-    optional_display: bool,
-    explicit: bool,
-    may_ask: bool,
-) -> Plan {
+fn plan(outcome: &deskdive::session::Outcome, optional_display: bool, explicit: bool) -> Plan {
     use deskdive::session::Outcome;
     match outcome {
         Outcome::Ready { .. } => Plan::Connect,
@@ -671,15 +930,10 @@ fn plan(
             Plan::NoDisplay(format!("{reason}. Desktop actions are unavailable."))
         }
         Outcome::Unsupported { reason, .. } => Plan::Fail(reason.clone()),
-        // The user's own input was wrong, for example a mistyped
-        // DESKDIVE_SESSION. Asking would paper over it.
         Outcome::NeedsChoice {
             reason,
             fallback: None,
         } => Plan::Fail(format!("{reason}. {HOW_TO_CHOOSE}")),
-        Outcome::NeedsChoice { reason, .. } if may_ask => Plan::Ask(reason.clone()),
-        // Where the signals merely disagree, do what DeskDive did before it
-        // could tell, rather than refuse to start.
         Outcome::NeedsChoice {
             reason,
             fallback: Some(session),
@@ -699,29 +953,26 @@ fn needs_wayland(outcome: &deskdive::session::Outcome) -> bool {
     }
 }
 
-/// Picks the display backend with as little user effort as possible: detect it,
-/// else use the remembered answer, else ask, else explain how to choose.
-///
-/// Only the policy lives here: when a missing display is acceptable and when
-/// asking is safe. The decision itself comes from `session::resolve`, which
-/// `platform_desktop`, `doctor` and the overlay share, so it is made once.
+/// Resolve the display without reading stdin. Report the backend that will
+/// drive the desktop, including any limits on the windows it can reach.
 #[cfg(target_os = "linux")]
-fn linux_desktop(command: &Command) -> Result<Arc<dyn DesktopBackend>, Error> {
+fn linux_desktop(
+    command: &Command,
+    settings: &deskdive::config::ControlSettings,
+    stderr: &Stderr,
+) -> Result<Arc<dyn DesktopBackend>, Error> {
     use deskdive::session::{self, Outcome};
-    use std::io::IsTerminal;
 
     // These can run without a display, for conversation and tool discovery.
     let optional_display = matches!(
         command,
-        Command::Mcp { .. } | Command::Run { headless: true, .. }
+        Command::Mcp { .. }
+            | Command::Run {
+                options: TaskOptions { headless: true, .. },
+                ..
+            }
     );
-    let may_ask = may_ask(
-        command,
-        io::stdin().is_terminal(),
-        io::stderr().is_terminal(),
-    );
-
-    let outcome = session::resolve();
+    let mut outcome = session::resolve();
     let named = matches!(
         &outcome,
         Outcome::Ready {
@@ -732,52 +983,37 @@ fn linux_desktop(command: &Command) -> Result<Arc<dyn DesktopBackend>, Error> {
             ..
         }
     );
-    // A question or an assumption settles the session, and the decision is made
-    // again with it. A session settled this way was not named by the user up
-    // front, so it is not held to the strictness of `--session`.
-    let (outcome, explicit, step) = match plan(&outcome, optional_display, named, may_ask) {
-        Plan::Ask(reason) => {
-            let answer = session::ask(&reason, &mut io::stdin().lock(), &mut io::stderr())?
-                .ok_or(HOW_TO_CHOOSE)?;
-            session::set_requested(answer.session);
-            if answer.remember {
-                let path = session::remember(answer.session)?;
-                eprintln!(
-                    "Saved to {}. To be asked again, run with --forget-session, \
-                     for example `deskdive run --forget-session`.",
-                    path.display()
-                );
-            }
-            let outcome = session::resolve();
-            let step = plan(&outcome, optional_display, false, false);
-            (outcome, false, step)
-        }
-        Plan::Assume(session, reason) => {
-            tracing::warn!("{reason}. Using {session}. {HOW_TO_CHOOSE}");
-            session::set_requested(session);
-            let outcome = session::resolve();
-            let step = plan(&outcome, optional_display, false, false);
-            (outcome, false, step)
-        }
-        step => (outcome, named, step),
-    };
+    let mut step = plan(&outcome, optional_display, named);
+    if let Plan::Assume(session, reason) = step {
+        stderr.line(format_args!("{reason}. {HOW_TO_CHOOSE}"));
+        session::set_requested(session);
+        outcome = session::resolve();
+        step = plan(&outcome, optional_display, false);
+    }
     match step {
         Plan::NoDisplay(why) => {
-            tracing::warn!("{why}");
+            stderr.line(why);
             return Ok(Arc::new(headless::NoDisplay));
         }
-        Plan::Fail(reason) => return Err(reason.into()),
+        Plan::Fail(reason) | Plan::Assume(_, reason) => return Err(reason.into()),
         Plan::Connect => {}
-        Plan::Ask(_) | Plan::Assume(..) => unreachable!("a settled session needs no question"),
     }
-    if let Outcome::Ready { session, how, .. } = &outcome {
-        tracing::info!("{session} session ({how})");
+    if let Outcome::Ready { control, how, .. } = &outcome {
+        stderr.line(format_args!("Using {} display backend.", control.backend));
+        if let Some(note) = control.note {
+            stderr.line(note);
+        } else if matches!(how, session::How::Detected(_))
+            && std::env::var_os("WAYLAND_DISPLAY").is_some()
+        {
+            stderr.line(HOW_TO_CHOOSE);
+        }
+        tracing::info!(target: "deskdive::cli", backend = %control.backend, "display_selected");
     }
-    match desktop::platform_desktop() {
+    match desktop::platform_desktop_with_settings(settings) {
         // The same courtesy once the backend was actually tried: no capture helper, a
         // compositor that went away, or a build without Wayland.
-        Err(e) if optional_display && !explicit && needs_wayland(&outcome) => {
-            tracing::warn!("{e}. Desktop actions are unavailable.");
+        Err(e) if optional_display && !named && needs_wayland(&outcome) => {
+            stderr.line(format_args!("{e}. Desktop actions are unavailable."));
             Ok(Arc::new(headless::NoDisplay))
         }
         other => Ok(other?),
@@ -810,6 +1046,22 @@ fn output_locale(cli: &Cli) -> Locale {
     })
 }
 
+fn emit_management_error(err: ManagementError, json: bool, stderr: &Stderr) -> Result<(), Error> {
+    let announce = err.json.is_none() && err.detail.is_none();
+    if let Some(payload) = err.json
+        && (json || err.detail.is_none())
+    {
+        print_result_localized(&payload, true, Locale::En)?;
+        stderr.line(machine_error(err.code));
+    } else if !json && let Some(detail) = err.detail {
+        stderr.line(detail);
+    }
+    Err(Box::new(ExitCodeError {
+        code: err.code,
+        announce,
+    }))
+}
+
 fn record_error(cli: &Cli, code: &str, message: &str) -> Result<(), Error> {
     if cli.json {
         let value = serde_json::json!({"ok":false, "error":code, "detail":message});
@@ -825,7 +1077,8 @@ fn record_error(cli: &Cli, code: &str, message: &str) -> Result<(), Error> {
             "unavailable" => MsgKey::RecUnavailable,
             _ => MsgKey::RecNoticeFailed,
         };
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "{} ({code})",
             I18nCatalog::new(output_locale(cli)).text(key)
         );
@@ -836,7 +1089,7 @@ fn record_error(cli: &Cli, code: &str, message: &str) -> Result<(), Error> {
     }))
 }
 
-async fn execute(mut cli: Cli) -> Result<(), Error> {
+async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap, stderr: &Stderr) -> Result<(), Error> {
     #[cfg(target_os = "linux")]
     let requested_session = cli.session.map(|s| match s {
         deskdive::session::Session::X11 => "x11".to_owned(),
@@ -845,15 +1098,10 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     #[cfg(not(target_os = "linux"))]
     let requested_session: Option<String> = None;
     #[cfg(target_os = "linux")]
-    {
-        if cli.forget_session {
-            match deskdive::session::forget()? {
-                true => eprintln!("Forgot the saved display server choice."),
-                false => eprintln!("No saved display server choice to forget."),
-            }
-        }
-        if let Some(session) = cli.session {
-            deskdive::session::set_requested(session);
+    if cli.forget_session {
+        match deskdive::session::forget()? {
+            true => stderr.line("Forgot the saved display server choice."),
+            false => stderr.line("No saved display server choice to forget."),
         }
     }
     #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -906,7 +1154,29 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         }
         command => cli.command = command,
     }
-    if let Some(Command::Doctor { auth, all_routes }) = cli.command {
+    if let Some(Command::Doctor {
+        auth,
+        all_routes,
+        list_microphones,
+        ref test_microphone,
+    }) = cli.command
+    {
+        if list_microphones {
+            let devices = audio::list_microphones().await?;
+            print_result_localized(
+                &serde_json::json!({"microphones":devices}),
+                cli.json,
+                output_locale(&cli),
+            )?;
+            return Ok(());
+        }
+        if let Some(device) = test_microphone {
+            let (_, app) = management_app_config(&cli)?;
+            let id = device.as_deref().or(app.control.microphone.as_deref());
+            let report = audio::test_microphone(id, std::time::Duration::from_secs(3)).await?;
+            print_result_localized(&report, cli.json, cli.hud_options(&app).locale)?;
+            return Ok(());
+        }
         let app = cli_app_config(&cli)?;
         let hud = cli.hud_options(&app);
         return doctor::run(&app, all_routes, auth, cli.json, hud).await;
@@ -917,14 +1187,56 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         let ledger = JsonlLedger::new(config_root.join("telemetry"))?;
         let ipc = LocalIpcClient::connect_default();
         let hud = cli.hud_options(&app);
-        return tui::run_with_session(&config_path, hud, requested_session, &ipc, &ledger).await;
+        let code = tui::Console::run_with_config(
+            cli.config.as_ref().map(|_| config_path.as_path()),
+            hud,
+            requested_session,
+            &ipc,
+            &ledger,
+        )
+        .await?;
+        return if code == ExitStatusCode::Ok {
+            Ok(())
+        } else {
+            Err(Box::new(ExitCodeError {
+                code,
+                announce: false,
+            }))
+        };
     }
     match cli.command {
+        Some(Command::Events { after, .. }) => {
+            let response = LocalIpcClient::connect_default()
+                .request(IpcRequest::ReadSessionEvents { after })
+                .await;
+            let events = match response {
+                Ok(IpcResponse::SessionEvents(events)) => events,
+                other => {
+                    return match ipc_management_output(other) {
+                        Ok(_) => Err(Box::new(ExitCodeError {
+                            code: ExitStatusCode::Runtime,
+                            announce: true,
+                        })),
+                        Err(err) => emit_management_error(err, cli.json, stderr),
+                    };
+                }
+            };
+            let mut stdout = io::stdout().lock();
+            for event in events {
+                serde_json::to_writer(&mut stdout, &event)?;
+                writeln!(stdout)?;
+            }
+            return Ok(());
+        }
         Some(Command::Daemon(DaemonCommand::Logs)) => {
-            let logs = read_daemon_logs().map_err(|_| ExitCodeError {
-                code: ExitStatusCode::Runtime,
-                announce: true,
-            })?;
+            let settings = management_app_config(&cli)
+                .map(|(_, app)| app.logging)
+                .unwrap_or_default();
+            let logs =
+                read_daemon_logs(settings, &log_overrides(&cli)?).map_err(|_| ExitCodeError {
+                    code: ExitStatusCode::Runtime,
+                    announce: true,
+                })?;
             print_result_localized(
                 &serde_json::json!({"logs": logs}),
                 cli.json,
@@ -933,16 +1245,36 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
             return Ok(());
         }
         Some(
-            Command::Daemon(DaemonCommand::Status | DaemonCommand::Stop)
+            Command::Stop
+            | Command::Daemon(DaemonCommand::Status | DaemonCommand::Stop)
             | Command::Session(_)
-            | Command::Uplink { .. }
             | Command::Record { .. },
         ) => {
             let ipc = LocalIpcClient::connect_default();
             let result = match cli.command.take() {
-                Some(Command::Daemon(DaemonCommand::Status)) => {
-                    ipc.request(IpcRequest::Status).await
-                }
+                Some(
+                    Command::Daemon(DaemonCommand::Status)
+                    | Command::Session(deskdive::cli::SessionCommand::Status),
+                ) => match ipc.status_fields().await {
+                    Ok(status) => {
+                        print_result_localized(
+                            &serde_json::json!({"status":status}),
+                            cli.json,
+                            output_locale(&cli),
+                        )?;
+                        return Ok(());
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+                        ) =>
+                    {
+                        ipc.request(IpcRequest::Status).await
+                    }
+                    Err(e) => Err(e),
+                },
+                Some(Command::Stop) => ipc.request(IpcRequest::Stop).await,
                 Some(Command::Daemon(DaemonCommand::Stop)) => {
                     ipc.request(IpcRequest::Shutdown).await
                 }
@@ -953,15 +1285,12 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
                     }
                     reply => reply,
                 },
-                Some(Command::Uplink { action }) => {
-                    dispatch_uplink(&ipc, action.unwrap_or_default()).await
-                }
                 _ => unreachable!(),
             };
-            let value = ipc_output(result).map_err(|code| ExitCodeError {
-                code,
-                announce: true,
-            })?;
+            let value = match ipc_management_output(result) {
+                Ok(value) => value,
+                Err(err) => return emit_management_error(err, cli.json, stderr),
+            };
             print_result_localized(&value, cli.json, output_locale(&cli))?;
             return Ok(());
         }
@@ -979,7 +1308,14 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
                 | Command::SelfCheck
         )
     ) {
-        let (config_path, app) = management_app_config(&cli)?;
+        let (config_path, app) = match management_app_config(&cli) {
+            // Let the child validate and report its own configuration.
+            Err(_) if matches!(cli.command, Some(Command::Daemon(DaemonCommand::Start))) => (
+                cli.config.clone().map_or_else(default_toml_path, Ok)?,
+                AppConfig::default(),
+            ),
+            other => other.inspect_err(|e| bootstrap.fail(StartupStage::Config, e.as_ref()))?,
+        };
         let config_root = default_config_dir().ok_or("Home directory unavailable")?;
         let ledger = JsonlLedger::new(config_root.join("telemetry"))?;
         let memory_store = MemoryStore::new(&config_root, &app.memory.profile)?;
@@ -987,7 +1323,7 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         let process = LocalDaemonProcess::from_cli(&cli, app.clone(), config_path);
         let hud_locale = process.hud.locale;
         if matches!(cli.command, Some(Command::Daemon(DaemonCommand::Run))) {
-            match process.run_until_signal().await {
+            match process.run_until_signal(bootstrap).await {
                 Ok(Some(code)) => {
                     return Err(Box::new(ExitCodeError {
                         code,
@@ -1011,45 +1347,102 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
                 return Ok(());
             }
             Ok(None) => {}
-            Err(err) => {
-                let announce = err.json.is_none();
-                if let Some(json) = err.json {
-                    print_result_localized(&json, true, hud_locale)?;
-                    eprintln!("{}", machine_error(err.code));
-                } else if !cli.json
-                    && let Some(detail) = err.detail
-                {
-                    eprintln!("{detail}");
-                }
-                return Err(Box::new(ExitCodeError {
-                    code: err.code,
-                    announce,
-                }));
-            }
+            Err(err) => return emit_management_error(err, cli.json, stderr),
         }
     }
     let app = cli_app_config(&cli)?;
     let command = cli.command.take().ok_or("Missing command")?;
     let observe_only = matches!(command, Command::Bench { gui: false, .. });
+    let ipc = Arc::new(LocalIpcClient::connect_default());
+    // Pin the shell client to the same first handshake as IpcHost. Only
+    // an absent listener permits creating a standalone owner.
+    let mut shell_peer = None;
     let attached = if observe_only {
         None
     } else {
-        IpcHost::attach(Arc::new(LocalIpcClient::connect_default())).await?
+        let host = IpcHost::new(ipc.clone());
+        match host.daemon_status().await {
+            Ok(status) => {
+                shell_peer = status.instance.filter(|_| status.shell_v1).map(|i| i.nonce);
+                Some(host)
+            }
+            Err(HostError::Io(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err(error.into()),
+        }
     };
+    if attached.is_some()
+        && (cli.log.is_some() || cli.log_format.is_some() || cli.log_file.is_some())
+    {
+        stderr.line(
+            I18nCatalog::new(cli.hud_options(&app).locale).text(MsgKey::LogClientOverrideNotice),
+        );
+    }
     if let Some(host) = &attached
         && !matches!(command, Command::Bench { .. })
     {
+        if let Command::Run {
+            dev,
+            options: TaskOptions { transcript, .. },
+            ..
+        } = command
+            && (dev || transcript)
+        {
+            let flag = if dev { "--dev" } else { "--transcript" };
+            return Err(format!(
+                "{flag} requires a standalone session. A daemon is already running."
+            )
+            .into());
+        }
+        if let Command::Run { task_kind, .. } = command
+            && (task_kind.is_some() || app.control.task_kind != TaskKind::Run)
+            && host.daemon_status().await?.settings.mode != app.control.task_kind
+        {
+            return Err(ModelError::Config(
+                "The attached session uses a different task kind".into(),
+            )
+            .into());
+        }
+        if cli.hud.is_some() {
+            let status = host.daemon_status().await?;
+            if let Some(state) = status.session.supervision
+                && !state.hud_visible
+            {
+                stderr.line(
+                    I18nCatalog::new(cli.hud_options(&app).locale).text(MsgKey::HudAutoHidden),
+                );
+            }
+        }
         let work = async {
             match command {
                 Command::Mcp { .. } => {
-                    tracing::info!("MCP ready over resident daemon IPC");
+                    tracing::info!(target: "deskdive::cli", "MCP ready over resident daemon IPC");
                     Ok(mcp::serve_stdio_over_ipc(host).await?)
                 }
-                Command::Run { prompt, .. } => interactive::attached(host, prompt).await,
+                Command::Run { options, .. } => {
+                    interactive::attached(host, &*ipc, shell_peer, options.prompt).await
+                }
                 _ => unreachable!(),
             }
         };
+        #[cfg(unix)]
+        let mut stop =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
+        let priority = async {
+            #[cfg(unix)]
+            let _ = stop.recv().await;
+            #[cfg(not(unix))]
+            std::future::pending::<()>().await;
+        };
         return tokio::select! {
+            biased;
+            _ = priority => host.command(IpcRequest::Stop).await.map(|_| ()).map_err(Into::into),
             result = work => result,
             signal = tokio::signal::ctrl_c() => {
                 signal?;
@@ -1062,24 +1455,56 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         None => default_toml_path()?,
     };
     let capture = control::ControlConfig::from(&app).capture;
-    if matches!(command, Command::Run { .. }) && app.routing.brain.provider() == "disabled" {
-        eprintln!(
+    let standalone = matches!(command, Command::Run { .. });
+    let hud = cli.hud_options(&app);
+    let hud_locale = hud.locale;
+    if standalone && app.routing.prompt_target == deskdive::config::PromptTarget::AgentShell {
+        stderr
+            .line(deskdive::i18n::I18nCatalog::new(hud_locale).text(MsgKey::ShellScopeDisclosure));
+    } else if standalone && app.routing.brain.provider() == "disabled" {
+        stderr.line(
             "No brain selected. Set DEEPSEEK_API_KEY or GEMINI_API_KEY, or choose a profile with --config."
         );
     }
-    let hud = cli.hud_options(&app);
-    let hud_locale = hud.locale;
     let DesktopRuntime {
+        startup,
+        timeline,
         server,
         models,
         desktop,
-    } = launch(&command, app, hud, config_path, attached.is_some()).await?;
+    } = launch(
+        &command,
+        app,
+        hud,
+        config_path,
+        attached.is_some(),
+        cli.hud.is_some(),
+        stderr,
+    )
+    .await?;
+    let server = server.map(|server| server.with_config_explicit(cli.config.is_some()));
+    #[cfg(unix)]
+    if let Some(owner) = &server {
+        priority_stop(owner)?;
+    }
+    let listeners = if standalone {
+        Some(spawn_ipc_listeners(
+            &RuntimePaths::resolve()?.endpoint,
+            server.as_ref().unwrap().clone(),
+        )?)
+    } else {
+        None
+    };
+    if server.is_some() {
+        stderr.line(startup);
+    }
     let panel = server.as_ref().map(DaemonServer::run_background);
     let host = server.as_ref().map(DaemonServer::host);
     let work = async {
         match command {
-            Command::Run { prompt, .. } => {
-                interactive::run(host.unwrap().control(), prompt).await?;
+            Command::Run { options, .. } => {
+                interactive::run(host.unwrap().control(), options.prompt, hud_locale, stderr)
+                    .await?;
             }
             Command::Bench { output, .. } => {
                 let session = match (host, &attached) {
@@ -1087,7 +1512,15 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
                     (_, Some(remote)) => bench::BenchSession::Attached(remote, capture),
                     _ => bench::BenchSession::Observe(capture),
                 };
-                bench::run_benchmarks(&output, &*desktop, &models, Some(session)).await?;
+                bench::run_benchmarks_with_timeline(
+                    &output,
+                    &*desktop,
+                    &models,
+                    Some(session),
+                    bench::BenchOptions::default(),
+                    timeline.as_slice(),
+                )
+                .await?;
                 if cli.json {
                     let mut report = std::fs::File::open(output.join(bench::SUMMARY_JSON))?;
                     let mut stdout = io::stdout().lock();
@@ -1098,7 +1531,7 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
                 }
             }
             Command::Mcp { .. } => {
-                tracing::info!("MCP ready on standard I/O");
+                tracing::info!(target: "deskdive::cli", "MCP ready on standard I/O");
                 mcp::serve_stdio(host.unwrap()).await?;
             }
             _ => unreachable!(),
@@ -1121,6 +1554,9 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         cancel.cancel();
         panel.await?;
     }
+    if let Some(listeners) = listeners {
+        listeners.await??;
+    }
     result
 }
 
@@ -1131,8 +1567,9 @@ fn interrupted() -> Error {
     })
 }
 
-fn start(cli: Cli) -> Result<(), Error> {
-    let runtime = tokio::runtime::Runtime::new()?;
+fn start(cli: Cli, mut bootstrap: Bootstrap, stderr: Stderr) -> Result<(), Error> {
+    let runtime =
+        tokio::runtime::Runtime::new().inspect_err(|e| bootstrap.fail(StartupStage::Runtime, e))?;
     let owns_shutdown = matches!(
         cli.command,
         Some(
@@ -1142,33 +1579,51 @@ fn start(cli: Cli) -> Result<(), Error> {
                 | Command::Bench { .. }
         )
     );
-    let result = runtime.block_on(async move {
+    let result = runtime.block_on(async {
         tokio::select! {
-            result = execute(cli) => result,
+            result = execute(cli, &mut bootstrap, &stderr) => result,
             signal = tokio::signal::ctrl_c(), if !owns_shutdown => {
                 signal?;
                 Err(interrupted())
             }
         }
     });
+    if let Err(e) = &result {
+        bootstrap.fail(StartupStage::Runtime, e.as_ref());
+    }
     // Tokio stdin may still have a blocking read in progress after SIGINT.
     runtime.shutdown_background();
+    deskdive::subprocess::shutdown();
     result
 }
 
-fn dispatch(mut cli: Cli) -> Result<(), Error> {
-    if cli.command.is_none() {
-        cli.command = Some(bare_command().map_err(|code| -> Error {
-            Box::new(ExitCodeError {
-                code,
-                announce: false,
-            })
-        })?);
+fn dispatch(cli: Cli, stderr: Stderr, locale: &mut Option<Locale>) -> Result<(), Error> {
+    // Logging, IPC, capture and input must all see the same process selection.
+    #[cfg(target_os = "linux")]
+    if let Some(session) = cli.session {
+        deskdive::session::set_requested(session);
+    }
+    if matches!(
+        cli.command,
+        Some(Command::Mcp {
+            attach_only: true,
+            ..
+        })
+    ) {
+        // The callback inherits its binding from a single launch. Even broken
+        // local settings must not divert it into standalone desktop startup.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let result = runtime.block_on(mcp::serve_attach_only());
+        runtime.shutdown_background();
+        return result.map_err(Into::into);
     }
     // Printing a config must not start AppKit, initialize a desktop, or read credentials.
     if let Some(Command::Mcp {
         print_config: true,
         headless,
+        ..
     }) = cli.command
     {
         #[cfg(target_os = "linux")]
@@ -1198,21 +1653,10 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
         {
             command.extend([PathBuf::from("--session"), PathBuf::from(session.id())]);
         }
-        if let Some(file) = cli.config {
+        if let Some(file) = &cli.config {
             command.extend([PathBuf::from("--config"), std::path::absolute(file)?]);
         }
-        if cli.hud_top_offset != overlay::DEFAULT_TOP_OFFSET {
-            command.extend([
-                PathBuf::from("--hud-top-offset"),
-                PathBuf::from(cli.hud_top_offset.to_string()),
-            ]);
-        }
-        if let Some(scale) = cli.hud_scale {
-            command.extend([
-                PathBuf::from("--hud-scale"),
-                PathBuf::from(scale.to_string()),
-            ]);
-        }
+        command.extend(hud_override_args(&cli).into_iter().map(PathBuf::from));
         let config = serde_json::json!({"mcp":{"servers":{"deskdive":{
             "type":"local", "command":serde_json::to_value(command)?
         }}}});
@@ -1221,35 +1665,269 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
         writeln!(stdout)?;
         return Ok(());
     }
-    // Keep both the JSON-RPC channel and third-party protocol payloads out of logs.
-    tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")))
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
-                .with_ansi(false)
-                .without_time()
-                .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
-                    meta.target().starts_with("deskdive")
-                })),
-        )
-        .init();
-    #[cfg(target_os = "macos")]
-    if needs_appkit(&cli) {
-        return deskdive::overlay::run_with_appkit(move || start(cli))?;
+    RuntimePaths::resolve()?;
+    let daemon = matches!(cli.command, Some(Command::Daemon(DaemonCommand::Run)));
+    let mut bootstrap = if daemon && std::env::var_os(BOOTSTRAP).is_some() {
+        Bootstrap::detach()?
+    } else {
+        Bootstrap::default()
+    };
+    let settings = if matches!(cli.command, Some(Command::Stop)) {
+        LoggingSettings::default()
+    } else {
+        match deskdive::config::load(cli.config.as_deref()) {
+            Ok((loaded, _)) => {
+                if locale.is_none() {
+                    *locale = loaded.app.ui.locale.as_deref().and_then(Locale::from_tag);
+                }
+                if loaded.migrated
+                    && matches!(
+                        cli.command,
+                        Some(
+                            Command::Run { .. }
+                                | Command::Mcp { .. }
+                                | Command::Daemon(DaemonCommand::Run | DaemonCommand::Start)
+                                | Command::Config(_)
+                                | Command::Doctor { .. }
+                                | Command::Bench { .. }
+                                | Command::Ui
+                        )
+                    )
+                {
+                    let mode = if loaded.app.control.task_kind == TaskKind::Plan {
+                        " step_confirm maps to Plan."
+                    } else {
+                        ""
+                    };
+                    stderr.line(format_args!(
+                        r#"warning: legacy approval settings no longer apply.{mode} config_version=2 migrated_in_memory=true preview="deskdive config migrate --preview""#
+                    ));
+                }
+                loaded.app.logging
+            }
+            Err(error) if daemon => {
+                bootstrap.fail(StartupStage::Config, &error);
+                return Err(error.into());
+            }
+            // IPC, config repair and onboarding must work even with an unreadable config.
+            Err(_) => LoggingSettings::default(),
+        }
+    };
+    let guard = match install_logging(&cli, settings) {
+        Ok(guard) => guard,
+        Err(e) => {
+            bootstrap.fail(StartupStage::Logging, &e);
+            return Err(e.into());
+        }
+    };
+    if let Some(warning) = guard.warning() {
+        stderr.line(warning);
     }
-    start(cli)
+    tracing::debug!(target: "deskdive::cli", "logging_started");
+    #[cfg(target_os = "macos")]
+    let result = if needs_appkit(&cli) {
+        deskdive::overlay::run_with_appkit(move || start(cli, bootstrap, stderr))?
+    } else {
+        start(cli, bootstrap, stderr)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let result = start(cli, bootstrap, stderr);
+    guard.shutdown();
+    result
+}
+
+fn install_logging(
+    cli: &Cli,
+    mut settings: LoggingSettings,
+) -> Result<logging::Guard, logging::InitError> {
+    let role = match cli.command {
+        Some(Command::Daemon(DaemonCommand::Run)) => ProcessRole::Daemon,
+        Some(Command::Mcp { .. }) => ProcessRole::Mcp,
+        Some(Command::Ui) => ProcessRole::Ui,
+        _ => ProcessRole::Foreground,
+    };
+    let overrides = log_overrides(cli)?;
+    match cli.command {
+        // The launcher passes the file to the child. The reader never opens a writer.
+        Some(Command::Daemon(DaemonCommand::Start | DaemonCommand::Logs)) => {
+            settings.max_file_bytes = 0;
+        }
+        Some(
+            Command::Ui
+            | Command::Stop
+            | Command::Daemon(DaemonCommand::Stop | DaemonCommand::Status)
+            | Command::Session(_)
+            | Command::Record { .. }
+            | Command::Mcp { .. },
+        ) if overrides.file.is_none() => settings.file = None,
+        _ => {}
+    }
+    let stopping = matches!(
+        cli.command,
+        Some(Command::Stop | Command::Daemon(DaemonCommand::Stop))
+    );
+    match logging::install(&settings, &overrides, role) {
+        Err(logging::InitError::Io(e))
+            if stopping
+                || (role != ProcessRole::Daemon && e.kind() == io::ErrorKind::AddrInUse) =>
+        {
+            if stopping {
+                let _ = writeln!(
+                    io::stderr(),
+                    "Could not open the log file. Using stderr for daemon stop."
+                );
+            }
+            settings.max_file_bytes = 0;
+            logging::install(&settings, &overrides, role)
+        }
+        result => result,
+    }
+}
+
+fn shell_error(error: &(dyn std::error::Error + 'static)) -> Option<ShellRouteError> {
+    let code = match error.downcast_ref::<HostError>() {
+        Some(HostError::Invalid(code) | HostError::Unavailable(code)) => code,
+        Some(HostError::Control(control::ControlError::InvalidRequest(code))) => code,
+        _ => match error.downcast_ref::<control::ControlError>() {
+            Some(control::ControlError::InvalidRequest(code)) => code,
+            _ => return error.downcast_ref::<ShellRouteError>().copied(),
+        },
+    };
+    deskdive::ui_copy::shell_refusal(code)
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    if let Some(code) = desktop::wayland::portal::raw::try_run_helper() {
+        return code;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(code) = desktop::semantic::ocr::try_run_helper() {
+        return code;
+    }
+    #[cfg(windows)]
+    if let Some(code) = desktop::semantic::uia::try_run_helper() {
+        return code;
+    }
+    let usage_error = || {
+        let _ = deskdive::cli::write_json(
+            io::stdout().lock(),
+            &serde_json::json!({
+                "ok":false, "error":"usage", "detail":"Invalid command line arguments"
+            }),
+        );
+        ExitStatusCode::Usage.into()
+    };
+    let mut cli = match Cli::try_parse_from(std::env::args_os()) {
+        Ok(cli) => cli,
+        Err(error)
+            if error.exit_code() == 2
+                && std::env::args_os()
+                    .skip(1)
+                    .take_while(|arg| arg != "--")
+                    .any(|arg| arg == "--json") =>
+        {
+            // Parse only the command path. Diagnostics can quote private
+            // arguments and MCP must not receive a management JSON object.
+            if Cli::command()
+                .mut_args(|arg| {
+                    if arg.get_action().takes_values() {
+                        arg.value_parser(clap::builder::OsStringValueParser::new())
+                    } else {
+                        arg
+                    }
+                })
+                .ignore_errors(true)
+                .try_get_matches()
+                .is_ok_and(|args| args.subcommand_name() == Some("mcp"))
+                || std::env::args_os()
+                    .skip(1)
+                    .take_while(|a| a != "--")
+                    .find(|a| !a.as_encoded_bytes().starts_with(b"-"))
+                    .is_some_and(|a| a == "mcp")
+            {
+                let _ = writeln!(io::stderr(), "Invalid command line arguments");
+                return ExitStatusCode::Usage.into();
+            }
+            return usage_error();
+        }
+        Err(error) => error.exit(),
+    };
+    cli.command = match cli.command.take() {
+        Some(Command::Plan(options)) => Some(Command::Run {
+            options,
+            dev: false,
+            task_kind: Some(TaskKind::Plan),
+        }),
+        Some(Command::Guide(options)) => Some(Command::Run {
+            options,
+            dev: false,
+            task_kind: Some(TaskKind::Guide),
+        }),
+        other => other,
+    };
+    // MCP reserves stdout for JSON-RPC even if a launcher passes --json.
+    if matches!(cli.command, Some(Command::Mcp { .. })) {
+        cli.json = false;
+    }
     let json = cli.json;
-    match dispatch(cli) {
+    if cli.command.is_none() {
+        cli.command = Some(match bare_command() {
+            Ok(command) => command,
+            Err(_) if json => return usage_error(),
+            Err(code) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "usage: deskdive <command> [options] (see --help)"
+                );
+                return code.into();
+            }
+        });
+    }
+    let mut stderr = Stderr::default();
+    if let Some(Command::Run {
+        dev,
+        options: TaskOptions { transcript, .. },
+        ..
+    }) = cli.command
+    {
+        // clap propagates a global --json before the subcommand after checking conflicts.
+        if json && (dev || transcript) {
+            return usage_error();
+        }
+        if transcript {
+            let Ok(sink) = interactive::transcript::Sink::stderr() else {
+                return ExitStatusCode::Runtime.into();
+            };
+            stderr.transcript = Some(sink);
+        }
+    }
+    let mut locale = cli.locale;
+    let result = dispatch(cli, stderr.clone(), &mut locale).or_else(|error| {
+        // Attachment and every later host request use the same IPC boundary.
+        if let Some(HostError::Io(io)) = error.downcast_ref::<HostError>()
+            && io.kind() == io::ErrorKind::PermissionDenied
+        {
+            return emit_management_error(ipc_permission_denied_error(io), json, &stderr);
+        }
+        Err(error)
+    });
+    let exit = match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let status = e.downcast_ref::<ExitCodeError>();
-            let code = if let Some(status) = status {
+            let refusal = shell_error(e.as_ref());
+            let code = if refusal.is_some() {
+                ExitStatusCode::Config
+            } else if let Some(status) = status {
                 status.code
+            } else if e.downcast_ref::<logging::InitError>().is_some_and(|e| {
+                !matches!(
+                    e,
+                    logging::InitError::Io(_) | logging::InitError::AlreadyInstalled
+                )
+            }) {
+                ExitStatusCode::Usage
             } else {
                 match e.downcast_ref::<ModelError>() {
                     Some(ModelError::Config(_) | ModelError::MissingEnv { .. }) => {
@@ -1270,18 +1948,37 @@ fn main() -> ExitCode {
                     _ => ExitStatusCode::Runtime,
                 }
             };
-            if status.is_none_or(|s| s.announce) {
+            if let Some(error) = refusal {
+                let key = if error == ShellRouteError::RequiresTurnHttp {
+                    MsgKey::ShellContinuousBackend
+                } else {
+                    error.message_key()
+                };
+                let detail =
+                    I18nCatalog::new(locale.unwrap_or_else(Locale::detect_system)).text(key);
+                if json {
+                    let _ = deskdive::cli::write_json(
+                        io::stdout().lock(),
+                        &serde_json::json!({"ok":false,"error":error.code(),"detail":error.to_string()}),
+                    );
+                }
+                stderr.line(format_args!("DeskDive: {} ({})", detail, error.code()));
+            } else if status.is_none_or(|s| s.announce) {
                 if json {
                     println!(
                         "{}",
                         serde_json::json!({"ok":false,"error":code.name(),"detail":e.to_string()})
                     );
                 }
-                eprintln!("DeskDive: {e}");
+                stderr.line(format_args!("DeskDive: {e}"));
             }
             code.into()
         }
+    };
+    if let Some(sink) = &stderr.transcript {
+        sink.drain();
     }
+    exit
 }
 
 #[test]
@@ -1289,11 +1986,47 @@ fn appkit_only_starts_for_commands_that_use_the_hud() {
     let check = |args: &[&str]| needs_appkit(&Cli::try_parse_from(args).unwrap());
     assert!(check(&["deskdive", "mcp"]));
     assert!(!check(&["deskdive", "mcp", "--headless"]));
+    assert!(!check(&["deskdive", "mcp", "--attach-only"]));
     assert!(!check(&["deskdive", "mcp", "--print-config"]));
     assert!(!check(&["deskdive", "run", "--headless"]));
     assert!(check(&["deskdive", "doctor"]));
     assert!(check(&["deskdive", "self-check"]));
     assert!(check(&["deskdive", "daemon", "run"]));
+}
+
+#[tokio::test]
+async fn watcher_and_owner_keep_the_initial_visibility_revision() {
+    let desktop = Arc::new(desktop::FakeDesktop::new());
+    let overlay = Arc::new(overlay::FakeOverlay::new());
+    let mut app = AppConfig::default();
+    app.privacy.allowed_apps = vec!["Fake".into()];
+    app.privacy.excluded_apps = vec!["Mail".into()];
+    app.boundaries.private_apps = vec!["Mail".into(), "Fake".into()];
+    app.boundaries.protect_password_managers = false;
+    let (app, revision) = bind_visibility(&*desktop, app).unwrap();
+    assert_eq!(app.privacy.excluded_apps, ["Mail", "Fake"]);
+    assert!(desktop.observe_passive(Default::default()).await.is_err());
+    let models = deskdive::models::routing::build_models(&Default::default()).unwrap();
+    let _watcher = Watcher::new(
+        &app,
+        DecisionPlan::Local,
+        SessionMeter::new(Some(0)),
+        models.decider.clone(),
+        desktop.clone(),
+        overlay.clone(),
+    );
+    let control = control::start_control(
+        control::ControlConfig::from(&app),
+        desktop.clone(),
+        overlay,
+        None,
+        models,
+    )
+    .await
+    .unwrap();
+    assert_eq!(desktop.visibility_revision(), revision);
+    assert!(desktop.observe(Default::default()).await.is_err());
+    control.stop().await.unwrap();
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1302,32 +2035,48 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn mcp_never_asks_even_on_a_terminal_but_interactive_commands_do() {
-        let mcp = Command::Mcp {
-            print_config: false,
-            headless: false,
-        };
-        let run = Command::Run {
-            prompt: None,
-            text_only: false,
-            headless: false,
-        };
-        let bench = Command::Bench {
-            output: PathBuf::new(),
-            gui: false,
-        };
-        for (stdin, stderr) in [(true, true), (true, false), (false, true), (false, false)] {
-            assert!(!may_ask(&mcp, stdin, stderr), "{stdin} {stderr}");
-        }
-        for command in [&run, &bench] {
-            assert!(may_ask(command, true, true));
-            assert!(!may_ask(command, false, true), "piped stdin cannot answer");
+    #[tokio::test]
+    async fn sigusr1_stops_again_after_resume() {
+        let overlay = Arc::new(overlay::FakeOverlay::new());
+        let control = control::start_control(
+            Default::default(),
+            Arc::new(desktop::FakeDesktop::new()),
+            overlay.clone(),
+            None,
+            deskdive::models::routing::build_models(&Default::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let server = DaemonServer::new(
+            control.clone(),
+            overlay,
+            dir.path().join("app.toml"),
+            &AppConfig::default(),
+            JsonlLedger::new(dir.path().join("logs")).unwrap(),
+        )
+        .unwrap();
+        priority_stop(&server).unwrap();
+        let mut events = control.events().await.unwrap();
+        for _ in 0..2 {
             assert!(
-                !may_ask(command, true, false),
-                "nowhere to show the question"
+                std::process::Command::new("kill")
+                    .args(["-USR1", &std::process::id().to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
             );
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !matches!(
+                    events.recv().await.unwrap(),
+                    control::SessionEvent::State(control::SessionState::Terminated)
+                ) {}
+            })
+            .await
+            .unwrap();
+            control.resume().await.unwrap();
         }
+        server.cancellation_token().cancel();
     }
 
     fn ready(session: Session, backend: Session, how: How) -> Outcome {
@@ -1383,15 +2132,10 @@ mod tests {
             unsupported(detected()),
             unsupported(How::Remembered),
         ] {
-            for may_ask in [false, true] {
-                assert!(
-                    no_display(&plan(&outcome, true, false, may_ask)),
-                    "{outcome:?}"
-                );
-            }
+            assert!(no_display(&plan(&outcome, true, false)), "{outcome:?}");
             // Commands that need a desktop say why they cannot start.
             assert!(
-                matches!(plan(&outcome, false, false, true), Plan::Fail(_)),
+                matches!(plan(&outcome, false, false), Plan::Fail(_)),
                 "{outcome:?}"
             );
         }
@@ -1400,34 +2144,28 @@ mod tests {
     #[test]
     fn naming_a_session_that_cannot_be_driven_is_an_error_even_for_mcp() {
         let named = unsupported(How::Requested("--session"));
-        assert!(matches!(plan(&named, true, true, false), Plan::Fail(_)));
+        assert!(matches!(plan(&named, true, true), Plan::Fail(_)));
         // The same decision, reached by detection, is not.
-        assert!(no_display(&plan(&named, true, false, false)));
+        assert!(no_display(&plan(&named, true, false)));
     }
 
     #[test]
-    fn a_mistyped_session_is_an_error_without_a_question_even_on_a_terminal() {
-        for may_ask in [false, true] {
-            for optional in [false, true] {
-                let Plan::Fail(message) = plan(&typo(), optional, false, may_ask) else {
-                    panic!("a typo must not be asked about");
-                };
-                assert!(message.contains("'mir'") && message.contains("--session"));
-            }
+    fn a_mistyped_session_is_an_error() {
+        for optional in [false, true] {
+            let Plan::Fail(message) = plan(&typo(), optional, false) else {
+                panic!("expected an invalid session error");
+            };
+            assert!(message.contains("'mir'") && message.contains("--session"));
         }
     }
 
     #[test]
-    fn disagreeing_signals_are_asked_about_only_when_someone_can_answer() {
-        assert!(matches!(
-            plan(&disagree(), false, false, true),
-            Plan::Ask(_)
-        ));
+    fn disagreeing_signals_use_the_declared_session_without_a_prompt() {
         for optional in [false, true] {
-            assert!(matches!(
-                plan(&disagree(), optional, false, false),
-                Plan::Assume(Session::X11, _)
-            ));
+            assert_eq!(
+                plan(&disagree(), optional, false),
+                Plan::Assume(Session::X11, "they disagree".into())
+            );
         }
     }
 
@@ -1435,7 +2173,7 @@ mod tests {
     fn a_decision_that_can_be_driven_is_connected_to() {
         let wayland = ready(Session::Wayland, Session::Wayland, How::Remembered);
         for optional in [false, true] {
-            assert_eq!(plan(&wayland, optional, true, false), Plan::Connect);
+            assert_eq!(plan(&wayland, optional, true), Plan::Connect);
         }
     }
 
@@ -1465,6 +2203,79 @@ mod tests {
     }
 
     #[test]
+    fn missing_decision_credential_preserves_the_task_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EnvFileStore::new(dir.path().join("env"));
+        for mode in [TaskKind::Run, TaskKind::Plan, TaskKind::Guide] {
+            let mut app = AppConfig::from_toml_str(
+                r#"
+                version = 1
+                [routing]
+                decide = "advice"
+                [providers.advice]
+                kind = "openai-compat"
+                endpoint = "http://127.0.0.1:8181/v1"
+                model = "fixture"
+                credential_name = "missing"
+            "#,
+            )
+            .unwrap();
+            app.control.task_kind = mode;
+            let native = configure_host_roles(
+                &app,
+                &store,
+                &Command::Mcp {
+                    headless: true,
+                    print_config: false,
+                    attach_only: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(app.control.task_kind, mode);
+            assert_eq!(native.decide.provider(), "local");
+            assert_eq!(app.routing.decide.provider(), "advice");
+        }
+    }
+
+    #[test]
+    fn native_fallback_preserves_the_shell_source_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EnvFileStore::new(dir.path().join("env"));
+        let app = AppConfig::from_toml_str(
+            r#"
+            version = 2
+            [routing]
+            prompt_target = "agent_shell"
+            brain = "original"
+            [providers.original]
+            kind = "openai-compat"
+            endpoint = "http://127.0.0.1:8181/v1"
+            model = "fixture"
+            credential_name = "missing"
+            [shell]
+            selected = "work"
+            [shells.work]
+            kind = "codex"
+            desktop = "required"
+        "#,
+        )
+        .unwrap();
+        for command in [
+            Command::Daemon(DaemonCommand::Run),
+            Cli::try_parse_from(["deskdive", "run", "--text-only"])
+                .unwrap()
+                .command
+                .unwrap(),
+        ] {
+            let native = configure_host_roles(&app, &store, &command).unwrap();
+            assert_eq!(native.brain.provider(), "disabled");
+            assert_eq!(app.routing.brain.provider(), "original");
+            assert_eq!(app.shell.selected.as_deref(), Some("work"));
+            assert_eq!(native.prompt_target, app.routing.prompt_target);
+        }
+    }
+
+    #[test]
     fn host_keeps_a_bare_vllm_route_without_cloud_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let store = EnvFileStore::new(dir.path().join("env"));
@@ -1472,7 +2283,8 @@ mod tests {
             "version=1\n[routing]\nbrain='peer'\n[providers.peer]\nkind='vllm'",
         )
         .unwrap();
-        configure_host_roles(&mut app, &store, false).unwrap();
+        app.routing =
+            configure_host_roles(&app, &store, &Command::Daemon(DaemonCommand::Run)).unwrap();
         assert_eq!(app.routing.brain.provider(), "peer");
         deskdive::models::routing::build_models_for_app(&app, &store).unwrap();
     }

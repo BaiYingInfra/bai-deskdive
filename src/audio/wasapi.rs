@@ -9,37 +9,37 @@ use cpal::{Error, ErrorKind, SupportedStreamConfig, SupportedStreamConfigRange};
 use tokio::sync::mpsc;
 
 use super::{
-    AudioError, AudioTap, CaptureEvent, Pcm, TAP_MIC_RATE_HZ, VoiceDeviceState, microphone,
+    AudioError, AudioSession, CaptureEvent, CaptureTx, PACKET_TIMEOUT, TAP_MIC_RATE_HZ,
+    VoiceDeviceState, microphone, monitor,
 };
 
-type Frames = mpsc::Sender<Result<Pcm, AudioError>>;
-
-pub(super) async fn capture(
-    tx: Frames,
-    tap: Option<Arc<AudioTap>>,
+pub(in crate::audio) async fn capture(
+    tx: CaptureTx,
+    device: Option<String>,
+    session: Arc<AudioSession>,
     state: Arc<Mutex<VoiceDeviceState>>,
 ) {
     supervise(
         &tx,
-        |events, stalled| {
-            let tx = tx.clone();
-            let tap = tap.clone();
-            async move {
-                tokio::task::spawn_blocking(move || microphone(tx, events, tap, stalled))
-                    .await
-                    .map_err(|e| Error::with_message(ErrorKind::Other, e.to_string()))?
+        |events, stalled| microphone(tx.clone(), device.clone(), events, session.clone(), stalled),
+        |next| {
+            if !matches!(next, VoiceDeviceState::Healthy) {
+                session.set_topology(&Default::default(), None, None);
             }
-        },
-        move |next| {
             *state.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-            tracing::info!(state = ?next, "WASAPI microphone state changed");
+            let (state, attempt) = match next {
+                VoiceDeviceState::Healthy => ("healthy", None),
+                VoiceDeviceState::Recovering { attempt } => ("recovering", Some(attempt)),
+                VoiceDeviceState::Degraded { .. } => ("degraded", None),
+            };
+            tracing::info!(state, attempt, "microphone_state_changed");
         },
     )
     .await;
 }
 
 async fn supervise<S, F: Future<Output = Result<S, Error>>>(
-    tx: &Frames,
+    tx: &CaptureTx,
     mut open: impl FnMut(mpsc::Sender<CaptureEvent>, bool) -> F,
     mut changed: impl FnMut(VoiceDeviceState),
 ) {
@@ -49,7 +49,8 @@ async fn supervise<S, F: Future<Output = Result<S, Error>>>(
     let mut stalled = false;
     loop {
         // Separate channels keep a stale stream's errors out of its replacement.
-        let (notify, mut events) = mpsc::channel(2);
+        let (notify, events) = mpsc::channel(2);
+        let deadline = tokio::time::Instant::now() + PACKET_TIMEOUT;
         let result = tokio::select! {
             biased;
             _ = tx.closed() => return,
@@ -59,32 +60,16 @@ async fn supervise<S, F: Future<Output = Result<S, Error>>>(
             Err(error) => error,
             Ok(_stream) => {
                 started = true;
-                let mut awaiting_packet = true;
-                loop {
-                    let event = tokio::select! {
-                        biased;
-                        _ = tx.closed() => return,
-                        event = events.recv() => event,
-                        // #110: play() may succeed but never call the data
-                        // callback. Even a packet of zeros proves it is running.
-                        _ = tokio::time::sleep(Duration::from_secs(2)), if awaiting_packet => {
-                            stalled = true;
-                            break Error::with_message(ErrorKind::StreamInvalidated,
-                                "WASAPI microphone started but delivered no PCM");
-                        }
-                    };
-                    match event {
-                        Some(Err(error)) => break error,
-                        None => break ErrorKind::StreamInvalidated.into(),
-                        Some(Ok(())) if awaiting_packet => {
-                            awaiting_packet = false;
-                            stalled = false;
-                            attempt = 0;
-                            changed(VoiceDeviceState::Healthy);
-                        }
-                        Some(Ok(())) => {}
-                    }
-                }
+                let Some((error, timed_out)) = monitor(tx, events, deadline, || {
+                    attempt = 0;
+                    changed(VoiceDeviceState::Healthy);
+                })
+                .await
+                else {
+                    return;
+                };
+                stalled = timed_out;
+                error
             }
         };
         // CPAL maps AUDCLNT_E_DEVICE_INVALIDATED to DeviceNotAvailable and
@@ -162,6 +147,7 @@ pub(super) fn negotiate<S, I: IntoIterator<Item = SupportedStreamConfigRange>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::TimedPcm;
     use cpal::SampleFormat;
     use std::future::ready;
 
@@ -173,13 +159,17 @@ mod tests {
             &tx,
             |events, _| {
                 events.try_send(Ok(())).unwrap();
-                tx.try_send(Ok(vec![42])).unwrap();
+                tx.try_send(Ok(TimedPcm {
+                    samples: vec![42],
+                    interval: Default::default(),
+                }))
+                .unwrap();
                 ready(Ok(events))
             },
             |state| states.push(state),
         );
         tokio::join!(task, async {
-            assert_eq!(rx.recv().await.unwrap().unwrap(), [42]);
+            assert_eq!(rx.recv().await.unwrap().unwrap().samples, [42]);
             drop(rx);
         });
         assert_eq!(states, [VoiceDeviceState::Healthy]);
@@ -204,19 +194,59 @@ mod tests {
                 formats.push(config.sample_format());
                 if config.sample_format() == SampleFormat::I16 {
                     events.try_send(Ok(())).unwrap();
-                    tx.try_send(Ok(vec![0; 320])).unwrap();
+                    tx.try_send(Ok(TimedPcm {
+                        samples: vec![0; 320],
+                        interval: Default::default(),
+                    }))
+                    .unwrap();
                 }
                 ready(Ok(events))
             },
             |_| {},
         );
         let user = async {
-            assert_eq!(rx.recv().await.unwrap().unwrap(), [0; 320]);
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(rx.recv().await.unwrap().unwrap().samples, [0; 320]);
             drop(rx);
         };
         tokio::join!(task, user);
         assert_eq!(formats, [SampleFormat::F32, SampleFormat::I16]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_resets_the_stall_deadline_after_the_first_packet() {
+        let (tx, rx) = mpsc::channel(1);
+        let (notify, mut events) = mpsc::channel(1);
+        let mut states = Vec::new();
+        let task = supervise(
+            &tx,
+            |sender, stalled| {
+                notify.try_send((sender.clone(), stalled)).unwrap();
+                ready(Ok(sender))
+            },
+            |state| states.push(state),
+        );
+        let user = async {
+            let (stream, stalled) = events.recv().await.unwrap();
+            assert!(!stalled);
+            for _ in 0..4 {
+                stream.try_send(Ok(())).unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert!(events.is_empty());
+            }
+            tokio::time::sleep(Duration::from_millis(1099)).await;
+            assert!(events.is_empty());
+            let retry = tokio::time::timeout(Duration::from_millis(10), events.recv()).await;
+            assert!(retry.unwrap().unwrap().1);
+            drop(rx);
+        };
+        tokio::join!(task, user);
+        assert_eq!(
+            states,
+            [
+                VoiceDeviceState::Healthy,
+                VoiceDeviceState::Recovering { attempt: 1 }
+            ]
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -235,7 +265,11 @@ mod tests {
                     2 => return ready(Err(ErrorKind::DeviceBusy.into())),
                     _ => {
                         events.try_send(Ok(())).unwrap();
-                        tx.try_send(Ok(vec![42])).unwrap();
+                        tx.try_send(Ok(TimedPcm {
+                            samples: vec![42],
+                            interval: Default::default(),
+                        }))
+                        .unwrap();
                     }
                 }
                 ready(Ok(events))
@@ -243,7 +277,7 @@ mod tests {
             |state| states.push(state),
         );
         let user = async {
-            assert_eq!(rx.recv().await.unwrap().unwrap(), [42]);
+            assert_eq!(rx.recv().await.unwrap().unwrap().samples, [42]);
             drop(rx);
         };
         tokio::join!(task, user);

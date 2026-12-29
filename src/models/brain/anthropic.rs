@@ -15,11 +15,18 @@ pub(in crate::models) enum Block {
     ToolUse,
 }
 
-/// Map `thinking = true` and `reasoning_effort` onto Anthropic's manual
-/// extended-thinking budget. `None` keeps the request unchanged.
-pub(super) fn thinking_budget(profile: &ProfileConfig) -> Result<Option<u32>, ModelError> {
-    if profile.thinking != Some(true) {
-        return Ok(None);
+#[derive(Clone, Copy)]
+pub(in crate::models) enum Thinking {
+    Default,
+    Disabled,
+    Enabled(u32),
+}
+
+pub(in crate::models) fn thinking(profile: &ProfileConfig) -> Result<Thinking, ModelError> {
+    match profile.thinking {
+        None => return Ok(Thinking::Default),
+        Some(false) => return Ok(Thinking::Disabled),
+        Some(true) => {}
     }
     let effort = profile
         .reasoning_effort
@@ -39,19 +46,25 @@ pub(super) fn thinking_budget(profile: &ProfileConfig) -> Result<Option<u32>, Mo
             ));
         }
     };
-    Ok(Some(budget))
+    Ok(Thinking::Enabled(budget))
 }
 
 pub(super) fn request(
     transport: &Transport,
     mut body: Value,
     declarations: Vec<Value>,
-    thinking_budget: Option<u32>,
+    thinking: Thinking,
+    output: Option<u32>,
     breakpoint: bool,
 ) -> RequestBuilder {
-    body["max_tokens"] = json!(thinking_budget.map_or(4096, |budget| budget + 4096));
-    if let Some(budget) = thinking_budget {
-        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+    body["max_tokens"] = json!(output.unwrap_or(4096));
+    match thinking {
+        Thinking::Default => {}
+        Thinking::Disabled => body["thinking"] = json!({"type": "disabled"}),
+        Thinking::Enabled(budget) => {
+            body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+            body["max_tokens"] = json!(output.unwrap_or(budget + 4096));
+        }
     }
     body["tools"] = Value::Array(declarations.into_iter().map(|tool| json!({
         "name":tool["name"], "description":tool["description"], "input_schema":tool["parameters"],
@@ -62,7 +75,7 @@ pub(super) fn request(
     let request = transport
         .post("/messages")
         .header("anthropic-version", "2023-06-01");
-    let request = if thinking_budget.is_some() {
+    let request = if matches!(thinking, Thinking::Enabled(_)) {
         request.header("anthropic-beta", "interleaved-thinking-2025-05-14")
     } else {
         request
@@ -211,8 +224,16 @@ pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelErr
                 call.arguments = "{}".into();
             }
         }
-        Some("message_delta") if delta["stop_reason"] == "max_tokens" => {
-            return Err(ModelError::Protocol("Incomplete Messages response".into()));
+        Some("message_delta") if !delta["stop_reason"].is_null() => {
+            use super::FinishKind::*;
+            reply.kind = Some(match delta["stop_reason"].as_str() {
+                Some("max_tokens" | "model_context_window_exceeded") => Length,
+                Some("refusal" | "content_filter") => Filtered,
+                Some("pause_turn") => Incomplete,
+                Some("tool_use") if !reply.calls.is_empty() => ToolCalls,
+                Some("end_turn" | "stop_sequence") => Complete,
+                _ => Invalid,
+            });
         }
         Some("message_stop") => return Ok(true),
         _ => {}
@@ -291,4 +312,23 @@ pub(in crate::models) fn usage(total: &mut Value) {
             .saturating_add(cached)
             .saturating_add(created)
     );
+}
+
+#[tokio::test]
+async fn replay_preserves_signed_thinking_and_the_tool_breakpoint() {
+    let thinking = json!({"type":"thinking","thinking":"reason","signature":"sig"});
+    let body = crate::models::exchange::bounded::tests::two_frames(
+        "anthropic",
+        &[
+            json!({"type":"content_block_start","index":0,"content_block":thinking}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"ok"}}),
+            json!({"type":"message_stop"}),
+        ],
+    )
+    .await;
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.last().unwrap()["cache_control"]["type"], "ephemeral");
+    assert_eq!(body["messages"][0]["content"], "first");
+    assert_eq!(body["messages"][1]["content"][0], thinking);
+    assert_eq!(body["messages"][2]["content"][1]["type"], "image");
 }

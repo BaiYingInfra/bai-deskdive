@@ -1,4 +1,5 @@
 //! Four console views. All desktop authority remains with the local host.
+mod foreground;
 mod models;
 mod run;
 mod setup;
@@ -9,10 +10,9 @@ use crate::{
         AppConfig, CredentialsStore, EnvFileStore, HudAnchor, HudStyle, MemoryProfileId,
         QwenRegion, SecretSource, SkinId,
     },
-    control::{ActionPacing, ExecutionMode, SessionState},
+    control::{ActionPacing, PauseCause, SessionState, TaskKind},
     daemon::{
-        DaemonIpc, DaemonStatus, IpcRequest, IpcResponse, JobRef, RuntimeSettings,
-        RuntimeSettingsPatch, UplinkCapabilities,
+        DaemonIpc, DaemonStatus, IpcRequest, IpcResponse, RuntimeSettings, RuntimeSettingsPatch,
     },
     diagnostics::HudSelfCheck,
     i18n::{I18nCatalog, Locale, MsgKey as K},
@@ -34,6 +34,8 @@ use ratatui::{
     widgets::Paragraph,
 };
 pub use run::{Action, run, run_with_session};
+#[doc(hidden)]
+pub use run::{PendingPaste, read_clipboard};
 pub use setup::{Preset, Step, Wizard, WizardAction, detect_config};
 use std::{
     cell::Cell,
@@ -45,25 +47,18 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
-const MODES: [ExecutionMode; 4] = [
-    ExecutionMode::Standard,
-    ExecutionMode::StepConfirm,
-    ExecutionMode::DryRun,
-    ExecutionMode::Guide,
-];
+const MODES: [TaskKind; 3] = [TaskKind::Run, TaskKind::Plan, TaskKind::Guide];
 const PACING: [ActionPacing; 3] = [
     ActionPacing::Calm,
     ActionPacing::Standard,
     ActionPacing::Fast,
 ];
-fn mode_keys(m: ExecutionMode) -> (K, K) {
-    match m {
-        ExecutionMode::Standard => (K::ModeStandard, K::ModeStdDesc),
-        ExecutionMode::Guide => (K::ModeGuide, K::ModeGuideDesc),
-        ExecutionMode::DryRun => (K::ModeDryRun, K::ModeDryRunDesc),
-        ExecutionMode::StepConfirm => (K::ModeStepConfirm, K::ModeStepDesc),
-    }
-}
+const STILL_NOTICES: [K; 4] = [
+    K::StillExportSaving,
+    K::StillExportSaved,
+    K::StillExportFailed,
+    K::StillExportUnavailable,
+];
 fn pacing_key(p: ActionPacing) -> K {
     match p {
         ActionPacing::Calm => K::PacingCalm,
@@ -77,16 +72,9 @@ fn region_key(r: QwenRegion) -> K {
         QwenRegion::Singapore => K::SetupRegionSg,
     }
 }
-fn state_key(state: SessionState) -> K {
-    match state {
-        SessionState::Ready => K::StatusReady,
-        SessionState::Paused => K::StatusPaused,
-        SessionState::Listening => K::StatusListening,
-        SessionState::Running => K::StatusRunning,
-        SessionState::Editing => K::StatusEditing,
-        SessionState::Reviewing => K::StatusReviewing,
-        SessionState::Terminated => K::StatusStopped,
-    }
+/// Stop ends the session, not the daemon, so Resume must stay reachable.
+fn resumable(state: SessionState) -> bool {
+    matches!(state, SessionState::Paused | SessionState::Terminated)
 }
 fn index<T: PartialEq>(values: &[T], current: &T) -> usize {
     values.iter().position(|v| v == current).unwrap_or_default()
@@ -134,8 +122,13 @@ impl Display {
     pub fn detect() -> Self {
         use std::env::{var, var_os};
         let term = var("TERM").unwrap_or_default();
-        let legacy =
-            cfg!(windows) && var_os("WT_SESSION").is_none() && var_os("TERM_PROGRAM").is_none();
+        // A code page or an unrecognized host does not establish glyph support.
+        let legacy = cfg!(windows)
+            && var_os("WT_SESSION").is_none_or(|s| s.is_empty())
+            && !matches!(
+                var("TERM_PROGRAM").as_deref(),
+                Ok("vscode" | "WezTerm" | "mintty")
+            );
         let ascii = legacy
             || matches!(term.as_str(), "dumb" | "ascii")
             || ["LC_ALL", "LC_CTYPE", "LANG"]
@@ -190,6 +183,14 @@ impl Ui {
     fn plain(self) -> bool {
         self.display.ascii || self.display.no_color
     }
+    fn one_line(self, value: &str, width: usize) -> String {
+        if value.width() <= width {
+            return value.into();
+        }
+        let end = prefix(if self.plain() { "..." } else { "…" }, width);
+        let visible = prefix(value, width.saturating_sub(end.width()));
+        format!("{visible}{end}")
+    }
     fn safe(self, raw: &str) -> String {
         let mut text = String::new();
         for c in raw.chars() {
@@ -222,6 +223,19 @@ impl Ui {
         }
         style
     }
+}
+
+fn paste_line(text: &str) -> Option<&str> {
+    // Strip just one line ending. Any remaining separator rejects the entire paste.
+    let line = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix(['\r', '\n']))
+        .unwrap_or(text);
+    let control = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    (!line.is_empty() && !line.contains(control)).then_some(line)
 }
 
 // Byte offsets are always extended grapheme boundaries, even after an IME
@@ -390,7 +404,7 @@ impl Rows {
         secret: bool,
         ui: Ui,
     ) {
-        let mut inset = 13;
+        let mut inset = if self.width >= 60 { 16 } else { 13 };
         if label.width() >= inset || self.width <= inset + 3 {
             self.item(selected, label);
             inset = 0;
@@ -460,6 +474,7 @@ const EDIT_KEYS: [Hint; 3] = [
 ];
 struct Page {
     ui: Ui,
+    columns: u16,
     width: usize,
     body: Rows,
     detail: Option<Rows>,
@@ -467,10 +482,11 @@ struct Page {
     notice: String,
 }
 impl Page {
-    fn new(ui: Ui, width: u16) -> Self {
-        let width = usize::from(width.saturating_sub(margin(width) * 2));
+    fn new(ui: Ui, columns: u16) -> Self {
+        let width = usize::from(columns.saturating_sub(margin(columns) * 2));
         Self {
             ui,
+            columns,
             width,
             body: Rows::new(width),
             detail: None,
@@ -479,11 +495,13 @@ impl Page {
         }
     }
     fn split(&mut self) {
-        if self.width >= 76 {
-            let list = if self.width >= 108 { 38 } else { 28 };
-            self.body.width = list;
-            self.detail = Some(Rows::new(self.width - list - 4));
-        }
+        let list = match self.columns {
+            ..80 => return,
+            80..112 => 28,
+            _ => 38,
+        };
+        self.body.width = list;
+        self.detail = Some(Rows::new(self.width - list - 4));
     }
     fn menu(&mut self, title: K, choices: impl IntoIterator<Item = String>, selected: usize) {
         self.body.heading(self.ui.text(title));
@@ -510,7 +528,12 @@ impl Page {
                 keys.push_str(&entry)
             }
         }
-        let notes = wrap(&self.notice, self.width);
+        let notes = self
+            .notice
+            .split('\n')
+            .flat_map(|line| wrap(line, self.width))
+            .map(Line::from)
+            .collect::<Vec<_>>();
         let footer = area.height.saturating_sub(1);
         let y = footer.saturating_sub(notes.len() as u16);
         let h = y.saturating_sub(3);
@@ -522,10 +545,7 @@ impl Page {
             r.x += w - r.width;
             detail.draw(frame, r, &Cell::default(), normal);
         }
-        frame.render_widget(
-            Paragraph::new(notes.into_iter().map(Line::from).collect::<Vec<_>>()).style(quiet),
-            rect(y, w, footer - y),
-        );
+        frame.render_widget(Paragraph::new(notes).style(quiet), rect(y, w, footer - y));
         frame.render_widget(Paragraph::new(keys).style(quiet), rect(footer, w, 1));
     }
 }
@@ -579,7 +599,7 @@ fn history_line(record: &HistoryRecord, ui: Ui, detail: bool) -> String {
     let steps = record.steps.steps();
     let result = steps
         .last()
-        .map_or_else(|| state_key(record.state), |s| outcome(s.disposition));
+        .map_or_else(|| record.state.status_key(), |s| outcome(s.disposition));
     let secs = record.timestamp_ms / 1000;
     let mut time = format!(
         "{:02}:{:02}:{:02}",
@@ -628,41 +648,6 @@ enum SystemPage {
     Diagnostics,
 }
 
-// The daemon owns one active external job. Keep the cursor, text entry and
-// delivery acknowledgement scoped to its identity, shared by both views.
-struct UplinkJob {
-    name: String,
-    job_ref: JobRef,
-    capabilities: UplinkCapabilities,
-    cursor: u64,
-    latest: Option<String>,
-    draft: Option<Editor>,
-    sending: bool,
-}
-
-impl UplinkJob {
-    fn render(&self, body: &mut Rows, ui: Ui) {
-        if self.capabilities.progress {
-            let value = ui.safe(self.latest.as_deref().unwrap_or("..."));
-            let label = ui.text(K::UplinkProgress);
-            let room = body.width.saturating_sub(label.width() + 2);
-            let end = if value.width() > room {
-                if ui.plain() { "..." } else { "…" }
-            } else {
-                ""
-            };
-            let visible = prefix(&value, room.saturating_sub(end.width()));
-            body.push(format!("{label}  {visible}{end}"));
-        }
-        if let Some(draft) = &self.draft {
-            body.field(true, ui.text(K::UplinkSteer), "", Some(draft), false, ui);
-            body.focus = Some(body.lines.len() - 1);
-        } else if self.capabilities.steer {
-            let key = if self.sending { "..." } else { "Enter" };
-            body.push(format!("[{key}] {}", ui.text(K::UplinkSteer)));
-        }
-    }
-}
 #[derive(Default)]
 struct System {
     page: SystemPage,
@@ -738,7 +723,8 @@ pub struct Console {
     pub history: Vec<HistoryRecord>,
     pub skins: Vec<SkinId>,
     pub notice: Option<K>,
-    uplink: Option<UplinkJob>,
+    handoff_stop_failed: bool,
+    prompt: foreground::LivePrompt,
     models: models::Models,
     activity: Activity,
     system: System,
@@ -751,18 +737,12 @@ impl Console {
     fn header(&self, width: u16) -> Line<'static> {
         let ui = self.ui();
         let mut line = Line::default();
-        let mut names =
-            [K::TabLive, K::TabModels, K::TabActivity, K::TabSystem].map(|k| ui.text(k));
+        let titles = |compact| Tab::ALL.map(|tab| ui.text(tab.title_key(compact)));
+        let mut names = titles(width < 80);
         let available = usize::from(width.saturating_sub(margin(width) * 2));
         let total = |names: [&str; 4]| names.iter().map(|s| s.width() + 4).sum::<usize>();
-        if total(names) > available || width < 80 {
-            names = [
-                K::TabLiveCompact,
-                K::TabModelsCompact,
-                K::TabActivityCompact,
-                K::TabSystemCompact,
-            ]
-            .map(|k| ui.text(k));
+        if width >= 80 && total(names) > available {
+            names = titles(true);
         }
         let gap = if width >= 112 { "  " } else { "" };
         if total(names) + 12 + gap.len() * 3 <= available && width >= 80 {
@@ -806,16 +786,21 @@ impl Console {
                 self.live(&mut page);
                 base
             }
-            Tab::Models => self.models.render(&mut page, base, self.uplink.as_ref()),
+            Tab::Models => self.models.render(&mut page, base),
             Tab::Activity => self.activity(&mut page, base),
             Tab::System => self.system(&mut page, base),
         };
         if let Some(message) = self.notice {
-            page.notice = page.ui.text(message).into()
+            // A still result must not hide a simultaneous recording warning.
+            if self.tab == Tab::Live && STILL_NOTICES.contains(&message) && !page.notice.is_empty()
+            {
+                page.notice.push('\n');
+            } else {
+                page.notice.clear();
+            }
+            page.notice.push_str(page.ui.text(message));
         }
-        if self.uplink.as_ref().is_some_and(|job| job.draft.is_some()) {
-            page.hints = EDIT_KEYS.to_vec();
-        } else if self.root() {
+        if self.root() {
             page.hints
                 .extend([("Tab", K::TuiNextView), ("q", K::TuiClose)])
         }
@@ -823,7 +808,7 @@ impl Console {
     }
     fn root(&self) -> bool {
         match self.tab {
-            Tab::Live => self.system.picker.is_none(),
+            Tab::Live => self.system.picker.is_none() && !self.prompt.modal(),
             Tab::Models => self.models.root(),
             Tab::Activity => !self.activity.detail,
             Tab::System => {
@@ -842,18 +827,64 @@ impl Console {
             && let Some(status) = &self.status
         {
             let paused = status.session.state == SessionState::Paused;
-            body.heading(t(state_key(status.session.state)));
-            let mut jobs = t(K::PanelJobs).replace("{count}", &status.active_jobs.to_string());
-            if let Some(job) = &self.uplink {
-                jobs.push_str("   ");
-                jobs.push_str(&ui.safe(&job.name));
+            if paused {
+                let mut style = Style::default().bold();
+                if !ui.plain() && matches!(ui.display.palette, Palette::Dark) {
+                    style = style.fg(Color::Rgb(255, 211, 148));
+                }
+                let (full, short) = match (status.session.pause_cause, status.session.error_pause) {
+                    (None, true) => (K::StatusPausedError, K::StatusPausedErrorShort),
+                    (None, false) => (K::StatusPausedShort, K::StatusPausedShort),
+                    _ => (K::StatusPaused, K::StatusPausedShort),
+                };
+                let label = if t(full).width() + 3 <= body.width {
+                    t(full)
+                } else {
+                    t(short)
+                };
+                body.lines.push(Line::styled(format!("|| {label}"), style));
+                if let Some(cause) = status.session.pause_cause
+                    && cause != PauseCause::Operator
+                {
+                    body.push(ui.one_line(t(cause.message_key()), body.width));
+                }
+            } else {
+                body.heading(t(status.session.state.status_key()));
             }
-            body.push(jobs);
-            if status.permission_pending {
-                body.push(t(K::CardAgentPerm))
-            }
-            if let Some(job) = &self.uplink {
-                job.render(body, ui);
+            if let Some(details) = &status.session.supervision {
+                if let Some(handoff) = details.handoff {
+                    body.push(t(handoff.app_scope.label()));
+                }
+                for key in details.messages() {
+                    if self.handoff_stop_failed && key == K::HandoffPendingNotice {
+                        if self.notice != Some(K::HandoffStopFailedNotice) {
+                            body.push(t(K::HandoffStopFailedNotice));
+                        }
+                    } else if !matches!(
+                        key,
+                        K::ReviewUnknownFocus
+                            | K::PolicyReviewActionRestricted
+                            | K::PolicyReviewEvaluatorRequested
+                    ) {
+                        body.push(t(key));
+                    }
+                }
+                if details.companion.enabled {
+                    for (name, enabled) in [
+                        ("allow_prompts", details.companion.allow_prompts),
+                        ("voice_gate", details.companion.voice_gate),
+                        ("allow_pointer_hint", details.companion.allow_pointer_hint),
+                    ] {
+                        body.push(format!(
+                            "{name}  {}",
+                            t(if enabled {
+                                K::CliLabelYes
+                            } else {
+                                K::CliLabelNo
+                            })
+                        ));
+                    }
+                }
             }
             body.blank();
             body.push(format!(
@@ -866,6 +897,8 @@ impl Console {
                         .unwrap_or(t(K::PanelRouteNone))
                 )
             ));
+            self.foreground_view(page, status);
+            let body = &mut page.body;
             body.push(t(if s.muted {
                 K::PanelMicOff
             } else {
@@ -888,7 +921,7 @@ impl Console {
             }
             body.blank();
             for (k, label) in [
-                if paused {
+                if resumable(status.session.state) {
                     ("r", K::BtnResume)
                 } else {
                     ("p", K::BtnPause)
@@ -906,7 +939,7 @@ impl Console {
                 ("c", K::PanelPacing),
             ] {
                 let value = match k {
-                    "m" => t(mode_keys(s.mode).0),
+                    "m" => t(s.mode.label()),
                     "c" => t(pacing_key(s.pacing)),
                     _ => "",
                 };
@@ -943,7 +976,7 @@ impl Console {
             } else {
                 K::LiveStartingSettings
             }));
-            body.push(format!("{}    {}", t(K::PanelMode), t(mode_keys(s.mode).0)));
+            body.push(format!("{}    {}", t(K::PanelMode), t(s.mode.label())));
             body.push(format!(
                 "{}    {}",
                 t(K::PanelPacing),
@@ -954,6 +987,7 @@ impl Console {
             body.heading(t(K::LiveSavedRoute));
             self.models.saved_route(ui, body);
         }
+        let body = &mut page.body;
         body.blank();
         body.heading(t(K::LiveLastRun));
         body.push(if self.activity.history_error {
@@ -1076,14 +1110,9 @@ impl Console {
                             .replace("{number}", &(u64::from(step.display_ref) + 1).to_string())
                     ))
                 }
-                for (flag, k) in [
-                    (step.confirmed, K::ActivityConfirmed),
-                    (step.dry_run, K::ModeDryRun),
-                ] {
-                    if flag {
-                        label.push_str("   ");
-                        label.push_str(t(k));
-                    }
+                if step.dry_run {
+                    label.push_str("   ");
+                    label.push_str(t(TaskKind::Plan.label()));
                 }
                 body.push(label)
             }

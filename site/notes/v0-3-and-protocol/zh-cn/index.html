@@ -5,46 +5,46 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>v0.3.0 改动说明与后续架构方向 | DeskDive</title>
   <meta name="description" content="DeskDive v0.3.0 改动清单、当前回合制 HTTP 架构边界与通信协议观察，以及后续围绕本地传输、Confirm 去阻碍和介入节奏的测试方向。">
-  <link rel="canonical" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/zh-cn/">
-  <link rel="alternate" hreflang="en" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/">
-  <link rel="alternate" hreflang="zh-CN" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/zh-cn/">
-  <link rel="alternate" hreflang="ja" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/ja/">
-  <link rel="alternate" hreflang="ko" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/ko/">
-  <link rel="alternate" hreflang="es" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/es/">
-  <link rel="alternate" hreflang="pt-BR" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/pt-br/">
-  <link rel="alternate" hreflang="x-default" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/">
-  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="canonical" href="https://deskdive.dev/notes/v0-3-and-protocol/zh-cn/">
+  <link rel="alternate" hreflang="en" href="https://deskdive.dev/notes/v0-3-and-protocol/">
+  <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/notes/v0-3-and-protocol/zh-cn/">
+  <link rel="alternate" hreflang="ja" href="https://deskdive.dev/notes/v0-3-and-protocol/ja/">
+  <link rel="alternate" hreflang="ko" href="https://deskdive.dev/notes/v0-3-and-protocol/ko/">
+  <link rel="alternate" hreflang="es" href="https://deskdive.dev/notes/v0-3-and-protocol/es/">
+  <link rel="alternate" hreflang="pt-BR" href="https://deskdive.dev/notes/v0-3-and-protocol/pt-br/">
+  <link rel="alternate" hreflang="x-default" href="https://deskdive.dev/notes/v0-3-and-protocol/">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
   <link rel="stylesheet" href="../../../styles.css">
 
   <meta property="og:title" content="v0.3.0 改动说明与后续架构方向">
   <meta property="og:description" content="DeskDive v0.3.0 改动清单、当前回合制 HTTP 边界与通信协议观察，以及下一阶段测试方向。">
   <meta property="og:type" content="article">
-  <meta property="og:url" content="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/zh-cn/">
-  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:url" content="https://deskdive.dev/notes/v0-3-and-protocol/zh-cn/">
+  <meta property="og:image" content="https://deskdive.dev/assets/og.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="v0.3.0 改动说明与后续架构方向">
   <meta name="twitter:description" content="DeskDive v0.3.0 改动清单、架构边界与通信协议实验方向。">
-  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
 
   <script type="application/ld+json">
   {
-    "@context": "https://schema.org",
-    "@type": "TechArticle",
-    "headline": "v0.3.0 改动说明与后续架构方向",
-    "inLanguage": "zh-CN",
-    "datePublished": "2026-12-17",
-    "dateModified": "2026-12-17",
-    "mainEntityOfPage": "https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/zh-cn/",
-    "image": "https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png",
-    "author": {
-      "@type": "Person",
-      "name": "lymvista"
-    },
-    "description": "DeskDive v0.3.0 改动清单、当前架构边界与通信协议观察，以及后续测试方向。"
-  }
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "v0.3.0 改动说明与后续架构方向",
+  "inLanguage": "zh-CN",
+  "datePublished": "2026-12-17",
+  "dateModified": "2026-12-17",
+  "mainEntityOfPage": "https://deskdive.dev/notes/v0-3-and-protocol/zh-cn/",
+  "image": "https://deskdive.dev/assets/og.png",
+  "author": {
+    "@type": "Person",
+    "name": "lymvista"
+  },
+  "description": "DeskDive v0.3.0 改动清单、当前架构边界与通信协议观察，以及后续测试方向。"
+}
   </script>
 </head>
 <body>

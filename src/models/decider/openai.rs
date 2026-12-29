@@ -71,7 +71,7 @@ pub(super) async fn send(
                     "",
                     json!({
                         "contents":[{"role":"user","parts":parts}],
-                        "generationConfig":{"responseMimeType":"application/json","temperature":0}
+                        "generationConfig":http.chat_options
                     }),
                 )
                 .await?;

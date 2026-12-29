@@ -13,6 +13,7 @@ struct Display {
     poll: Option<Duration>,
     frames: Vec<Instant>,
     canvases: usize,
+    last_canvas: (bool, Option<usize>),
     region: Option<Rect>,
     inputs: Vec<UiInput>,
     panel: bool,
@@ -35,6 +36,7 @@ impl Surfaces for Display {
         }])
     }
     fn draw_update(&mut self, u: DrawUpdate<'_>) -> ResultOf<()> {
+        self.last_canvas = (u.canvas.is_some(), u.damage.map(<[Rect]>::len));
         self.region = u.pill_input.map(|shape| shape.rect);
         self.panel = u.panel.is_some();
         self.panel_dirty.push(u.panel_dirty);
@@ -55,6 +57,25 @@ impl Surfaces for Display {
     fn poll(&mut self) -> ResultOf<Vec<UiInput>> {
         Ok(std::mem::take(&mut self.inputs))
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_canvas_withdraws_but_a_face_refresh_keeps_the_current_ink() {
+    let mut h = hud(PillState::Running);
+    assert_eq!(h.windows.last_canvas, (false, None));
+    let scene = h.scene.clone().unwrap();
+    let context = HudContext {
+        pointing_cue: Some(NormPoint { x: 0.4, y: 0.5 }),
+        ..Default::default()
+    };
+    h.present_context(scene.clone(), Some(context)).unwrap();
+    assert!(h.windows.last_canvas.0);
+    h.redraw_chrome().unwrap();
+    assert_eq!(h.windows.last_canvas, (false, Some(0)));
+    h.present_context(scene, Some(HudContext::default()))
+        .unwrap();
+    assert_eq!(h.windows.last_canvas, (false, None));
+    assert!(h.canvas.as_ref().unwrap().pixels.is_none());
 }
 
 fn hud(pill: PillState) -> Hud<Display> {
@@ -104,7 +125,7 @@ async fn settled_minute_has_no_deadline_or_upload_even_with_backend_polls() {
         h.poll().unwrap();
     }
     assert_eq!(h.windows.frames.len(), count);
-    assert_eq!(h.windows.canvases, 1);
+    assert_eq!(h.windows.canvases, 0);
     h.windows.inputs.push(UiInput::Motion(-5, 48));
     h.poll().unwrap();
     let start = Instant::now();
@@ -114,7 +135,7 @@ async fn settled_minute_has_no_deadline_or_upload_even_with_backend_polls() {
     }
     assert!((200..=320).contains(&start.elapsed().as_millis()));
     assert_eq!(h.windows.region.unwrap().width, 56);
-    assert_eq!(h.windows.canvases, 1);
+    assert_eq!(h.windows.canvases, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -140,13 +161,13 @@ async fn active_helmet_frames_never_upload_canvas_or_exceed_24_fps() {
         h.poll().unwrap();
     }
     assert_eq!(h.windows.frames.len(), settled_frames);
-    assert_eq!(h.windows.canvases, 1);
+    assert_eq!(h.windows.canvases, 0);
 
     h.shared.feedback.lock().unwrap().push(HudCue {
         generation_id: 0,
         seq: 1,
         at: Instant::now(),
-        kind: HudCueKind::Partial("hello".into()),
+        kind: HudCueKind::Voice(Some(VoiceLine::draft(0, 1, None))),
     });
     h.poll().unwrap();
     let start = h.windows.frames.len();
@@ -156,13 +177,13 @@ async fn active_helmet_frames_never_upload_canvas_or_exceed_24_fps() {
     }
     assert_eq!(h.chrome.motion.state, CompanionState::Listening);
     assert!((20..=24).contains(&(h.windows.frames.len() - start)));
-    assert_eq!(h.windows.canvases, 1);
+    assert_eq!(h.windows.canvases, 0);
 
     h.shared.feedback.lock().unwrap().push(HudCue {
         generation_id: 0,
         seq: 2,
         at: Instant::now(),
-        kind: HudCueKind::Partial(String::new()),
+        kind: HudCueKind::Voice(None),
     });
     advance(companion::CADENCE).await;
     h.poll().unwrap();
@@ -177,7 +198,7 @@ async fn active_helmet_frames_never_upload_canvas_or_exceed_24_fps() {
     for times in h.windows.frames.windows(2) {
         assert!(times[1] - times[0] >= Duration::from_secs_f64(1. / 24.));
     }
-    assert_eq!(h.windows.canvases, 1);
+    assert_eq!(h.windows.canvases, 0);
     assert_eq!(h.pill.unwrap().width(), 96);
 }
 
@@ -204,11 +225,11 @@ async fn paused_helmet_is_static_and_distinct_from_ready() {
         paused.poll().unwrap();
     }
     assert_eq!(paused.windows.frames.len(), count);
-    assert_eq!(paused.windows.canvases, 1);
+    assert_eq!(paused.windows.canvases, 0);
 }
 
 #[tokio::test(start_paused = true)]
-async fn drag_never_toggles_or_resumes_and_review_disables_drag() {
+async fn drag_never_toggles_or_resumes_and_handoff_closes_panel() {
     let mut h = hud(PillState::Paused);
     let mut events = h.events.stream();
     let mut actions = h.shared.actions.stream();
@@ -232,15 +253,19 @@ async fn drag_never_toggles_or_resumes_and_review_disables_drag() {
     h.poll().unwrap();
     assert!(h.windows.panel);
     assert!(events.next().now_or_never().is_none());
-    let mut scene = h.scene.clone().unwrap();
-    scene.pill = PillState::Reviewing(ReviewPrompt {
-        review_id: 1,
-        presentation_id: 1,
-        details: ReviewDetails::from_summary("Review"),
-        deadline: Instant::now() + Duration::from_secs(5),
-    });
-    h.present_context(scene, Some(HudContext::default()))
-        .unwrap();
+    let scene = h.scene.clone().unwrap();
+    h.present_context(
+        scene,
+        Some(HudContext {
+            handoff: Some(crate::control::HandoffStatus {
+                app_scope: crate::control::AppScope::Unrestricted,
+                local_resume_required: true,
+                handoff_ready: Some(false),
+            }),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
     assert!(!h.windows.panel);
     h.windows
         .inputs
@@ -280,7 +305,7 @@ async fn acting_tracks_the_target_and_retires_without_showing_done() {
         let p = h.pill.as_ref().unwrap();
         let eye = if x < -48 { 37 } else { 45 };
         assert_eq!(p.pixel(eye, 50).unwrap().red(), 244);
-        assert_eq!(h.windows.canvases, 1);
+        assert_eq!(h.windows.canvases, 0);
     }
     advance(Duration::from_secs(2)).await;
     h.poll().unwrap();
@@ -398,9 +423,6 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
             let (lock, _) = &*self.state;
             lock.lock().unwrap().wake_cb = Some(wake);
         }
-        fn supports_confirmation(&self) -> bool {
-            false
-        }
         fn workspace(&self) -> ResultOf<Rect> {
             Ok(SCREEN)
         }
@@ -448,9 +470,9 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
     let overlay = NativeOverlay::start(
         move || Ok(WakeSurfaces { state: clone }),
         HudOptions::default(),
+        false,
     )
     .unwrap();
-    assert!(!overlay.supports_confirmation());
     assert!(overlay.is_visible_surface());
     {
         let (lock, cvar) = &*state;
@@ -488,6 +510,108 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
         }
     }
     drop(overlay);
+}
+
+#[tokio::test(start_paused = true)]
+async fn identical_replacement_rejects_the_previous_down_without_losing_stop() {
+    let mut h = hud(PillState::Ready);
+    h.request(Command::Style(HudStyle::Pill)).unwrap();
+    let mut actions = h.shared.actions.stream();
+    let mut events = h.events.stream();
+    let captured = Instant::now();
+    let face = h.layout.as_ref().unwrap();
+    let (x, y) = (face.bounds.x + 44, face.bounds.y + 22);
+    let stop = face.stop.unwrap();
+    advance(Duration::from_millis(1)).await;
+    h.present_context(
+        h.scene.clone().unwrap(),
+        Some(HudContext {
+            generation_id: 1,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    h.windows.inputs = vec![
+        UiInput::Click(44, 22, InputSource::Physical, captured),
+        UiInput::Press(x, y),
+        UiInput::Release(-750, 500),
+        UiInput::Click(stop.x + 5, stop.y + 5, InputSource::Physical, captured),
+    ];
+    h.poll().unwrap();
+    assert!(actions.next().now_or_never().is_none());
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn replaced_or_unfocused_pill_drops_queued_hits_but_stop_survives() {
+    let mut h = hud(PillState::Ready);
+    h.request(Command::Style(HudStyle::Pill)).unwrap();
+    let mut actions = h.shared.actions.stream();
+    let mut events = h.events.stream();
+    let layout = h.layout.as_ref().unwrap();
+    let (x, y) = (layout.bounds.x + 44, layout.bounds.y + 22);
+    let stop = layout.stop.unwrap();
+    for cancel in [UiInput::FocusLost, UiInput::Redraw] {
+        h.windows.inputs = vec![
+            UiInput::Press(x, y),
+            UiInput::Motion(-750, 500),
+            cancel,
+            UiInput::Release(-750, 500),
+            UiInput::Click(44, 22, InputSource::Physical, Instant::now()),
+            UiInput::Press(x, y),
+            UiInput::Release(-750, 500),
+        ];
+        h.poll().unwrap();
+        assert!(actions.next().now_or_never().is_none());
+        assert!(!h.windows.panel);
+    }
+    h.shared.minimum_generation.store(1, Ordering::Release);
+    h.windows.inputs.push(UiInput::PillClick(44, 22));
+    h.poll().unwrap();
+    assert!(!h.windows.panel);
+    h.windows
+        .inputs
+        .push(UiInput::PillClick(stop.x + 5, stop.y + 5));
+    h.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn clearing_speech_after_a_drag_keeps_the_docked_stop_in_place() {
+    let mut h = hud(PillState::Listening);
+    h.request(Command::Style(HudStyle::Pill)).unwrap();
+    let partial = |h: &mut Hud<Display>, seq, text: &str| {
+        h.shared.feedback.lock().unwrap().push(HudCue {
+            generation_id: 0,
+            seq,
+            at: Instant::now(),
+            kind: HudCueKind::Voice(
+                (!text.is_empty()).then(|| VoiceLine::draft(0, seq, Some(text))),
+            ),
+        });
+        h.poll().unwrap();
+    };
+    partial(&mut h, 1, "open the calendar");
+    advance(SPEECH_EXPANSION).await;
+    h.poll().unwrap();
+    let b = h.layout.as_ref().unwrap().bounds;
+    assert_eq!(b.width, 448);
+    h.windows.inputs = vec![
+        UiInput::Press(b.x + 44, b.y + 22),
+        UiInput::Release(-760, 500),
+    ];
+    h.poll().unwrap();
+    let docked = h.displayed.unwrap().stop.unwrap().1;
+    partial(&mut h, 2, "");
+    assert_eq!(h.displayed.unwrap().stop.unwrap().1, docked);
 }
 
 #[tokio::test(start_paused = true)]

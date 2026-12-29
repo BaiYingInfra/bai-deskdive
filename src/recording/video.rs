@@ -37,6 +37,8 @@ struct Coordinator {
 }
 
 struct Active {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    _voice: crate::overlay::VoiceGuard,
     session: Box<dyn ActiveRecordingSession>,
     file: RecordingFile,
     started: Instant,
@@ -95,11 +97,17 @@ impl ControllerInner {
 
     pub(crate) fn update_settings(&self, settings: RecordingSettings) {
         *self.worker.settings.lock().unwrap() = settings.clone();
-        self.worker.status.send_modify(|status| {
-            if !status.is_active() {
-                status.output_dir = settings.resolved_dir().map(|p| p.display().to_string());
-                status.include_hud = settings.include_hud;
+        self.worker.status.send_if_modified(|status| {
+            if status.is_active() {
+                return false;
             }
+            let dir = settings.resolved_dir().map(|p| p.display().to_string());
+            if status.output_dir == dir && status.include_hud == settings.include_hud {
+                return false;
+            }
+            status.output_dir = dir;
+            status.include_hud = settings.include_hud;
+            true
         });
     }
 
@@ -177,7 +185,8 @@ impl Coordinator {
                     }
                     let elapsed = active.started.elapsed().as_secs();
                     tick = Duration::from_secs(elapsed + 1);
-                    self.status.send_modify(|s| s.elapsed_secs = Some(elapsed));
+                    self.status
+                        .send_if_modified(|s| s.elapsed_secs.replace(elapsed) != Some(elapsed));
                 }
             }
         }
@@ -191,6 +200,8 @@ impl Coordinator {
             settings: settings.clone(),
             monitor_id: self.monitor_id.clone(),
         };
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let voice = crate::overlay::VoiceGuard::acquire()?;
         let session = self
             .backend
             .start(
@@ -203,7 +214,15 @@ impl Coordinator {
                 self.unsubscribe();
                 let _ = fs::remove_file(file.temp_path());
             })?;
-        self.status.send_modify(|s| {
+        self.status.send_if_modified(|s| {
+            let dir = settings.resolved_dir().map(|p| p.display().to_string());
+            if s.is_active()
+                && s.elapsed_secs == Some(0)
+                && s.output_dir == dir
+                && s.include_hud == settings.include_hud
+            {
+                return false;
+            }
             if !s.is_active() {
                 s.state = State::Recording;
                 s.encoder = Some(encoder);
@@ -212,10 +231,13 @@ impl Coordinator {
                 s.error_detail = None;
             }
             s.elapsed_secs = Some(0);
-            s.output_dir = settings.resolved_dir().map(|p| p.display().to_string());
+            s.output_dir = dir;
             s.include_hud = settings.include_hud;
+            true
         });
         Ok(Active {
+            #[cfg(not(any(windows, target_os = "macos")))]
+            _voice: voice,
             session,
             file,
             started: Instant::now(),
@@ -229,17 +251,26 @@ impl Coordinator {
     }
 
     fn fail(&self, error: &RecordingError) {
-        self.status.send_modify(|s| {
-            s.state = match error.code {
+        self.status.send_if_modified(|s| {
+            let state = match error.code {
                 Code::Unavailable
                 | Code::NoFfmpeg
                 | Code::CleanUnsupported
                 | Code::PermissionDenied => State::Unavailable,
                 _ => State::Failed,
             };
+            if s.state == state
+                && s.elapsed_secs.is_none()
+                && s.error_code == Some(error.code)
+                && s.error_detail.as_ref() == Some(&error.detail)
+            {
+                return false;
+            }
+            s.state = state;
             s.elapsed_secs = None;
             s.error_code = Some(error.code);
             s.error_detail = Some(error.detail.clone());
+            true
         });
     }
 
@@ -257,7 +288,13 @@ impl Coordinator {
         self.status.send_modify(|s| s.state = State::Stopping);
         self.unsubscribe();
         let outcome = active.session.stop();
-        let file = if outcome.is_ok() {
+        // Windows signals ready only after writing a frame and returns
+        // CleanUnsupported on a later loss only if the writer finalized.
+        let clean_prefix = !self.status.borrow().include_hud
+            && outcome
+                .as_ref()
+                .is_err_and(|e| e.code == Code::CleanUnsupported);
+        let file = if outcome.is_ok() || clean_prefix {
             Some(active.file.finalize().inspect_err(|e| self.fail(e))?)
         } else {
             let _ = fs::remove_file(active.file.temp_path());

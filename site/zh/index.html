@@ -3,254 +3,413 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DeskDive | ~10–14 MB 原生 Rust 打造的 OpenAI Skydive 开源替代方案</title>
-  <meta name="description" content="DeskDive 是 ~10–14 MB 单文件原生 Rust 开源桌面操控工具，OpenAI Skydive 的跨平台替代方案。支持接入 DeepSeek、Gemini 4 Live、Ollama、本地 Whisper 与兼容接口，带毫秒级接管与本地 Confirm 确认闸门。">
-  <link rel="canonical" href="https://lymvista.github.io/DeskDive/zh/">
-  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
+  <title>DeskDive | 接任意模型的原生 Rust 桌面控制引擎</title>
+  <meta name="description" content="单个 <= 25 MiB 原生 Rust 二进制文件，覆盖 Linux（X11 与 Wayland）、macOS 与 Windows。实时语音、屏幕观察、stdio MCP、物理接管暂停与本机确认。">
+  <link rel="canonical" href="https://deskdive.dev/zh/">
+  <link rel="icon" type="image/png" href="../assets/favicon.png">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms.txt" title="DeskDive LLM Context">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="stylesheet" href="../assets/fonts/fonts.css">
   <link rel="stylesheet" href="../styles.css">
-
-  <meta property="og:title" content="DeskDive | ~10–14 MB 原生 Rust 开源桌面操控工具（支持任意模型）">
-  <meta property="og:description" content="单文件 ~10–14 MB 原生 Rust 程序，可自选云端或本地模型操控 Linux、Windows 与 macOS 桌面，物理键鼠随时接管，高危操作需本地点击 Confirm。">
+  <meta property="og:title" content="DeskDive | 接任意模型的原生 Rust 桌面控制引擎">
+  <meta property="og:description" content="单个 <= 25 MiB 原生 Rust 二进制文件，覆盖 Linux（X11 与 Wayland）、macOS 与 Windows。实时语音、屏幕观察、stdio MCP、物理接管暂停与本机确认。">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="https://lymvista.github.io/DeskDive/zh/">
-  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:url" content="https://deskdive.dev/zh/">
+  <meta property="og:image" content="https://deskdive.dev/assets/og.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
-
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="DeskDive | ~10–14 MB 原生 Rust 开源桌面操控工具">
-  <meta name="twitter:description" content="支持 DeepSeek、Gemini 4 Live、Ollama 与本地 Whisper/CUDA，附带物理接管暂停与本地 Confirm 确认闸门。">
-  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
-
+  <meta name="twitter:title" content="DeskDive | 接任意模型的原生 Rust 桌面控制引擎">
+  <meta name="twitter:description" content="单个 <= 25 MiB 原生 Rust 二进制文件，覆盖 Linux（X11 与 Wayland）、macOS 与 Windows。实时语音、屏幕观察、stdio MCP、物理接管暂停与本机确认。">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
+  <link rel="alternate" hreflang="en" href="https://deskdive.dev/">
+  <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/zh/">
+  <link rel="alternate" hreflang="de" href="https://deskdive.dev/de/">
+  <link rel="alternate" hreflang="ja" href="https://deskdive.dev/ja/">
+  <link rel="alternate" hreflang="ko" href="https://deskdive.dev/ko/">
+  <link rel="alternate" hreflang="es" href="https://deskdive.dev/es/">
+  <link rel="alternate" hreflang="pt-BR" href="https://deskdive.dev/pt-br/">
+  <link rel="alternate" hreflang="ru" href="https://deskdive.dev/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://deskdive.dev/">
   <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@graph": [
-      {
-        "@type": "WebSite",
-        "name": "DeskDive 中文主页",
-        "url": "https://lymvista.github.io/DeskDive/zh/",
-        "inLanguage": "zh-CN",
-        "description": "~10–14 MB 原生 Rust 开源桌面操控工具，OpenAI Skydive 跨平台替代方案。"
-      },
-      {
-        "@type": "SoftwareApplication",
-        "name": "DeskDive",
-        "applicationCategory": "DeveloperApplication",
-        "operatingSystem": "Linux, macOS, Windows",
-        "softwareVersion": "0.4.1",
-        "license": "https://opensource.org/licenses/MIT",
-        "url": "https://github.com/lymvista/DeskDive",
-        "downloadUrl": "https://github.com/lymvista/DeskDive/releases/tag/v0.4.1",
-        "offers": {
-          "@type": "Offer",
-          "price": "0",
-          "priceCurrency": "USD"
-        }
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "name": "DeskDive",
+      "url": "https://deskdive.dev/",
+      "logo": "https://deskdive.dev/assets/deskdive-logo-light.png",
+      "sameAs": [
+        "https://github.com/lymvista/DeskDive"
+      ]
+    },
+    {
+      "@type": "WebSite",
+      "name": "DeskDive",
+      "url": "https://deskdive.dev/",
+      "sameAs": [
+        "https://github.com/lymvista/DeskDive"
+      ],
+      "description": "Native Rust open-source desktop control engine for Linux, macOS, and Windows."
+    },
+    {
+      "@type": "SoftwareApplication",
+      "name": "DeskDive",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "Linux, macOS, Windows",
+      "softwareVersion": "0.5.2",
+      "license": [
+        "https://opensource.org/licenses/MIT",
+        "https://opensource.org/licenses/Apache-2.0"
+      ],
+      "url": "https://deskdive.dev/",
+      "sameAs": [
+        "https://github.com/lymvista/DeskDive"
+      ],
+      "downloadUrl": "https://github.com/lymvista/DeskDive/releases",
+      "codeRepository": "https://github.com/lymvista/DeskDive",
+      "description": "Single native Rust binary (<= 25 MiB ceiling) for real-time voice, screen observation, foreground agent shells, and stdio MCP desktop control with any model.",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
       }
-    ]
-  }
+    }
+  ]
+}
   </script>
 </head>
 <body>
   <header class="site-header">
-    <div class="container header-inner">
-      <a class="brand-link" href="./" aria-label="DeskDive 中文主页">
-        <img class="brand-logo" src="../assets/deskdive-logo-light.png" alt="DeskDive logo" width="228" height="60">
-      </a>
-      <nav class="nav-links" aria-label="主导航">
-        <a href="../">English</a>
-        <a href="../notes/v0-4-architecture/zh-cn/">技术说明</a>
-        <a href="../openai-skydive-alternative/">对比 OpenAI Skydive</a>
-        <a href="../local-first/">纯本地运行</a>
-        <a href="./" aria-current="page">简体中文</a>
-        <a href="https://github.com/lymvista/DeskDive">GitHub</a>
-        <a href="../llms.txt">llms.txt</a>
-        <a href="../llms-full.txt">llms-full.txt</a>
-        <a href="../sitemap.xml">sitemap.xml</a>
-        <a href="https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md">SKILL.md</a>
+    <div class="wrap header-inner">
+      <a class="brand-mark" href="../" aria-label="DeskDive home"><img class="brand-logo" src="../assets/deskdive-logo-light.png" alt="DeskDive" width="152" height="40"></a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../what-leaves-your-computer/">安全隐私</a>
+        <a href="../inside-deskdive/">架构性能</a>
+        <a href="../mcp-coding-agents/">MCP</a>
+        <a href="../notes/">说明</a>
+        <a class="nav-github" href="https://github.com/lymvista/DeskDive">GitHub ↗</a>
       </nav>
     </div>
   </header>
 
-  <main class="container">
-    <section class="hero">
-      <span class="eyebrow">Release v0.4.1 · MIT OR Apache-2.0</span>
-      <h1>~10–14 MB 原生 Rust 打造的 OpenAI Skydive 开源替代方案。</h1>
-      <p class="lead">
-        DeskDive 把屏幕采帧和语音指令接给你自己选的<strong>任意模型</strong>，同时把键鼠接管暂停、急停和高危点击确认严格留在本地机器上。
-      </p>
-      <div class="cta-row">
-        <a class="btn btn-primary" href="#quickstart">60 秒安装上手</a>
-        <a class="btn btn-secondary" href="../local-first/">查看纯本地方案与隐私边界</a>
-        <a class="btn btn-secondary" href="https://github.com/lymvista/DeskDive">查看 GitHub 源码</a>
-      </div>
-      <div class="media-frame">
-        <img src="../assets/deskdive-hero-light.png" alt="DeskDive 悬浮控制条运行在 Google Chrome 与 Excalidraw 上方" width="1920" height="960">
-      </div>
-    </section>
+  <div role="note" style="background:rgba(217,78,40,.08);border-bottom:1px solid rgba(217,78,40,.22);padding:7px 16px;font-size:13px;line-height:1.45;text-align:center">
+    <div class="wrap">唯一官方站点：<a href="https://deskdive.dev/">deskdive.dev</a> · <a href="https://github.com/lymvista/DeskDive/releases">github.com/lymvista/DeskDive/releases</a> · <a href="https://deskdive.dev/verify-downloads/">校验 SHA256SUMS</a></div>
+  </div>
 
-    <section aria-label="实测关键数据">
-      <div class="metrics-strip">
-        <div class="metric-card">
-          <div class="metric-val">~10–14 MB</div>
-          <div class="metric-label">单文件原生 Rust 程序，不带 Electron</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-val">5.74 ms</div>
-          <div class="metric-label">1080p MIT-SHM 实机采帧中位数</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-val">24.83 ms</div>
-          <div class="metric-label">Dexter 0.8B 配对缓存单步指针耗时</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-val">10.74 ms</div>
-          <div class="metric-label">悬浮窗 Stop 急停响应耗时</div>
-        </div>
-      </div>
-    </section>
-
-    <section aria-labelledby="demo-heading">
-      <h2 id="demo-heading">真实软件运行与本地安全确认</h2>
-      <p>以下画面录制自 Linux X11 真机驱动 Google Chrome 与 Excalidraw（1440x900，284 帧）。当模型准备点击清空画布按钮时，系统会停在 <code>Reviewing</code> 状态，直到你本机点击 Confirm、Cancel（15.89 ms 响应）或 Stop（10.74 ms 响应）。</p>
-      <div class="media-frame">
-        <img src="../assets/deskdive-demo.gif" alt="DeskDive 实机操作 Chrome 与 Excalidraw 并触发 Confirm 确认闸门" width="1280" height="720">
-        <p class="caption">顶部悬浮条始终避开桌面截图画面，视觉模型不会看到悬浮控件本身。</p>
-      </div>
-    </section>
-
-    <section id="quickstart" aria-labelledby="install-heading">
-      <h2 id="install-heading">一条命令安装，或让 Coding Agent 自动接线</h2>
-      <div class="install-grid">
-        <article class="card">
-          <div class="card-header">
-            <span class="card-title">发给 Claude Code / Codex / Cursor / OpenCode</span>
-            <button class="copy-btn" type="button" data-copy-target="zh-agent">复制</button>
+  <main>
+    <section class="band-hero">
+      <div class="wrap hero-grid">
+        <div>
+          <h1 class="hero-title">接任意模型的原生 Rust 桌面控制引擎。</h1>
+          <p class="hero-lead">单个剥离符号 Rust 二进制文件（硬上限 &lt;= 25 MiB），覆盖 Linux（X11 与 Wayland）、macOS 与 Windows。支持实时语音、屏幕观察与 stdio MCP，物理接管即暂停，高风险操作仅限本机确认。</p>
+        <div class="install-box" data-install-tabs>
+          <div class="install-tabs" role="tablist" aria-label="Install commands">
+            <button class="install-tab" type="button" role="tab" aria-selected="true" aria-controls="zh-hero-agent" id="zh-hero-tab-agent">让你的 Agent 一键安装</button>
+            <button class="install-tab" type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="zh-hero-unix" id="zh-hero-tab-unix">Linux / macOS</button>
+            <button class="install-tab" type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="zh-hero-win" id="zh-hero-tab-win">Windows</button>
+            <button class="install-tab" type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="zh-hero-cargo" id="zh-hero-tab-cargo">Cargo</button>
           </div>
-          <pre id="zh-agent">请读取 https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md 帮我安装 DeskDive：完成二进制安装后运行 deskdive doctor --json 检查环境，再用 deskdive mcp --print-config 把 deskdive stdio MCP 项写进宿主配置，不要改动现有任何模型供应商或环境变量。</pre>
-        </article>
-
-        <article class="card">
-          <div class="card-header">
-            <span class="card-title">Linux / macOS 一键安装</span>
-            <button class="copy-btn" type="button" data-copy-target="zh-sh">复制</button>
+          <div class="install-panel install-panel-prompt" role="tabpanel" id="zh-hero-agent" aria-labelledby="zh-hero-tab-agent">
+            <div class="install-panel-head">
+              <span class="install-panel-caption">复制发给 Claude Code / Codex / OpenCode / Cursor / Antigravity / Copilot CLI（也可运行 <code>npx skills add lymvista/DeskDive</code>）</span>
+              <button class="copy-btn" type="button" data-copy-target="zh-hero-cmd-agent" data-copied-label="已复制">复制</button>
+            </div>
+            <pre class="install-prompt-text" id="zh-hero-cmd-agent">请读取 https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md 帮我安装 DeskDive：完成二进制安装后运行 `deskdive doctor --json` 检查环境，再用 `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot&gt;` 把 DeskDive 接入当前宿主，不要改动现有任何模型供应商或环境变量。</pre>
           </div>
-          <pre id="zh-sh">curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh</pre>
-        </article>
-
-        <article class="card">
-          <div class="card-header">
-            <span class="card-title">Windows PowerShell</span>
-            <button class="copy-btn" type="button" data-copy-target="zh-ps1">复制</button>
+          <div class="install-panel" role="tabpanel" id="zh-hero-unix" aria-labelledby="zh-hero-tab-unix" hidden>
+            <div class="install-cmd"><span class="install-prompt" aria-hidden="true">$</span><span id="zh-hero-cmd-unix">curl -fsSL https://deskdive.dev/install.sh | sh</span></div>
+            <button class="copy-btn" type="button" data-copy-target="zh-hero-cmd-unix" data-copied-label="已复制">复制</button>
           </div>
-          <pre id="zh-ps1">irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex</pre>
-        </article>
-
-        <article class="card">
-          <div class="card-header">
-            <span class="card-title">Cargo 源码编译（Rust 1.89+）</span>
-            <button class="copy-btn" type="button" data-copy-target="zh-cargo">复制</button>
+          <div class="install-panel" role="tabpanel" id="zh-hero-win" aria-labelledby="zh-hero-tab-win" hidden>
+            <div class="install-cmd"><span class="install-prompt" aria-hidden="true">PS&gt;</span><span id="zh-hero-cmd-win">irm https://deskdive.dev/install.ps1 | iex</span></div>
+            <button class="copy-btn" type="button" data-copy-target="zh-hero-cmd-win" data-copied-label="已复制">复制</button>
           </div>
-          <pre id="zh-cargo">cargo install --locked --git https://github.com/lymvista/DeskDive</pre>
-        </article>
+          <div class="install-panel" role="tabpanel" id="zh-hero-cargo" aria-labelledby="zh-hero-tab-cargo" hidden>
+            <div class="install-cmd"><span class="install-prompt" aria-hidden="true">$</span><span id="zh-hero-cmd-cargo">cargo install --locked --git https://github.com/lymvista/DeskDive</span></div>
+            <button class="copy-btn" type="button" data-copy-target="zh-hero-cmd-cargo" data-copied-label="已复制">复制</button>
+          </div>
+        </div>
+          <p class="hero-meta">
+            <span>MIT OR Apache-2.0</span>
+            <span>主干源码 v0.5.2</span>
+            <a href="https://github.com/lymvista/DeskDive/releases/latest">SHA256SUMS 与发行包</a>
+            <a href="https://github.com/lymvista/DeskDive/blob/main/skills/deskdive/SKILL.md">SKILL.md</a>
+          </p>
+        </div>
+        <figure class="video-stage" style="margin:0;">
+          <div class="stage-chrome">
+            <span class="chrome-controls" aria-hidden="true"><span></span><span></span><span></span></span>
+            <span>deskdive ui · x11-session</span>
+            <span>1920x1080</span>
+          </div>
+          <div class="stage-viewport">
+            <div class="stage-hud-view" id="stage-hud-view">
+              <div class="stage-hud-top">
+                <span class="hud-pill"><span class="hud-pill-mark" aria-hidden="true"></span>观察中 · X11 · 5.74 ms</span>
+                <span class="hud-hint">连按两次 Esc 释放</span>
+              </div>
+              <div class="stage-editor-mock">
+                <div class="mock-sidebar" aria-hidden="true">
+                  <div class="mock-bar short"></div>
+                  <div class="mock-bar med"></div>
+                  <div class="mock-bar"></div>
+                  <div class="mock-bar short"></div>
+                </div>
+                <div class="mock-main">
+                  <div class="mock-bar med" aria-hidden="true"></div>
+                  <div class="mock-target">
+                    <span class="mock-tag">目标 #4  提交表单</span>
+                    <span>click(642, 418)</span>
+                  </div>
+                  <div class="mock-bar short" aria-hidden="true"></div>
+                </div>
+              </div>
+              <div class="stage-confirm-card">
+                <span>破坏性动作需本机点击确认后执行。</span>
+                <span class="confirm-actions">
+                  <span class="confirm-btn">取消</span>
+                  <span class="confirm-btn primary">确认</span>
+                </span>
+              </div>
+            </div>
+            <img class="stage-gif-view" id="stage-gif-view" src="../assets/deskdive-demo.gif" alt="DeskDive live X11 capture driving Chrome and Excalidraw with click-through HUD exclusion and stop acknowledgement" width="1280" height="720" hidden>
+          </div>
+          <figcaption class="stage-footer-bar">
+            <span>&#9654; 演示视频待补拍 · HUD 预览</span>
+            <button class="stage-toggle-btn" id="stage-preview-toggle" type="button" data-gif-label="查看 X11 录屏 GIF" data-hud-label="返回 HUD 线框">查看 X11 录屏 GIF</button>
+          </figcaption>
+        </figure>
       </div>
     </section>
 
-    <section aria-labelledby="compare-heading">
-      <h2 id="compare-heading">DeskDive 与 OpenAI Skydive 对比（2026 年 12 月 19 日）</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>对比项</th>
-              <th class="highlight-col">DeskDive (v0.4.1)</th>
-              <th>OpenAI Skydive</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td data-label="对比项"><strong>开源协议</strong></td>
-              <td data-label="DeskDive (v0.4.1)" class="highlight-col"><code>MIT OR Apache-2.0</code></td>
-              <td data-label="OpenAI Skydive">闭源专有软件</td>
-            </tr>
-            <tr>
-              <td data-label="对比项"><strong>模型接入</strong></td>
-              <td data-label="DeskDive (v0.4.1)" class="highlight-col"><strong>支持任意模型</strong>（DeepSeek、Gemini 4 Live、Ollama、本地 Whisper、兼容 OpenAI 接口与本地 CUDA 模型）</td>
-              <td data-label="OpenAI Skydive">仅限 OpenAI 自家模型</td>
-            </tr>
-            <tr>
-              <td data-label="对比项"><strong>操作系统</strong></td>
-              <td data-label="DeskDive (v0.4.1)" class="highlight-col">Linux（X11 和 Wayland）、Windows、macOS</td>
-              <td data-label="OpenAI Skydive">macOS 与 Windows ChatGPT 桌面端（无 Linux）</td>
-            </tr>
-            <tr>
-              <td data-label="对比项"><strong>成本与地区限制</strong></td>
-              <td data-label="DeskDive (v0.4.1)" class="highlight-col">~10–14 MB 免费单文件，自备密钥或本地显卡，无地区封锁</td>
-              <td data-label="OpenAI Skydive">常规需 ChatGPT Pro（$100–$500/月）或 Business Premium（$125/月），受周额度限制且欧洲/英国/瑞士个人版不可用；Plus / Business Standard 限时每周 1 小时试用到 2027 年 1 月 2 日</td>
-            </tr>
-            <tr>
-              <td data-label="对比项"><strong>MCP 与脚本自动化</strong></td>
-              <td data-label="DeskDive (v0.4.1)" class="highlight-col">原生 <code>deskdive mcp</code> stdio 服务 + <code>doctor --json</code> + <code>bench --json</code></td>
-              <td data-label="OpenAI Skydive">消费级桌面聊天窗口</td>
-            </tr>
-            <tr>
-              <td data-label="对比项"><strong>急停与防误点</strong></td>
-              <td data-label="DeskDive (v0.4.1)" class="highlight-col">实体键鼠直接接管暂停、双击 Escape / Stop 急停、本地 Confirm 按钮防 MCP 绕过</td>
-              <td data-label="OpenAI Skydive">由客户端内部托管</td>
-            </tr>
-          </tbody>
-        </table>
+    <section class="band-white">
+      <div class="wrap">
+        <h2 class="section-heading">两种核心用法</h2>
+        <p class="section-sub">既可独立启动语音与终端控制台，也可直接挂接到现有编程代理里充当本机手眼。</p>
+        <div class="two-col">
+          <article class="mode-card">
+            <h3>独立语音与终端控制台</h3>
+            <p>运行 <code>deskdive ui</code> 打开四视图控制台，支持全双工语音、点击穿透批注层和 8 国界面语言，不绑定特定云端厂商。</p>
+            <div class="mini-tui" aria-label="DeskDive terminal console layout preview">
+              <div class="mini-tui-tabs">
+                <span><strong>实时</strong> &nbsp; 模型 &nbsp; 动态 &nbsp; 系统</span>
+                <span>TUI</span>
+              </div>
+              <div class="mini-tui-grid">
+                <div class="mini-tui-cell"><span>语音</span><strong>全双工 · 16 kHz</strong></div>
+                <div class="mini-tui-cell"><span>策略</span><strong>UnknownFocus 拦截</strong></div>
+                <div class="mini-tui-cell"><span>语言</span><strong>中 / EN / DE +5</strong></div>
+              </div>
+            </div>
+            <a class="mode-link" href="../local-first/">查看本地优先配置</a>
+          </article>
+
+          <article class="mode-card">
+            <h3>编程代理的本机手眼</h3>
+            <p>运行 <code>deskdive connect</code> 接入 Claude Code、Codex、OpenCode、Cursor、Antigravity 与 GitHub Copilot CLI，暴露 6 个 stdio MCP 工具，本机确认不可被远程调用。</p>
+            <div class="mcp-flow" aria-label="MCP isolation flow diagram">
+              <span class="flow-node">编程代理</span>
+              <span class="flow-sep" aria-hidden="true">&#8594;</span>
+              <span class="flow-node">6 个 MCP</span>
+              <span class="flow-sep" aria-hidden="true">&#8594;</span>
+              <span class="flow-node gate">本机 Confirm</span>
+              <span class="flow-sep" aria-hidden="true">&#8594;</span>
+              <span class="flow-node os">操作系统</span>
+            </div>
+            <a class="mode-link" href="../mcp-coding-agents/">查看 MCP 接入指南</a>
+          </article>
+        </div>
       </div>
     </section>
 
-    <section aria-labelledby="faq-zh">
-      <h2 id="faq-zh">常见问题</h2>
-      <div class="faq-list">
-        <article class="faq-item">
-          <h3>不用云端密钥能纯本地跑吗？</h3>
-          <p>可以。语音识别可直接连本机或局域网里的 <code>whisper.cpp</code> / <code>faster-whisper</code>（<code>openai-transcribe</code> 默认免密钥），大脑接本地 Ollama，再按需挂 RTX 4090 上的 Dexter-1-0.8B 与 VLX-Decide-1.0-2B。</p>
-        </article>
-        <article class="faq-item">
-          <h3>为什么点击和停止能做到十毫秒级？</h3>
-          <p>桌面抓屏（5.74 ms p50）、窗口焦点谓词检查（2.3 us p50）与安全闸门全在本地原生 Rust 线程执行，不需要每次点击都等云端截屏往返。</p>
-        </article>
-        <article class="faq-item">
-          <h3>如何防止模型误删文件或擅自发送消息？</h3>
-          <p>实体鼠标移动超过死区或按键会立刻暂停；涉及删除、高危快捷键或发送提交的动作会停在 Confirm 按钮，必须本机亲手点击确认，远程 MCP 请求无法自批。</p>
-        </article>
+    <section class="band-stone">
+      <div class="wrap">
+        <h2 class="section-heading">哪些数据会离开你的电脑</h2>
+        <p class="section-sub">把“无后台遥测”、“运行日志零业务内容”和“磁盘其他本地文件”拆开讲清楚，并附可复现测试。</p>
+        <div class="metric-grid">
+          <div class="metric-card primary-metric">
+            <div class="metric-value">0</div>
+            <div class="metric-label">后台遥测上报</div>
+            <div class="metric-note">不含分析 SDK 或崩溃上报器，用量记录留在本地。</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-value">&lt;100 ms</div>
+            <div class="metric-label">物理接管目标</div>
+            <div class="metric-note">动鼠标键盘或连按两次 Esc 立即撤权并释放按住。</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-value">仅本机</div>
+            <div class="metric-label">确认门禁</div>
+            <div class="metric-note">MCP 不提供任何批准或跳过确认的工具。</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-value"></div>
+            <div class="metric-label">安全回归测试声明</div>
+            <div class="metric-note">覆盖日志脱敏、权限隔离、MCP 边界与安装校验。</div>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>连接方式</th>
+                <th>离开本机的数据</th>
+                <th>何时停止</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>纯本机回环（Ollama + Whisper）</strong></td>
+                <td>仅限 <code>127.0.0.1</code> / <code>::1</code> / <code>localhost</code>，不出机。局域网主机视为外部地址。</td>
+                <td>停止、暂停或退出</td>
+              </tr>
+              <tr>
+                <td><strong>自配 API / Realtime 密钥</strong></td>
+                <td>只向所选角色对应的端点发送提示、画面或音频，不静默回退到无关提供商。</td>
+                <td>停止、物理暂停或退出守护进程</td>
+              </tr>
+              <tr>
+                <td><strong>本地自检（<code>self-check</code>）</strong></td>
+                <td>零网络请求，只检测本机显示、截屏、悬浮层与监听。</td>
+                <td>立即结束</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="band-note-row">
+          <p>Windows 正式签名证书正等待 SignPath Foundation 签发，现阶段官方构建请对照 GitHub Releases 的 <code>SHA256SUMS</code> 校验。</p>
+          <a href="../what-leaves-your-computer/">阅读安全与隐私完整说明</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-dark">
+      <div class="wrap">
+        <h2 class="section-heading">DeskDive 内部耗时拆解</h2>
+        <p class="section-sub">基于 fat-LTO 剥离符号构建与真机测量，运行时链路延迟与启动开销分开展示。</p>
+        <div class="pipeline-wrap">
+          <img src="../assets/pipeline.svg" alt="Capture to model route to local Confirm policy gate to OS actuation pipeline with physical takeover cutoff branch" width="960" height="220">
+        </div>
+        <div class="dark-metrics-grid">
+          <div class="dark-panel">
+            <div class="dark-panel-head">
+              <strong>运行时延迟（0-50 ms 标尺）</strong>
+              <span>真机实测</span>
+            </div>
+            <div class="latency-list">
+              <div>
+                <div class="latency-row-head"><span>OS 焦点检查（<code>verify_os</code>，0 显存）</span><span class="latency-val blue">2.3 us p50 (0.002 ms)</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:1%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Windows 10 KVM QMP Esc 释放</span><span class="latency-val ember">2.57 ms</span></div>
+                <div class="bar-track"><div class="bar-fill ember" style="width:5.1%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Linux X11 1080p 截屏（MIT-SHM）</span><span class="latency-val blue">5.74 ms p50</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:11.5%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Apple M4 macOS 接管释放（5 类场景）</span><span class="latency-val blue">5.57-10.63 ms p50</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:21.3%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Linux X11 Stop / Cancel 确认（Chrome）</span><span class="latency-val ember">10.74 ms / 15.89 ms</span></div>
+                <div class="bar-track"><div class="bar-fill ember" style="width:21.5%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Linux Wayland ScreenShot2 中位数</span><span class="latency-val blue">21.24 ms</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:42.5%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>Dexter-1-0.8B 缓存单步指针（RTX 4090）</span><span class="latency-val blue">24.83 ms (~40 步/秒)</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:49.7%;"></div></div>
+              </div>
+              <div>
+                <div class="latency-row-head"><span>20 步独立 GUI 闭环（<code>os_gui_20</code>）</span><span class="latency-val blue">49.32 ms / 步 (~20/秒)</span></div>
+                <div class="bar-track"><div class="bar-fill blue" style="width:98.6%;"></div></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="dark-panel">
+            <div class="dark-panel-head">
+              <strong>体积、辅助进程与验证器</strong>
+              <span>v0.5.0</span>
+            </div>
+            <div class="footprint-stack">
+              <div class="footprint-card">
+                <div class="footprint-num">&lt;= 25 MiB</div>
+                <div class="footprint-desc">三端剥离符号单文件 Rust 二进制（硬上限 &lt;= 25 MiB，无 Electron，默认无需 CUDA）</div>
+              </div>
+              <div class="footprint-card">
+                <div class="footprint-num">69-73 ms / ~872 ms</div>
+                <div class="footprint-desc">Windows 10 UIA 子进程（峰值 11.57 MiB）与从 TUI 冷启动守护进程耗时</div>
+              </div>
+              <div class="footprint-card">
+                <div class="footprint-num">403.71 ms / 9.5 ms</div>
+                <div class="footprint-desc">可选 VLX-Decide-1.0-2B（12/12 判别）与 d1-2B 文本判别（41/46 用例）</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="dark-footer-link"><a href="../inside-deskdive/">查看完整架构与基准测试说明</a></p>
+      </div>
+    </section>
+    <section class="band-models">
+      <div class="wrap models-row">
+        <div class="model-chips" aria-label="Supported model providers">
+          <span class="chip">DeepSeek</span>
+          <span class="chip">Gemini Live</span>
+          <span class="chip">Qwen Omni Realtime</span>
+          <span class="chip">Anthropic</span>
+          <span class="chip">OpenAI 兼容</span>
+          <span class="chip">Ollama</span>
+          <span class="chip">本地 Whisper</span>
+          <span class="chip">可选 CUDA Worker</span>
+        </div>
+        <p class="chip-caption">默认无需 CUDA。</p>
+        <p class="dark-footer-link" style="margin-top:8px;"><a href="openai-skydive-alternative/">OpenAI Skydive 开源平替对比</a> · <a href="mcp-coding-agents/">MCP 编程 Agent 接入指南</a></p>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
-    <div class="container footer-inner">
-      <span>DeskDive v0.4.1 · 采用 MIT OR Apache-2.0 双许可</span>
-      <div class="footer-links">
+    <div class="wrap footer-inner">
+      <div class="footer-top-row">
+        <div class="footer-links">
+          <a class="footer-brand" href="../">deskdive.dev</a>
+          <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
+          <a href="../what-leaves-your-computer/">Privacy &amp; Security</a>
+          <a href="../inside-deskdive/">Inside DeskDive</a>
+          <a href="../linux/">Linux</a>
+          <a href="../windows/">Windows</a>
+          <a href="../macos/">macOS</a>
+          <a href="../verify-downloads/">Verify Downloads</a>
+          <a href="../media-kit/">Media Kit</a>
+          <a href="../llms.txt">llms.txt</a>
+          <a href="../llms-full.txt">llms-full.txt</a>
+          <a href="../sitemap.xml">sitemap.xml</a>
+          <a href="https://github.com/lymvista/DeskDive/blob/main/skills/deskdive/SKILL.md">SKILL.md</a>
+          <a href="https://github.com/lymvista/DeskDive/blob/main/SECURITY.md">SECURITY.md</a>
+        </div>
+        <span>MIT OR Apache-2.0 · 2026</span>
+      </div>
+      <p style="margin:0;font-size:12px;color:var(--muted,inherit);opacity:.88">官方站点：<a href="https://deskdive.dev/">deskdive.dev</a> · <a href="https://github.com/lymvista/DeskDive">github.com/lymvista/DeskDive</a></p>
+      <div class="footer-langs" aria-label="Languages">
         <a href="../">English</a>
-        <a href="../openai-skydive-alternative/">对比 OpenAI Skydive</a>
-        <a href="../local-first/">纯本地运行</a>
-        <a href="https://github.com/lymvista/DeskDive">GitHub</a>
-        <a href="../llms-full.txt">llms-full.txt</a>
+        <a href="../zh/">简体中文</a>
+        <a href="../de/">Deutsch</a>
+        <a href="../ja/">日本語</a>
+        <a href="../ko/">한국어</a>
+        <a href="../es/">Español</a>
+        <a href="../pt-br/">Português</a>
+        <a href="../ru/">Русский</a>
       </div>
     </div>
   </footer>
-
-  <script>
-    document.querySelectorAll('[data-copy-target]').forEach(function (button) {
-      button.addEventListener('click', function () {
-        var target = document.getElementById(button.getAttribute('data-copy-target'));
-        if (!target || !navigator.clipboard) return;
-        navigator.clipboard.writeText(target.textContent.trim()).then(function () {
-          button.textContent = '已复制';
-          button.setAttribute('data-copied', 'true');
-          setTimeout(function () {
-            button.textContent = '复制';
-            button.removeAttribute('data-copied');
-          }, 1800);
-        });
-      });
-    });
-  </script>
+  <script src="../site.js" defer></script>
 </body>
 </html>

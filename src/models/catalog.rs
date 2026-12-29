@@ -5,8 +5,11 @@ use std::sync::{Arc, Mutex};
 use url::Url;
 
 use crate::{
-    config::{AppConfig, ProviderConfig, QwenRegion, RoleRoute},
-    models::{BudgetGuard, ModelError, brain::Usage},
+    config::{AppConfig, ProviderConfig, PublicHttpHeaders, QwenRegion, RoleRoute},
+    models::{
+        AudioFormat, BudgetGuard, CapabilityDeclaration, ModelError, StructuredTools,
+        TurnDiscipline, UsageOrigin, VisionInput, brain::Usage,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,13 +50,13 @@ impl EnginePresetId {
             "anthropic" => Self::Anthropic,
             "deepseek" | "deepseek-chat" => Self::DeepSeek,
             "cerebras" => Self::Cerebras,
-            "gemini" | "gemini-live" | "gemini-http" => Self::Gemini,
+            "gemini" | "gemini-live" | "gemini-http" | "gemini-decisions" => Self::Gemini,
             "qwen" | "qwen-omni-realtime" => Self::Qwen,
             "ollama" => Self::Ollama,
             "vllm" => Self::Vllm,
-            "vllm-omni" => Self::VllmOmni,
+            "vllm-omni" | "vllm-omni-realtime" => Self::VllmOmni,
             "sglang" => Self::Sglang,
-            "sglang-omni" => Self::SglangOmni,
+            "sglang-omni" | "sglang-omni-realtime" => Self::SglangOmni,
             "seppia" => Self::Seppia,
             "strata" => Self::Strata,
             "llama.cpp" | "llama-cpp" | "llamacpp" => Self::LlamaCpp,
@@ -117,7 +120,10 @@ pub enum WireProtocol {
     AnthropicMessages,
     GeminiHttp,
     GeminiLive,
+    GeminiDecisions,
     DashScopeRealtime,
+    VllmOmniRealtime,
+    SglangOmniRealtime,
     OllamaChat,
     SystemOne,
     LegacyVlx,
@@ -145,7 +151,10 @@ impl WireProtocol {
             "anthropic" | "anthropic-messages" => Some(Self::AnthropicMessages),
             "gemini-http" => Some(Self::GeminiHttp),
             "gemini-live" => Some(Self::GeminiLive),
+            "gemini-decisions" => Some(Self::GeminiDecisions),
             "dashscope-realtime" | "qwen-omni-realtime" => Some(Self::DashScopeRealtime),
+            "vllm-omni-realtime" => Some(Self::VllmOmniRealtime),
+            "sglang-omni-realtime" => Some(Self::SglangOmniRealtime),
             "ollama" | "ollama-chat" => Some(Self::OllamaChat),
             "systemone" => Some(Self::SystemOne),
             "legacy-vlx" | "vlx" | "os_then_vlx" => Some(Self::LegacyVlx),
@@ -165,7 +174,10 @@ impl WireProtocol {
             Self::AnthropicMessages => "anthropic-messages",
             Self::GeminiHttp => "gemini-http",
             Self::GeminiLive => "gemini-live",
+            Self::GeminiDecisions => "gemini-decisions",
             Self::DashScopeRealtime => "dashscope-realtime",
+            Self::VllmOmniRealtime => "vllm-omni-realtime",
+            Self::SglangOmniRealtime => "sglang-omni-realtime",
             Self::OllamaChat => "ollama-chat",
             Self::SystemOne => "systemone",
             Self::LegacyVlx => "legacy-vlx",
@@ -184,7 +196,10 @@ impl WireProtocol {
             Self::AnthropicMessages => "anthropic",
             Self::GeminiHttp => "gemini-http",
             Self::GeminiLive => "gemini-live",
+            Self::GeminiDecisions => "gemini-decisions",
             Self::DashScopeRealtime => "qwen-omni-realtime",
+            Self::VllmOmniRealtime => "vllm-omni-realtime",
+            Self::SglangOmniRealtime => "sglang-omni-realtime",
             Self::OllamaChat => "ollama",
             Self::SystemOne => "systemone",
             Self::LegacyVlx => "vlx",
@@ -198,8 +213,33 @@ impl WireProtocol {
             Self::OpenAiRealtime
             | Self::GeminiLive
             | Self::DashScopeRealtime
+            | Self::VllmOmniRealtime
+            | Self::SglangOmniRealtime
             | Self::VlaMsgpack => ExchangeKind::Interactive,
             _ => ExchangeKind::Bounded,
+        }
+    }
+
+    /// A bounded exchange alone does not imply a supported shell dialect.
+    pub fn supports_turn_http_relay(self) -> bool {
+        match self {
+            Self::OpenAiChat
+            | Self::OpenAiResponses
+            | Self::AnthropicMessages
+            | Self::GeminiHttp => true,
+            Self::OpenAiRealtime
+            | Self::GeminiLive
+            | Self::DashScopeRealtime
+            | Self::VllmOmniRealtime
+            | Self::SglangOmniRealtime
+            | Self::Aggregate
+            | Self::OllamaChat
+            | Self::OpenAiDecisions
+            | Self::OpenAiTranscribe
+            | Self::GeminiDecisions
+            | Self::SystemOne
+            | Self::LegacyVlx
+            | Self::VlaMsgpack => false,
         }
     }
 }
@@ -257,6 +297,7 @@ impl Endpoint {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Capabilities {
+    pub declared: CapabilityDeclaration,
     pub speech_input: bool,
     pub duplex_audio: bool,
     pub vision_input: bool,
@@ -277,6 +318,27 @@ pub enum CredentialRef {
         credential_name: String,
         env_override: Option<String>,
     },
+}
+
+impl CredentialRef {
+    pub fn env_override(&self) -> Option<&str> {
+        match self {
+            Self::Keyless => None,
+            Self::EnvVar(var) => Some(var),
+            Self::Stored { env_override, .. } => env_override.as_deref(),
+        }
+    }
+
+    fn project(&self, provider: &mut ProviderConfig, endpoint: &Endpoint) {
+        provider.endpoint = Some(endpoint.0.clone());
+        provider.api_key_env = self.env_override().map(str::to_owned);
+        provider.credential_name = match self {
+            Self::Stored {
+                credential_name, ..
+            } => Some(credential_name.clone()),
+            _ => None,
+        };
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,6 +408,8 @@ impl Tariff {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedRoute {
     pub provider_name: String,
+    pub http_headers: PublicHttpHeaders,
+    pub transcription_language: Option<String>,
     pub engine: EnginePresetId,
     pub protocol: WireProtocol,
     pub model: Option<String>,
@@ -359,7 +423,38 @@ pub struct ResolvedRoute {
     pub vision_max_edge: Option<u32>,
 }
 
+impl ResolvedRoute {
+    /// Keep the preset's credential selection when adapting it to a wire protocol.
+    pub fn project_provider(&self, provider: &mut ProviderConfig) {
+        provider.model.clone_from(&self.model);
+        self.credential.project(provider, &self.endpoint);
+    }
+
+    /// Billing also treats private networks as local. Passive frames require a
+    /// loopback destination and the same proxy bypass as the HTTP client.
+    pub(crate) fn is_free_loopback(&self) -> bool {
+        if !self.engine.is_known_local_engine() || self.tariff != Some(Tariff::FreeLocal) {
+            return false;
+        }
+        let Ok(url) = super::brain::transport::parse_endpoint(self.endpoint.as_str()) else {
+            return false;
+        };
+        is_direct_http_loopback(&url)
+    }
+}
+
+pub(in crate::models) fn is_direct_http_loopback(url: &Url) -> bool {
+    let loopback = match url.host() {
+        Some(url::Host::Domain(host)) => host == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    loopback && matches!(super::brain::transport::http_proxied(url), Ok(false))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SpeechPlan {
     Disabled,
     Passthrough,
@@ -367,6 +462,7 @@ pub enum SpeechPlan {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum BrainPlan {
     Disabled,
     Remote(ResolvedRoute),
@@ -384,6 +480,7 @@ pub enum DecisionPlan {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum MotorPlan {
     Direct,
     Remote(ResolvedRoute),
@@ -456,6 +553,9 @@ impl Catalog {
             }
             "gemini-http" => WireProtocol::GeminiHttp,
             "gemini-live" => WireProtocol::GeminiLive,
+            "gemini-decisions" => WireProtocol::GeminiDecisions,
+            "vllm-omni-realtime" => WireProtocol::VllmOmniRealtime,
+            "sglang-omni-realtime" => WireProtocol::SglangOmniRealtime,
             "qwen" | "qwen-omni-realtime" => WireProtocol::DashScopeRealtime,
             "ollama" => WireProtocol::OllamaChat,
             "opencode" | "opencode-systemone" => WireProtocol::SystemOne,
@@ -509,6 +609,24 @@ impl Catalog {
         let Ok(protocol) = self.resolve_protocol(provider) else {
             return false;
         };
+        // A wire override selects framing. Dedicated endpoints retain their role.
+        match kind {
+            "openai-grounding" => {
+                return role == CapabilityRole::Motor && protocol == WireProtocol::OpenAiChat;
+            }
+            "dexter" | "vla-msgpack" if role != CapabilityRole::Motor => return false,
+            "openai-transcribe" | "openai-transcription" | "openai-stt" | "whisper"
+                if role != CapabilityRole::Speech =>
+            {
+                return false;
+            }
+            "gemini-decisions" | "openai-decisions"
+                if !matches!(role, CapabilityRole::Decide | CapabilityRole::Verify) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
         if provider.protocol.is_some() {
             return match protocol {
                 WireProtocol::OpenAiChat => {
@@ -537,6 +655,7 @@ impl Catalog {
                     matches!(role, CapabilityRole::Speech | CapabilityRole::Brain)
                 }
                 WireProtocol::OpenAiDecisions
+                | WireProtocol::GeminiDecisions
                 | WireProtocol::SystemOne
                 | WireProtocol::LegacyVlx => {
                     matches!(role, CapabilityRole::Decide | CapabilityRole::Verify)
@@ -545,7 +664,9 @@ impl Catalog {
                 WireProtocol::GeminiLive => {
                     matches!(role, CapabilityRole::Speech | CapabilityRole::Brain)
                 }
-                WireProtocol::DashScopeRealtime => role == CapabilityRole::Brain,
+                WireProtocol::DashScopeRealtime
+                | WireProtocol::VllmOmniRealtime
+                | WireProtocol::SglangOmniRealtime => role == CapabilityRole::Brain,
                 WireProtocol::OllamaChat => {
                     matches!(
                         role,
@@ -589,6 +710,8 @@ impl Catalog {
                     | "openai-compatible"
                     | "openai-responses"
                     | "openai-realtime"
+                    | "vllm-omni-realtime"
+                    | "sglang-omni-realtime"
                     | "anthropic"
                     | "deepseek"
                     | "deepseek-chat"
@@ -619,6 +742,7 @@ impl Catalog {
                         | "opencode"
                         | "opencode-systemone"
                         | "openai-decisions"
+                        | "gemini-decisions"
                         | "ollama"
                         | "openai"
                         | "openai-compat"
@@ -643,8 +767,7 @@ impl Catalog {
             }
             CapabilityRole::Motor => matches!(
                 kind,
-                "openai-grounding"
-                    | "vla-msgpack"
+                "vla-msgpack"
                     | "dexter"
                     | "openai-compat"
                     | "openai-compatible"
@@ -663,6 +786,7 @@ impl Catalog {
                         | "opencode"
                         | "opencode-systemone"
                         | "openai-decisions"
+                        | "gemini-decisions"
                         | "cloud-verify"
                         | "openai"
                         | "openai-compat"
@@ -701,6 +825,15 @@ impl Catalog {
             ));
         }
         let protocol = self.resolve_protocol(provider)?;
+        if matches!(
+            protocol,
+            WireProtocol::GeminiHttp | WireProtocol::GeminiLive
+        ) {
+            let live = (protocol == WireProtocol::GeminiLive).then(|| provider.into());
+            super::brain::gemini_http::generation_config(&provider.profile(), live)?;
+        } else if protocol == WireProtocol::GeminiDecisions && provider.voice.is_some() {
+            return Err(ModelError::Config("Gemini voice requires Live".into()));
+        }
         let engine = EnginePresetId::from_kind(provider.kind.trim());
         let model = self.effective_model(provider).map(ToOwned::to_owned);
         let kind = provider.kind.trim();
@@ -714,6 +847,7 @@ impl Catalog {
                     | WireProtocol::OpenAiTranscribe
                     | WireProtocol::OpenAiRealtime
                     | WireProtocol::OpenAiDecisions
+                    | WireProtocol::GeminiDecisions
             ) || (protocol == WireProtocol::OpenAiChat
                 && matches!(
                     kind,
@@ -724,15 +858,17 @@ impl Catalog {
                 "Provider '{name}' ({kind}) is missing a required 'model' field"
             )));
         }
-        let endpoint = resolve_endpoint(provider, engine, protocol)?;
+        let (endpoint, credential) = resolve_access(provider, engine, protocol)?;
         let disclosure = classify_disclosure(engine, &endpoint)?;
-        let credential = resolve_credential(provider, engine, protocol, &endpoint)?;
-        let capabilities = capabilities_for(engine, protocol);
+        let capabilities =
+            capabilities_for(engine, protocol, role, provider.tools, provider.duplex);
         let tariff = resolve_tariff(engine, model.as_deref(), disclosure);
         let timeout_secs = provider.timeout_secs.unwrap_or(60);
         let vision_max_edge = provider.vision_max_edge;
         Ok(ResolvedRoute {
             provider_name: name.to_owned(),
+            http_headers: provider.http_headers.clone(),
+            transcription_language: provider.transcription_language.clone(),
             engine,
             protocol,
             model,
@@ -788,6 +924,8 @@ pub(crate) fn resolve_endpoint(
     let default = match (engine, protocol) {
         (EnginePresetId::DeepSeek, _) => Some("https://api.deepseek.com"),
         (EnginePresetId::Cerebras, _) => Some("https://api.cerebras.ai/v1"),
+        (_, WireProtocol::SglangOmniRealtime) => Some("ws://127.0.0.1:30000/v1/realtime"),
+        (_, WireProtocol::VllmOmniRealtime) => Some("ws://127.0.0.1:8000/v1/realtime"),
         (EnginePresetId::Sglang | EnginePresetId::SglangOmni, WireProtocol::OpenAiRealtime) => {
             Some("ws://127.0.0.1:30000/v1/realtime")
         }
@@ -811,7 +949,9 @@ pub(crate) fn resolve_endpoint(
             Some("https://api.anthropic.com/v1")
         }
         (_, WireProtocol::GeminiLive) => Some("wss://generativelanguage.googleapis.com"),
-        (_, WireProtocol::GeminiHttp) => Some("https://generativelanguage.googleapis.com"),
+        (_, WireProtocol::GeminiHttp | WireProtocol::GeminiDecisions) => {
+            Some("https://generativelanguage.googleapis.com")
+        }
         (EnginePresetId::OpenCodeSystemOne, WireProtocol::SystemOne) => {
             Some("https://opencode.ai/inference/systemone/v1/systemone")
         }
@@ -860,6 +1000,11 @@ pub(crate) fn is_local_host(url: &Url) -> bool {
     }
 }
 
+pub(crate) fn ollama_cloud_key(endpoint: &str) -> Option<&'static str> {
+    let url = Url::parse(endpoint).ok()?;
+    (url.scheme() == "https" && url.host_str() == Some("ollama.com")).then_some("OLLAMA_API_KEY")
+}
+
 fn classify_disclosure(
     engine: EnginePresetId,
     endpoint: &Endpoint,
@@ -877,43 +1022,68 @@ fn classify_disclosure(
     }
 }
 
-fn resolve_credential(
+impl ProviderConfig {
+    /// Diagnostics and credential lookups may run before a role is bound.
+    pub fn resolved_access(&self) -> Result<Self, ModelError> {
+        let mut provider = self.clone();
+        if self.protocol.is_none()
+            && matches!(
+                self.kind.as_str(),
+                "disabled" | "passthrough" | "direct" | "os" | "local"
+            )
+        {
+            return Ok(provider);
+        }
+        let engine = EnginePresetId::from_kind(self.kind.trim());
+        let protocol = Catalog::builtin().resolve_protocol(self)?;
+        let (endpoint, credential) = resolve_access(self, engine, protocol)?;
+        credential.project(&mut provider, &endpoint);
+        Ok(provider)
+    }
+}
+
+fn resolve_access(
     provider: &ProviderConfig,
     engine: EnginePresetId,
     protocol: WireProtocol,
-    endpoint: &Endpoint,
-) -> Result<CredentialRef, ModelError> {
-    let default_env = if let Some(var) = &provider.api_key_env {
+) -> Result<(Endpoint, CredentialRef), ModelError> {
+    let endpoint = resolve_endpoint(provider, engine, protocol)?;
+    let default_env = if protocol == WireProtocol::OllamaChat {
+        provider.ollama_credential_env().map(str::to_owned)
+    } else if let Some(var) = &provider.api_key_env {
         Some(var.clone())
     } else {
-        default_env_var(engine, protocol, endpoint)?.map(str::to_owned)
+        default_env_var(engine, protocol, Some(&endpoint.parse_url()?)).map(str::to_owned)
     };
-    Ok(match (&provider.credential_name, default_env) {
+    let credential = match (&provider.credential_name, default_env) {
         (Some(name), env_override) => CredentialRef::Stored {
             credential_name: name.clone(),
             env_override,
         },
         (None, Some(var)) => CredentialRef::EnvVar(var),
         (None, None) => CredentialRef::Keyless,
-    })
+    };
+    Ok((endpoint, credential))
 }
 
-fn default_env_var(
+pub(super) fn default_env_var(
     engine: EnginePresetId,
     protocol: WireProtocol,
-    endpoint: &Endpoint,
-) -> Result<Option<&'static str>, ModelError> {
-    let url = endpoint.parse_url()?;
-    if engine.is_known_local_engine() || is_local_host(&url) && protocol != WireProtocol::Aggregate
+    url: Option<&Url>,
+) -> Option<&'static str> {
+    if engine.is_known_local_engine()
+        || url.is_some_and(is_local_host) && protocol != WireProtocol::Aggregate
     {
-        return Ok(None);
+        return None;
     }
-    let host = url.host_str().unwrap_or_default();
-    Ok(match (engine, protocol) {
+    let host = url.and_then(Url::host_str).unwrap_or_default();
+    match (engine, protocol) {
         (EnginePresetId::DeepSeek, _) => Some("DEEPSEEK_API_KEY"),
-        (EnginePresetId::Gemini, _) | (_, WireProtocol::GeminiLive | WireProtocol::GeminiHttp) => {
-            Some("GEMINI_API_KEY")
-        }
+        (EnginePresetId::Gemini, _)
+        | (
+            _,
+            WireProtocol::GeminiLive | WireProtocol::GeminiHttp | WireProtocol::GeminiDecisions,
+        ) => Some("GEMINI_API_KEY"),
         (EnginePresetId::Qwen, _) | (_, WireProtocol::DashScopeRealtime) => {
             Some("DASHSCOPE_API_KEY")
         }
@@ -934,100 +1104,153 @@ fn default_env_var(
             | WireProtocol::OpenAiTranscribe,
         ) if host.eq_ignore_ascii_case("api.openai.com") => Some("OPENAI_API_KEY"),
         _ => None,
-    })
+    }
 }
 
-fn capabilities_for(engine: EnginePresetId, protocol: WireProtocol) -> Capabilities {
-    match protocol {
-        WireProtocol::OpenAiRealtime => Capabilities {
+fn capabilities_for(
+    engine: EnginePresetId,
+    protocol: WireProtocol,
+    role: CapabilityRole,
+    tools: Option<bool>,
+    duplex: Option<bool>,
+) -> Capabilities {
+    use WireProtocol::*;
+    let mut caps = match protocol {
+        OpenAiRealtime => Capabilities {
             speech_input: true,
-            duplex_audio: true,
-            vision_input: true,
-            structured_tools: true,
-            grounding: false,
-            continuous_motor: false,
-            decision_text: false,
-            decision_vision: false,
-            prompt_caching: false,
-            thinking_toggle: false,
+            ..Default::default()
         },
-        WireProtocol::GeminiLive | WireProtocol::DashScopeRealtime => Capabilities {
-            speech_input: protocol == WireProtocol::GeminiLive,
-            duplex_audio: true,
-            vision_input: true,
-            structured_tools: true,
-            grounding: false,
-            continuous_motor: false,
-            decision_text: false,
-            decision_vision: false,
+        GeminiLive | DashScopeRealtime | VllmOmniRealtime | SglangOmniRealtime => Capabilities {
+            speech_input: protocol == GeminiLive,
             prompt_caching: true,
-            thinking_toggle: false,
+            ..Default::default()
         },
-        WireProtocol::OpenAiTranscribe => Capabilities {
+        OpenAiTranscribe => Capabilities {
             speech_input: true,
-            ..Capabilities::default()
+            ..Default::default()
         },
-        WireProtocol::VlaMsgpack => Capabilities {
+        VlaMsgpack => Capabilities {
             grounding: true,
             continuous_motor: true,
-            ..Capabilities::default()
+            ..Default::default()
         },
-        WireProtocol::LegacyVlx => Capabilities {
+        LegacyVlx | SystemOne | OpenAiDecisions | GeminiDecisions => Capabilities {
             decision_text: true,
-            decision_vision: true,
-            ..Capabilities::default()
+            decision_vision: protocol != SystemOne || engine != EnginePresetId::OpenCodeSystemOne,
+            ..Default::default()
         },
-        WireProtocol::SystemOne => Capabilities {
-            decision_text: true,
-            decision_vision: engine != EnginePresetId::OpenCodeSystemOne,
-            ..Capabilities::default()
-        },
-        WireProtocol::OpenAiDecisions => Capabilities {
-            decision_text: true,
-            decision_vision: true,
-            ..Capabilities::default()
-        },
-        WireProtocol::OllamaChat => Capabilities {
-            vision_input: true,
-            structured_tools: true,
-            decision_text: true,
-            decision_vision: true,
-            thinking_toggle: true,
-            ..Capabilities::default()
-        },
-        WireProtocol::OpenAiChat
-        | WireProtocol::OpenAiResponses
-        | WireProtocol::AnthropicMessages
-        | WireProtocol::GeminiHttp => Capabilities {
-            vision_input: true,
-            structured_tools: true,
-            grounding: matches!(
-                engine,
-                EnginePresetId::OpenAi
-                    | EnginePresetId::OpenAiCompat
-                    | EnginePresetId::SglangOmni
-                    | EnginePresetId::VllmOmni
-                    | EnginePresetId::Strata
-                    | EnginePresetId::Seppia
-            ),
-            decision_text: true,
-            decision_vision: true,
-            prompt_caching: true,
-            thinking_toggle: true,
-            ..Capabilities::default()
-        },
-        WireProtocol::Aggregate => Capabilities {
+        OpenAiChat | OpenAiResponses | AnthropicMessages | GeminiHttp | OllamaChat => {
+            Capabilities {
+                grounding: protocol == OpenAiChat
+                    && matches!(
+                        engine,
+                        EnginePresetId::OpenAi
+                            | EnginePresetId::OpenAiCompat
+                            | EnginePresetId::SglangOmni
+                            | EnginePresetId::VllmOmni
+                            | EnginePresetId::Strata
+                            | EnginePresetId::Seppia
+                    ),
+                decision_text: true,
+                decision_vision: true,
+                prompt_caching: protocol != OllamaChat,
+                thinking_toggle: true,
+                ..Default::default()
+            }
+        }
+        Aggregate => Capabilities {
             speech_input: true,
-            duplex_audio: true,
-            vision_input: true,
-            structured_tools: true,
             grounding: true,
             continuous_motor: true,
-            decision_text: false,
             decision_vision: true,
             prompt_caching: true,
-            thinking_toggle: false,
+            ..Default::default()
         },
+    };
+    let declared = match role {
+        CapabilityRole::Brain => protocol.brain_declaration(tools, duplex),
+        CapabilityRole::Speech => CapabilityDeclaration {
+            audio_input: Some(if protocol == OpenAiRealtime {
+                AudioFormat::PCM16_24K_MONO
+            } else {
+                AudioFormat::PCM16_16K_MONO
+            }),
+            turn_discipline: if matches!(protocol, OpenAiRealtime | GeminiLive) {
+                TurnDiscipline::ServerTurn
+            } else {
+                TurnDiscipline::Bounded
+            },
+            ..Default::default()
+        },
+        CapabilityRole::Motor | CapabilityRole::Decide | CapabilityRole::Verify => {
+            CapabilityDeclaration {
+                vision_input: if protocol == VlaMsgpack {
+                    VisionInput::Streaming
+                } else if role == CapabilityRole::Motor || caps.decision_vision {
+                    VisionInput::Still
+                } else {
+                    VisionInput::None
+                },
+                ..Default::default()
+            }
+        }
+    };
+    caps.speech_input |= role == CapabilityRole::Speech;
+    caps.duplex_audio = declared.audio_input.is_some() && declared.audio_output.is_some();
+    caps.vision_input = declared.vision_input != VisionInput::None;
+    caps.structured_tools = declared.structured_tools != StructuredTools::None;
+    caps.declared = declared;
+    caps
+}
+
+impl WireProtocol {
+    pub(super) fn brain_declaration(
+        self,
+        tools: Option<bool>,
+        duplex: Option<bool>,
+    ) -> CapabilityDeclaration {
+        let mut declaration = match self {
+            Self::OpenAiChat
+            | Self::OpenAiResponses
+            | Self::AnthropicMessages
+            | Self::GeminiHttp
+            | Self::OllamaChat => CapabilityDeclaration {
+                vision_input: VisionInput::Still,
+                structured_tools: StructuredTools::Declared,
+                ..Default::default()
+            },
+            Self::OpenAiRealtime
+            | Self::DashScopeRealtime
+            | Self::GeminiLive
+            | Self::VllmOmniRealtime
+            | Self::SglangOmniRealtime
+            | Self::Aggregate => CapabilityDeclaration {
+                vision_input: VisionInput::Streaming,
+                audio_input: Some(if self == Self::OpenAiRealtime {
+                    AudioFormat::PCM16_24K_MONO
+                } else {
+                    AudioFormat::PCM16_16K_MONO
+                }),
+                audio_output: Some(AudioFormat::PCM16_24K_MONO),
+                turn_discipline: match self {
+                    Self::VllmOmniRealtime if duplex == Some(true) => TurnDiscipline::FullDuplex,
+                    Self::GeminiLive | Self::SglangOmniRealtime | Self::Aggregate => {
+                        TurnDiscipline::ServerTurn
+                    }
+                    _ => TurnDiscipline::ClientTriggered,
+                },
+                structured_tools: match self {
+                    Self::SglangOmniRealtime => StructuredTools::NamedSubset,
+                    Self::VllmOmniRealtime if tools.is_none() => StructuredTools::None,
+                    _ => StructuredTools::Declared,
+                },
+            },
+            _ => CapabilityDeclaration::default(),
+        };
+        if tools == Some(false) {
+            declaration.structured_tools = StructuredTools::None;
+        }
+        declaration
     }
 }
 
@@ -1078,7 +1301,7 @@ impl RoutePlan {
     /// Deterministic offline resolution from AppConfig and Catalog without
     /// invoking `AppConfig::validate()` (avoids any validation cycle).
     pub fn resolve(app: &AppConfig, catalog: &Catalog) -> Result<Self, ModelError> {
-        if app.version.is_some_and(|v| v != 1) {
+        if app.version.is_some_and(|v| !matches!(v, 1 | 2)) {
             return Err(ModelError::Config(
                 "Unsupported configuration version".into(),
             ));
@@ -1224,6 +1447,7 @@ impl RoutePlan {
 /// Settled per-operation usage event emitted from `SessionMeter::settle`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsageEvent {
+    pub origin: UsageOrigin,
     pub role: CapabilityRole,
     pub provider: String,
     pub model: Option<String>,
@@ -1305,6 +1529,26 @@ impl SessionMeter {
     }
 
     pub fn settle(&self, route: &ResolvedRoute, usage: &Usage) -> Option<u64> {
+        let origin = if route.role == CapabilityRole::Brain {
+            UsageOrigin::NativeBrain
+        } else {
+            UsageOrigin::Auxiliary
+        };
+        self.settle_with_origin(route, Some(usage), origin)
+    }
+
+    /// Relay attempts share the native Brain role and the same spending limit.
+    /// An absent report leaves the total unknown and emits no fabricated counts.
+    pub fn settle_with_origin(
+        &self,
+        route: &ResolvedRoute,
+        usage: Option<&Usage>,
+        origin: UsageOrigin,
+    ) -> Option<u64> {
+        let Some(usage) = usage else {
+            self.mark_unpriced();
+            return None;
+        };
         let (cost, sink) = {
             let mut state = self.state.lock().unwrap();
             let cost = match route.tariff {
@@ -1322,6 +1566,7 @@ impl SessionMeter {
         };
         if let Some(sink) = sink {
             sink(UsageEvent {
+                origin,
                 role: route.role,
                 provider: route.provider_name.clone(),
                 model: route.model.clone(),
@@ -1358,5 +1603,61 @@ impl SessionMeter {
     pub fn budget_guard(&self) -> BudgetGuard {
         let meter = self.clone();
         BudgetGuard::new(move || meter.exceeded())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_wire_selection_cannot_promote_dedicated_endpoints_to_brains() {
+        for kind in [
+            "openai-grounding",
+            "dexter",
+            "openai-transcribe",
+            "whisper",
+            "gemini-decisions",
+        ] {
+            let provider = ProviderConfig {
+                kind: kind.into(),
+                protocol: Some("openai-chat".into()),
+                tools: Some(true),
+                ..Default::default()
+            };
+            assert!(
+                !Catalog::builtin().supports_role(&provider, CapabilityRole::Brain),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_omni_turn_control_and_tools_are_independent() {
+        let catalog = Catalog::builtin();
+        for duplex in [false, true] {
+            for tools in [false, true] {
+                let provider = ProviderConfig {
+                    kind: "vllm-omni".into(),
+                    protocol: Some("vllm-omni-realtime".into()),
+                    tools: Some(tools),
+                    duplex: Some(duplex),
+                    ..Default::default()
+                };
+                let route = catalog
+                    .resolve_provider("local", &provider, CapabilityRole::Brain)
+                    .unwrap();
+                let declared = route.capabilities.declared;
+                assert_eq!(
+                    declared.turn_discipline == TurnDiscipline::FullDuplex,
+                    duplex
+                );
+                assert_eq!(
+                    declared.structured_tools == StructuredTools::Declared,
+                    tools
+                );
+                assert_eq!(route.capabilities.structured_tools, tools);
+            }
+        }
     }
 }

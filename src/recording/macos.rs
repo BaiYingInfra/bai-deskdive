@@ -5,12 +5,13 @@ use std::{
     ffi::{CString, c_char, c_int, c_void},
     os::unix::ffi::OsStrExt,
     path::PathBuf,
-    sync::{Arc, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use tokio::sync::watch;
+use tokio_util::sync::DropGuard;
 
 use super::{
     ActiveRecordingSession, RecordingBackend, RecordingError, RecordingErrorCode as Code,
@@ -20,8 +21,29 @@ use super::{
 use crate::{
     audio::AudioTap,
     config::RecordingSettings,
-    desktop::macos::{HUD, protected::is_protected_input_active},
+    desktop::macos::{HUD, protected::is_protected_input_active, voice},
 };
+
+pub use voice::SuppressVoice;
+static VOICE_DISPLAY: OnceLock<tokio::sync::mpsc::Sender<SuppressVoice>> = OnceLock::new();
+
+/// The HUD worker must acknowledge only after its visible VoiceLine is gone.
+pub fn register_voice_display(display: tokio::sync::mpsc::Sender<SuppressVoice>) -> bool {
+    VOICE_DISPLAY.set(display).is_ok()
+}
+
+// Called synchronously by dd_recorder_start before creating the stream, never
+// by an SCK callback. The worker owns the latch through stop or failed startup.
+unsafe extern "C" fn suppress_voice(context: *mut c_void) -> bool {
+    let Some(display) = VOICE_DISPLAY.get() else {
+        return false;
+    };
+    let Some(latch) = voice::suppress(display, Duration::from_millis(250)) else {
+        return false;
+    };
+    unsafe { *context.cast::<Option<DropGuard>>() = Some(latch) };
+    true
+}
 
 unsafe extern "C" {
     fn dd_recorder_probe() -> c_int;
@@ -30,6 +52,8 @@ unsafe extern "C" {
         display: u32,
         excluded: *const u32,
         count: usize,
+        suppress: unsafe extern "C" fn(*mut c_void) -> bool,
+        context: *mut c_void,
         protected: bool,
         handle: *mut *mut c_void,
         hardware: *mut c_int,
@@ -57,6 +81,10 @@ fn check(code: c_int) -> Result<(), RecordingError> {
             "VideoToolbox or AVFoundation could not encode the recording",
         ),
         5 => (Code::DiskFull, "Insufficient disk space for recording"),
+        6 => (
+            Code::CleanUnsupported,
+            "Voice transcript suppression was not acknowledged",
+        ),
         _ => (Code::IoError, "Could not write or export the MP4 recording"),
     };
     Err(RecordingError::new(code, detail))
@@ -118,6 +146,7 @@ impl RecordingBackend for MacRecorder {
                     Some(HUD.lock().unwrap().visible.map_or([0; 3], |hud| hud.ids))
                 };
                 let protected = is_protected_input_active();
+                let mut voice_latch: Option<DropGuard> = None;
                 let mut handle = std::ptr::null_mut();
                 let mut hardware = -1;
                 let mut elapsed_ns = 0;
@@ -131,6 +160,8 @@ impl RecordingBackend for MacRecorder {
                             .as_ref()
                             .map_or(std::ptr::null(), |ids| ids.as_ptr()),
                         excluded.as_ref().map_or(0, |ids| ids.len()),
+                        suppress_voice,
+                        std::ptr::from_mut(&mut voice_latch).cast(),
                         protected,
                         &mut handle,
                         &mut hardware,
@@ -161,6 +192,7 @@ impl RecordingBackend for MacRecorder {
                 let elapsed_secs = timestamp_ns().saturating_sub(origin) / 1_000_000_000;
                 let mut has_audio = false;
                 let result = check(unsafe { dd_recorder_stop(handle, &mut has_audio) });
+                drop(voice_latch);
                 if let Err(error) = result {
                     status.send_modify(|s| {
                         s.has_audio = has_audio;

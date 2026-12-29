@@ -59,7 +59,10 @@ pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelErr
     if let Some(text) = delta["content"].as_str() {
         reply.text.push_str(text);
     }
-    if let Some(raw) = delta["reasoning_content"].as_str() {
+    if let Some(raw) = delta["reasoning_content"]
+        .as_str()
+        .or_else(|| delta["reasoning"].as_str())
+    {
         reply.reasoning.get_or_insert_default().push_str(raw);
     }
     if let Some(calls) = delta["tool_calls"].as_array() {
@@ -100,19 +103,22 @@ pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelErr
             }
         }
     }
-    match &choice["finish_reason"] {
-        Value::String(reason)
-            if reason == "stop" || (reason == "tool_calls" && !reply.calls.is_empty()) =>
-        {
-            Ok(true)
-        }
-        Value::Null => Ok(choice["message"].is_object()),
-        _ => {
-            // A terminal choice can still be followed by a usage-only chunk.
-            reply.truncated = true;
-            Ok(true)
-        }
-    }
+    use super::FinishKind::*;
+    reply.kind = Some(match &choice["finish_reason"] {
+        Value::String(reason) => match reason.as_str() {
+            "length" => Length,
+            "content_filter" => Filtered,
+            "tool_calls" if !reply.calls.is_empty() => ToolCalls,
+            "stop" if !reply.calls.is_empty() => ToolCalls,
+            "stop" => Complete,
+            _ => Invalid,
+        },
+        Value::Null if !choice["message"].is_object() => return Ok(false),
+        Value::Null if !reply.calls.is_empty() => ToolCalls,
+        Value::Null => Complete,
+        _ => Invalid,
+    });
+    Ok(true)
 }
 
 pub(super) fn assistant(reply: &Reply) -> Value {
@@ -146,4 +152,36 @@ pub(in crate::models) fn cache(body: &mut Value, config: &crate::config::Provide
     if let Some(enabled) = config.cache_prompt.or(config.id_slot.map(|_| true)) {
         body["cache_prompt"] = json!(enabled);
     }
+}
+
+#[test]
+fn http_watchdog_tool_progress_counts_new_identity_and_arguments_once() {
+    use super::chat::Protocol;
+    use crate::models::exchange::bounded::Codec;
+
+    let mut reply = Reply::default();
+    let mut progress = |id: &str, name: &str, args: &str| {
+        let call = json!({"index":0,"id":id,"function":{"name":name,"arguments":args}});
+        let record = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+        assert!(!absorb(&mut reply, &record).unwrap());
+        Protocol::tool_bytes(&reply)
+    };
+    assert_eq!(progress("", "", ""), 0);
+    assert_eq!(progress("id", "look", ""), 6);
+    assert_eq!(progress("id", "look", ""), 6);
+    assert_eq!(progress("", "", "{"), 7);
+    assert_eq!(progress("", "", "}"), 8);
+}
+
+#[tokio::test]
+async fn explicit_cache_opt_out_survives_live_frame_replacement() {
+    let body = crate::models::exchange::bounded::tests::two_frames(
+        "openai-compat",
+        &[json!({"choices":[{"finish_reason":"stop","delta":{"content":"ok"}}]})],
+    )
+    .await;
+    assert_eq!(body["id_slot"], 3);
+    assert_eq!(body["cache_prompt"], false);
+    assert_eq!(body["messages"][1]["content"], "first");
+    assert_eq!(body["messages"][3]["content"][1]["type"], "image_url");
 }

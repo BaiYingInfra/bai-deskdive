@@ -15,6 +15,16 @@ use std::{
 #[test]
 fn os_tags_and_catalog_cover_all_locales() {
     use MsgKey::*;
+    fn placeholders(text: &str) -> Vec<&str> {
+        let mut names: Vec<_> = text
+            .split('{')
+            .skip(1)
+            .map(|slot| slot.split_once('}').expect("unterminated placeholder").0)
+            .collect();
+        assert_eq!(names.len(), text.matches('}').count());
+        names.sort_unstable();
+        names
+    }
     for (tag, locale, ready) in [
         ("unknown", Locale::En, "Ready"),
         ("zh_CN.UTF-8", Locale::ZhCn, "就绪"),
@@ -23,6 +33,8 @@ fn os_tags_and_catalog_cover_all_locales() {
         ("es-ES", Locale::Es, "Listo"),
         ("pt_BR", Locale::PtBr, "Pronto"),
         ("ru_RU", Locale::Ru, "Готово"),
+        ("de_DE", Locale::De, "Bereit"),
+        ("tr_TR", Locale::Tr, "Hazır"),
     ] {
         let catalog = I18nCatalog::from_tag(tag);
         assert_eq!(catalog.locale, locale);
@@ -38,8 +50,6 @@ fn os_tags_and_catalog_cover_all_locales() {
             locale
         );
         assert_eq!(catalog.text(Ready), ready);
-        assert_eq!(catalog.text(Confirm), catalog.text(BtnConfirm));
-        assert_eq!(catalog.text(Cancel), catalog.text(BtnCancel));
         for &key in MsgKey::ALL {
             let text = catalog.text(key);
             let en = I18nCatalog::new(Locale::En).text(key);
@@ -47,18 +57,189 @@ fn os_tags_and_catalog_cover_all_locales() {
                 !text.trim().is_empty() && !text.contains(['`', '—', '!', '！']),
                 "{locale:?} {key:?}"
             );
-            assert_eq!(
-                text.matches('{').count(),
-                en.matches('{').count(),
-                "{locale:?} {key:?}"
-            );
-            assert_eq!(
-                text.matches('}').count(),
-                en.matches('}').count(),
-                "{locale:?} {key:?}"
-            );
+            for rendered in [text, catalog.ascii_text(key)] {
+                assert_eq!(
+                    placeholders(rendered),
+                    placeholders(en),
+                    "{locale:?} {key:?}"
+                );
+            }
         }
-        assert!(catalog.format_auto_cancel(17).contains("17"));
+    }
+}
+
+#[test]
+fn shell_guidance_is_localized_for_every_refusal_and_ack_state() {
+    use deskdive::{daemon::ShellRouteError::*, ui_copy::shell_refusal};
+    let english = I18nCatalog::default();
+    assert_eq!(
+        english.text(MsgKey::ShellContinuousBackend),
+        RequiresTurnHttp.to_string()
+    );
+    for error in [
+        Unsupported,
+        Unconfigured,
+        RequiresTurnHttp,
+        UnsupportedDialect,
+        MissingCredential,
+    ] {
+        assert_eq!(shell_refusal(error.code()), Some(error));
+        assert_eq!(
+            deskdive::cli::ipc_error_exit(error.code()),
+            deskdive::cli::ExitStatusCode::Config
+        );
+    }
+    assert_eq!(shell_refusal("shell_relay_unknown"), None);
+    for locale in Locale::ALL {
+        let ui = I18nCatalog::new(locale);
+        let mut messages = std::collections::HashSet::new();
+        for key in [
+            Unsupported.message_key(),
+            Unconfigured.message_key(),
+            RequiresTurnHttp.message_key(),
+            UnsupportedDialect.message_key(),
+            MissingCredential.message_key(),
+            MsgKey::ShellContinuousBackend,
+            MsgKey::PromptChecking,
+            MsgKey::ActivityFailed,
+        ] {
+            let message = ui.text(key);
+            assert!(messages.insert(message), "{locale:?} {key:?}");
+            if locale != Locale::En {
+                assert_ne!(message, english.text(key), "{locale:?} {key:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn system_language_survives_restart_and_ipc_fallback_without_changing_speech() {
+    use clap::Parser;
+    use crossterm::event::KeyCode::{Char, Down, Enter, Home};
+    use deskdive::{
+        cli::Cli,
+        daemon::{IpcRequest, IpcResponse},
+        tui::{Action, Console, detect_config},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    fs::write(
+        &path,
+        "version=1
+[routing]
+speech='voice'
+[providers.voice]
+kind='whisper'
+model='whisper-1'
+transcription_language='es' # hint
+[providers.auto]
+kind='whisper'
+",
+    )
+    .unwrap();
+    let open = || {
+        let cfg = detect_config(&path).unwrap().unwrap();
+        let hud = Cli::parse_from(["deskdive", "ui"]).hud_options(&cfg);
+        Console::open(&path, dir.path(), cfg, &hud)
+    };
+    let mut app = open();
+    for (i, locale) in Locale::ALL.into_iter().enumerate() {
+        app.receive(
+            &IpcRequest::StatusCurrent,
+            Err(std::io::ErrorKind::NotFound.into()),
+        );
+        for key in [Char('4'), Char('l'), Home] {
+            assert_eq!(app.handle(key), Action::None);
+        }
+        for _ in 0..i {
+            assert_eq!(app.handle(Down), Action::None);
+        }
+        assert_eq!(app.handle(Enter), Action::None);
+        assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+        assert_eq!(app.settings.locale, locale);
+        app = open();
+        assert_eq!(app.settings.locale, locale);
+        let saved = detect_config(&path).unwrap().unwrap();
+        assert_eq!(saved.ui.locale.as_deref(), Some(locale.tag()));
+        assert_eq!(
+            saved.providers["voice"].transcription_language.as_deref(),
+            Some("es")
+        );
+        assert_eq!(saved.providers["auto"].transcription_language, None);
+    }
+
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("# hint"));
+    for tag in ["de", "tr", "en", "xx-Future"] {
+        let reply = json!({"status": {
+            "session": {"state":"paused", "session_id":"test", "generation_id":1,
+                        "scene_revision":0, "next_seq":1},
+            "settings": {"locale":tag}
+        }});
+        let bytes = rmp_serde::to_vec_named(&reply).unwrap();
+        let response: IpcResponse = rmp_serde::from_slice(&bytes).unwrap();
+        app.receive(&IpcRequest::StatusCurrent, Ok(response));
+        assert_eq!(
+            app.settings.locale,
+            match tag {
+                "de" => Locale::De,
+                "tr" => Locale::Tr,
+                _ => Locale::En,
+            }
+        );
+        assert_eq!(app.status.as_ref().unwrap().session.pause_cause, None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    }
+    assert_eq!(open().settings.locale, Locale::Tr);
+}
+
+#[test]
+fn ipc_unknown_locale_falls_back_only_in_received_snapshots() {
+    use deskdive::{
+        control::{PauseCause, ReviewRejection},
+        daemon::IpcResponse,
+    };
+
+    // A future regional variant can share a language with a supported tag.
+    for tag in ["xx-Future", "pt-PT"] {
+        let reply = json!({"status": {
+            "session": {"state":"paused", "session_id":"test", "generation_id":1,
+                        "scene_revision":0, "next_seq":1,
+                        "pause_cause":{"review":"focus_changed"}},
+            "settings": {"locale":tag, "revision":7}
+        }});
+        let bytes = rmp_serde::to_vec_named(&reply).unwrap();
+        let IpcResponse::Status(status) = rmp_serde::from_slice(&bytes).unwrap() else {
+            panic!("expected status")
+        };
+        assert_eq!(status.settings.locale, Locale::En, "{tag}");
+        assert_eq!(status.settings.revision, 7);
+        assert_eq!(
+            status.session.pause_cause,
+            Some(PauseCause::Review(ReviewRejection::FocusChanged))
+        );
+    }
+}
+
+#[test]
+fn ipc_locale_updates_accept_known_tags_or_no_change() {
+    use deskdive::daemon::RuntimeSettingsPatch;
+
+    let decode = |patch| {
+        let bytes = rmp_serde::to_vec_named(&patch).unwrap();
+        rmp_serde::from_slice::<RuntimeSettingsPatch>(&bytes).map(|patch| patch.locale)
+    };
+    assert_eq!(decode(json!({})).unwrap(), None);
+    assert_eq!(decode(json!({"locale":null})).unwrap(), None);
+    for locale in Locale::ALL {
+        assert_eq!(
+            decode(json!({"locale":locale.tag()})).unwrap(),
+            Some(locale)
+        );
+    }
+    for tag in ["xx-Future", "pt-PT"] {
+        assert!(decode(json!({"locale":tag})).is_err(), "{tag}");
     }
 }
 
@@ -86,6 +267,8 @@ fn shaped_prompts_resize_and_wrap_without_losing_text() {
             Locale::Es,
             Locale::PtBr,
             Locale::Ru,
+            Locale::De,
+            Locale::Tr,
         ] {
             let label = I18nCatalog::new(locale).text(MsgKey::ModeGuide);
             assert!(
@@ -94,7 +277,7 @@ fn shaped_prompts_resize_and_wrap_without_losing_text() {
             );
         }
         for locale in Locale::ALL {
-            let prompt = I18nCatalog::new(locale).text(MsgKey::ErrDrift);
+            let prompt = I18nCatalog::new(locale).text(MsgKey::ShellRelayUnsupportedDialect);
             let width = measure_width(&mut fonts, prompt, 16.);
             assert!(width > ascii * 2.);
             assert_eq!(
@@ -425,4 +608,19 @@ fn ollama_modality_only_totals_and_real_savings_survive_ledger_round_trip() {
         ),
         (21, 5, 840, 2)
     );
+}
+
+#[test]
+fn rtx4090_example_configs_parse_cleanly() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "examples/rtx4090/omni/deskdive.toml",
+        "examples/rtx4090/http/deskdive.toml",
+    ] {
+        let path = root.join(rel);
+        let source =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        deskdive::config::AppConfig::from_toml_str(&source)
+            .unwrap_or_else(|e| panic!("failed to parse {rel}: {e}"));
+    }
 }

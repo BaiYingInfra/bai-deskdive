@@ -24,7 +24,7 @@ fn png(path: &Path, size: u32, color: [u8; 4]) {
 #[test]
 fn overlay_skin_decodes_premultiplied_looping_frames_and_falls_back_per_state() {
     let (_root, mut catalog, id) = fixture(
-        "fps=24\n[states]\nidle='a.png'\nlistening=['a.png','b.png']\nacting=['b.png','missing.png']",
+        "fps=24\n[states]\nidle='a.png'\nlistening=['a.png','b.png']\nacting=['b.png','missing.png']\nconfirm='a.png'",
     );
     let path = catalog.manifest_path(&id);
     let pack = path.parent().unwrap();
@@ -195,7 +195,7 @@ fn overlay_skin_bad_frames_invalidate_only_their_state() {
 
     let too_many = ["'ok.png'"; 17].join(",");
     let (_root, mut catalog, id) = fixture(&format!(
-        "[states]\nidle=['ok.png','blank.png']\nlistening='large.png'\nthinking='wide.png'\nacting=[{too_many}]\nconfirm='ok.png'",
+        "[states]\nidle=['ok.png','blank.png']\nlistening='large.png'\nthinking='wide.png'\nacting=[{too_many}]\ndone='ok.png'",
     ));
     let path = catalog.manifest_path(&id);
     png(&path.with_file_name("ok.png"), 2, [255; 4]);
@@ -224,7 +224,7 @@ fn overlay_skin_bad_frames_invalidate_only_their_state() {
         assert!(catalog.pixmap(state, 0).is_none(), "{state:?}");
         assert_eq!(catalog.frame_count(state), 0);
     }
-    assert_eq!(catalog.frame_count(Confirm), 1);
+    assert_eq!(catalog.frame_count(Done), 1);
     assert_eq!(catalog.retained_bytes(), 16);
 }
 
@@ -237,7 +237,7 @@ fn overlay_skin_budget_reclaims_failed_sequences_and_keeps_shared_art() {
             .join(",")
     };
     let (_root, mut catalog, id) = fixture(&format!(
-        "[states]\nidle=['32.png','missing.png']\nlistening=[{}]\nthinking=[{}]\nacting='32.png'\nconfirm='0.png'",
+        "[states]\nidle=['32.png','missing.png']\nlistening=[{}]\nthinking=[{}]\nacting='32.png'\ndone='0.png'",
         sequence(0),
         sequence(16),
     ));
@@ -254,7 +254,7 @@ fn overlay_skin_budget_reclaims_failed_sequences_and_keeps_shared_art() {
     assert_eq!(catalog.retained_bytes(), 8 * 1024 * 1024);
     assert!(catalog.pixmap(Idle, 0).is_none());
     assert!(catalog.pixmap(Acting, 0).is_none());
-    assert!(catalog.pixmap(Confirm, 0).is_some());
+    assert!(catalog.pixmap(Done, 0).is_some());
     catalog.clear();
     assert_eq!(catalog.retained_bytes(), 0);
 }

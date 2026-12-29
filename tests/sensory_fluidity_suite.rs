@@ -6,7 +6,9 @@ pub mod support;
 #[path = "fixtures/xvfb.rs"]
 mod xvfb;
 
-use deskdive::{control::*, desktop::*, models::*, overlay::*, ui_copy::ERR_DRIFT_CANCELLED};
+use deskdive::session_events::{SessionEventStream, SessionFact};
+use deskdive::{control::*, desktop::*, models::*, overlay::*};
+use fixture::ws;
 use futures::{FutureExt, StreamExt, TryStreamExt, future::pending, poll, stream};
 use serde_json::json;
 use std::{
@@ -41,7 +43,14 @@ fn monitor(x: i32, width: u32) -> MonitorInfo {
 
 async fn screen(monitors: Vec<MonitorInfo>) -> (FakeDesktop, u64) {
     let d = FakeDesktop::with_monitors(monitors).unwrap();
-    let id = d.observe(Default::default()).await.unwrap().observation_id;
+    let id = d
+        .observe(CaptureRequest {
+            full_desktop: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .observation_id;
     (d, id)
 }
 
@@ -254,6 +263,188 @@ async fn submit(control: &ControlHandle, action: Action) -> Result<ResultMsg, Co
         .await
 }
 
+async fn sampled_owner(motor: Arc<dyn Motor>) -> (ControlHandle, Arc<FakeDesktop>) {
+    // Match the view negotiated by the Dexter fixture.
+    let mut display = monitor(0, 101);
+    display.bounds.height = 51;
+    let desktop = Arc::new(FakeDesktop::with_monitors(vec![display]).unwrap());
+    let io = harness(vec![]);
+    let owner = start_control(
+        support::config(),
+        desktop.clone(),
+        io.clone(),
+        None,
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor,
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    (owner, desktop)
+}
+
+const LEFT_DOWN: Primitive = Primitive::Press {
+    button: MouseButton::Left,
+};
+const LEFT_UP: Primitive = Primitive::Release {
+    button: MouseButton::Left,
+};
+
+fn assert_button_sequence(desktop: &FakeDesktop, expected: &[Primitive]) {
+    // Cleanup clears held buttons without recording a trajectory Release.
+    assert_eq!(
+        desktop
+            .recorded()
+            .into_iter()
+            .filter(|p| !matches!(p, Primitive::Move { .. }))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(desktop.held_buttons().is_empty());
+}
+
+#[tokio::test]
+async fn tied_exact_candidates_never_promote_a_weaker_local_match() {
+    let io = Arc::new(Harness::default());
+    let candidate = |label: &str, x| GroundingCandidate {
+        label: label.into(),
+        point: NormPoint { x, y: 0.5 },
+        bounds: None,
+    };
+    *io.motor_events.lock().unwrap() = Some(vec![MotorEvent::Candidates {
+        observation_id: 1,
+        candidates: vec![
+            candidate("Save button", 0.1),
+            candidate("Save", 0.5),
+            candidate("Save button", 0.9),
+        ],
+    }]);
+    let owner = start_control(
+        support::config(),
+        io.clone(),
+        io.clone(),
+        None,
+        ModelBundle {
+            decider: Arc::new(LocalDecider::default()),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let result = owner
+        .submit(
+            envelope(&owner.status().await.unwrap()),
+            support::query_click("Save button"),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(ControlError::Model(ModelError::Protocol(_)))),
+        "{result:?}"
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+fn dexter_click_rows(released: bool) -> serde_json::Value {
+    json!([
+        [0.2, 0.5, 0, 0, 0],
+        [0.2, 0.5, 1, 0, 0],
+        [0.2, 0.5, 1, 0, 0],
+        [0.2, 0.5, u8::from(!released), 0, 0]
+    ])
+}
+
+#[tokio::test]
+async fn dexter_click_requires_release_without_step_status() {
+    for (status, released) in [(None, true), (Some("none"), true), (None, false)] {
+        let (tcp, url) = ws::listener().await;
+        let motor = motor::build(&fixture::profile("vla-msgpack", Some(url)), None).unwrap();
+        let (owner, desktop) = sampled_owner(motor).await;
+        let server = async {
+            let (mut socket, sid) = ws::begin(tcp).await;
+            let obs = ws::ack(&mut socket, &sid).await;
+            // Hold the next acknowledgement so no further burst can finish the click.
+            ws::receive(&mut socket, "obs").await;
+            let mut action = ws::actions(&obs, status.unwrap_or("none"));
+            if status.is_none() {
+                action.as_object_mut().unwrap().remove("step_status");
+            }
+            action["rows"] = dexter_click_rows(released);
+            ws::send(&mut socket, action).await;
+            if released {
+                ws::end(&mut socket, &sid).await;
+            } else {
+                socket.close(None).await.unwrap();
+            }
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(submit(&owner, clicks(1)), server)
+        })
+        .await
+        .unwrap();
+        if released {
+            assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
+            assert_button_sequence(&desktop, &[LEFT_DOWN, LEFT_UP]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(ControlError::Model(ModelError::Transport(_)))
+            ));
+            assert_button_sequence(&desktop, &[LEFT_DOWN]);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn dexter_double_click_needs_both_releases_across_bursts() {
+    for released in [true, false] {
+        let (tcp, url) = ws::listener().await;
+        let motor = motor::build(&fixture::profile("vla-msgpack", Some(url)), None).unwrap();
+        let (owner, desktop) = sampled_owner(motor).await;
+        let server = async {
+            let (mut socket, sid) = ws::begin(tcp).await;
+            let first = ws::ack(&mut socket, &sid).await;
+            let mut action = ws::actions(&first, "none");
+            action["rows"] = dexter_click_rows(false);
+            ws::send(&mut socket, action).await;
+            for _ in 1..4 {
+                assert_eq!(ws::ack(&mut socket, &sid).await["request"], false);
+            }
+            let second = ws::ack(&mut socket, &sid).await;
+            assert_eq!(second["request"], true);
+            ws::receive(&mut socket, "obs").await;
+            let mut action = ws::actions(&second, if released { "none" } else { "complete" });
+            action["rows"] = dexter_click_rows(released);
+            ws::send(&mut socket, action).await;
+            ws::end(&mut socket, &sid).await;
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(submit(&owner, clicks(2)), server)
+        })
+        .await
+        .unwrap();
+        if released {
+            assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
+            assert_button_sequence(&desktop, &[LEFT_DOWN, LEFT_UP, LEFT_DOWN, LEFT_UP]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(ControlError::Model(ModelError::Protocol(_)))
+            ));
+            assert_button_sequence(&desktop, &[LEFT_DOWN, LEFT_UP, LEFT_DOWN]);
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn click_freezes_press_and_release_and_stops_inside_burst() {
     let counts = if cfg!(target_os = "macos") {
@@ -310,18 +501,48 @@ async fn macos_multi_click_resolves_once_for_native_click_count() {
 
 #[tokio::test(start_paused = true)]
 async fn incomplete_single_click_fails_and_releases_held_button() {
-    let io = harness(vec![
-        samples(vec![row(0, 0.1, true)]),
-        MotorEvent::Finished {
+    for end in [
+        None,
+        Some(MotorEvent::Finished {
             status: MotorStatus::Completed,
-        },
-    ]);
-    let control = io.start().await;
-    assert!(matches!(
-        submit(&control, clicks(1)).await,
-        Err(ControlError::Model(ModelError::Protocol(msg))) if msg == "Incomplete click trajectory"
-    ));
-    assert!(io.trace.lock().unwrap().contains(&"release"));
+        }),
+    ] {
+        let mut events = vec![samples(vec![row(0, 0.1, true)])];
+        events.extend(end);
+        let (owner, desktop) = sampled_owner(harness(events)).await;
+        assert!(matches!(
+            submit(&owner, clicks(1)).await,
+            Err(ControlError::Model(ModelError::Protocol(msg))) if msg == "Incomplete click trajectory"
+        ));
+        assert_button_sequence(&desktop, &[LEFT_DOWN]);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(start_paused = true)]
+async fn double_click_requires_two_releases_across_bursts() {
+    for complete in [true, false] {
+        let mut second = vec![row(50, 0.2, true), row(55, 0.2, true)];
+        if complete {
+            second.extend([row(60, 0.2, false), row(90, 0.2, true)]);
+        }
+        let (owner, desktop) = sampled_owner(harness(vec![
+            samples(vec![row(0, 0.2, true), row(10, 0.2, false)]),
+            samples(second),
+        ]))
+        .await;
+        let result = submit(&owner, clicks(2)).await;
+        if complete {
+            assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
+            assert_button_sequence(&desktop, &[LEFT_DOWN, LEFT_UP, LEFT_DOWN, LEFT_UP]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(ControlError::Model(ModelError::Protocol(msg))) if msg == "Incomplete click trajectory"
+            ));
+            assert_button_sequence(&desktop, &[LEFT_DOWN, LEFT_UP, LEFT_DOWN]);
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -384,6 +605,41 @@ async fn triple_click_updates_interval_from_latest_press() {
             .count(),
         3
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sampled_click_requires_the_requested_button() {
+    let mut right = row(0, 0.2, false);
+    right.state.right = true;
+    for (sampled, press) in [
+        (MouseButton::Left, row(0, 0.2, true)),
+        (MouseButton::Right, right),
+    ] {
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            let io = harness(vec![samples(vec![press, row(10, 0.2, false)])]);
+            let (owner, desktop) = sampled_owner(io).await;
+            let action = Action::Click {
+                target: query(),
+                button,
+                count: 1,
+            };
+            let result = submit(&owner, action).await;
+            if button == sampled {
+                assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
+                assert_button_sequence(
+                    &desktop,
+                    &[Primitive::Press { button }, Primitive::Release { button }],
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ControlError::Model(ModelError::Protocol(_)))
+                ));
+                assert!(desktop.recorded().is_empty());
+                assert!(desktop.held_buttons().is_empty());
+            }
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -499,7 +755,12 @@ impl Motor for SlowReader {
                             timed_pointer_states: vec![row(120, 0.3, false)],
                         }
                     }
-                    _ => return None,
+                    _ => {
+                        // The in-flight read stays blocked until cancelled. A new
+                        // capture after the final move can now complete.
+                        io.stall_capture.store(false, Ordering::Relaxed);
+                        return None;
+                    }
                 };
                 Some((Ok(event), (input, io, burst + 1)))
             },
@@ -671,7 +932,7 @@ async fn thousand_coordinates_project_into_the_roi_and_never_clamp() {
         json!({"space":"norm1000","bounds":{"x":250,"y":200,"width":500,"height":200}}),
         json!({"space":"norm1000","x":1001,"y":50}),
         json!({"space":"thousand","bounds":[-1,0,20,30]}),
-        json!({"bounds":[30,20,50,55]}),
+        json!({"space":"pixel","bounds":[30,20,50,55]}),
     ];
     let n = replies.len();
     let (url, requests) = fixture::http(replies).await;
@@ -784,87 +1045,6 @@ async fn slow_warmup_does_not_evict_initial_observation() {
             }
         )]
     );
-}
-
-struct SlowPresentOverlay(Arc<Harness>);
-
-impl Overlay for SlowPresentOverlay {
-    fn presentation_slot(&self) -> &PresentationSlot {
-        self.0.presentation_slot()
-    }
-
-    fn supports_confirmation(&self) -> bool {
-        true
-    }
-
-    fn present(&self, scene: Scene) -> futures::future::BoxFuture<'_, Result<(), OverlayError>> {
-        let io = self.0.clone();
-        let is_running = matches!(scene.pill, PillState::Running);
-        Box::pin(async move {
-            let fut = io.present(scene);
-            if is_running {
-                // Delay past FRAME_PERIOD after the HUD confirmation's recheck so drive_fresh re-captures,
-                // then change the frame pixel before drive_fresh captures.
-                tokio::time::sleep(Duration::from_millis(45)).await;
-                io.pixel.store(40, Ordering::Relaxed);
-            }
-            fut.await
-        })
-    }
-
-    fn events(&self) -> futures::stream::BoxStream<'static, Result<OverlayEvent, OverlayError>> {
-        Overlay::events(&*self.0)
-    }
-
-    fn hide_for_capture(&self) -> futures::future::BoxFuture<'_, Result<(), OverlayError>> {
-        self.0.hide_for_capture()
-    }
-
-    fn restore_after_capture(&self) -> futures::future::BoxFuture<'_, Result<(), OverlayError>> {
-        self.0.restore_after_capture()
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn reviewed_continuous_action_aborts_if_refreshed_frame_drifts() {
-    let io = harness(vec![samples(vec![row(0, 0.1, true), row(5, 0.1, false)])]);
-    let control = start_control(
-        support::config(),
-        io.clone(),
-        Arc::new(SlowPresentOverlay(io.clone())),
-        Some(io.clone()),
-        ModelBundle {
-            decider: Arc::new(NoopDecider),
-            speech: io.clone(),
-            brain: io.clone(),
-            motor: io.clone(),
-            verify: io.clone(),
-            capabilities: io.capabilities,
-        },
-    )
-    .await
-    .unwrap();
-    let status = control.status().await.unwrap();
-    let submitted = control
-        .submit(
-            envelope(&status),
-            Update::Ready(Action::Click {
-                target: Target::Query("Delete item".into()),
-                button: MouseButton::Left,
-                count: 1,
-            }),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(submitted, ResultMsg::Nack { .. }));
-    let review_id = control.status().await.unwrap().review_id.unwrap();
-    let mut outcomes = control.review_outcomes();
-    io.confirm(review_id);
-    let (attempt, result) = outcomes.recv().await.unwrap();
-    assert_eq!(attempt, review_id);
-    let result = result.unwrap();
-    assert_eq!(result, ResultMsg::Failed(ERR_DRIFT_CANCELLED.into()));
-    assert!(io.applied.lock().unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1051,6 +1231,51 @@ impl Motor for NotifyMotor {
 }
 
 #[tokio::test(start_paused = true)]
+async fn continuous_move_refreshes_a_frame_taken_between_two_samples() {
+    let io = harness(vec![]);
+    let gate = Arc::new(Notify::new());
+    gate.notify_one();
+    let motor = Arc::new(NotifyMotor {
+        gate,
+        second_burst_gate: None,
+        rows: vec![row(0, 0.1, false), row(60, 0.7, false)],
+        second_rows: vec![],
+        on_second_burst_yield_delay_ms: None,
+    });
+    let control = start_control(
+        support::config(),
+        io.clone(),
+        io.clone(),
+        None,
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor,
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let result = submit(&control, Action::Move { target: query() })
+        .await
+        .unwrap();
+    assert!(matches!(result, ResultMsg::Executed { .. }));
+    // The producer samples once at ~33 ms before the final move at 60 ms.
+    let trace = io
+        .trace
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|e| matches!(*e, "observe" | "apply"))
+        .collect::<Vec<_>>();
+    assert_eq!(trace, ["observe", "apply", "observe", "apply", "observe"]);
+    assert_eq!(control.status().await.unwrap().observation_id, Some(3));
+}
+
+#[tokio::test(start_paused = true)]
 async fn capture_cancel_during_hide_and_local_stop_restore_error() {
     // Part A: Stop interrupts a stalled hide_for_capture without hanging and runs restore.
     let io = harness(vec![]);
@@ -1215,17 +1440,98 @@ async fn expired_held_drag_burst_aborts_before_moving_pointer() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn escape_cancels_a_held_click_or_drag_without_completing_it() {
+    for action in [
+        clicks(1),
+        Action::Drag {
+            from: query(),
+            to: query(),
+        },
+    ] {
+        let io = harness(vec![samples(vec![row(0, 0.2, true), row(200, 0.7, false)])]);
+        let (owner, desktop) = sampled_owner(io).await;
+        let mut events = desktop.events();
+        let mut task = Box::pin(submit(&owner, action));
+        loop {
+            tokio::select! {
+                result = &mut task => panic!("completed before cancellation: {result:?}"),
+                event = events.next() => {
+                    if matches!(event.unwrap().unwrap().kind, InputKind::Button { pressed: true, .. }) {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(desktop.held_buttons(), [MouseButton::Left]);
+        desktop.inject_physical(InputKind::Key {
+            key: "Escape".into(),
+            pressed: true,
+        });
+        assert!(matches!(
+            timeout(Duration::from_millis(50), task).await.unwrap(),
+            Err(ControlError::Blocked(SessionState::Paused))
+        ));
+        assert_button_sequence(&desktop, &[LEFT_DOWN]);
+        let stopped = desktop.recorded();
+        advance(Duration::from_millis(200)).await;
+        assert_eq!(desktop.recorded(), stopped);
+    }
+}
+
+#[tokio::test]
+async fn takeover_during_a_dexter_drag_releases_without_finishing() {
+    let (tcp, url) = ws::listener().await;
+    let motor = motor::build(&fixture::profile("vla-msgpack", Some(url)), None).unwrap();
+    let (owner, desktop) = sampled_owner(motor).await;
+    let mut events = desktop.events();
+    let server = async {
+        let (mut socket, sid) = ws::begin(tcp).await;
+        let obs = ws::ack(&mut socket, &sid).await;
+        ws::receive(&mut socket, "obs").await;
+        let mut action = ws::actions(&obs, "none");
+        action["rows"] = json!([
+            [0.2, 0.5, 1, 0, 0],
+            [0.3, 0.5, 1, 0, 0],
+            [0.4, 0.5, 1, 0, 0],
+            [0.5, 0.5, 1, 0, 0]
+        ]);
+        ws::send(&mut socket, action).await;
+        while !matches!(
+            events.next().await.unwrap().unwrap().kind,
+            InputKind::Button { pressed: true, .. }
+        ) {}
+        assert_eq!(desktop.held_buttons(), [MouseButton::Left]);
+        desktop.inject_physical(InputKind::Key {
+            key: "Escape".into(),
+            pressed: true,
+        });
+        ws::end(&mut socket, &sid).await;
+    };
+    let drag = Action::Drag {
+        from: query(),
+        to: query(),
+    };
+    let (result, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(submit(&owner, drag), server)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        Err(ControlError::Blocked(SessionState::Paused))
+    ));
+    assert_button_sequence(&desktop, &[LEFT_DOWN]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn drag_completes_on_release_without_trailing_click() {
     let io = harness(vec![
+        samples(vec![row(0, 0.2, true)]),
         samples(vec![
-            row(0, 0.2, true),
             row(20, 0.7, false),
             row(30, 0.9, true),
             row(40, 0.9, false),
         ]),
-        MotorEvent::Finished {
-            status: MotorStatus::Completed,
-        },
     ]);
     let control = io.start().await;
     let res = submit(
@@ -1576,6 +1882,227 @@ async fn physical_escape_during_calm_dwell_through_owner_stops_before_first_pres
 }
 
 #[tokio::test(start_paused = true)]
+async fn popup_during_discrete_glide_or_hover_prevents_the_first_button_down() {
+    for during_hover in [false, true] {
+        let display = monitor(-300, 100);
+        let desktop = Arc::new(FakeDesktop::with_monitors(vec![display.clone()]).unwrap());
+        let window = WindowInfo {
+            id: "editor".into(),
+            title: "Draft".into(),
+            app: Some("Editor".into()),
+            bounds: Some(display.bounds),
+            editable: None,
+        };
+        desktop.set_active_window(Some(window.clone()));
+        let io = Arc::new(Harness::default());
+        let mut cfg = ControlConfig {
+            pacing: ActionPacing::Calm,
+            ..support::config()
+        };
+        cfg.session_events.enabled = true;
+        let control = start_control(
+            cfg,
+            desktop.clone(),
+            io.clone(),
+            None,
+            ModelBundle {
+                brain: io.clone(),
+                speech: io.clone(),
+                motor: io.clone(),
+                verify: io.clone(),
+                decider: Arc::new(NoopDecider),
+                capabilities: io.capabilities,
+            },
+        )
+        .await
+        .unwrap();
+        let mut events = desktop.events();
+        let mut task = Box::pin(submit(
+            &control,
+            Action::Click {
+                target: Target::Point(END),
+                button: MouseButton::Left,
+                count: 1,
+            },
+        ));
+        let mut distance = 0.;
+        loop {
+            tokio::select! {
+                result = &mut task => panic!("click settled before popup: {result:?}"),
+                event = events.next() => {
+                    let InputKind::Motion { dx, .. } = event.unwrap().unwrap().kind else {
+                        panic!("input before the popup")
+                    };
+                    distance += dx;
+                    if !during_hover || distance == 99. { break; }
+                }
+            }
+        }
+        if during_hover {
+            advance(Duration::from_millis(150)).await;
+            assert!(events.next().now_or_never().is_none());
+        } else {
+            assert!(distance < 99.);
+        }
+        // The raster and cursor position do not reveal the popup. Live window
+        // identity changes after admission and before the driver's press edge.
+        desktop.set_active_window(Some(WindowInfo {
+            id: "popup".into(),
+            ..window
+        }));
+        let result = timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, ResultMsg::Failed(reason) if reason == "stale_target"));
+        while let Some(Some(event)) = events.next().now_or_never() {
+            assert!(matches!(event.unwrap().kind, InputKind::Motion { .. }));
+        }
+        assert!(desktop.held_buttons().is_empty());
+        assert!(desktop.recorded().is_empty());
+        assert!(io.checks.lock().unwrap().is_empty());
+        assert!(control.session_events().await.unwrap().read_after(0).iter().any(|event| matches!(
+            event.fact, SessionFact::ActuationSettled {
+                dispatch: DispatchDisposition::NotDispatched,
+                reason: Some(RefusalCode::StaleTarget), evidence, held_inputs, ..
+            } if evidence.dispatched_against.is_none() && held_inputs == (&HeldInputs::default()).into()
+        )));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sampled_press_preflights_the_intended_anchor_without_probing_motion_ticks() {
+    let io = harness(vec![samples(vec![
+        row(0, 0.2, false),
+        row(10, 0.4, false),
+        row(20, 0.7, true),
+        row(40, 0.7, false),
+    ])]);
+    io.preflight
+        .lock()
+        .unwrap()
+        .extend([CheckResult::Matched, CheckResult::Changed]);
+    let mut cfg = support::config();
+    cfg.session_events.enabled = true;
+    let control = io.start_with_config(cfg).await;
+    let result = submit(&control, clicks(1)).await.unwrap();
+    assert!(
+        matches!(&result, ResultMsg::AppliedUnverified { reason, .. } if reason == "stale_target")
+    );
+    assert_eq!(result.wire_payload()["retryable"], false);
+    let bounds = Rect {
+        x: -20,
+        y: 10,
+        width: 640,
+        height: 480,
+    };
+    let press = row(20, 0.7, true).state.point.to_pixel(bounds).unwrap();
+    // Pre-approach click binding probes the press anchor before emitting moves.
+    assert_eq!(*io.probes.lock().unwrap(), [Some(press), Some(press)]);
+    {
+        let applied = io.applied.lock().unwrap();
+        assert!(matches!(
+            applied.as_slice(),
+            [
+                (_, Primitive::Move { .. }),
+                (_, Primitive::Move { .. }),
+                (_, Primitive::Move { .. })
+            ]
+        ));
+        assert_eq!(
+            applied.last().unwrap().1,
+            Primitive::Move {
+                point: row(20, 0.7, true).state.point
+            }
+        );
+    }
+    assert!(io.trace.lock().unwrap().contains(&"release"));
+    assert!(control.session_events().await.unwrap().read_after(0).iter().any(|event| matches!(
+        event.fact, SessionFact::ActuationSettled {
+            dispatch: DispatchDisposition::Partial,
+            reason: Some(RefusalCode::StaleTarget), evidence, held_inputs, ..
+        } if evidence.dispatched_against.is_some() && held_inputs == (&HeldInputs::default()).into()
+    )));
+}
+
+#[tokio::test(start_paused = true)]
+async fn physical_takeover_releases_a_drag_within_bound_while_the_motor_is_stalled() {
+    let first_gate = Arc::new(Notify::new());
+    first_gate.notify_one();
+    let second_gate = Arc::new(Notify::new());
+    let motor = Arc::new(NotifyMotor {
+        gate: first_gate,
+        second_burst_gate: Some(second_gate.clone()),
+        rows: vec![row(0, 0.2, true)],
+        second_rows: vec![row(20, 0.7, false)],
+        on_second_burst_yield_delay_ms: None,
+    });
+    let (control, desktop) = sampled_owner(motor).await;
+    let bound = desktop
+        .capabilities()
+        .intervention
+        .unwrap()
+        .relinquishment_bound;
+    let mut events = desktop.events();
+    let mut task = Box::pin(submit(
+        &control,
+        Action::Drag {
+            from: query(),
+            to: query(),
+        },
+    ));
+    loop {
+        tokio::select! {
+            result = &mut task => panic!("drag settled before takeover: {result:?}"),
+            event = events.next() => {
+                if matches!(event.unwrap().unwrap().kind, InputKind::Button { pressed: true, .. }) { break; }
+            }
+        }
+    }
+    // The second Motor burst remains blocked, with the first button still down.
+    advance(Duration::from_millis(5)).await;
+    assert_eq!(desktop.held_buttons(), [MouseButton::Left]);
+    let before = control.status().await.unwrap();
+    desktop.inject_physical(InputKind::Motion { dx: 14., dy: 0. });
+    let t0 = events.next().await.unwrap().unwrap();
+    assert_eq!(t0.source, InputSource::Physical);
+    let t2 = timeout(bound, async {
+        loop {
+            let event = events.next().await.unwrap().unwrap();
+            if matches!(event.kind, InputKind::Button { pressed: false, .. }) {
+                assert_eq!(event.source, InputSource::Synthetic);
+                break event.at;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    eprintln!(
+        "stalled Motor release t2 - t0 = {:?} (virtual clock)",
+        t2 - t0.at
+    );
+    assert!(
+        t2 - t0.at <= bound,
+        "relinquishment {:?} > {bound:?}",
+        t2 - t0.at
+    );
+    assert!(matches!(
+        task.await,
+        Err(ControlError::Blocked(SessionState::Paused))
+    ));
+    let paused = control.status().await.unwrap();
+    assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
+    assert!(paused.execution_epoch > before.execution_epoch);
+    assert_eq!(paused.grant_owner, None);
+    assert_button_sequence(&desktop, &[LEFT_DOWN]);
+    let stopped = desktop.recorded();
+    second_gate.notify_one();
+    advance(Duration::from_millis(200)).await;
+    assert_eq!(desktop.recorded(), stopped);
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn sampled_click_uses_the_motor_clock_through_the_desktop_driver() {
     let io = harness(vec![samples(vec![row(0, 0.9, true), row(40, 0.9, false)])]);
     let desktop = Arc::new(FakeDesktop::with_monitors(vec![monitor(0, 800)]).unwrap());
@@ -1639,6 +2166,156 @@ async fn continuous_release_accepts_120_ms_drift_and_rejects_121_even_in_calm() 
             );
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_app_exclusion_precedes_roi_and_suppresses_off_source_focus_metadata()
+-> Result<(), Box<dyn std::error::Error>> {
+    use x11rb::{
+        connection::Connection,
+        protocol::xproto::{
+            AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, InputFocus,
+            PropMode, WindowClass,
+        },
+        wrapper::ConnectionExt as _,
+    };
+    const CHILD: &str = "DESKDIVE_XVFB_PRIVACY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let (_display_lock, mut xvfb) = xvfb::command("184")?;
+        let status = xvfb
+            .args(["-s", "-screen 0 800x600x24"])
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "native_app_exclusion_precedes_roi_and_suppresses_off_source_focus_metadata",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status();
+        if matches!(&status, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            eprintln!("Skipping native app exclusion test because xvfb-run is unavailable.");
+            return Ok(());
+        }
+        assert!(status?.success());
+        return Ok(());
+    }
+
+    let (conn, screen) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    let window = |x, y, class: &[u8], title: &[u8]| -> Result<u32, Box<dyn std::error::Error>> {
+        let id = conn.generate_id()?;
+        conn.create_window(
+            0,
+            id,
+            root,
+            x,
+            y,
+            100,
+            100,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )?
+        .check()?;
+        conn.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            class,
+        )?
+        .check()?;
+        conn.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            title,
+        )?
+        .check()?;
+        conn.map_window(id)?.check()?;
+        Ok(id)
+    };
+    let editor = window(0, 0, b"editor\0Editor\0", b"Public Draft")?;
+    let private = window(400, 400, b"vault\0Private\0", b"Private Draft")?;
+    let list = conn.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+    conn.change_property32(
+        PropMode::REPLACE,
+        root,
+        list,
+        AtomEnum::WINDOW,
+        &[editor, private],
+    )?
+    .check()?;
+    conn.set_input_focus(InputFocus::PARENT, editor, x11rb::CURRENT_TIME)?
+        .check()?;
+    let desktop = Arc::new(X11Desktop::new()?);
+    let io = Arc::new(Harness::default());
+    let mut cfg = support::config();
+    cfg.privacy.excluded_apps = vec!["Private".into()];
+    let roi = Rect {
+        x: 0,
+        y: 0,
+        width: 10,
+        height: 10,
+    };
+    let source = Rect {
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+    };
+    assert_eq!(
+        desktop.app_coverage(roi, &cfg.privacy.excluded_apps),
+        AppCoverage::Covered
+    );
+    assert_eq!(
+        desktop.app_coverage(source, &cfg.privacy.excluded_apps),
+        AppCoverage::Excluded
+    );
+    let owner = start_control(
+        cfg,
+        desktop.clone(),
+        io.clone(),
+        None,
+        ModelBundle {
+            brain: io.clone(),
+            speech: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            decider: Arc::new(NoopDecider),
+            capabilities: io.capabilities,
+        },
+    )
+    .await?;
+    assert!(matches!(owner.observe_roi(Default::default(), roi).await,
+        Err(ControlError::Desktop(DesktopError::Unavailable(reason))) if reason.contains("App exclusion coverage")));
+    assert!(desktop.observe_passive(Default::default()).await.is_err());
+    let windows = desktop.list_windows().await?.unwrap();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].title, "Public Draft");
+
+    // The excluded window is now proven disjoint from the captured source,
+    // even though it is still mapped and owns keyboard focus.
+    conn.configure_window(private, &ConfigureWindowAux::new().x(850))?
+        .check()?;
+    conn.set_input_focus(InputFocus::PARENT, private, x11rb::CURRENT_TIME)?
+        .check()?;
+    let clear = owner.observe_roi(Default::default(), roi).await?;
+    assert_eq!(clear.observation_id, 1);
+    assert!(clear.active_window.is_none());
+    assert!(desktop.window_identity(&clear).is_none());
+    assert!(desktop.window_geometry(clear.observation_id).is_none());
+    assert!(
+        desktop
+            .observe_passive(Default::default())
+            .await?
+            .active_window
+            .is_none()
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

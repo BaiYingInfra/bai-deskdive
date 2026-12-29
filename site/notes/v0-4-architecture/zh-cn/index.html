@@ -5,46 +5,47 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>v0.4.0 架构改动、升级说明与后续方向 | DeskDive</title>
   <meta name="description" content="DeskDive v0.4.0 在四平台后端、五角色推理路由、常驻服务与 TUI 上的改动，v0.3 配置迁移方法，实测数据与当前限制，以及后续计划。">
-  <link rel="canonical" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/zh-cn/">
-  <link rel="alternate" hreflang="en" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/">
-  <link rel="alternate" hreflang="zh-CN" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/zh-cn/">
-  <link rel="alternate" hreflang="ja" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ja/">
-  <link rel="alternate" hreflang="ko" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ko/">
-  <link rel="alternate" hreflang="es" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/es/">
-  <link rel="alternate" hreflang="pt-BR" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/pt-br/">
-  <link rel="alternate" hreflang="x-default" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/">
-  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="canonical" href="https://deskdive.dev/notes/v0-4-architecture/zh-cn/">
+  <link rel="alternate" hreflang="en" href="https://deskdive.dev/notes/v0-4-architecture/">
+  <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/notes/v0-4-architecture/zh-cn/">
+  <link rel="alternate" hreflang="ja" href="https://deskdive.dev/notes/v0-4-architecture/ja/">
+  <link rel="alternate" hreflang="ko" href="https://deskdive.dev/notes/v0-4-architecture/ko/">
+  <link rel="alternate" hreflang="es" href="https://deskdive.dev/notes/v0-4-architecture/es/">
+  <link rel="alternate" hreflang="pt-BR" href="https://deskdive.dev/notes/v0-4-architecture/pt-br/">
+  <link rel="alternate" hreflang="ru" href="https://deskdive.dev/notes/v0-4-architecture/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://deskdive.dev/notes/v0-4-architecture/">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
   <link rel="stylesheet" href="../../../styles.css">
 
   <meta property="og:title" content="v0.4.0 架构改动、升级说明与后续方向">
   <meta property="og:description" content="DeskDive v0.4.0 在四平台后端、五角色推理路由、常驻服务与 TUI 上的改动，v0.3 配置迁移方法，实测数据与当前限制，以及后续计划。">
   <meta property="og:type" content="article">
-  <meta property="og:url" content="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/zh-cn/">
-  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:url" content="https://deskdive.dev/notes/v0-4-architecture/zh-cn/">
+  <meta property="og:image" content="https://deskdive.dev/assets/og.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="v0.4.0 架构改动、升级说明与后续方向">
   <meta name="twitter:description" content="DeskDive v0.4.0 在四平台后端、五角色推理路由、常驻服务与 TUI 上的改动，v0.3 配置迁移方法，实测数据与当前限制，以及后续计划。">
-  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
 
   <script type="application/ld+json">
   {
-    "@context": "https://schema.org",
-    "@type": "TechArticle",
-    "headline": "v0.4.0 架构改动、升级说明与后续方向",
-    "inLanguage": "zh-CN",
-    "datePublished": "2026-12-19",
-    "dateModified": "2026-12-19",
-    "mainEntityOfPage": "https://lymvista.github.io/DeskDive/notes/v0-4-architecture/zh-cn/",
-    "image": "https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png",
-    "author": {
-      "@type": "Person",
-      "name": "lymvista"
-    },
-    "description": "DeskDive v0.4.0 在四平台后端、五角色推理路由、常驻服务与 TUI 上的改动，v0.3 配置迁移方法，实测数据与当前限制，以及后续计划。"
-  }
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "v0.4.0 架构改动、升级说明与后续方向",
+  "inLanguage": "zh-CN",
+  "datePublished": "2026-12-19",
+  "dateModified": "2026-12-19",
+  "mainEntityOfPage": "https://deskdive.dev/notes/v0-4-architecture/zh-cn/",
+  "image": "https://deskdive.dev/assets/og.png",
+  "author": {
+    "@type": "Person",
+    "name": "lymvista"
+  },
+  "description": "DeskDive v0.4.0 在四平台后端、五角色推理路由、常驻服务与 TUI 上的改动，v0.3 配置迁移方法，实测数据与当前限制，以及后续计划。"
+}
   </script>
 </head>
 <body>
@@ -75,6 +76,7 @@
           <a class="lang-link" href="../ko/">한국어</a>
           <a class="lang-link" href="../es/">Español</a>
           <a class="lang-link" href="../pt-br/">Português</a>
+          <a class="lang-link" href="../ru/">Русский</a>
         </nav>
       </header>
 
@@ -123,7 +125,7 @@
       <text x="532" y="40" class="cs">Pill / Tray</text>
     </g>
 
-    <text x="440" y="114" text-anchor="middle" class="arr">local IPC v2 (0700 Unix socket with SUN_LEN fallback / SID-locked Named Pipe)</text>
+    <text x="440" y="114" text-anchor="middle" class="arr">local IPC v2 (0600 Unix socket in 0700 dir with SUN_LEN fallback / SID-locked Named Pipe)</text>
 
     <rect x="24" y="124" width="832" height="82" rx="12" fill="#FFFFFF" stroke="#D94E28" stroke-width="2"/>
     <text x="44" y="152" class="num">LAYER 02 · CORE</text>
@@ -196,7 +198,7 @@
 </figure>
         <ul>
           <li><strong>入口层（<code>src/cli/</code>、<code>src/tui/</code>、<code>src/mcp.rs</code>、<code>src/connect/</code>、<code>src/overlay/</code>、<code>src/tray/</code>）</strong>：各入口共用同一条后台 IPC 和控制接口。<code>deskdive ui</code> 提供首次三步配置向导与四个视图（实时、模型、记录、系统）；<code>deskdive connect</code> 用于在 Claude Code、Codex、OpenCode、Cursor 中注册或移除 DeskDive，不修改其他提供商配置。</li>
-          <li><strong>常驻服务与安全门控（<code>src/daemon/</code>、<code>src/control/</code>）</strong>：通过 <code>runtime.lock</code> 保证单写访问，使用 <code>0700</code> Unix socket（路径超长超过 <code>SUN_LEN</code> 时回退到 <code>$XDG_RUNTIME_DIR</code> 或 <code>/tmp/deskdive-&lt;uid&gt;-&lt;hash&gt;</code>）或仅限当前 SID 的 Windows 命名管道。物理键鼠暂停、急停、<code>standard</code> / <code>confirm_all</code> / <code>dry_run</code> 模式以及 <code>Calm</code> 300 ms 预点击护栏均独立于模型与 MCP 之外。本机 ACP 上行（<code>qwen</code>、<code>gemini</code>、<code>claude-agent-acp</code>、<code>codex-acp</code>、<code>qodercli</code>）的权限请求也走原生确认卡片。</li>
+          <li><strong>常驻服务与安全门控（<code>src/daemon/</code>、<code>src/control/</code>）</strong>：通过 <code>runtime.lock</code> 保证单写访问，使用 <code>0700</code> 目录下的 <code>0600</code> Unix socket（路径超长超过 <code>SUN_LEN</code> 时回退到 <code>$XDG_RUNTIME_DIR</code> 或 <code>/tmp/deskdive-&lt;uid&gt;-&lt;hash&gt;</code>）或仅限当前 SID 的 Windows 命名管道。物理键鼠暂停、急停、<code>standard</code> / <code>confirm_all</code> / <code>dry_run</code> 模式以及 <code>Calm</code> 300 ms 预点击护栏均独立于模型与 MCP 之外。本机 ACP 上行（<code>qwen</code>、<code>gemini</code>、<code>claude-agent-acp</code>、<code>codex-acp</code>、<code>qodercli</code>）的权限请求也走原生确认卡片。</li>
           <li><strong>五角色推理路由（<code>src/models/</code>、<code>src/config/</code>）</strong>：<code>Catalog</code> 将 <code>version = 1</code> 配置解析为 <code>Speech</code>、<code>Brain</code>、<code>Decide</code>、<code>Motor</code>、<code>Verify</code> 五个角色，覆盖短连接 HTTP 和实时 WebSocket。仅 <code>Brain</code> 必填，默认 <code>motor = "direct"</code> 和 <code>verify = "os"</code> 不依赖 CUDA。通用接口未填写 <code>model</code> 时直接报配置错误，不再使用旧默认模型名。</li>
           <li><strong>四平台后端（<code>src/desktop/</code>）</strong>：X11、Wayland、macOS 和 Windows 实现同一组接口；后端不支持某项安全能力时直接返回错误状态。</li>
         </ul>
@@ -206,7 +208,7 @@
 
         <h2>从 v0.3 升级</h2>
         <ul>
-          <li>旧版 <code>v0.3</code> 配置（<code>[profiles.*]</code>）仍可自动读取。迁移到 <code>version = 1</code> 时，先执行 <code>deskdive config migrate</code> 预览差异，再执行 <code>deskdive config migrate --apply</code>（会先生成私有备份）。</li>
+          <li>旧版 <code>v0.3</code> 配置（<code>[profiles.*]</code>）仍可自动读取。迁移到 <code>version = 1</code> 时，先执行 <code>deskdive config migrate --preview</code> 预览差异，再执行 <code>deskdive config migrate --apply</code>（会先生成私有备份）。</li>
           <li><code>deskdive run</code>、<code>deskdive mcp</code>（全部 6 个工具）和 <code>deskdive doctor</code> 保持兼容，新增功能均为按需使用。</li>
           <li><code>openai-compat</code>、<code>openai-responses</code>、<code>anthropic</code>、<code>gemini-http</code>、<code>ollama</code>、<code>openai-transcribe</code> 和 <code>cerebras</code> 需显式配置 <code>model</code>。单协议默认模型已统一为 <code>deepseek-chat</code>、<code>gemini-4-live</code> 和 <code>qwen3.8-omni-flash-realtime</code>。</li>
         </ul>
@@ -216,9 +218,9 @@
           <li><strong>包体体积</strong>：Linux x86_64 为 <strong>18.1 MiB</strong>（含 <code>--features wayland</code>、TUI、后台与 6 语种界面），macOS Apple Silicon 为 <strong>13.4 MiB</strong>，Windows x64 为 <strong>14.8 MiB</strong>（交叉编译验证包）。</li>
           <li><strong>Linux X11（<code>i9-14900KF + RTX 4090</code>）</strong>：1080p 截屏 5.74 ms p50、OS 焦点校验 2.3 us p50、Stop 响应 10.74 ms、<code>Dexter-1-0.8B</code> 指针 24.83 ms、6 语种 TUI 矩阵 72/72 通过。</li>
           <li><strong>Linux Wayland</strong>：官方 Linux 发行包已启用 Wayland 并包含 <code>deskdive register</code>。虚拟 KWin <code>ScreenShot2</code> 中位 21.24 ms，支持 <code>wlr-layer-shell</code> 悬浮条、托盘和 6 语种；Sway 验证了 1.0 和 1.5 动态缩放；GNOME Portal ScreenCast 中位 266.5 ms。<strong>限制</strong>：GNOME 不支持 <code>wlr-layer-shell</code>；当 Wayland 指针后端无法确认输入来自物理设备时，<code>Confirm</code> 和 ACP 确认卡片直接返回 <code>Unavailable</code>（需要完整交互确认时可用 <code>--session x11</code> 走 XWayland）。</li>
-          <li><strong>macOS Apple Silicon（Apple M4，4K 2x Retina）</strong>：核心与原生测试 250/250、修复后跨平台套件 113/113 通过；完成 <code>ScreenCaptureKit</code> 悬浮窗剔除、<code>NSStatusBar</code> 模板图标和 <code>visibleFrame</code> 安全区适配；五类场景硬件事件释放耗时 <strong>5.57–10.63 ms p50</strong>（每项 <code>n = 10</code>），<code>Calm</code> 在指针偏移 3 px 时取消点击。</li>
+          <li><strong>macOS Apple Silicon（Apple M4，4K 2x Retina）</strong>：核心与原生测试 250/250、修复后跨平台套件 113/113 通过；完成 <code>ScreenCaptureKit</code> 悬浮窗剔除、<code>NSStatusBar</code> 模板图标和 <code>visibleFrame</code> 安全区适配；五类场景硬件事件释放耗时 <strong>5.57-10.63 ms p50</strong>（每项 <code>n = 10</code>），<code>Calm</code> 在指针偏移 3 px 时取消点击。</li>
           <li><strong>Windows 10/11（1920x1080，96 和 144 DPI）</strong>：54/54 测试通过；100%/150% DPI 分层 HUD、资源管理器重启后的托盘恢复、UTF-8/中文输入、<code>dry_run</code> 无副作用、当前 SID 命名管道，以及从 <code>deskdive ui</code> 启动后台约 872 ms 就绪且退出无残留空窗口。<strong>限制</strong>：多屏同时混合 DPI 尚未完成验证。</li>
-          <li><strong>Decider 评测（RTX 4090，46 例）</strong>：<code>d1-2B</code> 41/46（条件许可）、<code>strands-decider-E2B</code> 40/46（Apache-2.0）、<code>VLX-Decide-1.0-2B</code> 38/46（条件许可）。实测托管 SystemOne 路由文本 28/28（热请求 368–386 ms p50），拒绝图像载荷（仅文本）。</li>
+          <li><strong>Decider 评测（RTX 4090，46 例）</strong>：<code>d1-2B</code> 41/46（条件许可）、<code>strands-decider-E2B</code> 40/46（Apache-2.0）、<code>VLX-Decide-1.0-2B</code> 38/46（条件许可）。实测托管 SystemOne 路由文本 28/28（热请求 368-386 ms p50），拒绝图像载荷（仅文本）。</li>
         </ul>
         <p>完整表格与测试条件见 <a href="https://github.com/lymvista/DeskDive/blob/main/docs/benchmarks.md">docs/benchmarks.md</a>。</p>
 

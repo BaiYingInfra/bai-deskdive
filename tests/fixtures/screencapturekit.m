@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <errno.h>
 
@@ -36,11 +37,13 @@ enum {
     CaptureLookupError,
     CaptureMissingContent,
     CaptureImageWithError,
+    CaptureScaledDisplay,
 };
 
 // Keep in sync with CaptureStats in screen.rs.
 typedef struct {
     uint32_t lookups, starts, excluded[2], completed, late, failure, waitTimedOut, cachedDisplays;
+    uint32_t idleBeforeLate, idleAfterLate;
     int64_t newerStatus, newestStatus;
 } CaptureStats;
 
@@ -133,6 +136,8 @@ static const dispatch_time_t late = 3500 * NSEC_PER_MSEC;
 
 @interface FixtureConfiguration : NSObject
 @property size_t width, height;
+@property uint32_t pixelFormat;
+@property NSInteger queueDepth;
 @property BOOL showsCursor;
 @end
 @implementation FixtureConfiguration
@@ -218,7 +223,7 @@ static bool tests_restore(uint32_t scenario) {
 // A fresh capture budget would admit the late image.
 static long fixture_wait(dispatch_semaphore_t done, dispatch_time_t deadline) {
     if (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) == 0) return 0;
-    size_t displays = fixture->scenario == CaptureSingleDisplay ? 1 : 2;
+    size_t displays = (fixture->scenario == CaptureSingleDisplay || fixture->scenario == CaptureScaledDisplay) ? 1 : 2;
     if (fixture->callbacks[0] && (displays == 1 || fixture->callbacks[1])) {
         if (fixture->pauseBeforeDelivery) fixture->pauseBeforeDelivery();
         if (fixture->delivered >= 2 && tests_restore(fixture->scenario)) {
@@ -272,6 +277,7 @@ static bool fixture_window_retired(uint64_t generation, uint32_t id) {
 #define DDCaptureBatch DDFixtureCaptureBatch
 #define dd_has_screenshots dd_fixture_has_screenshots
 #define dd_screenshots dd_fixture_screenshots
+#define dd_screenshots_idle dd_fixture_screenshots_idle
 #define dd_hud_window_retired fixture_window_retired
 #define dd_hud_filter_current fixture_hud_filter_current
 #define dispatch_time fixture_time
@@ -393,7 +399,7 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
             Fixture state = {.stats = stats, .images = images, .now = start, .scenario = scenario};
             fixture = &state;
             uint64_t generation = scenario == CaptureStaleCacheLookup ? 1 : 0;
-            size_t displays = scenario == CaptureSingleDisplay ? 1 : 2;
+            size_t displays = (scenario == CaptureSingleDisplay || scenario == CaptureScaledDisplay) ? 1 : 2;
             int64_t status = dd_fixture_screenshots(screens, displays, ids, count, generation, &stats->failure);
             bool partialCache = scenario == CaptureRetiredPanel || scenario == CapturePartialLookupTimeout ||
                 scenario == CaptureMissingDisplay || scenario == CaptureLookupError ||
@@ -430,6 +436,7 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
                 }
             }
             stats->completed = state.delivered;
+            stats->idleBeforeLate = dd_fixture_screenshots_idle();
             // Deferred callbacks and signals can outlive the caller's wait.
             state.now = start + late;
             if (state.afterWait) {
@@ -439,11 +446,255 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
             deliver(0);
             deliver(1);
             stats->late += state.delivered - stats->completed;
+            stats->idleAfterLate = dd_fixture_screenshots_idle();
             stats->cachedDisplays = (filters[@1] ? 1 : 0) | (filters[@2] ? 2 : 0);
             filters = nil;
             evictedFilters = nil;
             fixture = NULL;
             return status;
+        }
+    }
+}
+
+// Feed actual Quartz dictionary keys into window_in_list. Give the preview,
+// menu and dialog the same tiny alpha so opacity cannot distinguish them.
+CFDictionaryRef dd_test_anchor_window(uint32_t kind) {
+    NSString *name = @[@"Document", @"Cursor", @"Drag Preview", @"Menu", @"Dialog", @"", @"", @""][kind];
+    NSString *owner = kind == 1 ? @"Window Server" : @"WKWebView";
+    int layer = kind == 0 ? 0 : (kind == 1 ? CGWindowLevelForKey(kCGCursorWindowLevelKey) : 25);
+    NSDictionary *bounds = CFBridgingRelease(CGRectCreateDictionaryRepresentation(CGRectMake(0, 0, 40, 40)));
+    pid_t pid = NSProcessInfo.processInfo.processIdentifier;
+    return (__bridge_retained CFDictionaryRef)@{
+        (__bridge NSString *)kCGWindowName: name,
+        (__bridge NSString *)kCGWindowOwnerName: owner,
+        (__bridge NSString *)kCGWindowOwnerPID: @(kind == 6 ? pid : pid + 1),
+        (__bridge NSString *)kCGWindowLayer: @(layer),
+        (__bridge NSString *)kCGWindowAlpha: kind == 7 ? (id)@"0" : @(kind == 0 ? 1.0 : kind >= 5 ? 0.0 : 0.001),
+        (__bridge NSString *)kCGWindowNumber: @(100 + kind),
+        (__bridge NSString *)kCGWindowBounds: bounds
+    };
+}
+
+// Recompile the resident owner with a scripted producer. The sample queue,
+// lifecycle, host-tick barrier, CVPixelBuffer and destination are real.
+#undef dispatch_time
+#undef SCShareableContent
+#undef SCContentFilter
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+@interface FixtureStreamContent : NSObject
+@property NSArray<FixtureDisplay *> *displays;
+@property NSArray<FixtureWindow *> *windows;
+@end
+@implementation FixtureStreamContent
++ (void)getShareableContentExcludingDesktopWindows:(BOOL)exclude onScreenWindowsOnly:(BOOL)onScreen
+    completionHandler:(void (^)(FixtureStreamContent *, NSError *))handler {
+    FixtureStreamContent *content = [FixtureStreamContent new];
+    FixtureDisplay *display = [FixtureDisplay new];
+    display.displayID = 1;
+    FixtureWindow *window = [FixtureWindow new];
+    window.windowID = 7;
+    content.displays = @[display];
+    content.windows = @[window];
+    handler(content, nil);
+}
+@end
+
+@interface FixtureStreamFilter : NSObject
+@end
+@implementation FixtureStreamFilter
+- (instancetype)initWithDisplay:(FixtureDisplay *)display excludingWindows:(NSArray<FixtureWindow *> *)windows {
+    if (display.displayID != 1 || windows.count != 1 || windows.firstObject.windowID != 7) return nil;
+    return [super init];
+}
+@end
+
+@protocol FixtureStreamDelegate <NSObject>
+@end
+@protocol FixtureStreamOutput <NSObject>
+@end
+@interface FixtureStream : NSObject
+@end
+
+static FixtureStream *producer;
+static unsigned streamStarts, streamStops, streamRemovals;
+static BOOL deferStart, deferStop;
+static void (^pendingStart)(NSError *), (^pendingStop)(NSError *);
+static dispatch_block_t beforeReadWait, afterRemoval;
+
+@implementation FixtureStream
+- (instancetype)initWithFilter:(FixtureStreamFilter *)filter configuration:(FixtureConfiguration *)config
+                      delegate:(id)delegate {
+    if (!filter || !delegate || config.width != 2 || config.height != 2 || config.showsCursor ||
+        config.pixelFormat != kCVPixelFormatType_32BGRA) return nil;
+    if ((self = [super init])) producer = self;
+    return self;
+}
+- (BOOL)addStreamOutput:(id)output type:(SCStreamOutputType)type
+     sampleHandlerQueue:(dispatch_queue_t)queue error:(NSError **)error {
+    return output && queue && type == SCStreamOutputTypeScreen;
+}
+- (BOOL)removeStreamOutput:(id)output type:(SCStreamOutputType)type error:(NSError **)error {
+    ++streamRemovals;
+    if (afterRemoval) afterRemoval();
+    return YES;
+}
+- (void)startCaptureWithCompletionHandler:(void (^)(NSError *))completion {
+    ++streamStarts;
+    if (deferStart) pendingStart = completion;
+    else completion(nil);
+}
+- (void)stopCaptureWithCompletionHandler:(void (^)(NSError *))completion {
+    ++streamStops;
+    if (deferStop) pendingStop = completion;
+    else completion(nil);
+}
+@end
+
+static long observation_wait(dispatch_semaphore_t ready, dispatch_time_t deadline) {
+    dispatch_block_t deliver = beforeReadWait;
+    beforeReadWait = nil;
+    if (deliver) deliver();
+    return dispatch_semaphore_wait(ready, deadline);
+}
+
+#define SCShareableContent FixtureStreamContent
+#define SCContentFilter FixtureStreamFilter
+#define SCStream FixtureStream
+#define SCStreamDelegate FixtureStreamDelegate
+#define SCStreamOutput FixtureStreamOutput
+#define DDObservation DDFixtureObservation
+#define dd_observation_create dd_fixture_observation_create
+#define dd_observation_release dd_fixture_observation_release
+#define dd_observation_retire dd_fixture_observation_retire
+#define dd_observation_idle dd_fixture_observation_idle
+#define dd_observation_read dd_fixture_observation_read
+#define dd_observation_current fixture_observation_current
+#define dispatch_semaphore_wait observation_wait
+#include "../../src/desktop/macos/observation_stream.m"
+#undef dispatch_semaphore_wait
+
+bool fixture_observation_current(DDObservationKey key) {
+    return key.generation == 1;
+}
+
+static bool observation_samples(DDObservation *owner) {
+    uint8_t padded[32] = {3, 2, 1, 255, 6, 5, 4, 255, [16] = 9, 8, 7, 255, 12, 11, 10, 255};
+    CVPixelBufferRef pixels = NULL;
+    CMVideoFormatDescriptionRef format = NULL;
+    CMSampleBufferRef sample = NULL;
+    CMSampleTimingInfo timing = {kCMTimeInvalid, kCMTimeZero, kCMTimeInvalid};
+    bool ok = CVPixelBufferCreateWithBytes(NULL, 2, 2, kCVPixelFormatType_32BGRA, padded, 16,
+        NULL, NULL, NULL, &pixels) == kCVReturnSuccess &&
+        CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &format) == noErr &&
+        CMSampleBufferCreateReadyWithImageBuffer(NULL, pixels, format, &timing, &sample) == noErr;
+    if (ok) {
+        NSArray *items = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, true);
+        NSMutableDictionary *info = items.firstObject;
+        info[SCStreamFrameInfoStatus] = @(SCFrameStatusComplete);
+        for (NSNumber *bad in @[@(owner->barrier - 1), @(UINT64_MAX)]) {
+            info[SCStreamFrameInfoDisplayTime] = bad;
+            [owner stream:producer didOutputSampleBuffer:sample ofType:SCStreamOutputTypeScreen];
+            ok &= owner->destination != NULL;
+        }
+        info[SCStreamFrameInfoDisplayTime] = @(owner->barrier);
+        info[SCStreamFrameInfoStatus] = @(SCFrameStatusIdle);
+        [owner stream:producer didOutputSampleBuffer:sample ofType:SCStreamOutputTypeScreen];
+        ok &= owner->destination != NULL;
+        info[SCStreamFrameInfoStatus] = @(SCFrameStatusComplete);
+        [owner stream:producer didOutputSampleBuffer:sample ofType:SCStreamOutputTypeScreen];
+    }
+    if (sample) CFRelease(sample);
+    if (format) CFRelease(format);
+    if (pixels) CFRelease(pixels);
+    return ok;
+}
+
+#define STREAM_CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
+static int test_resident_owner(void) {
+    __attribute__((objc_precise_lifetime)) DDObservation *owner = [DDObservation new];
+    void *handle = (__bridge void *)owner;
+    DDObservationKey key = {.generation = 1, .display = 1, .ids = {7}};
+    uint8_t rgba[16] = {0};
+    const uint8_t expected[] = {1,2,3,255, 4,5,6,255, 7,8,9,255, 10,11,12,255};
+    streamStarts = streamStops = streamRemovals = 0;
+    deferStart = deferStop = NO;
+    STREAM_CHECK(dd_observation_read(handle, key, 2, 2, 0, NULL) == 0);
+    STREAM_CHECK(!streamStarts && dd_observation_idle(handle));
+    STREAM_CHECK(dd_observation_fits(2048, 2048, 8192));
+    STREAM_CHECK(!dd_observation_fits(2048, 2048, 8193));
+    STREAM_CHECK(!fresh_frame(@{SCStreamFrameInfoStatus: @(SCFrameStatusComplete)}, 71, 79));
+    DDObservationKey missing = key;
+    missing.ids[1] = 8;
+    STREAM_CHECK(dd_observation_read(handle, missing, 2, 2, 10, rgba) == ENOENT);
+    STREAM_CHECK(!streamStarts);
+
+    // Hold start and stop completions independently across a handoff.
+    deferStart = deferStop = YES;
+    beforeReadWait = ^{
+        dispatch_sync(owner->queue, ^{});
+        dd_observation_retire(handle);
+    };
+    STREAM_CHECK(dd_observation_read(handle, key, 2, 2, 10, rgba) == ECANCELED);
+    STREAM_CHECK(pendingStart && !streamStops && !dd_observation_idle(handle));
+    pendingStart(nil);
+    pendingStart = nil;
+    dispatch_sync(owner->queue, ^{});
+    STREAM_CHECK(pendingStop && streamStops == 1 && !dd_observation_idle(handle));
+    __block bool sampleDrained = false;
+    afterRemoval = ^{
+        dispatch_async(owner->queue, ^{
+            [owner stream:producer didOutputSampleBuffer:NULL ofType:SCStreamOutputTypeScreen];
+            sampleDrained = !dd_observation_idle(handle) && !owner->destination;
+        });
+    };
+    pendingStop(nil);
+    pendingStop = nil;
+    STREAM_CHECK(!dispatch_group_wait(owner->callbacks, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)));
+    afterRemoval = nil;
+    STREAM_CHECK(streamRemovals == 1 && sampleDrained && dd_observation_idle(handle));
+
+    // First request can get a sample before the start acknowledgement.
+    // Second request uses the same producer, with a fresh tick barrier.
+    deferStop = NO;
+    for (unsigned i = 0; i < 2; ++i) {
+        __block bool accepted = false;
+        beforeReadWait = ^{
+            dispatch_sync(owner->queue, ^{
+                accepted = observation_samples(owner);
+            });
+            if (pendingStart) {
+                pendingStart(nil);
+                pendingStart = nil;
+            }
+        };
+        memset(rgba, 0, sizeof(rgba));
+        STREAM_CHECK(dd_observation_read(handle, key, 2, 2, 10, rgba) == 0);
+        STREAM_CHECK(accepted && memcmp(expected, rgba, sizeof(rgba)) == 0);
+        STREAM_CHECK(streamStarts == 2 && !dd_observation_idle(handle));
+    }
+    NSError *stop = [NSError errorWithDomain:SCStreamErrorDomain code:SCStreamErrorUserStopped userInfo:nil];
+    [owner stream:producer didStopWithError:stop];
+    STREAM_CHECK(!dispatch_group_wait(owner->callbacks, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)));
+    STREAM_CHECK(streamRemovals == 2 && dd_observation_idle(handle));
+    dd_observation_retire(handle);
+    STREAM_CHECK(dd_observation_read(handle, key, 2, 2, 10, rgba) == INT64_MIN);
+    STREAM_CHECK(dd_observation_read(handle, key, 0, 0, 0, NULL) == INT64_MIN);
+    STREAM_CHECK(streamStarts == 2);
+    producer = nil;
+    return 0;
+}
+#undef STREAM_CHECK
+#pragma clang diagnostic pop
+
+int dd_test_observation_stream(void) {
+    @synchronized ([FixtureStream class]) {
+        @autoreleasepool {
+            if (@available(macOS 12.3, *)) return test_resident_owner();
+            return 0;
         }
     }
 }

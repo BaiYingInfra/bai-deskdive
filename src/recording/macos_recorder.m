@@ -10,7 +10,8 @@
 #include <stdbool.h>
 #include <unistd.h>
 
-enum { DDOK, DDUnavailable, DDPermission, DDEncoder, DDIO, DDDiskFull };
+enum { DDOK, DDUnavailable, DDPermission, DDEncoder, DDIO, DDDiskFull, DDVoiceUnconfirmed };
+typedef bool (*DDSuppressVoice)(void *);
 
 static int writerError(NSError *error) {
     if ([error.domain isEqualToString:AVFoundationErrorDomain] && error.code == AVErrorDiskFull)
@@ -61,7 +62,8 @@ int dd_recorder_probe(void) {
     CMTime _audioOffset;
 }
 - (int)start:(NSURL *)url display:(CGDirectDisplayID)displayID excluded:(const uint32_t *)ids
-       count:(size_t)count protected:(BOOL)masked hardware:(int *)hardware;
+       count:(size_t)count suppress:(DDSuppressVoice)suppress context:(void *)context
+   protected:(BOOL)masked hardware:(int *)hardware;
 - (void)setProtected:(BOOL)masked;
 - (void)appendPCM:(const int16_t *)pcm count:(size_t)count at:(CMTime)time;
 - (int)stop:(bool *)hasAudio;
@@ -119,7 +121,8 @@ int dd_recorder_probe(void) {
 }
 
 - (int)start:(NSURL *)url display:(CGDirectDisplayID)displayID excluded:(const uint32_t *)ids
-       count:(size_t)count protected:(BOOL)masked hardware:(int *)hardware {
+       count:(size_t)count suppress:(DDSuppressVoice)suppress context:(void *)context
+   protected:(BOOL)masked hardware:(int *)hardware {
     dispatch_semaphore_t listed = dispatch_semaphore_create(0);
     __block SCShareableContent *content = nil;
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
@@ -136,17 +139,34 @@ int dd_recorder_probe(void) {
     }
     if (!display) return DDUnavailable;
 
-    NSMutableArray<SCWindow *> *windows = [NSMutableArray array];
+    // A snapshot of window IDs cannot prove exclusion for a newly created
+    // Pill. Only process-wide exclusion covers the entire recording.
+    SCContentFilter *filter = nil;
     if (ids) {
-        // Include ordered-out panels as well, e.g. the REC chip in tray-only mode.
-        for (SCWindow *window in content.windows) {
-            BOOL hud = window.owningApplication.processID == getpid();
-            for (size_t i = 0; i < count; ++i)
-                hud |= ids[i] != 0 && ids[i] == window.windowID;
-            if (hud) [windows addObject:window];
+        for (SCRunningApplication *app in content.applications) {
+            if (app.processID == getpid()) {
+                filter = [[SCContentFilter alloc] initWithDisplay:display
+                    excludingApplications:@[app] exceptingWindows:@[]];
+                break;
+            }
         }
     }
-    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:windows];
+    if (!filter) {
+        // Includes the HUD, or could not prove exclusion. No output or stream
+        // may be created before the display acknowledges suppression.
+        if (!suppress || !suppress(context)) return DDVoiceUnconfirmed;
+        NSMutableArray<SCWindow *> *windows = [NSMutableArray array];
+        if (ids) {
+            for (SCWindow *window in content.windows) {
+                BOOL hud = window.owningApplication.processID == getpid();
+                for (size_t i = 0; i < count; ++i)
+                    hud |= ids[i] != 0 && ids[i] == window.windowID;
+                if (hud) [windows addObject:window];
+            }
+        }
+        filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:windows];
+        if (!filter) return DDUnavailable;
+    }
     SCStreamConfiguration *config = [SCStreamConfiguration new];
     double width = display.width, height = display.height;
     if (@available(macOS 14.0, *)) {
@@ -423,6 +443,7 @@ int dd_recorder_probe(void) {
 @end
 
 int dd_recorder_start(const char *path, uint32_t display, const uint32_t *excluded, size_t count,
+                      DDSuppressVoice suppress, void *context,
                       bool protected, void **handle, int *hardware, uint64_t *elapsedNS) {
     @autoreleasepool {
         int code = dd_recorder_probe();
@@ -431,6 +452,7 @@ int dd_recorder_start(const char *path, uint32_t display, const uint32_t *exclud
             NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
             DDRecorder *recorder = [DDRecorder new];
             code = [recorder start:url display:display excluded:excluded count:count
+                          suppress:suppress context:context
                          protected:protected hardware:hardware];
             if (code != DDOK) {
                 [recorder abortStart];

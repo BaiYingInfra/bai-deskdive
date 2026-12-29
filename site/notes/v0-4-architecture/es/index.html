@@ -5,46 +5,47 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DeskDive v0.4.0: arquitectura, actualización y próximos pasos | DeskDive</title>
   <meta name="description" content="Resumen de cambios en DeskDive v0.4.0 entre cuatro backends y el enrutador de 5 roles, migración desde v0.3, mediciones, límites actuales y próximos pasos.">
-  <link rel="canonical" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/es/">
-  <link rel="alternate" hreflang="en" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/">
-  <link rel="alternate" hreflang="zh-CN" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/zh-cn/">
-  <link rel="alternate" hreflang="ja" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ja/">
-  <link rel="alternate" hreflang="ko" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ko/">
-  <link rel="alternate" hreflang="es" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/es/">
-  <link rel="alternate" hreflang="pt-BR" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/pt-br/">
-  <link rel="alternate" hreflang="x-default" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/">
-  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="canonical" href="https://deskdive.dev/notes/v0-4-architecture/es/">
+  <link rel="alternate" hreflang="en" href="https://deskdive.dev/notes/v0-4-architecture/">
+  <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/notes/v0-4-architecture/zh-cn/">
+  <link rel="alternate" hreflang="ja" href="https://deskdive.dev/notes/v0-4-architecture/ja/">
+  <link rel="alternate" hreflang="ko" href="https://deskdive.dev/notes/v0-4-architecture/ko/">
+  <link rel="alternate" hreflang="es" href="https://deskdive.dev/notes/v0-4-architecture/es/">
+  <link rel="alternate" hreflang="pt-BR" href="https://deskdive.dev/notes/v0-4-architecture/pt-br/">
+  <link rel="alternate" hreflang="ru" href="https://deskdive.dev/notes/v0-4-architecture/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://deskdive.dev/notes/v0-4-architecture/">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
   <link rel="stylesheet" href="../../../styles.css">
 
   <meta property="og:title" content="DeskDive v0.4.0: arquitectura, actualización y próximos pasos">
   <meta property="og:description" content="Resumen de cambios en DeskDive v0.4.0 entre cuatro backends y el enrutador de 5 roles, migración desde v0.3, mediciones, límites actuales y próximos pasos.">
   <meta property="og:type" content="article">
-  <meta property="og:url" content="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/es/">
-  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:url" content="https://deskdive.dev/notes/v0-4-architecture/es/">
+  <meta property="og:image" content="https://deskdive.dev/assets/og.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="DeskDive v0.4.0: arquitectura, actualización y próximos pasos">
   <meta name="twitter:description" content="Resumen de cambios en DeskDive v0.4.0 entre cuatro backends y el enrutador de 5 roles, migración desde v0.3, mediciones, límites actuales y próximos pasos.">
-  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
 
   <script type="application/ld+json">
   {
-    "@context": "https://schema.org",
-    "@type": "TechArticle",
-    "headline": "DeskDive v0.4.0: arquitectura, actualización y próximos pasos",
-    "inLanguage": "es",
-    "datePublished": "2026-12-19",
-    "dateModified": "2026-12-19",
-    "mainEntityOfPage": "https://lymvista.github.io/DeskDive/notes/v0-4-architecture/es/",
-    "image": "https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png",
-    "author": {
-      "@type": "Person",
-      "name": "lymvista"
-    },
-    "description": "Resumen de cambios en DeskDive v0.4.0 entre cuatro backends y el enrutador de 5 roles, migración desde v0.3, mediciones, límites actuales y próximos pasos."
-  }
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "DeskDive v0.4.0: arquitectura, actualización y próximos pasos",
+  "inLanguage": "es",
+  "datePublished": "2026-12-19",
+  "dateModified": "2026-12-19",
+  "mainEntityOfPage": "https://deskdive.dev/notes/v0-4-architecture/es/",
+  "image": "https://deskdive.dev/assets/og.png",
+  "author": {
+    "@type": "Person",
+    "name": "lymvista"
+  },
+  "description": "Resumen de cambios en DeskDive v0.4.0 entre cuatro backends y el enrutador de 5 roles, migración desde v0.3, mediciones, límites actuales y próximos pasos."
+}
   </script>
 </head>
 <body>
@@ -75,6 +76,7 @@
           <a class="lang-link" href="../ko/">한국어</a>
           <a class="lang-link" href="./" aria-current="page">Español</a>
           <a class="lang-link" href="../pt-br/">Português</a>
+          <a class="lang-link" href="../ru/">Русский</a>
         </nav>
       </header>
 
@@ -123,7 +125,7 @@
       <text x="532" y="40" class="cs">Pill / Tray</text>
     </g>
 
-    <text x="440" y="114" text-anchor="middle" class="arr">local IPC v2 (0700 Unix socket with SUN_LEN fallback / SID-locked Named Pipe)</text>
+    <text x="440" y="114" text-anchor="middle" class="arr">local IPC v2 (0600 Unix socket in 0700 dir with SUN_LEN fallback / SID-locked Named Pipe)</text>
 
     <rect x="24" y="124" width="832" height="82" rx="12" fill="#FFFFFF" stroke="#D94E28" stroke-width="2"/>
     <text x="44" y="152" class="num">LAYER 02 · CORE</text>
@@ -196,14 +198,14 @@
 </figure>
         <ul>
           <li><strong>Entradas</strong>: <code>deskdive ui</code> (asistente de 3 pasos y 4 vistas), 18 comandos CLI con <code>--json</code>, <code>deskdive connect</code> (Claude Code, Codex, OpenCode, Cursor), enlaces ACP locales y HUD/bandeja comparten el mismo IPC.</li>
-          <li><strong>Demonio y compuerta de seguridad</strong>: Escritor único (<code>runtime.lock</code>), socket Unix <code>0700</code> (respaldo ante <code>SUN_LEN</code>) o Named Pipe limitado al SID actual. Pausa física, modos de ejecución y guardia <code>Calm</code> de 300 ms quedan fuera del modelo y de MCP.</li>
+          <li><strong>Demonio y compuerta de seguridad</strong>: Escritor único (<code>runtime.lock</code>), socket Unix <code>0600</code> en directorio <code>0700</code> (respaldo ante <code>SUN_LEN</code>) o Named Pipe limitado al SID actual. Pausa física, modos de ejecución y guardia <code>Calm</code> de 300 ms quedan fuera del modelo y de MCP.</li>
           <li><strong>Enrutador de 5 roles</strong>: Resuelve <code>Speech</code>, <code>Brain</code>, <code>Decide</code>, <code>Motor</code> y <code>Verify</code> desde <code>version = 1</code>. Solo <code>Brain</code> es obligatorio; <code>direct</code> y <code>os</code> no requieren CUDA.</li>
           <li><strong>4 backends de SO</strong>: X11, Wayland, macOS y Windows comparten contrato y devuelven error cuando una propiedad de seguridad no está soportada.</li>
         </ul>
 
         <h2>Actualización desde v0.3</h2>
         <ul>
-          <li>Las configuraciones <code>v0.3</code> (<code>[profiles.*]</code>) cargan automáticamente. Usa <code>deskdive config migrate</code> para ver el diff y <code>--apply</code> para convertir con respaldo.</li>
+          <li>Las configuraciones <code>v0.3</code> (<code>[profiles.*]</code>) cargan automáticamente. Usa <code>deskdive config migrate --preview</code> para ver el diff y <code>--apply</code> para convertir con respaldo.</li>
           <li><code>deskdive run</code>, <code>deskdive mcp</code> (6 herramientas) y <code>deskdive doctor</code> siguen siendo compatibles; lo nuevo es opcional.</li>
           <li>Especifica <code>model</code> en <code>openai-compat</code>, <code>openai-responses</code>, <code>anthropic</code>, <code>gemini-http</code>, <code>ollama</code>, <code>openai-transcribe</code> y <code>cerebras</code>.</li>
         </ul>
@@ -213,7 +215,7 @@
           <li><strong>Tamaños</strong>: Linux x86_64 <strong>18.1 MiB</strong> (con Wayland), macOS Apple Silicon <strong>13.4 MiB</strong>, Windows x64 <strong>14.8 MiB</strong>.</li>
           <li><strong>Linux X11</strong>: 5.74 ms captura 1080p, 2.3 us foco SO, 10.74 ms Stop, 24.83 ms Dexter, TUI 72/72.</li>
           <li><strong>Linux Wayland</strong>: Incluido en binarios Linux oficiales. KWin <code>ScreenShot2</code> 21.24 ms, Sway escala 1.0 a 1.5, GNOME Portal 266.5 ms. <strong>Límite</strong>: GNOME carece de <code>wlr-layer-shell</code>, y sin origen físico verificable Confirm/ACP devuelven <code>Unavailable</code> (<code>--session x11</code> usa XWayland).</li>
-          <li><strong>macOS Apple M4</strong>: 250/250 + 113/113 pruebas en verde, exclusión HUD en <code>ScreenCaptureKit</code>, <strong>5.57–10.63 ms p50</strong> de liberación de control y Calm cancelando a 3 px.</li>
+          <li><strong>macOS Apple M4</strong>: 250/250 + 113/113 pruebas en verde, exclusión HUD en <code>ScreenCaptureKit</code>, <strong>5.57-10.63 ms p50</strong> de liberación de control y Calm cancelando a 3 px.</li>
           <li><strong>Windows 10/11</strong>: 54/54 pruebas en verde, HUD 100%/150% DPI, recuperación de bandeja, UTF-8, <code>dry_run</code> e inicio desde TUI en ~872 ms. <strong>Límite</strong>: DPI mixto simultáneo multimonitor pendiente.</li>
           <li><strong>Decider (RTX 4090, 46 casos)</strong>: <code>d1-2B</code> 41/46, <code>strands-decider-E2B</code> 40/46 (Apache-2.0), <code>VLX-Decide-1.0-2B</code> 38/46. SystemOne alojado: 28/28 texto (imágenes rechazadas).</li>
         </ul>

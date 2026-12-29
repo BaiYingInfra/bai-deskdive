@@ -1,8 +1,4 @@
-use crate::{
-    control::{Action, ActionBlockStep},
-    frame::FrameSignature,
-    models::Target,
-};
+use crate::frame::FrameSignature;
 
 use futures::future::ready;
 
@@ -21,10 +17,6 @@ impl Decider for NoopDecider {
         Box::pin(ready(Ok(Verdict::Uncertain {
             reason: "Decider disabled".into(),
         })))
-    }
-
-    fn risk_escalation(&self, _: Ctx, _: RiskInput) -> Decision<RiskEscalation> {
-        Box::pin(ready(Ok(RiskEscalation::Allow)))
     }
 
     fn rerank_candidates(&self, _: Ctx, _: RerankInput) -> Decision<RerankVerdict> {
@@ -48,19 +40,16 @@ fn normalized(text: &str) -> String {
 impl LocalDecider {
     fn classify(&self, transcript: &str, lines: &[String]) -> AddressabilityVerdict {
         use AddressabilityVerdict::*;
-        let text = normalized(transcript);
-        let mut phrase = text.as_str();
-        if !self.wake_words.is_empty() {
-            let Some(rest) = self.wake_words.iter().find_map(|word| {
-                let word = normalized(word);
-                let rest = text.strip_prefix(&word)?;
-                (!word.is_empty() && (rest.is_empty() || rest.starts_with(' ') || !word.is_ascii()))
-                    .then_some(rest.trim_start())
-            }) else {
+        let command = if self.wake_words.is_empty() {
+            transcript
+        } else {
+            let Some((_, rest)) = Self::strip_wake_word(transcript, &self.wake_words) else {
                 return Ignore;
             };
-            phrase = rest;
-        }
+            rest
+        };
+        let text = normalized(command);
+        let mut phrase = text.as_str();
         for prefix in [
             "could you ",
             "can you ",
@@ -223,19 +212,6 @@ impl Decider for LocalDecider {
             .await
         })
     }
-    fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation> {
-        Box::pin(async move {
-            cancellable(&ctx, async {
-                ctx.check_budget()?;
-                Ok(if risky(&input) {
-                    RiskEscalation::Review
-                } else {
-                    RiskEscalation::Allow
-                })
-            })
-            .await
-        })
-    }
     fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict> {
         Box::pin(async move { cancellable(&ctx, async { Ok(rank(&input)) }).await })
     }
@@ -288,99 +264,61 @@ fn compare(before: &RgbaImage, after: &RgbaImage) -> Verdict {
     // Reserve a positive local verdict for a large transition on the 0..255 scale.
     if mean >= 96.0 {
         Verdict::Confirmed { reason }
-    } else if delta == 0 {
+    } else if delta == 0
+        && before
+            .pixels()
+            .zip(after.pixels())
+            .all(|(a, b)| a.0[..3] == b.0[..3])
+    {
         Verdict::Contradicted { reason }
     } else {
         Verdict::Uncertain { reason }
     }
 }
 
-fn sensitive(text: &str) -> bool {
-    let text = normalized(text);
-    let terms = [
-        "delete",
-        "del",
-        "erase",
-        "remove",
-        "wipe",
-        "format",
-        "send",
-        "submit",
-        "transfer",
-        "pay",
-        "purchase",
-        "buy",
-        "confirm",
-        "password",
-        "overwrite",
-        "uninstall",
-        "shutdown",
-        "unknown",
-        "rm",
-        "payment",
-        "checkout",
-        "authorize",
-        "discard",
-        "destroy",
-        "publish",
-        "trash",
-        "reset",
-        "удалить",
-        "отправить",
-        "оплатить",
-        "очистить",
-        "купить",
-        "подтвердить",
-        "разрешить",
-        "перевести",
-        "опубликовать",
-        "перезаписать",
-    ];
-    text.split_whitespace().any(|word| terms.contains(&word))
-        || [
-            "删除", "清空", "支付", "转账", "发送", "确认", "提交", "覆盖",
-        ]
-        .iter()
-        .any(|word| text.contains(word))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn risky(input: &RiskInput) -> bool {
-    let target_risk = |target: &Target| match target {
-        Target::Query(q) => q.trim().is_empty() || sensitive(q),
-        Target::Point(p) => !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y),
-    };
-    let blank = || {
-        input.frame.as_ref().is_some_and(|frame| {
-            let luma = FrameSignature::new(frame).luma;
-            luma.iter().all(|v| *v == luma[0])
-        })
-    };
-    match &input.update {
-        Update::SemanticAction {
-            intent,
-            target,
-            expected_effect,
-        } => {
-            target.trim().is_empty()
-                || [intent, target, expected_effect]
-                    .iter()
-                    .any(|s| sensitive(s))
-                || blank()
+    #[test]
+    fn classify_strips_the_longest_wake_word_once() {
+        use AddressabilityVerdict::*;
+
+        let mut decider = LocalDecider {
+            wake_words: vec![
+                "Hey".into(),
+                "Hey Dive".into(),
+                "Desk".into(),
+                "小助手".into(),
+            ],
+        };
+        for _ in 0..2 {
+            for (text, expected) in [
+                ("  HEY   Dive，click Save!", Command),
+                ("Hey, Hey Dive, click Save!", Uncertain),
+                ("Desktop click Save", Ignore),
+                ("say Desk, click Save", Ignore),
+                ("Desk: click Save", Command),
+                ("小助手点击保存", Command),
+                ("小助手！", Ignore),
+            ] {
+                assert_eq!(decider.classify(text, &[]), expected, "{text}");
+            }
+            decider.wake_words.reverse();
         }
-        Update::Ready(action @ (Action::Move { target } | Action::Scroll { target, .. })) => {
-            target_risk(target) || crate::control::ControlValidation::action(action).is_err()
-        }
-        Update::Ready(Action::Click { target, .. }) => target_risk(target) || blank(),
-        Update::Ready(Action::Drag { from, to }) => target_risk(from) || target_risk(to) || blank(),
-        Update::Ready(Action::Key { chord }) => chord.iter().any(|key| sensitive(key)),
-        Update::Ready(Action::Text(text)) => sensitive(text),
-        Update::Block(block) => match block.steps() {
-            [ActionBlockStep::Click { target, .. }] => target_risk(target) || blank(),
-            [ActionBlockStep::PressKey { chord }] => chord.iter().any(|key| sensitive(key)),
-            [ActionBlockStep::TypeText { text }] => sensitive(text),
-            [_] => false,
-            _ => true,
-        },
-        _ => false,
+    }
+
+    #[test]
+    fn equal_luminance_distinguishes_one_rgb_level_from_alpha_only() {
+        let image = |rgba| RgbaImage::from_pixel(1, 1, image::Rgba(rgba));
+        let before = image([0, 0, 0, 255]);
+        assert!(matches!(
+            compare(&before, &image([0, 0, 1, 255])),
+            Verdict::Uncertain { .. }
+        ));
+        assert!(matches!(
+            compare(&before, &image([0, 0, 0, 0])),
+            Verdict::Contradicted { .. }
+        ));
     }
 }

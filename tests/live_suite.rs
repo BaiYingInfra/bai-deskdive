@@ -18,7 +18,7 @@ use tokio::time::Instant;
 fn context() -> Ctx {
     Ctx {
         budget: None,
-        execution_mode: Default::default(),
+        task_kind: Default::default(),
         command_origin: None,
         memory: Default::default(),
         session_id: uuid::Uuid::new_v4().to_string(),
@@ -108,7 +108,7 @@ async fn deepseek_fast_and_reasoning_tool_round_trip() {
                     .await
                     .unwrap();
                 }
-                BrainEvent::Finished => break,
+                BrainEvent::UtteranceComplete => break,
                 _ => panic!("Unexpected model action"),
             }
         }
@@ -164,11 +164,10 @@ async fn gemini_live_text_and_spoken_turns() {
             )]
         };
         let start = Instant::now();
-        // The Live adapter polls the input stream only after setupComplete.
         let input = stream::iter(inputs.into_iter().enumerate()).map(move |(i, input)| {
             if i == 0 {
                 println!(
-                    "models/gemini-4-live spoken={spoken} setup_ms={:.2}",
+                    "models/gemini-4-live spoken={spoken} first_input_ms={:.2}",
                     ms(start)
                 );
             }
@@ -186,7 +185,8 @@ async fn gemini_live_text_and_spoken_turns() {
                     first_audio.get_or_insert_with(|| ms(start));
                     samples += chunk.len();
                 }
-                BrainEvent::Finished => finished = true,
+                BrainEvent::UtteranceComplete => finished = true,
+                BrainEvent::EpochStarted { .. } | BrainEvent::WaitingOnModel { .. } => {}
                 _ => panic!("Unexpected model action"),
             }
         }
@@ -197,4 +197,71 @@ async fn gemini_live_text_and_spoken_turns() {
         );
         assert!(finished && samples > 0 && text.to_ascii_lowercase().contains("ready"));
     }
+}
+
+#[tokio::test]
+async fn explicit_live_interruption_preempts_echo_and_same_packet_tool_calls() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use deskdive::models::{ProfileConfig, brain};
+    use futures::SinkExt;
+    use serde_json::{Value, json};
+    use tokio::{net::TcpListener, time::timeout};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let brain = brain::build(
+        &ProfileConfig {
+            adapter: "gemini-live".into(),
+            endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let mut output = brain.open(context(), stream::pending().boxed());
+    let peer = async {
+        let mut ws = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let setup: Value =
+            serde_json::from_slice(&ws.next().await.unwrap().unwrap().into_data()).unwrap();
+        assert!(setup["setup"]["outputAudioTranscription"].is_object());
+        let loud = STANDARD.encode(5_000i16.to_le_bytes().repeat(24_000));
+        for packet in [
+            json!({"setupComplete":{}}),
+            json!({"serverContent":{"modelTurn":{"parts":[
+                {"text":"private","thought":true,"inlineData":{"mimeType":"audio/pcm","data":"invalid"}},
+                {"text":"draft"},{"inlineData":{"mimeType":"audio/pcm","data":loud}}]}}}),
+            json!({"serverContent":{"interrupted":true,"turnComplete":true},
+                   "toolCall":{"functionCalls":[{"id":"lost","name":"inspect","args":{}}]}}),
+            json!({"toolCallCancellation":{"ids":["withdrawn"]},
+                   "toolCall":{"functionCalls":[{"id":"withdrawn","name":"text","args":{"text":"late"}}]}}),
+            json!({"serverContent":{"modelTurn":{"parts":[{"text":"duplicate"}]}}}),
+            json!({"serverContent":{"outputTranscription":{"text":"heard"},"turnComplete":true}}),
+        ] {
+            ws.send(Message::text(packet.to_string())).await.unwrap();
+        }
+        ws.close(None).await.unwrap();
+    };
+    let verify = async {
+        assert!(
+            matches!(output.try_next().await.unwrap(),Some(BrainEvent::Audio(samples)) if samples==vec![5_000;24_000])
+        );
+        assert_eq!(
+            output.try_next().await.unwrap(),
+            Some(BrainEvent::Interrupted)
+        );
+        assert_eq!(
+            output.try_next().await.unwrap(),
+            Some(BrainEvent::TextDelta("heard".into()))
+        );
+        assert_eq!(
+            output.try_next().await.unwrap(),
+            Some(BrainEvent::UtteranceComplete)
+        );
+        assert!(output.try_next().await.unwrap().is_none());
+    };
+    timeout(Duration::from_secs(4), async { tokio::join!(peer, verify) })
+        .await
+        .unwrap();
 }

@@ -11,7 +11,7 @@ use crate::models::{
 };
 
 #[derive(Clone, Default)]
-pub(in crate::models) struct Billing(Option<Arc<Account>>);
+pub(crate) struct Billing(Option<Arc<Account>>);
 
 #[derive(Clone)]
 struct Account {
@@ -21,7 +21,7 @@ struct Account {
 }
 
 impl Billing {
-    pub(in crate::models) fn new(
+    pub(crate) fn new(
         route: &ResolvedRoute,
         meter: &SessionMeter,
         pending: &Arc<Mutex<()>>,
@@ -74,6 +74,12 @@ impl Billing {
         Ok(guard)
     }
 
+    pub(super) fn settle_attempt(&self, usage: Option<&Usage>, origin: crate::models::UsageOrigin) {
+        if let Some(a) = &self.0 {
+            a.meter.settle_with_origin(&a.route, usage, origin);
+        }
+    }
+
     pub(in crate::models) fn settle(&self, usage: &Usage) {
         if let Some(a) = &self.0 {
             a.meter.settle(&a.route, usage);
@@ -81,7 +87,11 @@ impl Billing {
     }
 
     pub(in crate::models) fn settle_usage(&self, report: &Value) {
-        if self.0.is_some() {
+        if let Some(account) = &self.0 {
+            if !reported(report) {
+                account.meter.mark_unpriced();
+                return;
+            }
             let usage = UsageMeter::default();
             usage.record(report);
             self.settle(&usage.snapshot());
@@ -121,6 +131,19 @@ impl Billing {
     }
 }
 
+pub(super) fn reported(usage: &Value) -> bool {
+    [
+        "input_tokens",
+        "prompt_tokens",
+        "output_tokens",
+        "completion_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ]
+    .iter()
+    .any(|key| usage[*key].is_u64())
+}
+
 pub(in crate::models) fn gemini_usage(usage: &Value) -> Value {
     let details = |items: &Value| {
         let mut counts = json!({});
@@ -143,11 +166,14 @@ pub(in crate::models) fn gemini_usage(usage: &Value) -> Value {
     let mut input = details(&usage["promptTokensDetails"]);
     input["cached_tokens"] = usage["cachedContentTokenCount"].clone();
     input["cached_tokens_details"] = details(&usage["cacheTokensDetails"]);
-    let output = usage["responseTokenCount"].as_u64().unwrap_or_else(|| {
-        usage["candidatesTokenCount"]
-            .as_u64()
-            .unwrap_or_default()
-            .saturating_add(usage["thoughtsTokenCount"].as_u64().unwrap_or_default())
+    let output = usage["responseTokenCount"].as_u64().or_else(|| {
+        let candidates = usage["candidatesTokenCount"].as_u64();
+        let thoughts = usage["thoughtsTokenCount"].as_u64();
+        candidates.or(thoughts).map(|_| {
+            candidates
+                .unwrap_or_default()
+                .saturating_add(thoughts.unwrap_or_default())
+        })
     });
     json!({"input_tokens":usage["promptTokenCount"], "input_tokens_details":input,
         "output_tokens":output,

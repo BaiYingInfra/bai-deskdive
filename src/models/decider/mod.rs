@@ -1,18 +1,18 @@
 //! Short decisions share the model deadline and cancellation context.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use futures::future::BoxFuture;
 use image::RgbaImage;
 
 use super::{
-    Ctx, ModelError, ProfileConfig, Verdict, WireProtocol,
+    Ctx, GroundingCandidate, ModelError, ProfileConfig, Verdict, WireProtocol,
     brain::{gemini_http, transport},
     exchange::usage::Billing,
     motor::{cancellable, telemetry, vision},
-    wire::{decisions, systemone},
+    wire::{decisions, gemini_decisions, systemone},
 };
-use crate::control::Update;
+use crate::desktop::Observation;
 use serde_json::{Value, json};
 
 pub mod composite;
@@ -38,17 +38,6 @@ pub trait Decider: Send + Sync {
         self.addressability(ctx, transcript)
     }
     fn verify_frames(&self, ctx: Ctx, input: VerifyFramesInput) -> Decision<Verdict>;
-    /// Only consulted for an action already allowed by the deterministic gate.
-    fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation>;
-    /// Only the host can supply fresh OS evidence of editable focus.
-    fn risk_escalation_with_focus(
-        &self,
-        ctx: Ctx,
-        input: RiskInput,
-        _editable: Option<bool>,
-    ) -> Decision<RiskEscalation> {
-        self.risk_escalation(ctx, input)
-    }
     fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict>;
     /// Semantic visual condition assessment for passive watchers.
     /// Text-only or luminance-diff routes MUST return `Uncertain`.
@@ -79,12 +68,6 @@ pub enum AddressabilityVerdict {
     Uncertain,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RiskEscalation {
-    Allow,
-    Review,
-}
-
 /// Ordered full frames. OS predicates and clipboard digests stay local.
 #[derive(Clone, Debug)]
 pub struct VerifyFramesInput {
@@ -95,16 +78,52 @@ pub struct VerifyFramesInput {
 }
 
 #[derive(Clone, Debug)]
-pub struct RiskInput {
-    pub update: Update,
-    pub frame: Option<Arc<RgbaImage>>,
-}
-
-#[derive(Clone, Debug)]
 pub struct RerankInput {
     pub query: String,
     pub candidates: Vec<String>,
     pub frame: Option<Arc<RgbaImage>>,
+}
+
+impl RerankInput {
+    pub(crate) fn grounded(
+        query: &str,
+        observation: &Observation,
+        options: &[GroundingCandidate],
+    ) -> Self {
+        // Keep distinct labels available for local matching. Describing only
+        // the tied entries could promote a weaker, still-bare label.
+        let mut labels = HashSet::new();
+        let repeated = options
+            .iter()
+            .any(|c| !labels.insert(c.label.trim().to_lowercase()));
+        let mut candidates = Vec::with_capacity(options.len());
+        for (index, candidate) in options.iter().enumerate() {
+            if !repeated {
+                candidates.push(candidate.label.clone());
+                continue;
+            }
+            let id = candidate_id(index);
+            let mut description = format!(
+                "{id} {:?} at normalized full-frame ({}, {})",
+                candidate.label, candidate.point.x, candidate.point.y
+            );
+            if let Some((x, y, w, h)) = candidate
+                .bounds
+                .and_then(|r| crate::frame::frame_roi(observation, r))
+            {
+                let (width, height) = observation.frame.dimensions();
+                description.push_str(&format!(
+                    ", box (x={x}, y={y}, w={w}, h={h}) on {width}x{height} frame"
+                ));
+            }
+            candidates.push(description);
+        }
+        Self {
+            query: query.into(),
+            candidates,
+            frame: Some(observation.frame.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,7 +198,25 @@ pub(in crate::models) fn bind(
             vision::Http::new(profile, key, &transport::ollama_endpoint(endpoint))?
         }
         WireProtocol::GeminiHttp => {
-            vision::Http::new(profile, key, &gemini_http::endpoint(endpoint, model()?))?
+            let mut http =
+                vision::Http::new(profile, key, &gemini_http::endpoint(endpoint, model()?))?;
+            http.chat_options = gemini_http::generation_config(profile, None)?;
+            http.chat_options["responseMimeType"] = json!("application/json");
+            if profile.temperature.is_none() {
+                http.chat_options["temperature"] = json!(0);
+            }
+            http
+        }
+        WireProtocol::GeminiDecisions => {
+            model()?;
+            if profile.voice.is_some() {
+                return Err(ModelError::Config("Gemini voice requires Live".into()));
+            }
+            let base = endpoint
+                .strip_suffix("/v1beta")
+                .or_else(|| endpoint.strip_suffix("/v1"))
+                .unwrap_or(endpoint);
+            vision::Http::new(profile, key, base)?
         }
         WireProtocol::LegacyVlx => {
             let base = endpoint
@@ -256,7 +293,7 @@ impl Remote {
     fn typed(&self) -> bool {
         matches!(
             self.wire,
-            WireProtocol::SystemOne | WireProtocol::OpenAiDecisions
+            WireProtocol::SystemOne | WireProtocol::OpenAiDecisions | WireProtocol::GeminiDecisions
         )
     }
 
@@ -294,6 +331,7 @@ impl Remote {
                 WireProtocol::LegacyVlx => vlx::send(http, data, images).await,
                 WireProtocol::SystemOne => systemone::send(http, data, images).await,
                 WireProtocol::OpenAiDecisions => decisions::send(http, data, images).await,
+                WireProtocol::GeminiDecisions => gemini_decisions::send(http, data, images).await,
                 WireProtocol::OllamaChat => ollama::send(http, prompt(data), images).await,
                 wire => openai::send(http, wire, prompt(data), images).await,
             }
@@ -450,36 +488,6 @@ impl Decider for Remote {
         })
     }
 
-    fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation> {
-        let backend = self.clone();
-        Box::pin(async move {
-            let summary = serde_json::to_string(&input.update)
-                .map_err(|_| ModelError::Config("Invalid action".into()))?;
-            if !valid(&summary, 4000) {
-                return Ok(RiskEscalation::Review);
-            }
-            let data = json!({"mode":"risk_escalation","summary":summary});
-            // The local rule already considered the optional screenshot. A text-only
-            // secondary check evaluates the action summary alone.
-            let frame = input
-                .frame
-                .filter(|_| backend.http.accepts_decision_images());
-            let reply = backend
-                .request(&ctx, data, frame.into_iter().collect())
-                .await?;
-            let allow = if backend.typed() {
-                backend.probability(&reply, "review")? <= LOW
-            } else {
-                reply["verdict"] == "allow"
-            };
-            Ok(if allow {
-                RiskEscalation::Allow
-            } else {
-                RiskEscalation::Review
-            })
-        })
-    }
-
     fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict> {
         let backend = self.clone();
         Box::pin(async move {
@@ -523,9 +531,6 @@ fn prompt(data: Value) -> String {
         Some("addressability") => {
             "Is the transcript directed at the desktop assistant? Give a command, ignore or uncertain verdict."
         }
-        Some("risk_escalation") => {
-            "Review destructive, sensitive, ambiguous or visually mismatched actions. Give a review or allow verdict."
-        }
         _ => {
             "Choose the unique matching candidate. Give a selected verdict with zero-based index, or uncertain."
         }
@@ -561,10 +566,6 @@ pub(in crate::models) fn questions(state: &mut Value) -> Result<Vec<Question<'_>
         Some("addressability") => vec![predicate(
             "command",
             "Is this transcript a request directed to the desktop assistant, excluding ambient speech?",
-        )],
-        Some("risk_escalation") => vec![predicate(
-            "review",
-            "Does this action need review for data loss, disclosure, an external commitment, a sensitive or mismatched target, or ambiguity?",
         )],
         Some("assess_condition") => vec![predicate(
             "condition",

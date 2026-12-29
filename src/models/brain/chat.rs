@@ -1,11 +1,11 @@
 //! Message, tool and image formats for Chat, Messages and Ollama.
 use super::{
-    ModelError, ProfileConfig, anthropic, deepseek,
+    FinishKind, ModelError, ProfileConfig, anthropic, deepseek,
     history::HttpEpoch,
-    media, ollama, openai_compat,
+    media, ollama, openai_compat, trace,
     transport::{AttemptError, Transport, disable_thinking, invalid_response},
 };
-use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings};
+use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings, terminal};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -19,7 +19,7 @@ pub(in crate::models) enum Protocol {
         disable_thinking: bool,
     },
     Anthropic {
-        thinking_budget: Option<u32>,
+        thinking: anthropic::Thinking,
     },
     Ollama {
         think: Option<Value>,
@@ -32,7 +32,7 @@ pub(in crate::models) struct Reply {
     pub reasoning: Option<String>,
     pub calls: BTreeMap<u64, Call>,
     pub blocks: BTreeMap<u64, anthropic::Block>,
-    pub truncated: bool,
+    pub kind: Option<FinishKind>,
     pub protocol_error: Option<String>,
 }
 
@@ -45,8 +45,15 @@ pub(in crate::models) struct Call {
 }
 
 impl Call {
+    pub fn tool_bytes(&self) -> usize {
+        self.id.len() + self.name.len() + self.arguments.len()
+    }
+
     pub fn args(&self) -> Result<Value, ModelError> {
-        serde_json::from_str(&self.arguments).map_err(|_| invalid_response())
+        trace::json("arguments", Some(self), self.arguments.len(), || {
+            serde_json::from_str(&self.arguments)
+        })
+        .map_err(|_| invalid_response())
     }
 }
 
@@ -72,7 +79,7 @@ impl Chat {
                 }
             }
             "anthropic" => Protocol::Anthropic {
-                thinking_budget: anthropic::thinking_budget(profile)?,
+                thinking: anthropic::thinking(profile)?,
             },
             "ollama" => Protocol::Ollama {
                 think: ollama::think(profile)?,
@@ -103,6 +110,22 @@ impl Codec for Protocol {
     type Reply = Reply;
     const CHAT: bool = true;
 
+    fn thinking(&self) -> u32 {
+        match self {
+            Self::Anthropic {
+                thinking: anthropic::Thinking::Enabled(n),
+            } => *n,
+            _ => 0,
+        }
+    }
+
+    fn finish_kind(reply: &Reply, completed: bool, done: bool) -> FinishKind {
+        if reply.protocol_error.is_some() {
+            return FinishKind::Invalid;
+        }
+        terminal(reply.kind, completed || done, !reply.calls.is_empty())
+    }
+
     fn drain_usage(&self) -> bool {
         !matches!(self, Self::Anthropic { .. } | Self::Ollama { .. })
     }
@@ -115,27 +138,6 @@ impl Codec for Protocol {
         } else {
             items
         }
-    }
-    fn merge_user(&self, last: &Value, first: &mut Value) -> Result<bool, ModelError> {
-        // A completed Anthropic tool result already occupies the next user slot.
-        // Stage the replacement until the provider reply passes validation.
-        if matches!(self, Protocol::Anthropic { .. })
-            && last["role"] == "user"
-            && first["role"] == "user"
-        {
-            let mut blocks = last["content"]
-                .as_array()
-                .ok_or_else(invalid_response)?
-                .clone();
-            match first["content"].take() {
-                Value::Array(parts) => blocks.extend(parts),
-                Value::String(text) => blocks.push(json!({"type":"text","text":text})),
-                _ => return Err(invalid_response()),
-            }
-            first["content"] = Value::Array(blocks);
-            return Ok(true);
-        }
-        Ok(false)
     }
     fn answer(&self, call: &Call, result: &Value) -> Value {
         match self {
@@ -152,13 +154,19 @@ impl Codec for Protocol {
     fn attach_image(
         &self,
         turn: &mut Vec<Value>,
-        data: String,
+        data: &str,
         detail: &str,
     ) -> Result<(), ModelError> {
         let last = turn.last_mut().ok_or_else(invalid_response)?;
         let part = match self {
             Self::Ollama { .. } => {
-                last["images"] = json!([data]);
+                last.as_object_mut()
+                    .ok_or_else(invalid_response)?
+                    .entry("images")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .ok_or_else(invalid_response)?
+                    .push(json!(data));
                 return Ok(());
             }
             Self::Anthropic { .. } => json!({"type":"image","source":{
@@ -181,56 +189,22 @@ impl Codec for Protocol {
         Ok(())
     }
 
-    fn prune_images(&self, messages: &mut [Value]) {
-        const OMITTED: &str = "[prior screenshot omitted]";
-        for message in messages {
-            match self {
-                Self::DeepSeek(_) | Self::OpenAI { .. } => {
-                    if let Some(Value::Array(blocks)) = message.get_mut("content") {
-                        let before = blocks.len();
-                        blocks.retain(|part| part["type"] != "image_url");
-                        if blocks.len() < before && blocks.is_empty() {
-                            message["content"] = json!(OMITTED);
-                        } else if let [part] = blocks.as_mut_slice()
-                            && part["type"] == "text"
-                            && part["text"].is_string()
-                        {
-                            message["content"] = part["text"].take();
-                        }
-                    }
-                }
-                Self::Anthropic { .. } => {
-                    if let Some(Value::Array(blocks)) = message.get_mut("content") {
-                        let before = blocks.len();
-                        blocks.retain(|part| part["type"] != "image");
-                        if blocks.len() < before && blocks.is_empty() {
-                            blocks.push(json!({"type":"text","text":OMITTED}));
-                        }
-                    }
-                }
-                Self::Ollama { .. } => {
-                    if let Some(object) = message.as_object_mut() {
-                        object.remove("images");
-                    }
-                }
-            }
-        }
-    }
-
-    fn point_request(&self, cfg: &Settings, turn: &[Value]) -> Option<reqwest::RequestBuilder> {
+    fn point_request(
+        &self,
+        cfg: &Settings,
+        turn_items: &[Value],
+        images: &[String],
+    ) -> Option<reqwest::RequestBuilder> {
         if !matches!(self, Self::OpenAI { .. })
             || std::env::var("DESKDIVE_BUTTON_PROFILE").as_deref() != Ok("1")
             || std::env::var("DESKDIVE_CLICK_PROFILE").as_deref() != Ok("1")
-            || turn.len() != 1
-            || turn[0]["role"] != "user"
+            || turn_items.len() != 1
+            || images.len() != 1
+            || turn_items[0]["role"] != "user"
         {
             return None;
         }
-        let parts = turn[0]["content"].as_array()?;
-        if parts.len() != 2 || parts[0]["type"] != "text" || parts[1]["type"] != "image_url" {
-            return None;
-        }
-        let text = parts[0]["text"].as_str()?;
+        let text = turn_items[0]["content"].as_str()?;
         let target = text
             .trim()
             .trim_end_matches('。')
@@ -246,11 +220,27 @@ impl Codec for Protocol {
         let prompt = format!(
             "只看同一行彩色按钮。按从左到右从1开始编号。仅输出指令对应按钮的序号数字。不存在或不唯一输出0。指令：{text}"
         );
-        Some(cfg.transport.post("/chat/completions").json(&json!({
-            "model":cfg.model, "messages":[{"role":"user","content":[{"type":"text","text":prompt},parts[1]]}],
-            "stream":true,"stream_options":{"include_usage":true},
-            "temperature":0,"max_tokens":5,"chat_template_kwargs":{"enable_thinking":false}
-        })))
+        let mut payload = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {
+                        "url": format!("data:image/jpeg;base64,{}", images[0]),
+                        "detail": cfg.vision.image_detail
+                    }}
+                ]
+            }],
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "temperature": 0,
+            "max_tokens": 5,
+            "chat_template_kwargs": {"enable_thinking": false}
+        });
+        if let Some(model) = &cfg.model {
+            payload["model"] = json!(model);
+        }
+        Some(cfg.transport.post("/chat/completions").json(&payload))
     }
 
     fn request(
@@ -258,13 +248,11 @@ impl Codec for Protocol {
         cfg: &Settings,
         declarations: Vec<Value>,
         epoch: &HttpEpoch,
-        messages: &[Value],
-        turn: &[Value],
-    ) -> reqwest::RequestBuilder {
-        let mut payload = json!({
-            "stream":true,
-            "messages":messages.iter().chain(turn).collect::<Vec<_>>(),
-        });
+        messages: Vec<Value>,
+        output: Option<u32>,
+    ) -> Result<reqwest::RequestBuilder, ModelError> {
+        let mut payload = json!({"stream":true});
+        payload["messages"] = Value::Array(messages);
         if let Some(model) = &cfg.model {
             payload["model"] = json!(model);
         }
@@ -274,15 +262,25 @@ impl Codec for Protocol {
                 .unwrap()
                 .insert(0, json!({"role":"user","content":epoch.prefix}));
         }
+        let base = super::base_instructions(cfg.motor, epoch.mode(), !declarations.is_empty());
+        if matches!(self, Self::Anthropic { .. }) {
+            payload["system"] = json!(base);
+        } else {
+            payload["messages"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, json!({"role":"system","content":base}));
+        }
         let path = match self {
-            Self::Anthropic { thinking_budget } => {
-                return anthropic::request(
+            Self::Anthropic { thinking } => {
+                return Ok(anthropic::request(
                     &cfg.transport,
                     payload,
                     declarations,
-                    *thinking_budget,
+                    *thinking,
+                    output,
                     cfg.cache.anthropic_breakpoint == Some(true),
-                );
+                ));
             }
             Self::Ollama { think } => {
                 if let Some(keep) = &cfg.cache.keep_alive {
@@ -312,6 +310,15 @@ impl Codec for Protocol {
                 "/chat/completions"
             }
         };
+        if let Some(limit) = output {
+            match self {
+                Self::Ollama { .. } => payload["options"]["num_predict"] = json!(limit),
+                Self::OpenAI {
+                    effort: Some(_), ..
+                } => payload["max_completion_tokens"] = json!(limit),
+                _ => payload["max_tokens"] = json!(limit),
+            }
+        }
         let mut declarations = declarations;
         // Opt in only for dedicated click sessions. Keep original schemas and validation.
         if matches!(self, Self::OpenAI { .. })
@@ -323,7 +330,7 @@ impl Codec for Protocol {
             .into_iter()
             .map(|f| json!({"type":"function","function":f}))
             .collect();
-        cfg.transport.post(path).json(&payload)
+        Ok(cfg.transport.post(path).json(&payload))
     }
 
     fn absorb(&self, reply: &mut Reply, record: Value) -> Result<bool, AttemptError> {
@@ -333,7 +340,15 @@ impl Codec for Protocol {
             Self::Ollama { .. } => ollama::absorb(reply, &record)?,
             _ => openai_compat::absorb(reply, &record)?,
         };
-        if reply.truncated {
+        if matches!(
+            reply.kind,
+            Some(
+                FinishKind::Length
+                    | FinishKind::Filtered
+                    | FinishKind::Invalid
+                    | FinishKind::Incomplete
+            )
+        ) {
             reply.text.truncate(offset);
         }
         Ok(done)
@@ -342,17 +357,37 @@ impl Codec for Protocol {
     fn text(reply: &Reply) -> &str {
         &reply.text
     }
+    fn tool_bytes(reply: &Reply) -> usize {
+        reply.calls.values().map(Call::tool_bytes).sum()
+    }
+    fn reasoning_bytes(reply: &Reply) -> usize {
+        reply.reasoning.as_deref().map_or(0, str::len)
+            + reply
+                .blocks
+                .values()
+                .map(|block| match block {
+                    anthropic::Block::Thinking { thinking, .. } => thinking.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
     fn finish(&self, reply: Reply, completed: bool, done: bool) -> Result<Assistant, ModelError> {
-        if reply.truncated {
-            return Err(ModelError::Protocol("Incomplete chat completion".into()));
-        }
         if let Some(error) = &reply.protocol_error {
             return Err(ModelError::Protocol(error.clone()));
         }
-        if !(completed || (done && (!reply.text.is_empty() || !reply.calls.is_empty()))) {
+        if !completed && !done {
             return Err(ModelError::Protocol(
                 "Chat stream ended before completion".into(),
             ));
+        }
+        if reply.text.trim().is_empty() && reply.calls.is_empty() {
+            // A terminal choice with no answer is an empty utterance. Owner
+            // decides whether to retry it, without replaying a blank message.
+            return Ok(Assistant {
+                text: String::new(),
+                calls: Vec::new(),
+                items: Vec::new(),
+            });
         }
         let mut assistant = match self {
             Self::Anthropic { .. } => anthropic::assistant(&reply)?,
@@ -367,6 +402,29 @@ impl Codec for Protocol {
             calls: reply.calls.into_values().collect(),
             items: vec![assistant],
         })
+    }
+}
+
+#[test]
+fn ollama_and_anthropic_thinking_advance_only_private_progress() {
+    let mut local = Reply::default();
+    let mut signed = Reply::default();
+    for (chunk, bytes) in [("a", 1), ("", 1), ("β", 3)] {
+        ollama::absorb(
+            &mut local,
+            &json!({"message":{"thinking":chunk},"done":false}),
+        )
+        .unwrap();
+        anthropic::absorb(
+            &mut signed,
+            &json!({"type":"content_block_delta","index":0,
+            "delta":{"type":"thinking_delta","thinking":chunk}}),
+        )
+        .unwrap();
+        for reply in [&local, &signed] {
+            assert_eq!(Protocol::reasoning_bytes(reply), bytes);
+            assert!(Protocol::text(reply).is_empty());
+        }
     }
 }
 
@@ -396,10 +454,16 @@ fn prop_click_profile_only_removes_tools() {
 
 mod buttons;
 
-pub(in crate::models) fn point_result(input: Assistant, turn: &[Value]) -> Assistant {
+pub(in crate::models) fn point_result(
+    input: Assistant,
+    turn_items: &[Value],
+    images: &[String],
+) -> Assistant {
     let mut reply = Reply::default();
     if input.calls.is_empty()
-        && let Some((x, y)) = buttons::select(turn, &input.text)
+        && let Some(command) = turn_items.first().and_then(|v| v["content"].as_str())
+        && let Some(image_b64) = images.first()
+        && let Some((x, y)) = buttons::select_raw(command, image_b64, &input.text)
     {
         reply.calls.insert(
             0,

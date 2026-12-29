@@ -1,5 +1,11 @@
 use super::Rect;
 
+// A Pill-only repaint carries an empty damage list. A complete update
+// without pixels, or a topology change, retires the previous Canvas.
+pub fn clear_canvas(rebuild: bool, damage: Option<&[Rect]>) -> bool {
+    rebuild || damage.is_none_or(|areas| !areas.is_empty())
+}
+
 pub fn clamp_viewport(requested: Rect, visible_pixels: Rect) -> Option<(Rect, Rect)> {
     let axis = |a: i32, w: u32, b: i32, v: u32| {
         let start = a.max(b);

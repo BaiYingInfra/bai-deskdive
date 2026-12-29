@@ -13,26 +13,31 @@ use crate::{
     overlay::OverlayShape,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::models) enum FinishOnSuccess {
-    #[default]
-    Never,
-    OnExecuted,
-    OnConfirmed,
-}
-
-impl FinishOnSuccess {
-    fn for_tool(name: &str) -> Self {
-        match name {
-            "annotate" | "circle" | "box" | "arrow" | "label" | "clear" | "key" | "text"
-            | "move" => Self::OnExecuted,
-            "click" | "drag" | "scroll" => Self::OnConfirmed,
-            _ => Self::Never,
-        }
+pub(in crate::models) fn finish(
+    args: Value,
+    standalone: bool,
+) -> Result<crate::control::TaskFinish, ModelError> {
+    if !standalone {
+        return Err(invalid(
+            "finish requires a standalone call in a tool-enabled Run task",
+        ));
     }
+    if !args.is_object() {
+        return Err(invalid("finish requires an object"));
+    }
+    serde_json::from_value(args).map_err(|_| invalid("Invalid finish status or summary"))
 }
 
-pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+fn declarations(motor: super::MotorMode) -> Vec<Value> {
+    profiled(motor, super::ToolProfile::Full, true)
+}
+
+pub(super) fn profiled(
+    motor: super::MotorMode,
+    profile: super::ToolProfile,
+    hold: bool,
+) -> Vec<Value> {
+    let compact = profile == super::ToolProfile::Compact && motor != super::MotorMode::Unspecified;
     let coordinate = json!({"type":"number", "minimum":0, "maximum":1});
     let point = json!({
         "type":"object",
@@ -51,7 +56,9 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             r#"Choose exactly one. Prefer {"point":{"x":0.75,"y":0.2}} for visible controls. Use {"query":"button label"} only with a grounding model."#
         }
     };
-    let target = if motor == super::MotorMode::Direct {
+    let target = if compact && motor == super::MotorMode::Direct {
+        json!({"type":"array","description":"[x,y] screen fraction from top left in [0,1] (never pixels or [0,1000])","items":coordinate,"minItems":2,"maxItems":2})
+    } else if motor == super::MotorMode::Direct {
         json!({
             "type":"object",
             "description":format!("{guidance} If the requested control is absent, obscured or ambiguous, explain that without acting. Never guess its position."),
@@ -90,7 +97,12 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             "{description} Use at most one drawing tool call per turn. Use annotate for up to 16 shapes in one update."
         )
     };
-    vec![
+    let mut tools = vec![
+        json!({"name":crate::models::FINISH_TOOL_NAME,
+            "description":"End the task with a short summary. Call alone after checking the result or when blocked.",
+            "parameters":serde_json::from_str::<Value>(crate::models::FINISH_TOOL_SCHEMA).expect("finish schema")}),
+        json!({"name":"save_screenshot","description":"Save one local screenshot on the operator's request.",
+            "parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}),
         function(
             "move",
             "Hover the pointer without clicking. Do not call move before click, drag, or scroll.",
@@ -99,7 +111,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "click",
-            "Move the pointer to a target and click it (defaults to one left click; no separate move call needed). After clicking, inspect the updated screenshot: if the requested change is now visible (even if verification reports uncertain), finish by replying briefly with no tool calls instead of clicking again.",
+            "Move to the target and click once with the left button by default. Check the updated screenshot before repeating a click.",
             json!({"target":target,
             "button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":u8::MAX}}),
             &["target"],
@@ -137,7 +149,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "stop",
-            "Shut down and exit the DeskDive assistant session immediately. Never call stop to complete a normal user request; finish by responding to the user with no tool calls instead.",
+            "Exit the DeskDive session immediately. Use only when the user asks to shut down DeskDive.",
             json!({}),
             &[],
         ),
@@ -169,9 +181,9 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             "annotate",
             "Draw up to 16 shapes in one update. Use at most one drawing tool call per turn. Points use [0,1], boxes use desktop pixels, and radius_px > 0.",
             json!({"shapes":{
-                "type":"array",
+                "type":"array","minItems":1,"maxItems":16,
                 "description":"1 to 16 overlay shapes; each item supplies one of circle, box, arrow, or label.",
-                "items":{"type":"object","properties":{
+                "items":{"type":"object","additionalProperties":false,"minProperties":1,"maxProperties":1,"properties":{
                     "circle":{"type":"object","properties":{
                         "center":point,"radius_px":{"type":"number"}
                     },"required":["center","radius_px"]},
@@ -184,9 +196,9 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "action_block",
-            "When blocks are enabled, propose 1 to 3 sequential steps. Use exactly one action per item. A review stops the sequence.",
+            "When blocks are enabled, propose 1 to 3 sequential steps. Use exactly one action per item.",
             json!({"steps":{"type":"array","minItems":1,"maxItems":ActionBlock::MAX_STEPS,
-                "items":{"type":"object","additionalProperties":false,"properties":{
+                "items":{"type":"object","additionalProperties":false,"minProperties":1,"maxProperties":1,"properties":{
                     "move":{"type":"object","properties":{"target":target},"required":["target"]},
                     "click":{"type":"object","properties":{"target":target,
                         "button":{"type":"string","enum":["left","middle","right"]},
@@ -211,20 +223,27 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             }),
             &["intent", "target", "expected_effect"],
         ),
-    ]
-}
-
-pub(in crate::models) fn allow_finish_on_success(tools: &mut [Value]) {
-    for tool in tools {
-        if FinishOnSuccess::for_tool(tool["name"].as_str().unwrap_or_default())
-            != FinishOnSuccess::Never
-        {
-            tool["parameters"]["properties"]["finish_on_success"] = json!({
-                "type":"boolean",
-                "description":"Set true when this single action completes the user's request and no further step or written answer is needed."
-            });
-        }
+    ];
+    if compact {
+        tools.retain(|tool| {
+            !matches!(
+                tool["name"].as_str(),
+                Some("circle" | "box" | "arrow" | "label")
+            )
+        });
     }
+    if hold {
+        tools.push(function("hold", "Hold one key group or one anchored button for the given milliseconds.",
+            json!({"inputs":{"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,"properties":{
+                "keys":{"type":"object","required":["keys"],"properties":{
+                    "keys":{"type":"array","items":string,"minItems":1,"maxItems":2},
+                    "modifier":{"type":"string","enum":["shift","control","alt","meta"]}}},
+                "button":{"type":"object","required":["button","anchor"],"properties":{
+                    "button":{"type":"string","enum":["left","middle","right"]},"anchor":point}}
+            }},"duration_ms":{"type":"integer","minimum":1,"maximum":crate::config::HARD_MAX_HOLD_MS}}),
+            &["inputs","duration_ms"]));
+    }
+    tools
 }
 
 // Gemini's Schema protobuf rejects additionalProperties.
@@ -269,6 +288,17 @@ impl From<ModelError> for ToolError {
     }
 }
 
+pub(in crate::models) const SCHEMA_SUMMARY: &str =
+    "Previous tool batch rejected. No actions ran. Retry with the declared argument schema.";
+
+pub(in crate::models) fn correction<T>(result: &Result<T, ToolError>, fresh: bool) -> Value {
+    let mut report = feedback(result);
+    if fresh {
+        report["summary"] = json!(SCHEMA_SUMMARY);
+    }
+    report
+}
+
 pub(in crate::models) fn feedback<T>(result: &Result<T, ToolError>) -> Value {
     match result {
         Err(failure) => {
@@ -289,13 +319,14 @@ pub(in crate::models) struct RejectedBatch {
 pub(in crate::models) fn batch<'a>(
     motor: super::MotorMode,
     calls: impl Iterator<Item = &'a super::chat::Call>,
-    chat: bool,
-) -> Result<(Vec<Update>, FinishOnSuccess), RejectedBatch> {
+) -> Result<Vec<Update>, RejectedBatch> {
     let results: Vec<_> = calls
-        .map(|call| checked(motor, &call.name, call.args()?, chat))
+        .map(|call| {
+            let args = call.args()?;
+            super::trace::tool(call, &args);
+            checked(motor, &call.name, args)
+        })
         .collect();
-    let mut finish = FinishOnSuccess::Never;
-    let mut updates = Vec::with_capacity(results.len());
     if let Some(index) = results.iter().position(Result::is_err) {
         let responses = results.iter().map(feedback).collect();
         let mut results = results;
@@ -305,11 +336,7 @@ pub(in crate::models) fn batch<'a>(
             responses,
         });
     }
-    if let [Ok((_, rule))] = results.as_slice() {
-        finish = *rule;
-    }
-    updates.extend(results.into_iter().flatten().map(|(update, _)| update));
-    Ok((updates, finish))
+    Ok(results.into_iter().flatten().collect())
 }
 
 fn serialized_coordinates(text: &str) -> bool {
@@ -398,9 +425,8 @@ impl ActionBlock {
             }
             rest = rest.strip_prefix(';').ok_or_else(syntax)?.trim_start();
         }
-        let (Update::Block(block), _) =
-            checked(motor, "action_block", json!({"steps":steps}), false)
-                .map_err(|failure| failure.error)?
+        let Update::Block(block) = checked(motor, "action_block", json!({"steps":steps}))
+            .map_err(|failure| failure.error)?
         else {
             unreachable!()
         };
@@ -427,14 +453,14 @@ fn check_mode(motor: super::MotorMode, name: &str, args: &Value) -> Result<(), T
             "drag" => {
                 query_only(&args["from"])
                     && query_only(&args["to"])
-                    && args.get("point").is_none()
-                    && args.get("bounds").is_none()
-                    && args.get("target").is_none()
+                    && ["point", "bounds", "target", "x", "y"]
+                        .iter()
+                        .all(|key| args.get(key).is_none())
             }
             "click" | "move" | "scroll" | "inspect" => {
                 (name == "inspect" && args.is_object() && args["target"].is_null()
                     || query_only(&args["target"]))
-                    && ["point", "bounds", "from", "to"]
+                    && ["point", "bounds", "from", "to", "x", "y"]
                         .iter()
                         .all(|key| args.get(key).is_none())
             }
@@ -450,19 +476,19 @@ fn check_mode(motor: super::MotorMode, name: &str, args: &Value) -> Result<(), T
     Ok(())
 }
 
-fn check_fields(name: &str, args: &Value, chat: bool) -> Result<(), ModelError> {
+pub(super) fn schema(name: &str) -> Option<&'static Value> {
     // Top-level keys do not vary with motor mode.
     static SCHEMAS: LazyLock<Vec<Value>> =
         LazyLock::new(|| declarations(super::MotorMode::Unspecified));
-    let schema = SCHEMAS
-        .iter()
-        .find(|tool| tool["name"] == name)
-        .ok_or_else(|| invalid("Unknown desktop tool"))?;
+    SCHEMAS.iter().find(|tool| tool["name"] == name)
+}
+
+fn check_fields(name: &str, args: &Value) -> Result<(), ModelError> {
+    let schema = schema(name)
+        .ok_or_else(|| invalid("Unknown desktop tool. Use a declared function name."))?;
     if args.as_object().is_some_and(|args| {
-        args.keys().any(|key| {
-            !(chat && key == "finish_on_success")
-                && schema["parameters"]["properties"].get(key).is_none()
-        })
+        args.keys()
+            .any(|key| schema["parameters"]["properties"].get(key).is_none())
     }) {
         return Err(invalid(
             "Unexpected tool argument. Use only declared fields.",
@@ -475,25 +501,98 @@ fn check_fields(name: &str, args: &Value, chat: bool) -> Result<(), ModelError> 
 /// before serde can discard an extra coordinate next to a valid target.
 pub(in crate::models) fn gateway_update(
     motor: super::MotorMode,
-    value: Value,
+    mut value: Value,
 ) -> Result<Update, ToolError> {
-    if let Some(steps) = value.get("block") {
+    if let Some(steps) = value.get_mut("block") {
         check_block_mode(motor, steps)?;
+        normalize_block_targets(steps, false)?;
     }
     if let Some(args) = value.get("semantic_action") {
         check_mode(motor, "semantic_action", args)?;
     }
-    if let Some(action) = value["ready"].as_object() {
+    if let Some(action) = value.get_mut("ready").and_then(Value::as_object_mut) {
         for (name, args) in action {
             check_mode(motor, name, args)?;
             // Typed text and wait carry a string and a Duration, respectively.
             if !matches!(name.as_str(), "text" | "wait") {
-                check_fields(name, args, false)?;
+                check_fields(name, args)?;
             }
+            normalize_action_targets(name, args, false)?;
         }
     }
     validated(serde_json::from_value(value).map_err(|_| super::transport::invalid_response())?)
         .map_err(Into::into)
+}
+
+pub(in crate::models) fn canonical_name(name: &str) -> &str {
+    match name {
+        "type_text" | "type" => "text",
+        "press_key" | "keypress" => "key",
+        "mouse_move" => "move",
+        _ => name,
+    }
+}
+
+// Normalize only complete function arguments. Keep original names and wire
+// items intact for provider signatures, retries and ordered sibling feedback.
+fn normalize_tool_args(name: &str, args: &mut Value) -> Result<(), ModelError> {
+    let Some(fields) = args.as_object_mut() else {
+        return Ok(());
+    };
+    let conflict = || invalid("Conflicting tool arguments");
+    let mut rename = |from: &str, to: &str| -> Result<(), ModelError> {
+        if let Some(value) = fields.remove(from)
+            && fields.insert(to.to_owned(), value).is_some()
+        {
+            return Err(conflict());
+        }
+        Ok(())
+    };
+    match name {
+        "key" => {
+            rename("keys", "chord")?;
+            if let Some(key) = fields.get("key")
+                && !key.is_string()
+            {
+                return Err(conflict());
+            }
+            if let Some(key) = fields.remove("key")
+                && fields.insert("chord".into(), key).is_some()
+            {
+                return Err(conflict());
+            }
+            if let Some(chord) = fields.get_mut("chord")
+                && let Some(text) = chord.as_str()
+            {
+                *chord = text.split('+').map(|key| Value::from(key.trim())).collect();
+            }
+        }
+        "wait" => {
+            rename("duration_ms", "ms")?;
+            rename("milliseconds", "ms")?;
+        }
+        "move" | "click" | "scroll" | "inspect" => {
+            let mut target = match (fields.remove("x"), fields.remove("y")) {
+                (Some(x), Some(y)) => Some(json!([x, y])),
+                (None, None) => None,
+                _ => return Err(conflict()),
+            };
+            for key in ["point", "query"] {
+                if let Some(value) = fields.remove(key)
+                    && target.replace(json!({(key):value})).is_some()
+                {
+                    return Err(conflict());
+                }
+            }
+            if let Some(value) = target
+                && fields.insert("target".into(), value).is_some()
+            {
+                return Err(conflict());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Check the raw object before the permissive legacy target parser can discard fields.
@@ -501,68 +600,56 @@ pub(in crate::models) fn checked(
     motor: super::MotorMode,
     name: &str,
     args: Value,
-    chat: bool,
-) -> Result<(Update, FinishOnSuccess), ToolError> {
+) -> Result<Update, ToolError> {
+    let name = canonical_name(name);
+    let mut args = args;
+    normalize_tool_args(name, &mut args).map_err(|error| {
+        if motor == super::MotorMode::Grounded
+            && matches!(name, "move" | "click" | "scroll" | "inspect")
+        {
+            ToolError {
+                error: invalid(TARGET_ERROR),
+                code: TARGET_MODE_MISMATCH,
+            }
+        } else {
+            error.into()
+        }
+    })?;
     let validate = || -> Result<_, ToolError> {
+        if name == "save_screenshot" {
+            if !args.as_object().is_some_and(|obj| obj.is_empty()) {
+                return Err(invalid("save_screenshot requires an empty object").into());
+            }
+            return Ok(Update::StillExport);
+        }
         check_mode(motor, name, &args)?;
-        let finish = match args.get("finish_on_success") {
-            None | Some(Value::Null | Value::Bool(false)) => FinishOnSuccess::Never,
-            Some(Value::Bool(true)) => FinishOnSuccess::for_tool(name),
-            Some(_) => return Err(invalid("finish_on_success must be a boolean").into()),
-        };
-        let update = parse(name, &args).and_then(validated)?;
-        check_fields(name, &args, chat)?;
-        Ok((update, finish))
+        check_fields(name, &args)?;
+        let update = parse(name, &args)?;
+        if matches!(update, Update::Hold(_)) {
+            return Ok(update);
+        }
+        Ok(validated(update)?)
     };
-    validate().inspect_err(|failure| warn_rejected(name, &args, &failure.error))
+    validate().inspect_err(|failure| warn_rejected(name, &args, failure.code))
 }
 
-// Only declared field names and numbers in numeric fields are safe to show.
-// The schema also bounds recursion and output size regardless of the payload.
-fn sanitized(args: &Value, schema: &Value) -> Value {
-    match args {
-        Value::Object(fields) => {
-            let mut summary = serde_json::Map::new();
-            if let Some(properties) = schema["properties"].as_object() {
-                for (key, property) in properties {
-                    if let Some(value) = fields.get(key) {
-                        summary.insert(key.clone(), sanitized(value, property));
-                    }
-                }
-            }
-            if fields.len() > summary.len() {
-                summary.insert("extra_fields".into(), json!(fields.len() - summary.len()));
-            }
-            Value::Object(summary)
-        }
-        Value::Number(_) if matches!(schema["type"].as_str(), Some("number" | "integer")) => {
-            args.clone()
-        }
-        Value::Number(_) => json!("<number>"),
-        Value::String(_) => json!("<string>"),
-        Value::Array(items) => json!({"items":items.len()}),
-        Value::Bool(_) | Value::Null => args.clone(),
-    }
-}
-
-pub(in crate::models) fn warn_rejected(name: &str, args: &Value, error: &ModelError) {
-    let tool = declarations(super::MotorMode::Unspecified)
-        .into_iter()
-        .find(|tool| tool["name"] == name)
-        .unwrap_or_default();
+fn warn_rejected(name: &str, args: &Value, tool_code: &'static str) {
+    let category = if schema(name).is_some() {
+        "desktop"
+    } else {
+        "unknown"
+    };
     tracing::warn!(
-        tool = tool["name"].as_str().unwrap_or("<unknown>"),
-        reason = %error,
-        args = %sanitized(args, &tool["parameters"]),
-        "Rejected desktop tool call"
+        category,
+        tool_code,
+        field_count = args.as_object().map_or(0, |a| a.len()),
+        "tool_rejected"
     );
 }
 
 #[cfg(test)]
 pub(in crate::models) fn update(name: &str, args: Value) -> Result<Update, ModelError> {
-    checked(super::MotorMode::Unspecified, name, args, false)
-        .map(|(update, _)| update)
-        .map_err(|failure| failure.error)
+    checked(super::MotorMode::Unspecified, name, args).map_err(|failure| failure.error)
 }
 
 fn invalid(message: impl Into<String>) -> ModelError {
@@ -585,10 +672,18 @@ fn integer<T: TryFrom<i128>>(value: &Value, expected: &str) -> Result<T, ModelEr
 }
 
 fn point(value: &Value, field: &str) -> Result<NormPoint, ModelError> {
+    if value.as_object().is_some_and(|fields| fields.len() > 2) {
+        return Err(invalid("Unexpected point field"));
+    }
     let axis = |key: &str| {
         value[key]
             .as_f64()
-            .ok_or_else(|| invalid(format!("{field}.{key} must be a number in [0,1]")))
+            .filter(|v| (0.0..=1.0).contains(v))
+            .ok_or_else(|| {
+                invalid(format!(
+                    r#"{field}.{key} must be a number in [0,1] (use {{"x":0.5,"y":0.5}})"#
+                ))
+            })
     };
     Ok(NormPoint {
         x: axis("x")?,
@@ -665,6 +760,19 @@ fn overlay_shape(value: &Value, index: usize) -> Result<OverlayShape, ModelError
     }
 }
 
+fn is_flat_point(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.len() == 2 && fields.contains_key("x") && fields.contains_key("y")
+    })
+}
+
+fn target_point(value: &Value, field: &str) -> Result<Target, ModelError> {
+    if let Some([x, y]) = value.as_array().map(Vec::as_slice) {
+        return point(&json!({"x":x, "y":y}), field).map(Target::Point);
+    }
+    point(value, field).map(Target::Point)
+}
+
 fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
     if let Some(query) = value.as_str() {
         let trimmed = query.trim();
@@ -680,12 +788,55 @@ fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
             return Ok(Target::Query(query.into()));
         }
         if let Some(p) = fields.get("point") {
-            return point(p, &format!("{field}.point")).map(Target::Point);
+            return target_point(p, &format!("{field}.point"));
         }
     }
+    if value.is_array() || is_flat_point(value) {
+        return target_point(value, field);
+    }
     Err(invalid(format!(
-        r#"{field} must contain exactly one of {{"query":"label"}} or {{"point":{{"x":0.5,"y":0.5}}}} with coordinates in [0,1]"#
+        r#"{field} must contain exactly one of {{"query":"label"}}, {{"point":{{"x":0.5,"y":0.5}}}} or {{"x":0.5,"y":0.5}} with coordinates in [0,1]"#
     )))
+}
+
+// Serde expects tagged targets. Only tool calls also accept bare query strings.
+fn normalize_action_targets(
+    name: &str,
+    args: &mut Value,
+    allow_strings: bool,
+) -> Result<(), ModelError> {
+    let fields: &[&str] = match name {
+        "move" | "click" | "scroll" | "inspect" => &["target"],
+        "drag" => &["from", "to"],
+        _ => return Ok(()),
+    };
+    for &field in fields {
+        if let Some(raw) = args.get_mut(field)
+            && (raw.is_array()
+                || is_flat_point(raw)
+                || raw
+                    .as_object()
+                    .is_some_and(|o| o.len() == 1 && o.contains_key("point"))
+                || (allow_strings && raw.is_string()))
+        {
+            *raw = json!(target(raw, field)?);
+        }
+    }
+    Ok(())
+}
+
+fn normalize_block_targets(steps: &mut Value, allow_strings: bool) -> Result<(), ModelError> {
+    let Some(steps) = steps.as_array_mut() else {
+        return Ok(());
+    };
+    for step in steps {
+        for name in ["move", "click", "scroll"] {
+            if let Some(args) = step.get_mut(name) {
+                normalize_action_targets(name, args, allow_strings)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
@@ -701,22 +852,7 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
     let action = match name {
         "action_block" => {
             let mut steps = args["steps"].clone();
-            if let Some(items) = steps.as_array_mut() {
-                for item in items {
-                    let Some(map) = item.as_object_mut() else {
-                        continue;
-                    };
-                    for variant in ["move", "click", "scroll"] {
-                        if let Some(body) = map.get_mut(variant).and_then(Value::as_object_mut)
-                            && let Some(raw) = body.get("target")
-                            && raw.is_string()
-                            && let Ok(Target::Query(q)) = target(raw, "target")
-                        {
-                            body.insert("target".into(), json!({"query": q}));
-                        }
-                    }
-                }
-            }
+            normalize_block_targets(&mut steps, true)?;
             return serde_json::from_value(steps)
                 .map(Update::Block)
                 .map_err(|_| invalid("Expected 1 to 3 complete action steps"));
@@ -746,6 +882,23 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                 target: string("target")?,
                 expected_effect: string("expected_effect")?,
             });
+        }
+        "hold" => {
+            let hold = super::history::options()
+                .hold
+                .ok_or_else(|| invalid("Hold unavailable"))?;
+            if let Some(anchor) = args.pointer("/inputs/button/anchor") {
+                point(anchor, "anchor")?;
+            }
+            let spec: crate::control::HoldSpec = serde_json::from_value(args.clone())
+                .map_err(|_| invalid("Invalid hold inputs or duration"))?;
+            if !crate::surface::external::valid_hold(&spec.inputs) {
+                return Err(invalid("Invalid hold inputs"));
+            }
+            if spec.duration_ms.get() > crate::config::HARD_MAX_HOLD_MS {
+                return Err(invalid("Hold duration exceeds backend limit"));
+            }
+            return Ok(hold(spec));
         }
         "text" => Action::Text(string("text")?),
         "wait" => Action::Wait(Duration::from_millis(integer(
@@ -868,12 +1021,144 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_targets_are_fixed_arrays_and_annotate_covers_drawing() {
+        use super::super::{MotorMode, ToolProfile};
+        let full = profiled(MotorMode::Direct, ToolProfile::Full, false);
+        let compact = profiled(MotorMode::Direct, ToolProfile::Compact, false);
+        let size = |v: &[Value]| serde_json::to_vec(v).unwrap().len();
+        assert!(size(&full) >= size(&compact) + 4608);
+        let find = |name: &str| compact.iter().find(|tool| tool["name"] == name);
+        assert!(find("annotate").is_some() && find("circle").is_none());
+        assert!(find("hold").is_none());
+        let target = &find("click").unwrap()["parameters"]["properties"]["target"];
+        assert_eq!(target["type"], "array");
+        assert_eq!(target["minItems"], 2);
+        assert_eq!(target["maxItems"], 2);
+        let desc = target["description"].as_str().unwrap();
+        assert!(
+            desc.contains("[0,1]") && desc.contains("never pixels or [0,1000]"),
+            "{desc}"
+        );
+        assert_eq!(
+            find("action_block").unwrap()["parameters"]["properties"]["steps"]["items"]["properties"]
+                ["click"]["properties"]["target"],
+            *target
+        );
+        assert!(
+            profiled(MotorMode::Direct, ToolProfile::Compact, true)
+                .iter()
+                .any(|t| t["name"] == "hold")
+        );
+    }
+
+    #[test]
+    fn normalize_only_unambiguous_arguments_before_validation() {
+        for (name, raw, canonical, args) in [
+            (
+                "press_key",
+                json!({"key":"Ctrl+L"}),
+                "key",
+                json!({"chord":["Ctrl","L"]}),
+            ),
+            (
+                "keypress",
+                json!({"keys":["Tab"]}),
+                "key",
+                json!({"chord":["Tab"]}),
+            ),
+            (
+                "type_text",
+                json!({"text":"abc"}),
+                "text",
+                json!({"text":"abc"}),
+            ),
+            ("type", json!({"text":"xyz"}), "text", json!({"text":"xyz"})),
+            (
+                "mouse_move",
+                json!({"x":0.5,"y":0}),
+                "move",
+                json!({"target":[0.5,0]}),
+            ),
+            (
+                "click",
+                json!({"point":[0.1,0.8]}),
+                "click",
+                json!({"target":[0.1,0.8]}),
+            ),
+            (
+                "inspect",
+                json!({"query":"ok"}),
+                "inspect",
+                json!({"target":{"query":"ok"}}),
+            ),
+            (
+                "wait",
+                json!({"duration_ms":750}),
+                "wait",
+                json!({"ms":750}),
+            ),
+            ("wait", json!({"milliseconds":12}), "wait", json!({"ms":12})),
+        ] {
+            assert_eq!(update(name, raw).unwrap(), update(canonical, args).unwrap());
+        }
+        for (name, raw) in [
+            ("key", json!({"key":"Tab","keys":["Tab"]})),
+            ("wait", json!({"duration_ms":20,"ms":1})),
+            ("click", json!({"x":"0","y":0})),
+            ("inspect", json!({"x":0})),
+            ("click", json!({"point":[0,1],"query":"ok"})),
+            ("click", json!({"point":{"x":0,"y":1,"extra":0}})),
+            ("move", json!({"target":[0,1],"x":0,"y":1})),
+            ("move", json!({"x":900,"y":400})),
+        ] {
+            assert!(update(name, raw).is_err());
+        }
+    }
+
+    #[test]
+    fn gateway_flat_targets_follow_the_motor_mode() {
+        use super::super::MotorMode;
+
+        let point = json!({"x":0.0,"y":1.0});
+        for raw in [
+            json!({"ready":{"move":{"target":point}}}),
+            json!({"ready":{"drag":{"from":point,"to":{"x":1.0,"y":0.0}}}}),
+            json!({"block":[{"wait":{"ms":1}},{"scroll":{"target":point,"delta":1}}]}),
+        ] {
+            assert!(
+                gateway_update(MotorMode::Grounded, raw.clone())
+                    .unwrap_err()
+                    .is_target_mismatch()
+            );
+            assert!(gateway_update(MotorMode::Direct, raw).is_ok());
+        }
+    }
+
+    #[test]
+    fn block_items_require_exactly_one_action() {
+        use super::super::MotorMode;
+        for mode in [MotorMode::Direct, MotorMode::Grounded] {
+            let tools = declarations(mode);
+            let block = tools.iter().find(|t| t["name"] == "action_block").unwrap();
+            let item = &block["parameters"]["properties"]["steps"]["items"];
+            assert_eq!(item["minProperties"], json!(1));
+            assert_eq!(item["maxProperties"], json!(1));
+        }
+        let wait = json!({"wait":{"ms":1}});
+        let key = json!({"press_key":{"chord":["Tab"]}});
+        assert!(update("action_block", json!({"steps":[wait,key]})).is_ok());
+        assert!(update("action_block", json!({"steps":[{}]})).is_err());
+        let mixed = json!({"wait":{"ms":1},"press_key":{"chord":["Tab"]}});
+        assert!(update("action_block", json!({"steps":[mixed]})).is_err());
+    }
+
+    #[test]
     fn block_schema_and_gateway_enforce_the_same_grounded_targets() {
         let mode = super::super::MotorMode::Grounded;
         let steps = json!([{"wait":{"ms":1}},{"move":{"target":{"point":{"x":0.2,"y":0.4}}}}]);
         let args = json!({"steps":steps});
         assert!(
-            checked(mode, "action_block", args.clone(), false)
+            checked(mode, "action_block", args.clone())
                 .unwrap_err()
                 .is_target_mismatch()
         );
@@ -891,6 +1176,25 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn annotate_schema_matches_shape_validation() {
+        let shapes = &schema("annotate").unwrap()["parameters"]["properties"]["shapes"];
+        assert_eq!(shapes["minItems"], 1);
+        assert_eq!(shapes["maxItems"], 16);
+        let item = &shapes["items"];
+        assert_eq!(item["minProperties"], 1);
+        assert_eq!(item["maxProperties"], 1);
+        assert_eq!(item["additionalProperties"], false);
+
+        let circle = json!({"center":{"x":0.5,"y":0.5},"radius_px":4});
+        let label = json!({"at":{"x":0.1,"y":0.2},"text":"ok"});
+        let separate = json!({"shapes":[{"circle":circle},{"label":label}]});
+        let combined = json!({"shapes":[{"circle":circle,"label":label}]});
+        assert!(update("annotate", separate).is_ok());
+        assert!(update("annotate", combined).is_err());
+        assert!(update("annotate", json!({"shapes":[{}]})).is_err());
     }
 
     #[test]
@@ -985,10 +1289,10 @@ mod tests {
                 ]}),
             ),
         ] {
-            let parsed = checked(super::super::MotorMode::Grounded, name, args, true)
+            let parsed = checked(super::super::MotorMode::Grounded, name, args)
                 .unwrap_or_else(|e| panic!("{name} failed: {}", e.error));
             if name == "action_block"
-                && let (Update::Block(block), _) = parsed
+                && let Update::Block(block) = parsed
             {
                 assert_eq!(block.steps().len(), 3);
                 assert!(matches!(
@@ -1009,7 +1313,7 @@ mod tests {
             json!({"target":"{\"point\":{\"x\":0,\"y\":1}}"}),
             json!({"target":{"query":"Save","point":{"x":0,"y":1}}}),
         ] {
-            let err = checked(super::super::MotorMode::Grounded, "click", bad, true)
+            let err = checked(super::super::MotorMode::Grounded, "click", bad)
                 .expect_err("coordinates must fail TARGET_MODE_MISMATCH");
             assert!(err.is_target_mismatch(), "{}", err.error);
         }
@@ -1019,7 +1323,6 @@ mod tests {
                 super::super::MotorMode::Grounded,
                 "action_block",
                 json!({"steps":[{"click":{"target":"0.2,0.5"}}]}),
-                true,
             )
             .is_err()
         );
@@ -1033,9 +1336,62 @@ mod tests {
                     {"type_text":{"text":"3"}},
                     {"type_text":{"text":"4"}}
                 ]}),
-                true,
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn point_accepts_two_number_array_and_preserves_bounds_and_grounded_rejection() {
+        let parsed = checked(
+            super::super::MotorMode::Direct,
+            "click",
+            json!({"target":{"point":[0.5,0.722]}}),
+        )
+        .map_err(|err| err.error)
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            Update::Ready(Action::Click {
+                target: Target::Point(NormPoint { x, y }),
+                ..
+            }) if (x - 0.5).abs() < 1e-9 && (y - 0.722).abs() < 1e-9
+        ));
+        for (name, args) in [
+            ("click", json!({"target":[0.5,0.722]})),
+            ("drag", json!({"from":[0,1],"to":[0.5,0.25]})),
+            ("action_block", json!({"steps":[{"move":{"target":[0,1]}}]})),
+        ] {
+            assert!(checked(super::super::MotorMode::Direct, name, args.clone()).is_ok());
+            assert!(
+                checked(super::super::MotorMode::Grounded, name, args)
+                    .unwrap_err()
+                    .is_target_mismatch()
+            );
+        }
+        let block = checked(
+            super::super::MotorMode::Direct,
+            "action_block",
+            json!({"steps":[{"click":{"target":{"point":[0.25,0.75]}}}]}),
+        )
+        .map_err(|err| err.error)
+        .unwrap();
+        assert!(matches!(block, Update::Block(_)));
+        for bad in [
+            json!({"target":[0.5,-0.01]}),
+            json!({"target":[0.5,0.5,0.5]}),
+            json!({"target":{"point":[1.5,0.5]}}),
+            json!({"target":{"point":[0.5]}}),
+            json!({"target":{"point":["0.5","0.5"]}}),
+        ] {
+            assert!(checked(super::super::MotorMode::Direct, "click", bad).is_err());
+        }
+        let err = checked(
+            super::super::MotorMode::Grounded,
+            "click",
+            json!({"target":{"point":[0.5,0.722]}}),
+        )
+        .expect_err("grounded mode must reject point arrays");
+        assert!(err.is_target_mismatch(), "{}", err.error);
     }
 }

@@ -2,9 +2,27 @@ use super::*;
 use crate::i18n::MsgKey;
 use companion::{CompanionSurface, Helmet, Motion, SkinCatalog, SkinLoadOutcome, SkinWorker};
 
+impl HudContext {
+    pub(in crate::overlay) fn allows_sharing(&self, state: &PillState) -> bool {
+        self.presentation == HudPresentation::None
+            && !self.handoff.is_some_and(|h| h.local_resume_required)
+            && !matches!(state, PillState::Paused | PillState::Terminated)
+    }
+}
+
+struct Drag {
+    start: (i32, i32),
+    grab: (i32, i32),
+    host: Rect,
+    scale: f32,
+    // Set on the first threshold crossing, even if the pointer later returns.
+    position: Option<(i32, i32)>,
+}
+
 #[derive(Default)]
 pub(in crate::overlay) struct Chrome {
     pub compact: bool,
+    pub sharing: bool,
     visible: bool,
     pub tray: TrayAvailability,
     pub open: bool,
@@ -18,7 +36,8 @@ pub(in crate::overlay) struct Chrome {
     loader: Option<SkinWorker>,
     pub skin: Option<SkinCatalog>,
     available: Vec<SkinId>,
-    drag: Option<((i32, i32), bool)>,
+    drag: Option<Drag>,
+    pill_docked: bool,
 }
 
 impl Chrome {
@@ -75,12 +94,42 @@ impl Chrome {
         true
     }
 
+    pub(in crate::overlay) fn set_foreground(&mut self, view: Option<Foreground>) {
+        if self.panel.foreground.is_some() && view.is_none() {
+            self.panel.reset();
+        }
+        self.panel.foreground = view;
+        self.invalidate();
+    }
+
+    pub(in crate::overlay) fn foreground(&self) -> Option<&Foreground> {
+        self.panel.foreground.as_ref()
+    }
+
     pub fn invalidate(&mut self) {
         if self.view.is_some() || self.open {
             self.panel_gen = self.panel_gen.wrapping_add(1);
         }
         self.view = None;
     }
+
+    pub(super) fn panel_status(
+        &mut self,
+        cause: Option<crate::control::PauseCause>,
+        sharing: bool,
+    ) -> bool {
+        if self.panel.pause_cause == cause && self.panel.sharing_annotations == sharing {
+            return false;
+        }
+        if cause.is_some() && self.panel.pause_cause != cause {
+            self.panel.reset();
+        }
+        self.panel.pause_cause = cause;
+        self.panel.sharing_annotations = sharing;
+        self.invalidate();
+        self.open
+    }
+
     pub fn close(&mut self) {
         if self.open || self.view.is_some() {
             self.invalidate();
@@ -90,6 +139,7 @@ impl Chrome {
     }
 
     pub fn toggle(&mut self, skin: &SkinId) {
+        self.cancel_drag();
         if self.open {
             self.close();
             return;
@@ -106,6 +156,7 @@ impl Chrome {
 
     pub fn panel_click(&mut self, x: i32, y: i32) -> Option<PanelAction> {
         let (changed, action) = self.panel.click(self.view.as_ref()?, x, y);
+        self.drag = None;
         if matches!(
             action,
             Some(
@@ -163,35 +214,40 @@ impl Chrome {
         self.drag.is_some()
     }
 
-    pub fn cancel_drag(&mut self) {
-        self.drag = None;
+    pub fn drag_position(&self) -> Option<(i32, i32)> {
+        self.drag.as_ref().and_then(|d| d.position)
     }
 
-    pub fn allows_panel(state: &PillState, presentation: &HudPresentation) -> bool {
-        !matches!(
-            state,
-            PillState::Reviewing(_) | PillState::Editing | PillState::Terminated
-        ) && !matches!(presentation, HudPresentation::Trusted(_))
+    pub fn cancel_drag(&mut self) {
+        self.drag = None;
+        self.panel.cancel_drag();
+    }
+
+    pub fn place_pill(&self, layout: &mut PillLayout, options: &HudOptions) {
+        layout.place_pill(
+            options.top_offset,
+            self.pill_docked.then_some(options.anchor),
+            self.drag_position(),
+        );
+    }
+
+    pub fn allows_panel(state: &PillState) -> bool {
+        !matches!(state, PillState::Editing | PillState::Terminated)
+    }
+
+    pub fn private_handoff(&self, context: &HudContext) -> bool {
+        context
+            .handoff
+            .or(self.model.handoff)
+            .is_some_and(|h| h.local_resume_required)
     }
 
     pub fn resolved_style(&self, style: HudStyle) -> HudStyle {
-        // A hidden tray-only surface or a tucked helmet cannot convey REC.
-        // Remember the configured style for the instant recording ends.
-        if self.model.recording.is_active() {
+        // A hidden tray or tucked helmet cannot convey a persistent indicator.
+        if self.sharing || self.model.recording.is_active() {
             return HudStyle::Pill;
         }
         self.tray.resolved_style(style, self.panel.last_visible)
-    }
-
-    pub fn uses_companion(
-        &self,
-        state: &PillState,
-        presentation: &HudPresentation,
-        live: bool,
-        options: &HudOptions,
-    ) -> bool {
-        live && self.resolved_style(options.style) != HudStyle::Pill
-            && Self::allows_panel(state, presentation)
     }
 
     pub fn remember_style(&mut self, style: HudStyle) {
@@ -203,30 +259,45 @@ impl Chrome {
     pub fn configure(
         &mut self,
         state: &PillState,
-        presentation: &HudPresentation,
+        context: &HudContext,
         live: bool,
         options: &HudOptions,
         layout: &mut PillLayout,
+        fonts: &mut cosmic_text::FontSystem,
     ) {
         self.remember_style(options.style);
+        layout.sharing = self.sharing;
         layout.update_recording(&self.model.recording);
-        if layout.recording.is_some() {
+        if self.sharing || layout.recording.is_some() {
             layout.reserve_recording(state);
         }
-        self.compact = self.uses_companion(state, presentation, live, options);
-        self.visible = self.compact && self.resolved_style(options.style) == HudStyle::Companion;
-        self.invalidate();
-        if !Self::allows_panel(state, presentation) {
+        let private = self.private_handoff(context);
+        let compact = live
+            && !private
+            && self.resolved_style(options.style) != HudStyle::Pill
+            && Self::allows_panel(state);
+        let visible = compact && self.resolved_style(options.style) == HudStyle::Companion;
+        if self.compact != compact || self.visible != visible {
+            self.cancel_drag();
+        }
+        self.compact = compact;
+        self.visible = visible;
+        if !Self::allows_panel(state) || private {
+            self.cancel_drag();
             self.close();
         }
         if !self.visible {
             self.motion = Motion::default();
-            self.drag = None;
         }
         if self.compact {
             layout.stop = None;
             layout.resume = None;
             layout.editor = None;
+        } else {
+            if live {
+                layout.reserve_status(&self.model, context, fonts);
+            }
+            self.place_pill(layout, options);
         }
     }
     pub fn input(&self, layout: &PillLayout) -> Option<Rect> {
@@ -243,48 +314,77 @@ impl Chrome {
         if !self.visible {
             return false;
         }
-        let inside = point.is_some_and(|(x, y)| {
-            layout
-                .orb
-                .contains(x - layout.bounds.x, y - layout.bounds.y)
+        let inside = point.is_some_and(|point| {
+            let (x, y) = layout.local_point(point);
+            layout.orb.contains(x, y)
         });
         let changed = self.motion.hovered != inside;
         self.motion.hovered = inside;
         changed
     }
-    pub fn pointer(
+    /// Called only after the displayed controls and any prior Stop have had priority.
+    pub fn body_press(
         &mut self,
-        input: &UiInput,
-        (x, y): (i32, i32),
         layout: &PillLayout,
+        local: (i32, i32),
+        press: Option<(i32, i32)>,
         skin: &SkinId,
-    ) -> Option<HudAnchor> {
-        use HudAnchor::*;
-        self.hover(layout, Some((x, y)));
-        if matches!(input, UiInput::Press(..)) && self.motion.hovered {
-            self.drag = Some(((x, y), false));
+    ) {
+        let inside = if self.compact {
+            self.visible && layout.orb.contains(local.0, local.1)
+        } else {
+            layout.contains(local.0, local.1)
+        };
+        if !inside {
+            return;
         }
-        let ((sx, sy), dragging) = self.drag.as_mut()?;
-        let distance = (x.abs_diff(*sx) as f32).hypot(y.abs_diff(*sy) as f32);
-        *dragging |= distance > 5. * layout.scale;
+        if let Some(start) = press {
+            self.hover(layout, Some(start));
+            self.drag = Some(Drag {
+                start,
+                grab: local,
+                host: layout.host,
+                scale: layout.scale,
+                position: None,
+            });
+        } else if !self.dragging() {
+            self.toggle(skin);
+        }
+    }
+
+    pub fn pointer(&mut self, input: &UiInput, options: &mut HudOptions) -> Option<HudAnchor> {
+        use HudAnchor::*;
+        let (UiInput::Motion(x, y) | UiInput::Release(x, y)) = *input else {
+            return None;
+        };
+        let drag = self.drag.as_mut()?;
+        let distance = (x.abs_diff(drag.start.0) as f32).hypot(y.abs_diff(drag.start.1) as f32);
+        if drag.position.is_some() || distance > 5. * drag.scale {
+            drag.position = Some((x.saturating_sub(drag.grab.0), y.saturating_sub(drag.grab.1)));
+        }
+        let h = drag.host;
+        let moved = drag.position.is_some();
+        if moved {
+            self.close();
+        }
         if !matches!(input, UiInput::Release(..)) {
             return None;
         }
-        let moved = *dragging;
         self.drag = None;
         if !moved {
-            self.toggle(skin);
+            self.toggle(&options.skin);
             return None;
         }
-        self.close();
-        let h = layout.host;
-        let left = x < h.x + (h.width / 2) as i32;
+        self.pill_docked |= !self.compact;
+        let left = x < h.x.saturating_add_unsigned(h.width / 2);
         let anchors = if left {
             [TopLeft, MiddleLeft, BottomLeft]
         } else {
             [TopRight, MiddleRight, BottomRight]
         };
-        Some(anchors[((y - h.y).max(0) as u32 * 3 / h.height).min(2) as usize])
+        let row = (i64::from(y) - i64::from(h.y)) * 3 / i64::from(h.height.max(1));
+        options.anchor = anchors[row.clamp(0, 2) as usize];
+        Some(options.anchor)
     }
 
     pub fn ensure_panel_view(
@@ -300,20 +400,17 @@ impl Chrome {
         self.hover_changed = false;
         let mut model = self.model.clone();
         use crate::control::SessionState;
-        model.session_state.get_or_insert(match pill {
+        // Keep the action strip and pause reason on the same frame, even
+        // when the tray's copy of the session state arrives later.
+        model.session_state = Some(match pill {
             PillState::Ready => SessionState::Ready,
             PillState::Listening => SessionState::Listening,
+            PillState::Reviewing(prompt) => match prompt.retired {},
             PillState::Running => SessionState::Running,
             PillState::Paused => SessionState::Paused,
-            PillState::Reviewing(_) => SessionState::Reviewing,
             PillState::Editing => SessionState::Editing,
             PillState::Terminated => SessionState::Terminated,
         });
-        if *pill == PillState::Paused {
-            model.session_state = Some(SessionState::Paused);
-        } else if *pill == PillState::Running {
-            model.session_state = Some(SessionState::Running);
-        }
         model.settings.locale = options.locale;
         model.settings.hud_style = options.style;
         model.settings.hud_anchor = options.anchor;
@@ -343,7 +440,7 @@ impl Chrome {
         layout: &mut PillLayout,
         options: &HudOptions,
         pill: &PillState,
-        animation: &Animation,
+        (animation, speaking): (&Animation, bool),
         now: Instant,
         fonts: &mut cosmic_text::FontSystem,
     ) -> ResultOf<Pixmap> {
@@ -363,13 +460,7 @@ impl Chrome {
             self.ensure_panel_view(layout, options, pill, fonts)?;
             return Ok(Pixmap::new(1, 1).unwrap());
         }
-        let state = companion::expression(
-            pill,
-            animation.phase(),
-            !animation.partial.is_empty(),
-            self.motion.done,
-            now,
-        );
+        let state = companion::expression(pill, animation.phase(), speaking, self.motion.done, now);
         let paused = *pill == PillState::Paused;
         self.motion
             .update(now, state, self.open, paused, self.skin.as_ref());

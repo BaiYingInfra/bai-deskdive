@@ -5,46 +5,46 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Cambios de DeskDive v0.3.0 y notas de arquitectura | DeskDive</title>
   <meta name="description" content="Resumen de cambios de DeskDive v0.3.0, límites actuales del ciclo HTTP por turnos frente a protocolos de streaming y experimentos previstos en transporte local, seguridad Confirm y ritmo.">
-  <link rel="canonical" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/es/">
-  <link rel="alternate" hreflang="en" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/">
-  <link rel="alternate" hreflang="zh-CN" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/zh-cn/">
-  <link rel="alternate" hreflang="ja" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/ja/">
-  <link rel="alternate" hreflang="ko" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/ko/">
-  <link rel="alternate" hreflang="es" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/es/">
-  <link rel="alternate" hreflang="pt-BR" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/pt-br/">
-  <link rel="alternate" hreflang="x-default" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/">
-  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="canonical" href="https://deskdive.dev/notes/v0-3-and-protocol/es/">
+  <link rel="alternate" hreflang="en" href="https://deskdive.dev/notes/v0-3-and-protocol/">
+  <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/notes/v0-3-and-protocol/zh-cn/">
+  <link rel="alternate" hreflang="ja" href="https://deskdive.dev/notes/v0-3-and-protocol/ja/">
+  <link rel="alternate" hreflang="ko" href="https://deskdive.dev/notes/v0-3-and-protocol/ko/">
+  <link rel="alternate" hreflang="es" href="https://deskdive.dev/notes/v0-3-and-protocol/es/">
+  <link rel="alternate" hreflang="pt-BR" href="https://deskdive.dev/notes/v0-3-and-protocol/pt-br/">
+  <link rel="alternate" hreflang="x-default" href="https://deskdive.dev/notes/v0-3-and-protocol/">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
   <link rel="stylesheet" href="../../../styles.css">
 
   <meta property="og:title" content="Cambios de DeskDive v0.3.0 y notas de arquitectura">
   <meta property="og:description" content="Qué cambió en DeskDive v0.3.0, límites actuales de arquitectura y próximos experimentos de protocolo.">
   <meta property="og:type" content="article">
-  <meta property="og:url" content="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/es/">
-  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:url" content="https://deskdive.dev/notes/v0-3-and-protocol/es/">
+  <meta property="og:image" content="https://deskdive.dev/assets/og.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Cambios de DeskDive v0.3.0 y notas de arquitectura">
   <meta name="twitter:description" content="Cambios de v0.3.0, límites de arquitectura y próximos experimentos de protocolo.">
-  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
 
   <script type="application/ld+json">
   {
-    "@context": "https://schema.org",
-    "@type": "TechArticle",
-    "headline": "Cambios de DeskDive v0.3.0 y notas de arquitectura",
-    "inLanguage": "es",
-    "datePublished": "2026-12-17",
-    "dateModified": "2026-12-17",
-    "mainEntityOfPage": "https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/es/",
-    "image": "https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png",
-    "author": {
-      "@type": "Person",
-      "name": "lymvista"
-    },
-    "description": "Resumen técnico de DeskDive v0.3.0, concesiones actuales frente a protocolos en streaming y próximos experimentos."
-  }
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "Cambios de DeskDive v0.3.0 y notas de arquitectura",
+  "inLanguage": "es",
+  "datePublished": "2026-12-17",
+  "dateModified": "2026-12-17",
+  "mainEntityOfPage": "https://deskdive.dev/notes/v0-3-and-protocol/es/",
+  "image": "https://deskdive.dev/assets/og.png",
+  "author": {
+    "@type": "Person",
+    "name": "lymvista"
+  },
+  "description": "Resumen técnico de DeskDive v0.3.0, concesiones actuales frente a protocolos en streaming y próximos experimentos."
+}
   </script>
 </head>
 <body>

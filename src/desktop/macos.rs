@@ -1,6 +1,10 @@
 //! Quartz desktop. Screen capture, input monitoring and posting have separate
 //! macOS permissions. Construction never opens a permission prompt.
-use super::*;
+use super::{driver::Action, *};
+use crate::control::{
+    RefusalCode,
+    policy::{ObservationAllowlist, WindowSurface},
+};
 use core_graphics::{
     access::ScreenCaptureAccess,
     display::{CGPoint, CGRect},
@@ -11,16 +15,43 @@ use core_graphics::{
     event_source::{CGEventSource, CGEventSourceStateID as Source},
     sys::{CGEventRef, CGEventSourceRef},
 };
-use std::sync::{Mutex, RwLock};
+use std::sync::{LazyLock, Mutex, RwLock};
 
+pub(super) mod accessibility;
+pub(super) mod ax_worker;
 mod filter;
+mod launcher;
 mod monitor;
 pub(crate) mod objc;
 pub(crate) mod protected;
 mod screen;
+pub(crate) mod voice;
 pub(crate) use filter::valid_hud;
+pub(crate) use launcher::ResolvedLaunch;
 pub(crate) use screen::Screen;
 pub(crate) use screen::{capture_capabilities, screens};
+
+/// Mirror only the encoded terminal observation. Checkpoints and the
+/// image-free receipt must never supply a window for the next action.
+#[allow(dead_code)]
+pub(crate) fn mirror_active_window(data: &mut serde_json::Value) {
+    if let Some(window) = data.pointer("/observation/active_window").cloned() {
+        data["active_window"] = window;
+    }
+}
+
+/// Aliases carry a bundle identifier. Never resolve them by display name or path.
+pub(crate) async fn resolve_alias_app_id(id: &str) -> Result<ResolvedLaunch, DesktopError> {
+    launcher::resolve_launch_target(id, true).await
+}
+
+pub(crate) async fn resolve_launch_target(target: &str) -> Result<ResolvedLaunch, DesktopError> {
+    let name = target.trim();
+    if name.contains('.') && !name.ends_with(".app") && filter::valid_bundle_id(name) {
+        return resolve_alias_app_id(name).await;
+    }
+    launcher::resolve_launch_target(name, false).await
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Hud {
@@ -43,6 +74,7 @@ pub(crate) struct HudState {
 
 impl HudState {
     pub(crate) fn begin_show(&mut self) {
+        screen::retire_streams();
         self.show_pending = true;
         self.generation = self.generation.wrapping_add(1);
     }
@@ -50,6 +82,11 @@ impl HudState {
     pub(crate) fn publish(&mut self, visible: Option<Hud>) {
         let previous = self.visible.as_ref().map_or([0; 3], |hud| hud.ids);
         let next = visible.as_ref().map_or([0; 3], |hud| hud.ids);
+        if !self.show_pending
+            && (previous != next || visible.as_ref().is_some_and(|hud| !hud.ids_complete))
+        {
+            screen::retire_streams();
+        }
         if self.show_pending
             || visible.as_ref().is_some_and(|hud| !hud.ids_complete)
             || !filter::covers_ids(previous, next)
@@ -86,12 +123,7 @@ impl HudState {
     }
 }
 
-pub(crate) static HUD: Mutex<HudState> = Mutex::new(HudState {
-    visible: None,
-    generation: 0,
-    shown_ids: [0; 3],
-    show_pending: false,
-});
+pub(crate) static HUD: LazyLock<Mutex<HudState>> = LazyLock::new(Mutex::default);
 
 unsafe extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
@@ -111,22 +143,94 @@ unsafe extern "C" {
     fn CGEventPost(tap: Tap, event: CGEventRef);
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Stroke {
+    code: u16,
+    modifier: Flags,
+}
+
 #[derive(Default)]
 struct Input {
-    flags: Flags,
+    keys: PressedKeys<Stroke>,
     held: Vec<MouseButton>,
-    clicks: u8,
+    clicks: filter::Clicks,
+}
+
+impl Input {
+    fn prepare_key(&mut self, key: &str, pressed: bool) -> Result<Option<Stroke>, DesktopError> {
+        if pressed {
+            let code = keycode(key)?;
+            if self.keys.strokes().any(|s| s.code == code) {
+                return Err(DesktopError::InvalidInput("duplicate Quartz key".into()));
+            }
+            Ok(Some(Stroke {
+                code,
+                modifier: modifier(code),
+            }))
+        } else {
+            // One Quartz stroke per logical key. Preview the retained up without
+            // acknowledging it so CGEvent creation can fail outside this lock.
+            Ok(self.keys.release(key, Err).err())
+        }
+    }
+
+    fn send_key(
+        &mut self,
+        key: &str,
+        stroke: Stroke,
+        pressed: bool,
+        mut send: impl FnMut(Flags) -> Result<(), DesktopError>,
+    ) -> Result<(), DesktopError> {
+        let mut flags = self
+            .keys
+            .strokes()
+            .fold(Flags::empty(), |f, s| f | s.modifier);
+        flags.set(stroke.modifier, pressed);
+        if pressed {
+            self.keys.press(key, [stroke], |_, _| send(flags))
+        } else {
+            self.keys.release(key, |_| send(flags))
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct MacDesktop {
     core: Arc<DesktopCore>,
+    stream: Arc<screen::ObservationStream>,
     screens: Arc<RwLock<Vec<Screen>>>,
     input: Arc<Mutex<Input>>,
     capabilities: Capabilities,
 }
 
 impl MacDesktop {
+    /// Passive TCC preflights for capture, accessibility, posting, listening
+    /// and audio input. An undecided microphone permission is not a denial.
+    pub fn consent_status() -> [Option<bool>; 5] {
+        use objc::{Pool, class, msg};
+        #[link(name = "AVFoundation", kind = "framework")]
+        unsafe extern "C" {
+            static AVMediaTypeAudio: objc::Id;
+        }
+        let _pool = Pool::new();
+        let microphone = unsafe {
+            let device = class(c"AVCaptureDevice");
+            match msg!(device, c"authorizationStatusForMediaType:", isize, objc::Id => AVMediaTypeAudio)
+            {
+                3 => Some(true),      // AVAuthorizationStatusAuthorized
+                1 | 2 => Some(false), // Restricted or denied
+                _ => None,
+            }
+        };
+        [
+            Some(ScreenCaptureAccess.preflight()),
+            Some(accessibility::trusted()),
+            Some(unsafe { CGPreflightPostEventAccess() }),
+            Some(unsafe { CGPreflightListenEventAccess() }),
+            microphone,
+        ]
+    }
+
     fn initial_capabilities() -> Capabilities {
         let (capture, capture_exclusion) = capture_capabilities();
         let monitoring = unsafe { CGPreflightListenEventAccess() };
@@ -135,7 +239,6 @@ impl MacDesktop {
             capture_exclusion,
             input_injection: unsafe { CGPreflightPostEventAccess() },
             physical_input_monitoring: monitoring,
-            // A listen-only event tap cannot consume Ctrl+Enter or prove its origin.
             keyboard_confirmation: false,
             intervention: monitoring.then_some(crate::desktop::InterventionCapability {
                 source: crate::desktop::InterventionSource::QuartzEventTap,
@@ -145,9 +248,14 @@ impl MacDesktop {
     }
 
     pub fn new() -> Result<Self, DesktopError> {
+        Self::with_settings(&Default::default())
+    }
+
+    pub fn with_settings(settings: &crate::config::ControlSettings) -> Result<Self, DesktopError> {
         Ok(Self {
             capabilities: Self::initial_capabilities(),
-            core: Arc::default(),
+            core: DesktopCore::with_source(settings.default_capture_source),
+            stream: Arc::default(),
             screens: Arc::new(RwLock::new(screens()?)),
             input: Arc::default(),
         })
@@ -175,8 +283,8 @@ fn check_access() -> Result<(), DesktopError> {
     require_permission(unsafe { CGPreflightPostEventAccess() }, "Accessibility")
 }
 
-use protected::ProtectedEntryReason;
-use protected::ProtectedEntryReason::UnknownFocus;
+use protected::ProtectedEntryReason::QueryFailed;
+use protected::{Foreground, ProtectedEntryReason};
 use std::ffi::{CStr, c_char, c_void};
 type CFRef = *const c_void;
 #[link(name = "Carbon", kind = "framework")]
@@ -188,12 +296,18 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXUIElementCreateSystemWide() -> CFRef;
     fn AXUIElementGetTypeID() -> usize;
+    fn AXUIElementGetPid(element: CFRef, pid: *mut i32) -> i32;
+    fn AXUIElementCopyElementAtPosition(element: CFRef, x: f32, y: f32, hit: *mut CFRef) -> i32;
     fn AXUIElementCopyAttributeValue(element: CFRef, key: CFRef, value: *mut CFRef) -> i32;
     fn AXUIElementSetMessagingTimeout(element: CFRef, timeout: f32) -> i32;
+    fn AXValueGetTypeID() -> usize;
+    fn AXValueGetValue(value: CFRef, kind: u32, out: *mut c_void) -> u8;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(value: CFRef);
+    fn CFEqual(a: CFRef, b: CFRef) -> u8;
+    fn CFDictionaryGetValue(dict: CFRef, key: CFRef) -> objc::Id;
     fn CFGetTypeID(value: CFRef) -> usize;
     fn CFStringGetTypeID() -> usize;
     fn CFStringCreateWithCString(allocator: CFRef, bytes: *const c_char, encoding: u32) -> CFRef;
@@ -201,25 +315,76 @@ unsafe extern "C" {
 }
 
 struct OwnedCF(CFRef);
+impl PartialEq for OwnedCF {
+    fn eq(&self, other: &Self) -> bool {
+        unsafe { CFEqual(self.0, other.0) != 0 }
+    }
+}
+
 impl Drop for OwnedCF {
     fn drop(&mut self) {
         unsafe { CFRelease(self.0) }
     }
 }
 const UTF8: u32 = 0x08000100;
+
+// Keep diagnostics independent of the control's value, title and application.
+fn ax_failure(stage: &'static str) -> impl FnOnce(&ProtectedEntryReason) {
+    move |reason| tracing::debug!(stage, ?reason, "AX entry check failed")
+}
+
 impl OwnedCF {
+    fn system() -> Result<Self, ProtectedEntryReason> {
+        let system = unsafe { AXUIElementCreateSystemWide() };
+        if system.is_null() {
+            return Err(QueryFailed).inspect_err(ax_failure("system_element"));
+        }
+        Self(system)
+            .element()
+            .inspect_err(ax_failure("system_element"))
+    }
+
+    fn element(self) -> Result<Self, ProtectedEntryReason> {
+        unsafe {
+            if CFGetTypeID(self.0) != AXUIElementGetTypeID()
+                || AXUIElementSetMessagingTimeout(self.0, 0.15) != 0
+            {
+                return Err(QueryFailed);
+            }
+        }
+        Ok(self)
+    }
+
+    fn pid(&self) -> Result<i32, ProtectedEntryReason> {
+        let mut pid = 0;
+        if unsafe { AXUIElementGetPid(self.0, &mut pid) } != 0 || pid <= 0 {
+            return Err(QueryFailed);
+        }
+        Ok(pid)
+    }
+
+    fn required_element(&self, name: &CStr) -> Result<Self, ProtectedEntryReason> {
+        self.attribute(name)?.ok_or(QueryFailed)?.element()
+    }
+
     fn attribute(&self, name: &CStr) -> Result<Option<Self>, ProtectedEntryReason> {
+        let (status, value) = self.copy_attribute(name)?;
+        protected::ax_attribute(status, value)
+    }
+
+    fn copy_attribute(&self, name: &CStr) -> Result<(i32, Option<Self>), ProtectedEntryReason> {
         unsafe {
             let key = CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8);
             if key.is_null() {
-                return Err(UnknownFocus);
+                return Err(QueryFailed);
             }
             let key = OwnedCF(key);
             let mut value = std::ptr::null();
             let status = AXUIElementCopyAttributeValue(self.0, key.0, &mut value);
-            protected::ax_attribute(status, (!value.is_null()).then(|| Self(value)))
+            Ok((status, (!value.is_null()).then(|| Self(value))))
         }
     }
+
     fn string(&self, name: &CStr) -> Result<Option<String>, ProtectedEntryReason> {
         let Some(value) = self.attribute(name)? else {
             return Ok(None);
@@ -229,58 +394,189 @@ impl OwnedCF {
             if CFGetTypeID(value.0) != CFStringGetTypeID()
                 || CFStringGetCString(value.0, buf.as_mut_ptr(), buf.len() as isize, UTF8) == 0
             {
-                return Err(UnknownFocus);
+                return Err(QueryFailed);
             }
             let text = CStr::from_ptr(buf.as_ptr())
                 .to_str()
-                .map_err(|_| UnknownFocus)?;
+                .map_err(|_| QueryFailed)?;
             Ok(Some(text.to_owned()))
         }
     }
-}
-fn check_protected_entry() -> Result<(), DesktopError> {
-    const AX_TIMEOUT_SECS: f32 = 0.15;
-    let secure = unsafe { IsSecureEventInputEnabled() != 0 };
-    let trusted = unsafe { AXIsProcessTrusted() != 0 };
-    let focused = if !secure && trusted {
+
+    fn focused_control(
+        &self,
+        foreground: &Foreground<Self>,
+    ) -> Result<Option<Self>, ProtectedEntryReason> {
+        let Some(control) = self
+            .attribute(c"AXFocusedUIElement")
+            .and_then(|value| value.map(Self::element).transpose())
+            .inspect_err(ax_failure("focused_element"))?
+        else {
+            return Ok(None);
+        };
+        let role = control.string(c"AXRole").inspect_err(ax_failure("role"));
+        let subrole = control.string(c"AXSubrole");
+        protected::check_roles(
+            role.as_ref().ok().and_then(|s| s.as_deref()),
+            subrole.as_ref().map(|s| s.as_deref()).map_err(|e| *e),
+        )
+        .inspect_err(ax_failure("role_protection"))?;
+        if control.pid().inspect_err(ax_failure("control_pid"))? != foreground.pid
+            || control
+                .required_element(c"AXWindow")
+                .inspect_err(ax_failure("control_window"))?
+                != foreground.window
+        {
+            return Err(QueryFailed).inspect_err(ax_failure("control_owner"));
+        }
+        Ok(Some(control))
+    }
+
+    fn focused_application(&self) -> Result<Self, ProtectedEntryReason> {
+        self.copy_attribute(c"AXFocusedApplication")
+            .and_then(|(status, value)| protected::ax_focused_application(status, value))
+            .and_then(Self::element)
+            .inspect_err(ax_failure("focused_application"))
+    }
+
+    fn foreground(&self) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
+        let app = self.focused_application()?;
+        let pid = app.pid().inspect_err(ax_failure("application_pid"))?;
+        let window = app
+            .required_element(c"AXFocusedWindow")
+            .inspect_err(ax_failure("focused_window"))?;
+        if window.pid().inspect_err(ax_failure("window_pid"))? != pid {
+            return Err(QueryFailed).inspect_err(ax_failure("window_owner"));
+        }
+        let (application, window_id) = window
+            .quartz_identity(pid)
+            .inspect_err(ax_failure("quartz_identity"))?;
+        Ok((
+            app,
+            Foreground {
+                pid,
+                application,
+                window_id,
+                window,
+            },
+        ))
+    }
+
+    fn frame(&self, can_continue: impl FnOnce() -> bool) -> Result<CGRect, ProtectedEntryReason> {
+        let position = self.attribute(c"AXPosition")?.ok_or(QueryFailed)?;
+        if !can_continue() {
+            return Err(QueryFailed);
+        }
+        let size = self.attribute(c"AXSize")?.ok_or(QueryFailed)?;
+        let mut frame = CGRect::default();
         unsafe {
-            let system = AXUIElementCreateSystemWide();
-            if system.is_null() {
-                None
-            } else {
-                AXUIElementSetMessagingTimeout(system, AX_TIMEOUT_SECS);
-                let element = OwnedCF(system)
-                    .attribute(c"AXFocusedUIElement")
-                    .ok()
-                    .flatten()
-                    .filter(|v| CFGetTypeID(v.0) == AXUIElementGetTypeID());
-                if let Some(el) = &element {
-                    AXUIElementSetMessagingTimeout(el.0, AX_TIMEOUT_SECS);
-                }
-                element
+            const AX_POINT: u32 = 1;
+            const AX_SIZE: u32 = 2;
+            if CFGetTypeID(position.0) != AXValueGetTypeID()
+                || CFGetTypeID(size.0) != AXValueGetTypeID()
+                || AXValueGetValue(position.0, AX_POINT, (&raw mut frame.origin).cast()) == 0
+                || AXValueGetValue(size.0, AX_SIZE, (&raw mut frame.size).cast()) == 0
+                || frame.is_empty()
+            {
+                return Err(QueryFailed);
             }
         }
-    } else {
-        None
-    };
-    // Missing focus or role always blocks entry. Only AXSubrole is optional.
-    let read = |key: &CStr| focused.as_ref().ok_or(UnknownFocus)?.string(key);
-    let role = read(c"AXRole").ok().flatten();
-    let subrole = read(c"AXSubrole");
-    protected::evaluate_protected_entry(
-        secure,
-        trusted,
-        role.as_deref(),
-        subrole
-            .as_ref()
-            .map(|s| s.as_deref())
-            .map_err(|_| UnknownFocus),
-    )
-    .map_err(|reason| DesktopError::Unavailable(format!("Text entry blocked ({reason:?})")))
+        Ok(frame)
+    }
+
+    // Match the same frontmost layer-zero window as screen::active_window.
+    // AX and Quartz both report global points, including on mixed-DPI desktops.
+    fn quartz_identity(&self, pid: i32) -> Result<(String, u32), ProtectedEntryReason> {
+        screen::quartz_identity(pid, self.frame(|| true)?).ok_or(QueryFailed)
+    }
 }
 
-fn source() -> Result<CGEventSource, DesktopError> {
-    check_access()?;
+// Resolve the actual AX element at the physical press point, independently
+// of the cursor. Check the focused window and hit separately, including
+// when they are two different documents in the same application.
+fn ax_hit(point: (i32, i32), foreground: &WindowIdentity) -> Option<ax_worker::Hit> {
+    let _pool = objc::Pool::new();
+    accessibility::check_trust().ok()?;
+    let screen = screens()
+        .ok()?
+        .into_iter()
+        .find(|s| s.pixels.contains(point.0, point.1))?;
+    let location = screen.to_point(point.0, point.1);
+    let system = OwnedCF::system().ok()?;
+    let app = system.focused_application().ok()?;
+    let focus_pid = app.pid().ok()?;
+    let focused = app.required_element(c"AXFocusedWindow").ok()?;
+    if focused.pid().ok()? != focus_pid
+        || foreground.process_id != Some(focus_pid as u32)
+        || screen::unique_window(focus_pid, focused.frame(|| true).ok()?)?
+            != foreground.id.parse::<u32>().ok()?
+    {
+        return None;
+    }
+    let mut raw = std::ptr::null();
+    let status = unsafe {
+        AXUIElementCopyElementAtPosition(system.0, location.x as f32, location.y as f32, &mut raw)
+    };
+    let hit = protected::ax_attribute(status, (!raw.is_null()).then(|| OwnedCF(raw)))
+        .ok()??
+        .element()
+        .ok()?;
+    let pid = hit.pid().ok()?;
+    let recipient = if hit == focused || hit.string(c"AXRole").ok()?? == "AXWindow" {
+        hit
+    } else {
+        hit.required_element(c"AXWindow").ok()?
+    };
+    if recipient.pid().ok()? != pid
+        || system.focused_application().ok()? != app
+        || app.required_element(c"AXFocusedWindow").ok()? != focused
+    {
+        return None;
+    }
+    let frame = recipient.frame(|| true).ok()?;
+    if !frame.contains(&location) {
+        return None;
+    }
+    let window = screen::unique_window(pid, frame)?;
+    if (recipient == focused)
+        != (foreground.process_id == Some(pid as u32) && foreground.id == window.to_string())
+    {
+        return None;
+    }
+    accessibility::check_trust().ok()?;
+    Some(ax_worker::Hit { pid, window, point })
+}
+
+fn pinned_hit(target: &TargetBinding) -> Option<ax_worker::Hit> {
+    let focus = target.evidence.foreground.as_ref()?;
+    let hit = target.evidence.hit.as_ref()?;
+    if hit == focus && target.same_window() != CheckResult::Matched {
+        return None;
+    }
+    focus.app.as_deref().filter(|app| !app.trim().is_empty())?;
+    hit.app.as_deref().filter(|app| !app.trim().is_empty())?;
+    Some(ax_worker::Hit {
+        pid: hit.process_id?.try_into().ok()?,
+        window: hit.id.parse().ok()?,
+        point: target.anchor?,
+    })
+}
+
+// Quartz and AX must identify the same window even without an exclusion list.
+fn window_identity(pid: i32, window_id: u32) -> WindowIdentity {
+    WindowIdentity {
+        id: window_id.to_string(),
+        app: screen::bundle_id(pid),
+        process_id: Some(pid as u32),
+        lifetime: None,
+    }
+}
+
+fn source(preflight: bool) -> Result<CGEventSource, DesktopError> {
+    // Always attempt the matching up event, even if access changed after down.
+    if preflight {
+        check_access()?;
+    }
     CGEventSource::new(Source::Private).map_err(event_error)
 }
 
@@ -349,7 +645,7 @@ fn keycode(key: &str) -> Result<u16, DesktopError> {
         return Ok(code as u16);
     }
     Ok(match name.as_str() {
-        "cmd" | "command" | "meta" | "super" | "win" => K::COMMAND,
+        key if protected::is_command(key) => K::COMMAND,
         "shift" => K::SHIFT,
         "option" | "alt" => K::OPTION,
         "ctrl" | "control" => K::CONTROL,
@@ -395,9 +691,54 @@ fn keycode(key: &str) -> Result<u16, DesktopError> {
     })
 }
 
+impl MacDesktop {
+    fn pointer_location(&self, x: i32, y: i32) -> Result<CGPoint, DesktopError> {
+        self.screens
+            .read()
+            .unwrap()
+            .iter()
+            .find(|s| s.pixels.contains(x, y))
+            .map(|s| s.to_point(x, y))
+            .ok_or_else(|| DesktopError::InvalidInput(format!("display gap ({x}, {y})")))
+    }
+
+    fn post_button(
+        &self,
+        button: MouseButton,
+        pressed: bool,
+        location: CGPoint,
+    ) -> Result<(), DesktopError> {
+        let (b, down, up, _) = button_events(button);
+        let event = CGEvent::new_mouse_event(
+            source(pressed)?,
+            if pressed { down } else { up },
+            location,
+            b,
+        )
+        .map_err(event_error)?;
+        let mut state = self.input.lock().unwrap();
+        event.set_integer_value_field(
+            Field::MOUSE_EVENT_CLICK_STATE,
+            state.clicks.count.max(1).into(),
+        );
+        post(&event);
+        state.held.retain(|&held| held != button);
+        if pressed {
+            state.held.push(button);
+        }
+        Ok(())
+    }
+}
+
 impl Driver for MacDesktop {
+    const NATIVE_SEMANTICS: bool = true;
+
     fn core(&self) -> &DesktopCore {
         &self.core
+    }
+
+    fn supports_bounded_hold(&self) -> bool {
+        true
     }
 
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
@@ -407,14 +748,125 @@ impl Driver for MacDesktop {
         Ok(monitors)
     }
 
-    fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
-        let current = self.screens.read().unwrap().clone();
-        screen::capture(&current, bounds)
+    fn set_stream_idle_timeout(&self, idle: std::time::Duration) {
+        self.stream.configure(idle);
     }
 
-    fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
+    fn retire_native_captures(&self) {
+        self.input.lock().unwrap().clicks.clear_target();
+        self.stream.retire();
+    }
+
+    fn native_captures_idle(&self) -> bool {
+        self.stream.idle() && screen::captures_idle()
+    }
+
+    fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
+        self.capture_scaled(bounds, (bounds.width, bounds.height))
+    }
+
+    fn capture_scaled(&self, bounds: Rect, output: (u32, u32)) -> Result<RgbaImage, DesktopError> {
         let current = self.screens.read().unwrap().clone();
-        Ok(screen::active_window(&current))
+        screen::capture_scaled(&current, bounds, output, &self.stream)
+    }
+
+    fn probe_app_exclusion(
+        &self,
+        source: Rect,
+        policy: ObservationAllowlist<'_>,
+    ) -> VisibilityOutcome {
+        screen::app_coverage(source, policy)
+    }
+
+    fn password_manager_visible(&self, source: Rect) -> bool {
+        let current = self.screens.read().unwrap().clone();
+        screen::password_manager_visible(source, &current)
+    }
+
+    fn active_window(
+        &self,
+        _: &[String],
+    ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
+        let current = self.screens.read().unwrap().clone();
+        Ok(screen::active_window(
+            &current,
+            ObservationAllowlist(&self.core.privacy()),
+        ))
+    }
+
+    fn hit_test(&self, (x, y): (i32, i32), _: &WindowIdentity) -> Option<WindowIdentity> {
+        let screens = self.screens.read().ok()?.clone();
+        let display = screens.iter().find(|s| s.pixels.contains(x, y))?;
+        screen::front_window(
+            &screens,
+            ObservationAllowlist(&self.core.privacy()),
+            Some(display.to_point(x, y)),
+            false,
+        )
+        .map(|(_, identity)| identity)
+    }
+
+    fn preflight_target<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        Box::pin(async move {
+            self.input.lock().unwrap().clicks.clear_target();
+            let revision = self.visibility_revision();
+            let first = {
+                let driver = self.clone();
+                let target = target.clone();
+                tokio::task::spawn_blocking(move || screen::preflight(&driver, &target)).await
+            };
+            let result = match first {
+                Ok((CheckResult::Matched | CheckResult::Changed, Some(pid))) => {
+                    let Some(pin) = pinned_hit(target).filter(|hit| hit.pid == pid) else {
+                        tracing::debug!(
+                            reason = "hit_identity_unavailable",
+                            "Quartz preflight rejected"
+                        );
+                        return CheckResult::Unavailable;
+                    };
+                    let foreground = target.evidence.foreground.clone().unwrap();
+                    let target = target.clone();
+                    let driver = self.clone();
+                    let result = ax_worker::confirm_hit(
+                        pin,
+                        move || ax_hit(pin.point, &foreground),
+                        // Preserve the fresh Quartz refusal if the target moved during AX.
+                        move || screen::preflight(&driver, &target).0,
+                    )
+                    .await;
+                    if result != CheckResult::Matched {
+                        tracing::debug!(
+                            reason = "ax_quartz_hit_unverified",
+                            ?result,
+                            "Quartz preflight rejected"
+                        );
+                    }
+                    result
+                }
+                Ok((result, _)) => result,
+                Err(_) => {
+                    tracing::debug!(
+                        reason = "preflight_worker_failed",
+                        "Quartz preflight rejected"
+                    );
+                    CheckResult::Unavailable
+                }
+            };
+            if self.visibility_revision() != revision {
+                tracing::debug!(reason = "visibility_changed", "Quartz preflight rejected");
+                return CheckResult::Changed;
+            }
+            if result == CheckResult::Matched
+                && let Some(point) = target.anchor
+            {
+                self.input
+                    .lock()
+                    .unwrap()
+                    .clicks
+                    .bind(point, target.evidence.foreground != target.evidence.hit);
+            }
+            result
+        })
     }
 
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
@@ -433,47 +885,89 @@ impl Driver for MacDesktop {
     }
 
     fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {
-        let p = self
-            .screens
-            .read()
-            .unwrap()
-            .iter()
-            .find(|s| s.pixels.contains(x, y))
-            .ok_or_else(|| DesktopError::InvalidInput(format!("display gap ({x}, {y})")))?
-            .to_point(x, y);
-        let state = self.input.lock().unwrap();
-        let (button, kind) = match state.held.last() {
-            Some(&button) => {
+        let p = self.pointer_location(x, y)?;
+        let device = source(true)?;
+        let held = self.input.lock().unwrap().held.last().copied();
+        let (button, kind) = match held {
+            Some(button) => {
                 let (b, _, _, drag) = button_events(button);
                 (b, drag)
             }
             None => (Button::Left, Event::MouseMoved),
         };
-        let event = CGEvent::new_mouse_event(source()?, kind, p, button).map_err(event_error)?;
+        let event = CGEvent::new_mouse_event(device, kind, p, button).map_err(event_error)?;
+        let mut state = self.input.lock().unwrap();
+        state.clicks.clear_target();
+        if state.held.last().copied() != held {
+            return Err(DesktopError::Cancelled);
+        }
         post(&event);
         Ok(())
     }
 
     fn click_count(&self, count: u8) {
-        self.input.lock().unwrap().clicks = count;
+        let mut input = self.input.lock().unwrap();
+        if count == 0 {
+            input.clicks.reset();
+        } else {
+            input.clicks.count = count;
+        }
     }
 
     fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
-        let mut state = self.input.lock().unwrap();
-        let (b, down, up, _) = button_events(button);
-        let p = cursor()?;
-        let event = CGEvent::new_mouse_event(source()?, if pressed { down } else { up }, p, b)
-            .map_err(event_error)?;
-        event.set_integer_value_field(Field::MOUSE_EVENT_CLICK_STATE, state.clicks.max(1).into());
-        post(&event);
-        state.held.retain(|&held| held != button);
+        let location = cursor()?;
         if pressed {
-            state.held.push(button);
+            let screens = self.screens.read().unwrap().clone();
+            let display = screens
+                .iter()
+                .find(|s| s.points.contains(&location))
+                .ok_or(DesktopError::Preflight(RefusalCode::StaleTarget))?;
+            let bound = self
+                .input
+                .lock()
+                .unwrap()
+                .clicks
+                .begin(display.to_pixels(location), button)?;
+            if !bound {
+                screen::check_direct_press(self, &screens, display.pixels, location)?;
+            }
+        }
+        self.post_button(button, pressed, location)?;
+        if !pressed {
+            self.input.lock().unwrap().clicks.released(button)?;
         }
         Ok(())
     }
 
+    fn priority_release(&self, input: &driver::Held) -> Result<(), DesktopError> {
+        // Cleanup never probes focus or reports a click outcome. The up may
+        // have already landed before an uncertain first click stopped a batch.
+        match input {
+            driver::Held::Button(button) if self.button_needs_release(*button) => {
+                self.post_button(*button, false, cursor()?)
+            }
+            driver::Held::Button(_) => Ok(()),
+            driver::Held::Key(key) => self.key(key, false),
+        }
+    }
+
+    fn button_needs_release(&self, button: MouseButton) -> bool {
+        self.input.lock().unwrap().held.contains(&button)
+    }
+    fn button_at(
+        &self,
+        button: MouseButton,
+        pressed: bool,
+        (x, y): (i32, i32),
+    ) -> Result<(), DesktopError> {
+        // Quartz can report the previous cursor position while a posted move
+        // is still in flight. Drag edges already have resolved locations.
+        self.input.lock().unwrap().clicks.clear_target();
+        self.post_button(button, pressed, self.pointer_location(x, y)?)
+    }
+
     fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
+        self.input.lock().unwrap().clicks.clear_target();
         let p = cursor()?;
         check_access()?;
         // The create-rule event is released after posting, just as CGEvent::drop does.
@@ -501,49 +995,97 @@ impl Driver for MacDesktop {
         vec!["Meta".into(), "v".into()]
     }
 
-    fn before_key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
-        if pressed {
-            let cmd_held = self
-                .input
-                .lock()
-                .unwrap()
-                .flags
-                .contains(Flags::CGEventFlagCommand);
-            if protected::is_protected_key_down(key, cmd_held) {
-                check_protected_entry()?;
-            }
-        }
-        Ok(())
+    async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
+        let (evidence, window) = semantic::ax::text_entry(&self.core.privacy().excluded_apps).await;
+        // Secure Input can block the probe before AX supplies an identity.
+        Ok(if window.is_some() {
+            evidence.sampled_in(window)
+        } else {
+            evidence
+        })
+    }
+
+    async fn before_key_down(
+        &self,
+        key: &str,
+        held: &[String],
+        token: &CancellationToken,
+        interrupted: &CancellationToken,
+    ) -> Result<(), DesktopError> {
+        protected::guard_key_down(
+            key,
+            held,
+            token,
+            interrupted,
+            Driver::text_entry_evidence(self),
+        )
+        .await
     }
 
     fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
-        let code = keycode(key)?;
-        let event = CGEvent::new_keyboard_event(source()?, code, pressed).map_err(event_error)?;
-        let mut state = self.input.lock().unwrap();
-        let flag = modifier(code);
-        if !flag.is_empty() {
-            state.flags.set(flag, pressed);
+        let Some(stroke) = self.input.lock().unwrap().prepare_key(key, pressed)? else {
+            return Ok(());
+        };
+        let event = CGEvent::new_keyboard_event(source(pressed)?, stroke.code, pressed)
+            .map_err(event_error)?;
+        if !stroke.modifier.is_empty() {
             event.set_type(Event::FlagsChanged);
         }
-        event.set_flags(state.flags);
-        post(&event);
-        Ok(())
+        self.input
+            .lock()
+            .unwrap()
+            .send_key(key, stroke, pressed, |flags| {
+                event.set_flags(flags);
+                post(&event);
+                Ok(())
+            })
     }
 
-    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
-        driver::type_chars(text, |ch| {
-            check_protected_entry()?;
-            let source = source()?;
-            let down = CGEvent::new_keyboard_event(source.clone(), 0, true).map_err(event_error)?;
-            let up = CGEvent::new_keyboard_event(source, 0, false).map_err(event_error)?;
-            let mut buf = [0; 2];
-            let text = ch.encode_utf16(&mut buf);
-            for event in [down, up] {
-                event.set_string_from_utf16_unchecked(text);
-                post(&event);
-            }
-            Ok(())
-        })
+    fn key_needs_release(&self, key: &str) -> bool {
+        self.input.lock().unwrap().keys.held(key)
+    }
+
+    async fn type_text(&self, text: &str, edge: &Action<'_, Self>) -> Result<(), DesktopError> {
+        let expected = edge.text_window()?;
+        protected::type_text(
+            text,
+            || async {
+                edge.check()?;
+                let (evidence, window) =
+                    semantic::ax::text_entry(&self.core.privacy().excluded_apps).await;
+                edge.check()?;
+                if evidence == TextEntryEvidence::Protected && window.is_some() {
+                    return Ok(evidence.sampled_in(window));
+                }
+                if matches!(
+                    evidence,
+                    TextEntryEvidence::Clear | TextEntryEvidence::UnknownFocus { .. }
+                ) {
+                    if window.as_ref() != Some(&expected) {
+                        return Err(DesktopError::Preflight(RefusalCode::StaleTarget));
+                    }
+                    edge.preflight().await?;
+                }
+                Ok(evidence)
+            },
+            |ch| {
+                // Only the probe may outlive cancellation. Post both edges together
+                // on the applying task after it regains control.
+                let source = source(true)?;
+                let down =
+                    CGEvent::new_keyboard_event(source.clone(), 0, true).map_err(event_error)?;
+                let up = CGEvent::new_keyboard_event(source, 0, false).map_err(event_error)?;
+                let mut buf = [0; 2];
+                let text = ch.encode_utf16(&mut buf);
+                down.set_string_from_utf16_unchecked(text);
+                up.set_string_from_utf16_unchecked(text);
+                edge.check()?;
+                edge.dispatched();
+                post(&down);
+                post(&up);
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -559,6 +1101,99 @@ impl Driver for MacDesktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_uses_the_down_code_and_retries_only_failed_edges() {
+        let mut input = Input::default();
+        let shift = input.prepare_key("shift", true).unwrap().unwrap();
+        let shifted = Flags::CGEventFlagShift;
+        input
+            .send_key("shift", shift, true, |flags| {
+                assert_eq!(flags, shifted);
+                Ok(())
+            })
+            .unwrap();
+        assert!(input.prepare_key("Shift", true).is_err());
+        // An unresolvable logical name simulates a mapping disappearing.
+        let key = Stroke {
+            code: KeyCode::ANSI_C,
+            modifier: Flags::empty(),
+        };
+        input
+            .send_key("old layout", key, true, |flags| {
+                assert_eq!(flags, shifted);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(input.prepare_key("old layout", false).unwrap(), Some(key));
+        assert!(
+            input
+                .send_key("old layout", key, false, |_| Err(event_error(())))
+                .is_err()
+        );
+        assert!(input.keys.held("old layout"));
+        input
+            .send_key("shift", shift, false, |flags| {
+                assert!(flags.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(input.prepare_key("shift", false).unwrap(), None);
+        assert_eq!(input.prepare_key("old layout", false).unwrap(), Some(key));
+        input
+            .send_key("old layout", key, false, |flags| {
+                assert!(flags.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(input.keys.strokes().count(), 0);
+    }
+
+    #[test]
+    fn failed_down_does_not_commit_a_modifier_transition() {
+        let mut input = Input::default();
+        let cmd = input.prepare_key("cmd", true).unwrap().unwrap();
+        assert!(
+            input
+                .send_key("cmd", cmd, true, |_| Err(event_error(())))
+                .is_err()
+        );
+        assert!(!input.keys.held("cmd"));
+        let shift = input.prepare_key("shift", true).unwrap().unwrap();
+        input
+            .send_key("shift", shift, true, |flags| {
+                assert_eq!(flags, Flags::CGEventFlagShift);
+                Ok(())
+            })
+            .unwrap();
+        assert!(input.prepare_key("unknown", true).is_err());
+        assert!(input.keys.held("shift"));
+        input
+            .send_key("shift", shift, false, |flags| {
+                assert!(flags.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        assert!(!input.keys.held("shift"));
+    }
+
+    #[test]
+    fn terminal_window_mirror_preserves_null_and_ignores_checkpoints() {
+        use serde_json::json;
+
+        let mut data = json!({"checkpoints": [{"active_window": {"id": "10"}}]});
+        mirror_active_window(&mut data);
+        assert!(data.get("active_window").is_none());
+        for active in [
+            json!({"id": "20", "app": "com.example.Editor"}),
+            json!(null),
+        ] {
+            data["observation"] = json!({"active_window": active});
+            mirror_active_window(&mut data);
+            assert_eq!(data.get("active_window"), Some(&active));
+            assert_eq!(data["observation"]["active_window"], active);
+        }
+    }
 
     #[test]
     fn denied_permissions_name_the_setting_and_can_be_rechecked() {

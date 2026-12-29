@@ -7,14 +7,14 @@ use std::{
 
 pub(crate) fn command(start: &str) -> io::Result<(File, Command)> {
     // xvfb-run finds a free display before Xvfb claims it. Keep the lock across
-    // the child run and share it across test binaries, regardless of TMPDIR.
+    // the child run and share it across test binaries in this test environment.
     let uid = fs::metadata("/proc/self")?.uid();
     let lock = File::options()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(format!("/tmp/deskdive-xvfb-{uid}.lock"))?;
+        .open(std::env::temp_dir().join(format!("deskdive-xvfb-{uid}.lock")))?;
     lock.lock()?;
 
     // Arch searches immediately when parsing -a.

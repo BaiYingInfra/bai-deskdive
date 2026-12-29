@@ -1,4 +1,4 @@
-//! Local pre-onboarding checks have no provider, credential or model dependency.
+//! Local checks, direct public probes and opt-in routed model diagnostics.
 use crate::{
     desktop::DesktopBackend,
     overlay::{Overlay, OverlayError},
@@ -13,9 +13,10 @@ pub struct HudSelfCheck {
 }
 
 use crate::{
-    config::AppConfig,
+    config::{AppConfig, CredentialsStore, ProviderConfig, SecretValue},
     desktop::{CaptureRequest, NormPoint, platform_desktop},
     i18n::{I18nCatalog, MsgKey},
+    models::{ModelError, routing},
     overlay::{
         CaptureStrategy, HudContext, HudOptions, OverlayShape, PillState, Scene,
         platform_overlay_with_options,
@@ -127,6 +128,8 @@ pub async fn run_local_self_check(
     hud: HudOptions,
 ) -> Result<HudSelfCheck, Box<dyn std::error::Error + Send + Sync>> {
     let desktop = platform_desktop()?;
+    desktop.configure_visibility(&config.privacy)?;
+    desktop.configure_boundaries(&config.boundaries);
     let catalog = I18nCatalog::new(hud.locale);
     let overlay = platform_overlay_with_options(hud)?;
     // The platform factory also serves capture-only sessions with a no-op overlay.
@@ -157,6 +160,34 @@ use url::Url;
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Advertised device types only. A successful read grants no input permissions.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+pub async fn remote_desktop_device_types() -> Option<u32> {
+    timeout(PROBE_TIMEOUT, async {
+        let bus = zbus::Connection::session().await.ok()?;
+        let reply = bus
+            .call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(
+                    "org.freedesktop.portal.RemoteDesktop",
+                    "AvailableDeviceTypes",
+                ),
+            )
+            .await
+            .ok()?;
+        match reply.body().deserialize().ok()? {
+            zbus::Variant::U32(mask) => Some(mask),
+            _ => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ProbeFailure {
     #[error("Invalid endpoint")]
@@ -177,6 +208,16 @@ pub enum ProbeFailure {
     WebSocketStatus(u16),
 }
 
+/// Retain protocol information while resolving an unauthenticated diagnostic URL.
+pub fn public_probe_url(profile: &crate::models::ProfileConfig) -> Result<Url, ModelError> {
+    let mut url = profile.probe_url()?;
+    url.set_query(None);
+    if profile.adapter == "ollama" {
+        url = models_url(&url, Some("ollama"));
+    }
+    Ok(url)
+}
+
 // Resolve once and pin a single address. Neither redirects nor the HTTP client's
 // protocol retries may turn a failed attempt into a successful diagnostic.
 pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
@@ -191,6 +232,14 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
     {
         return Err(Endpoint);
     }
+    let path = url.path().trim_end_matches('/');
+    let catalog = (matches!(url.scheme(), "http" | "https")
+        && (url.port() == Some(11434)
+            || ["/api", "/api/chat", "/api/tags"]
+                .iter()
+                .any(|suffix| path.ends_with(suffix))))
+    .then(|| models_url(url, Some("ollama")));
+    let url = catalog.as_ref().unwrap_or(url);
     let host = url.host_str().ok_or(Endpoint)?.trim_matches(['[', ']']);
     let port = url.port_or_known_default().ok_or(Endpoint)?;
     let addr = timeout(PROBE_TIMEOUT, lookup_host((host, port)))
@@ -221,28 +270,19 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
         .timeout(PROBE_TIMEOUT)
         .build()
         .map_err(|_| Http)?;
-    let response = client.get(url.clone()).send().await.map_err(|error| {
-        if !error.is_connect() {
-            return Http;
-        }
-        let mut source = std::error::Error::source(&error);
-        while let Some(cause) = source {
-            if let Some(io) = cause.downcast_ref::<io::Error>()
-                && matches!(
-                    io.kind(),
-                    io::ErrorKind::ConnectionRefused
-                        | io::ErrorKind::NetworkUnreachable
-                        | io::ErrorKind::HostUnreachable
-                        | io::ErrorKind::AddrNotAvailable
-                )
-            {
-                return Tcp;
-            }
-            source = cause.source();
-        }
-        if url.scheme() == "https" { Tls } else { Tcp }
-    })?;
+    let response = client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|e| http_failure(url, e))?;
     let status = response.status();
+    if catalog.is_some() {
+        return if status.is_success() {
+            Ok(())
+        } else {
+            Err(Status(status.as_u16()))
+        };
+    }
     if status.is_success()
         || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
             && response
@@ -262,22 +302,7 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
     // Holo and VLX expose POST-only inference routes. Check liveness
     // without submitting a synthetic inference or resending credentials.
     if matches!(status.as_u16(), 404 | 405) {
-        let sibling = url
-            .path_segments()
-            .and_then(|segments| {
-                let mut segments: Vec<_> = segments.filter(|s| !s.is_empty()).collect();
-                segments.pop()?;
-                if segments.last().copied() == Some("chat") {
-                    segments.pop();
-                }
-                segments.push("models");
-                Some(format!("/{}", segments.join("/")))
-            })
-            .map(|path| {
-                let mut candidate = url.clone();
-                candidate.set_path(&path);
-                candidate
-            });
+        let sibling = (url.path() != "/").then(|| models_url(url, None));
         let mut health = url.clone();
         health.set_path("/healthz");
         for candidate in sibling
@@ -300,6 +325,207 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
     Err(Status(status.as_u16()))
 }
 
+fn http_failure(url: &Url, error: reqwest::Error) -> ProbeFailure {
+    use ProbeFailure::*;
+    if !error.is_connect() {
+        return Http;
+    }
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<io::Error>() {
+            return match io.kind() {
+                io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::AddrNotAvailable => Tcp,
+                _ if url.scheme() == "https" => Tls,
+                _ => Tcp,
+            };
+        }
+        source = cause.source();
+    }
+    // A rejected proxy CONNECT can fail before the TLS handshake starts.
+    Http
+}
+
+/// A versioned base (including /v1beta/) is a directory, even without a
+/// trailing slash. A complete inference path has a sibling catalog.
+fn models_url(url: &Url, adapter: Option<&str>) -> Url {
+    let path = url.path().trim_end_matches('/');
+    let (parent, last) = path.rsplit_once('/').unwrap_or_default();
+    let versioned = last
+        .strip_prefix('v')
+        .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()));
+    let catalog = match adapter {
+        Some("ollama") => {
+            let base = path
+                .strip_suffix("/api/chat")
+                .or_else(|| path.strip_suffix("/api/tags"))
+                .or_else(|| path.strip_suffix("/api"))
+                .unwrap_or(path);
+            format!("{base}/api/tags")
+        }
+        Some("gemini-http") if !versioned => match path.rsplit_once("/models/") {
+            Some((prefix, method)) if method.ends_with(":generateContent") => {
+                format!("{prefix}/models")
+            }
+            _ => format!("{path}/v1beta/models"),
+        },
+        // Never move a credential up from an arbitrary gateway prefix.
+        Some(_) => {
+            let base = [
+                "/chat/completions",
+                "/audio/transcriptions",
+                "/responses",
+                "/messages",
+                "/decider",
+                "/systemone",
+                "/models",
+            ]
+            .iter()
+            .find_map(|suffix| path.strip_suffix(suffix))
+            .unwrap_or(path);
+            format!("{base}/models")
+        }
+        None if versioned => format!("{path}/models"),
+        _ => {
+            let base = parent.strip_suffix("/chat").unwrap_or(parent);
+            format!("{base}/models")
+        }
+    };
+    let mut url = url.clone();
+    url.set_path(&catalog);
+    url
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelEvidence {
+    Unknown,
+    Listed,
+    NotListed,
+    SessionAccepted,
+    SessionFailed,
+}
+
+/// A response proves reachability even if the request was rejected. Catalog
+/// membership alone never establishes that a model can run a session.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RoutedProbe {
+    pub status: u16,
+    /// None for keyless access or no conclusive authentication response.
+    pub authenticated: Option<bool>,
+    /// None when the protocol has no catalog check.
+    pub catalog: Option<bool>,
+    pub model: ModelEvidence,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RoutedProbeError {
+    #[error("Credentials unavailable")]
+    Credentials,
+    #[error(transparent)]
+    Request(#[from] ProbeFailure),
+}
+
+/// Probe one active provider with its credentials. No inference, redirects,
+/// retries, direct fallback, or provider-supplied strings in the result.
+pub async fn probe_routed(
+    provider: &ProviderConfig,
+    store: &dyn CredentialsStore,
+) -> Result<RoutedProbe, RoutedProbeError> {
+    let provider = provider
+        .resolved_access()
+        .map_err(|_| ProbeFailure::Endpoint)?;
+    let profile = provider.profile();
+    let url = profile.probe_url().map_err(|_| ProbeFailure::Endpoint)?;
+    let (key, _) = store
+        .resolve(&provider)
+        .map_err(|_| RoutedProbeError::Credentials)?;
+    let key = key.as_ref().map(SecretValue::expose);
+    let (status, catalog, model) = if matches!(url.scheme(), "ws" | "wss") {
+        match routing::probe_socket(&profile, (&provider).into(), url, key, PROBE_TIMEOUT).await {
+            Ok(accepted) => {
+                let model = match accepted {
+                    Some(true) => ModelEvidence::SessionAccepted,
+                    Some(false) => ModelEvidence::SessionFailed,
+                    None => ModelEvidence::Unknown,
+                };
+                (101, None, model)
+            }
+            Err(ModelError::Http { status, .. }) => (status, None, ModelEvidence::Unknown),
+            Err(_) => return Err(ProbeFailure::WebSocket.into()),
+        }
+    } else {
+        let catalog = models_url(&url, Some(&profile.adapter));
+        let response = routing::Transport::catalog_request(
+            &catalog,
+            key,
+            &profile.adapter,
+            &provider.http_headers,
+        )
+        .map_err(|_| ProbeFailure::Http)?
+        .timeout(PROBE_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| http_failure(&url, e))?;
+        let status = response.status();
+        let evidence = if status.is_success() {
+            catalog_evidence(response, crate::config::effective_model_id(&provider)).await
+        } else {
+            None
+        };
+        (
+            status.as_u16(),
+            Some(evidence.is_some()),
+            evidence.unwrap_or(ModelEvidence::Unknown),
+        )
+    };
+    let authenticated = match status {
+        407 => return Err(ProbeFailure::Status(407).into()),
+        401 | 403 => Some(false),
+        _ if catalog == Some(true) || model == ModelEvidence::SessionAccepted => key.map(|_| true),
+        _ => None,
+    };
+    Ok(RoutedProbe {
+        status,
+        authenticated,
+        catalog,
+        model,
+    })
+}
+
+async fn catalog_evidence(
+    mut response: reqwest::Response,
+    model: Option<&str>,
+) -> Option<ModelEvidence> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > 1024 * 1024 {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let entries = value
+        .get("data")
+        .or_else(|| value.get("models"))?
+        .as_array()?;
+    let Some(model) = model else {
+        return Some(ModelEvidence::Unknown);
+    };
+    for item in entries {
+        let id = item
+            .get("id")
+            .or_else(|| item.get("name"))
+            .or_else(|| item.get("model"))?
+            .as_str()?;
+        if id == model || id.strip_prefix("models/") == Some(model) {
+            return Some(ModelEvidence::Listed);
+        }
+    }
+    Some(ModelEvidence::NotListed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +534,163 @@ mod tests {
         overlay::{Overlay, OverlayEvent, PresentationSlot},
     };
     use futures::{future::BoxFuture, stream::BoxStream};
+
+    #[test]
+    fn authenticated_catalog_preserves_the_gateway_prefix() {
+        for (adapter, path, expected) in [
+            ("openai-compat", "/tenant/team", "/tenant/team/models"),
+            ("openai-compat", "/tenant/v1/", "/tenant/v1/models"),
+            (
+                "openai-compat",
+                "/tenant/v1/chat/completions",
+                "/tenant/v1/models",
+            ),
+            ("gemini-http", "/tenant/v1beta", "/tenant/v1beta/models"),
+            ("ollama", "/tenant/api/chat", "/tenant/api/tags"),
+        ] {
+            let url = Url::parse(&format!("https://example.test{path}")).unwrap();
+            assert_eq!(models_url(&url, Some(adapter)).path(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn ollama_public_and_routed_probes_get_the_same_catalog_only_once() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let store = crate::config::EnvFileStore::new("unused");
+        for (prefix, suffix) in [
+            ("/tenant/team", ""),
+            ("/tenant/team", "/"),
+            ("/tenant/team", "/api"),
+            ("/tenant/team", "/api/chat"),
+            ("/tenant/team", "/api/tags/"),
+            ("", "/api/tags"),
+        ] {
+            let provider = ProviderConfig {
+                kind: "ollama".into(),
+                endpoint: Some(format!(
+                    "http://{}{prefix}{suffix}",
+                    listener.local_addr().unwrap()
+                )),
+                model: Some("selected".into()),
+                ..Default::default()
+            };
+            let serve = || async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                let n = socket.read(&mut request).await.unwrap();
+                assert!(request[..n].starts_with(format!("GET {prefix}/api/tags ").as_bytes()));
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            };
+            let url = public_probe_url(&provider.profile()).unwrap();
+            let ((), result) = tokio::join!(serve(), probe(&url));
+            assert_eq!(result, Err(ProbeFailure::Status(404)));
+            let ((), result) = tokio::join!(serve(), probe_routed(&provider, &store));
+            assert_eq!(result.unwrap().status, 404);
+        }
+        assert!(
+            timeout(std::time::Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn routed_http_separates_response_auth_catalog_and_model_evidence() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = ProviderConfig {
+            kind: "openai-compat".into(),
+            endpoint: Some(format!(
+                "http://{}/v1/chat/completions",
+                origin.local_addr().unwrap()
+            )),
+            model: Some("chosen".into()),
+            api_key_env: Some("CARGO_PKG_NAME".into()),
+            ..Default::default()
+        };
+        let store = crate::config::EnvFileStore::new("unused");
+        for (status, body, authenticated, catalog, model) in [
+            (
+                401,
+                "private response",
+                Some(false),
+                false,
+                ModelEvidence::Unknown,
+            ),
+            (302, "", None, false, ModelEvidence::Unknown),
+            (200, "not JSON", None, false, ModelEvidence::Unknown),
+            (
+                200,
+                r#"{"data":[{"id":"chosen-other"}]}"#,
+                Some(true),
+                true,
+                ModelEvidence::NotListed,
+            ),
+        ] {
+            let serve = async {
+                let (mut socket, _) = origin.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(buf[..n].starts_with(b"GET /v1/models "));
+                let reply = format!(
+                    "HTTP/1.1 {status} Test\r\nLocation: /other\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            };
+            let ((), result) = tokio::join!(serve, probe_routed(&provider, &store));
+            assert_eq!(
+                result.unwrap(),
+                RoutedProbe {
+                    status,
+                    authenticated,
+                    catalog: Some(catalog),
+                    model
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_alone_does_not_confirm_a_realtime_model() {
+        use futures::SinkExt;
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = ProviderConfig {
+            kind: "gemini-live".into(),
+            endpoint: Some(format!("ws://{}", origin.local_addr().unwrap())),
+            api_key_env: Some("CARGO_PKG_NAME".into()),
+            ..Default::default()
+        };
+        let store = crate::config::EnvFileStore::new("unused");
+        let serve = async {
+            let (socket, _) = origin.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::text(
+                r#"{"error":"private response"}"#,
+            ))
+            .await
+            .unwrap();
+        };
+        let ((), result) = tokio::join!(serve, probe_routed(&provider, &store));
+        let report = result.unwrap();
+        assert_eq!(report.status, 101);
+        assert_eq!(report.authenticated, None);
+        assert_eq!(report.catalog, None);
+        assert_eq!(report.model, ModelEvidence::SessionFailed);
+    }
 
     struct StubOverlay {
         slot: PresentationSlot,

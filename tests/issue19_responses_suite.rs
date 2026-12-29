@@ -2,12 +2,12 @@ use std::{sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
+    config::{AppConfig, EnvFileStore},
     control::{Action, Envelope, ResultMsg, Update},
     desktop::{Observation, Rect},
     models::{
         Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, ProfileConfig, SpeechEvent, brain,
-        routing::{RoutingConfig, build_models},
-        speech,
+        routing::{RoutingConfig, build_models, build_models_for_app},
     },
 };
 use futures::{SinkExt, StreamExt, TryStreamExt, stream};
@@ -22,7 +22,7 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 fn context() -> Ctx {
     Ctx {
         budget: None,
-        execution_mode: Default::default(),
+        task_kind: Default::default(),
         command_origin: None,
         memory: Default::default(),
         session_id: "desk".into(),
@@ -68,6 +68,7 @@ async fn bind() -> TcpListener {
 
 fn profile(listener: &TcpListener) -> ProfileConfig {
     ProfileConfig {
+        supports_store_false: Some(true),
         adapter: "openai-responses".into(),
         model: Some("fixture".into()),
         endpoint: Some(format!("http://{}/v1/", listener.local_addr().unwrap())),
@@ -77,7 +78,27 @@ fn profile(listener: &TcpListener) -> ProfileConfig {
         cache: None,
         timeout_secs: None,
         vision_max_edge: None,
+        ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn undeclared_loopback_refuses_before_connecting() {
+    let listener = bind().await;
+    let mut config = profile(&listener);
+    config.supports_store_false = None;
+    let brain = brain::build(&config, None).unwrap();
+    let mut output = brain.open(context(), prompt("private"));
+    tokio::select! {
+        biased;
+        _ = listener.accept() => panic!("connected without a store:false declaration"),
+        event = output.try_next() => assert!(matches!(event, Err(ModelError::Config(reason)) if reason.contains("store:false"))),
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 async fn request(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
@@ -159,6 +180,59 @@ async fn run(model: &dyn Brain, input: Vec<BrainInput>) -> Vec<BrainEvent> {
 
 fn prompt(text: &str) -> Input<BrainInput> {
     stream::iter([BrainInput::Text(text.into())]).boxed()
+}
+
+fn routed_config(listener: &TcpListener) -> AppConfig {
+    AppConfig::from_toml_str(&format!(
+        r#"
+        version = 1
+        [routing]
+        brain = "eye"
+        speech = "voice"
+        [providers.eye]
+        kind = "openai-responses"
+        supports_store_false = true
+        endpoint = "http://{addr}/v1"
+        model = "fixture"
+        http_headers.X-Project = "visual"
+        vision_max_edge = 1568
+        [providers.voice]
+        kind = "openai-stt"
+        endpoint = "http://{addr}/v1"
+        model = "fixture"
+        transcription_language = "pt-BR"
+        [providers.auto]
+        kind = "openai-stt"
+        endpoint = "http://{addr}/v1"
+        model = "fixture"
+        "#,
+        addr = listener.local_addr().unwrap()
+    ))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn routed_responses_sends_public_headers_and_never_enlarges_the_screen() {
+    let listener = bind().await;
+    let brain = build_models_for_app(&routed_config(&listener), &EnvFileStore::new("unused"))
+        .unwrap()
+        .brain;
+    for (id, (width, height), size) in [(1, (1600, 900), (1568, 882)), (2, (120, 240), (120, 240))]
+    {
+        let server = async {
+            let (socket, head, body) = request(&listener).await;
+            assert!(head.starts_with("POST /v1/responses HTTP/1.1"));
+            assert_eq!(head.matches("x-project: visual\r\n").count(), 1);
+            assert!(!head.contains("authorization:"));
+            assert!(!String::from_utf8_lossy(&body).contains("pt-BR"));
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let user = body["input"].as_array().unwrap().last().unwrap();
+            assert_frame(&user["content"][1], size);
+            sse(socket, &[json!({"type":"response.completed"})]).await;
+        };
+        let inputs = vec![frame(id, width, height), BrainInput::Text("look".into())];
+        tokio::join!(server, run(brain.as_ref(), inputs));
+    }
 }
 
 #[tokio::test]
@@ -261,37 +335,56 @@ async fn http_errors_include_only_filtered_codes_or_types_after_the_status() {
 
 #[tokio::test]
 async fn transcription_still_retries_when_the_stream_rejection_contains_json() {
+    use deskdive::models::{Catalog, RoutePlan};
     let listener = bind().await;
-    let mut config = profile(&listener);
-    config.adapter = "openai-stt".into();
-    let model = speech::build(&config, None).unwrap();
-    let server = tokio::spawn(async move {
-        let (socket, _, _) = request(&listener).await;
-        respond(
-            socket,
-            "422 Unprocessable Content",
-            "application/json",
-            r#"{"error":{"code":"unsupported_stream"}}"#,
-        )
-        .await;
-        let (socket, _, body) = request(&listener).await;
-        assert!(!String::from_utf8_lossy(&body).contains("name=\"stream\""));
-        respond(socket, "200 OK", "application/json", r#"{"text":"heard"}"#).await;
-    });
-    let events = model
-        .open(context(), stream::iter([vec![1000]]).boxed())
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(
-        events,
-        [
-            SpeechEvent::SpeechStarted,
-            SpeechEvent::Final("heard".into()),
-            SpeechEvent::SpeechEnded
-        ]
-    );
-    server.await.unwrap();
+    let mut app = routed_config(&listener);
+    for (provider, locale, hinted) in [("voice", "de", true), ("auto", "ja", false)] {
+        app.routing.speech = provider.into();
+        let plan = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap();
+        app.ui.locale = Some(locale.into());
+        // Binding must use the resolved hint even if provider settings change later.
+        app.providers
+            .get_mut(provider)
+            .unwrap()
+            .transcription_language = Some("it".into());
+        let models = plan.bind(&app, &EnvFileStore::new("unused"), None).unwrap();
+        let server = async {
+            for (streaming, status, reply) in [
+                (
+                    true,
+                    "422 Unprocessable Content",
+                    r#"{"error":{"code":"unsupported_stream"}}"#,
+                ),
+                (false, "200 OK", r#"{"text":"heard"}"#),
+            ] {
+                let (socket, head, body) = request(&listener).await;
+                assert!(head.starts_with("POST /v1/audio/transcriptions "));
+                assert!(!head.contains("x-project:"));
+                let fields = String::from_utf8_lossy(&body);
+                assert_eq!(fields.contains("name=\"stream\""), streaming);
+                assert_eq!(
+                    fields.matches("name=\"language\"").count(),
+                    usize::from(hinted)
+                );
+                if hinted {
+                    assert!(fields.contains("name=\"language\"\r\n\r\npt-BR\r\n"));
+                }
+                respond(socket, status, "application/json", reply).await;
+            }
+        };
+        let speech = models
+            .speech
+            .open(context(), stream::iter([vec![1000]]).boxed());
+        let ((), events) = tokio::join!(server, speech.try_collect::<Vec<_>>());
+        assert_eq!(
+            events.unwrap(),
+            [
+                SpeechEvent::SpeechStarted,
+                SpeechEvent::Final("heard".into()),
+                SpeechEvent::SpeechEnded
+            ]
+        );
+    }
 }
 
 #[tokio::test]
@@ -348,7 +441,7 @@ async fn failed_or_incomplete_streams_never_publish_buffered_calls_or_private_de
         ),
         (
             json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}),
-            "Response incomplete",
+            "Incomplete response (length)",
         ),
         (
             json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"private_detail"}}}),
@@ -372,12 +465,15 @@ async fn failed_or_incomplete_streams_never_publish_buffered_calls_or_private_de
         ),
     ] {
         let server = async {
-            let (socket, _) = responses_request(&listener).await;
-            sse(socket, &[
+            let length = last["response"]["incomplete_details"]["reason"] == "max_output_tokens";
+            for _ in 0..=usize::from(length) {
+                let (socket, _) = responses_request(&listener).await;
+                sse(socket, &[
                 call(0, "never", "stop"),
                 json!({"type":"response.function_call_arguments.delta","item_id":"fc_never","delta":"{}"}),
-                last,
+                last.clone(),
             ]).await;
+            }
         };
         let mut events = model.open(context(), prompt("go"));
         let ((), error) = tokio::join!(server, events.try_next());
@@ -483,7 +579,10 @@ async fn websocket_errors_include_only_the_sanitized_provider_code() {
     let ModelError::Protocol(message) = error.unwrap_err() else {
         panic!()
     };
-    assert_eq!(message, "Provider rejected the request (429)");
+    assert_eq!(
+        message,
+        "Gemini Live setup with contextWindowCompression failed: Provider rate limit exceeded (429)"
+    );
 }
 
 #[tokio::test]
@@ -541,7 +640,7 @@ async fn takeover_keeps_completed_history_and_discards_unanswered_calls() {
     for ctx in [other, next] {
         assert_eq!(
             model.open(ctx, prompt("resume")).try_next().await.unwrap(),
-            Some(BrainEvent::Finished)
+            Some(BrainEvent::UtteranceComplete)
         );
     }
     let mut stale = model.open(context(), stream::iter([result("old")]).boxed());
@@ -575,10 +674,10 @@ async fn cancellation_and_deadline_drop_the_request_without_saving_it() {
         sse(socket, &[json!({"type":"response.completed"})]).await;
     });
     let mut stalled = model.open(ctx, prompt("stall"));
-    assert_eq!(
+    assert!(matches!(
         stalled.try_next().await.unwrap(),
-        Some(BrainEvent::TextDelta("partial".into()))
-    );
+        Some(BrainEvent::WaitingOnModel { .. })
+    ));
     cancel.cancel();
     assert!(matches!(
         stalled.try_next().await,
@@ -592,7 +691,7 @@ async fn cancellation_and_deadline_drop_the_request_without_saving_it() {
             .try_next()
             .await
             .unwrap(),
-        Some(BrainEvent::Finished)
+        Some(BrainEvent::UtteranceComplete)
     );
     server.await.unwrap();
 }
@@ -631,7 +730,7 @@ async fn tool_calls_are_ordered_reconciled_once_and_followed_by_the_latest_scree
         );
         assert_eq!(
             input[4],
-            json!({"type":"function_call","call_id":"b","name":"text","arguments":"{\"text\":\"go\"}"})
+            json!({"type":"function_call","id":"fc_b","call_id":"b","name":"text","arguments":"{\"text\":\"go\"}"})
         );
         for (item, id) in input[5..7].iter().zip(["a", "b"]) {
             assert_eq!(item["type"], "function_call_output");
@@ -654,9 +753,9 @@ async fn tool_calls_are_ordered_reconciled_once_and_followed_by_the_latest_scree
             json!({"type":"response.completed"}),
         ]).await;
         let (socket, last) = responses_request(&listener).await;
-        assert_eq!(last["input"][9]["call_id"], "c");
+        assert_eq!(last["input"][8]["call_id"], "c");
         assert_eq!(
-            serde_json::from_str::<Value>(last["input"][9]["output"].as_str().unwrap()).unwrap(),
+            serde_json::from_str::<Value>(last["input"][8]["output"].as_str().unwrap()).unwrap(),
             json!({"status":"block","outcome":{"status":"aborted","completed_steps":1,"planned_steps":0,"state":"paused","reason":"cancelled"}})
         );
         sse(socket, &[json!({"type":"response.completed"})]).await;
@@ -696,7 +795,7 @@ async fn tool_calls_are_ordered_reconciled_once_and_followed_by_the_latest_scree
         next,
         [
             action("c", 3, 43, Action::Wait(Duration::from_millis(10))),
-            BrainEvent::Finished,
+            BrainEvent::UtteranceComplete,
         ]
     );
     server.await.unwrap();
@@ -741,10 +840,10 @@ async fn refusals_are_emitted_and_replayed_once_with_or_without_deltas() {
         [
             BrainEvent::TextDelta("I can".into()),
             BrainEvent::TextDelta("not.".into()),
-            BrainEvent::Finished,
+            BrainEvent::UtteranceComplete,
             BrainEvent::TextDelta("No.".into()),
-            BrainEvent::Finished,
-            BrainEvent::Finished,
+            BrainEvent::UtteranceComplete,
+            BrainEvent::UtteranceComplete,
         ]
     );
     assert_eq!(second["input"][1]["content"], "I cannot.");
@@ -752,7 +851,7 @@ async fn refusals_are_emitted_and_replayed_once_with_or_without_deltas() {
 }
 
 #[tokio::test]
-async fn local_responses_streams_visible_text_and_commits_only_text_and_answer() {
+async fn local_responses_buffer_drafts_and_commit_only_text_and_answer() {
     let listener = bind().await;
     let mut config = RoutingConfig::default();
     config.routing.brain = "local".into();
@@ -832,11 +931,16 @@ data: {"type":"response.completed"}
     });
     let input = stream::iter([BrainInput::Text("Where?".into()), frame(4, 1024, 512)]).boxed();
     let mut out = brain.open(context(), input);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), out.try_next())
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
     assert_eq!(
         out.try_next().await.unwrap(),
         Some(BrainEvent::TextDelta("Up".into()))
     );
-    release.send(()).unwrap();
     assert_eq!(
         out.try_collect::<Vec<_>>().await.unwrap(),
         [
@@ -852,7 +956,7 @@ data: {"type":"response.completed"}
                 },
                 delivery: deskdive::frame::FrameDelivery::Sent(4)
             },
-            BrainEvent::Finished
+            BrainEvent::UtteranceComplete
         ]
     );
     let next = brain.open(
@@ -861,7 +965,7 @@ data: {"type":"response.completed"}
     );
     assert_eq!(
         next.try_collect::<Vec<_>>().await.unwrap(),
-        [BrainEvent::Finished]
+        [BrainEvent::UtteranceComplete]
     );
     server.await.unwrap();
 }
@@ -983,7 +1087,7 @@ async fn interleaved_reasoning_messages_and_calls_replay_in_output_index_order()
     );
     assert_eq!(
         run(&*model, vec![result("a"), result("b")]).await,
-        [BrainEvent::Finished]
+        [BrainEvent::UtteranceComplete]
     );
     server.await.unwrap();
 }
@@ -1017,7 +1121,7 @@ async fn delta_only_text_after_call_keeps_explicit_output_index_order() {
     );
     assert_eq!(
         run(&*model, vec![result("a")]).await,
-        [BrainEvent::Finished]
+        [BrainEvent::UtteranceComplete]
     );
     server.await.unwrap();
 }
@@ -1051,7 +1155,14 @@ async fn responses_recovers_grounded_mismatch_and_stream_rate_limit_with_trailin
             json!({"type":"response.completed"}),
         ]).await;
         let (socket, correction) = responses_request(&listener).await;
-        assert_frame(&correction["input"][0]["content"][1], (4, 4));
+        assert_eq!(
+            correction["input"]
+                .to_string()
+                .matches("input_image")
+                .count(),
+            1
+        );
+        assert_frame(&correction["input"][3]["content"][0], (4, 4));
         let result = &correction["input"][2];
         assert_eq!(result["type"], "function_call_output");
         assert_eq!(result["call_id"], "bad");
@@ -1117,6 +1228,28 @@ async fn responses_recovers_grounded_mismatch_and_stream_rate_limit_with_trailin
 }
 
 #[tokio::test]
+async fn quota_exhaustion_never_retries_or_discloses_provider_details() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener), None).unwrap();
+    let server = async {
+        let (socket, _) = responses_request(&listener).await;
+        respond(
+            socket,
+            "429 Too Many Requests",
+            "application/json",
+            r#"{"error":{"code":"insufficient_quota","message":"private"}}"#,
+        )
+        .await;
+    };
+    let mut events = model.open(context(), prompt("check"));
+    let ((), result) = tokio::join!(server, events.try_next());
+    assert!(
+        matches!(result, Err(ModelError::Transport(message)) if message == "HTTP 429 (quota exhausted)")
+    );
+    assert_eq!(model.usage().retries, 0);
+}
+
+#[tokio::test]
 async fn responses_rate_limit_stops_after_three_attempts() {
     let listener = bind().await;
     let model = brain::build(&profile(&listener), None).unwrap();
@@ -1134,7 +1267,9 @@ async fn responses_rate_limit_stops_after_three_attempts() {
     };
     let mut events = model.open(context(), prompt("check"));
     let ((), result) = tokio::join!(server, events.try_next());
-    assert!(matches!(result,Err(ModelError::Transport(message)) if message=="HTTP 429"));
+    assert!(
+        matches!(result,Err(ModelError::Transport(message)) if message=="HTTP 429 (rate limit)")
+    );
 }
 
 #[tokio::test]
@@ -1160,7 +1295,7 @@ async fn responses_replaces_the_live_frame_and_retires_the_session() {
             brain.retire_session("desk").await;
         }
         let mut ctx = context();
-        ctx.execution_mode = deskdive::control::ExecutionMode::Guide;
+        ctx.task_kind = deskdive::control::TaskKind::Guide;
         let items = [
             frame(id, id as u32 + 4, 4),
             BrainInput::Text(format!("request {id}")),

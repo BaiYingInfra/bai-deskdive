@@ -1,150 +1,203 @@
+---
+name: deskdive
+description: Linux, macOS, Windows용 OpenAI Skydive 네이티브 Rust 오픈소스 대안. 25 MiB 미만 단일 바이너리로 <6 ms 캡처, 코딩 에이전트 stdio MCP, 물리 입력 일시 정지, 로컬 Confirm을 지원합니다.
+---
+
 <div align="center">
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../assets/deskdive-logo-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="../../assets/deskdive-logo-light.png">
-  <img alt="DeskDive" src="../../assets/deskdive-logo-light.png" width="300">
+  <img alt="DeskDive" src="../../assets/deskdive-logo-light.png" width="260">
 </picture>
 
-# DeskDive
+<p><strong>OpenAI Skydive의 네이티브 Rust 오픈소스 대안. 25 MiB 미만 단일 바이너리로 어떤 AI 모델이나 코딩 에이전트에도 네이티브 데스크톱 제어 능력을 제공합니다.</strong></p>
 
-**Linux, macOS, Windows용 네이티브 Rust 오픈소스 데스크톱 제어 기반.**
-**모델 제한 없음. ~10–14 MB 단일 바이너리. 즉각적인 물리 제어권 회수와 로컬 확인 게이트.**
-
-<sub>v0.3에서 업그레이드하시나요? <a href="https://github.com/lymvista/DeskDive/discussions">Discussions의 v0.4.0 업그레이드 및 아키텍처 가이드</a>를 확인해 주세요.</sub>
+<p><a href="../../README.md">English</a> | <a href="../../README.zh-CN.md">简体中文</a> | <a href="../../docs/i18n/README.de.md">Deutsch</a> | <a href="../../docs/i18n/README.ja.md">日本語</a> | <strong>한국어</strong> | <a href="../../docs/i18n/README.es.md">Español</a> | <a href="../../docs/i18n/README.pt-BR.md">Português</a> | <a href="../../docs/i18n/README.ru.md">Русский</a></p>
 
 <p>
-  <a href="../../README.md">English</a> |
-  <a href="../../README.zh-CN.md">简体中文</a> |
-  <a href="README.ja.md">日本語</a> |
-  한국어 |
-  <a href="README.es.md">Español</a> |
-  <a href="README.pt-BR.md">Português</a>
+  <a href="https://github.com/lymvista/DeskDive/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/lymvista/DeskDive?style=flat-square&amp;color=D94E28"></a>
+  <a href="https://github.com/lymvista/DeskDive/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/lymvista/DeskDive/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="../../LICENSE-MIT"><img alt="MIT / Apache-2.0" src="https://img.shields.io/badge/MIT%20%2F%20Apache--2.0-111214?style=flat-square"></a>
+  <a href="https://deskdive.dev/"><img alt="Linux · macOS · Windows" src="https://img.shields.io/badge/Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-262B36?style=flat-square"></a>
+  <a href="https://deskdive.dev/ko/"><img alt="deskdive.dev" src="https://img.shields.io/badge/deskdive.dev-D94E28?style=flat-square"></a>
 </p>
 
-<p>
-  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.4.1"><img alt="Release v0.4.1" src="https://img.shields.io/badge/release-v0.4.1-D94E28?style=flat-square"></a>
-  <a href="../../LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
-  <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
-  <a href="../../skills/deskdive/SKILL.md"><img alt="Works with Claude Code, Codex, OpenCode, Cursor" src="https://img.shields.io/badge/works%20with-Claude%20Code%20|%20Codex%20|%20OpenCode%20|%20Cursor-111214?style=flat-square"></a>
-</p>
+<p><a href="#빠른-시작">빠른 시작</a> · <a href="#4개-데스크톱-환경-검증-요약">실측 결과</a> · <a href="#deskdive-vs-openai-skydive">Skydive 비교</a> · <a href="#자주-묻는-질문">FAQ</a></p>
 
-<img alt="Google Chrome과 Excalidraw를 제어하는 DeskDive 실기 데모" src="../../assets/deskdive-demo.gif" width="880">
+<img alt="Google Chrome과 Excalidraw를 제어하는 DeskDive: HUD 제외, 로컬 Confirm, 즉시 중지" src="../../assets/deskdive-demo.gif" width="880">
 
-<sub>X11 실기 캡처(Google Chrome + Excalidraw): HUD를 프레임에서 제외하고 위험한 클릭을 `Confirm action?`으로 멈춤. `Stop` 응답 `10.74 ms`, `Cancel` 응답 `15.89 ms`.</sub>
+<sub>실제 실행 화면: HUD는 스크린샷에서 숨겨지고 위험 작업은 로컬 확인 창에서 멈추며, 중지는 약 11 ms 안에 반응합니다.</sub>
 
 </div>
 
-DeskDive는 Electron이나 CUDA 없이도 어떤 AI 모델(또는 사용 중인 Coding Agent)에나 밀리초 단위 화면 관찰, 포인터/키보드 제어, 클릭 통과 오버레이를 제공합니다. 마우스를 움직이거나 키를 누르면 즉시 일시 정지하며, 위험한 클릭은 외부 도구가 우회할 수 없는 로컬 `Confirm` 버튼 뒤에 잠깁니다.
+- **Electron 없는 네이티브 Rust 속도.** `25 MiB` 미만 단일 바이너리가 Linux, macOS, Windows OS API와 직접 통신합니다(Linux X11 1080p 캡처 `<6 ms`, Stop 응답 약 `11 ms`, 기본 GPU 불필요).
+- **코딩 에이전트와 모든 모델에 바로 연결.** `Claude Code`, `Codex`, `OpenCode`, `Cursor`, `Antigravity`, `GitHub Copilot CLI`(6개 호스트)를 stdio MCP로 연결하거나 로컬 CLI를 실행하고 `Ollama`, `DeepSeek`, `Gemini Live`와 함께 사용합니다.
+- **제어권은 항상 사용자에게 있습니다.** 마우스나 키보드를 움직이면 즉시 일시 정지하고 눌린 키를 해제합니다. `Confirm` 창은 로컬 클릭만 허용되며 MCP로 우회할 수 없습니다.
 
 ---
 
-## 설치
+## 빠른 시작
 
-### Coding Agent로 설치 및 연결
+### 코딩 Agent로 설정(권장)
 
-Claude Code, Codex, OpenCode, Cursor에 아래 내용을 붙여 넣으세요(`npx skills add lymvista/DeskDive`도 지원).
+아래 프롬프트를 Claude Code, Codex, OpenCode, Cursor, Antigravity 또는 GitHub Copilot CLI에 붙여 넣으세요(`npx skills add lymvista/DeskDive` 가능):
 
 ```text
-Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor>` without changing existing providers or environment variables.
+Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot>` without changing existing providers or environment variables.
 ```
 
-### 직접 설치
+#### Agent에게 이렇게 요청해 보세요
+
+- "열려 있는 브라우저 탭에서 좁은 화면일 때 사이드바가 겹치는 원인을 찾고 CSS를 수정해 줘."
+- "로컬 앱 설정 창을 열어 내보내기 흐름을 점검하고 동작하지 않는 컨트롤을 알려 줘."
+- "Guide 모드에서 아무것도 클릭하지 말고 프록시 설정 위치만 화면에 표시해 줘."
+- "빌드가 실행 중인 터미널을 지켜보다가 끝나거나 오류가 나면 알려 줘."
+
+### 직접 설치 (Linux, macOS, Windows)
 
 ```sh
-# Linux / macOS (Linux 릴리스에 Wayland 지원 포함)
-curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh
-
-# 소스 빌드 (Rust 1.89+, Linux는 --features wayland 지정 가능)
-cargo install --locked --git https://github.com/lymvista/DeskDive
+# Linux 또는 macOS(Linux 배포본은 Wayland 지원 포함)
+curl -fsSL https://deskdive.dev/install.sh | sh
 ```
 
 ```powershell
-# Windows (PowerShell)
-irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex
+# Windows(PowerShell)
+irm https://deskdive.dev/install.ps1 | iex
 ```
 
-공식 사전 빌드 바이너리와 `SHA256SUMS`는 [GitHub Releases](https://github.com/lymvista/DeskDive/releases)에만 게시되며 [lymvista.github.io/DeskDive](https://lymvista.github.io/DeskDive/)에서 색인됩니다. 서드파티 다운로드 사이트와 커뮤니티 유지 관리 패키지는 본 프로젝트와 무관하며 이전 릴리스를 가리킬 수 있으므로 실행 전에 공식 릴리스의 `SHA256SUMS`로 검증하세요.
+API 키 추가 전에 환경을 확인하세요(`self-check`는 완전 오프라인, `doctor`는 설정된 엔드포인트 프로브 수행):
+
+```sh
+deskdive self-check
+deskdive doctor --json
+```
 
 <details>
-<summary>v0.4.1 릴리스 직접 다운로드 및 플랫폼별 첫 실행 안내</summary>
+<summary>v0.5.2 직접 다운로드, 소스 빌드, SHA256SUMS 검증 및 OS별 첫 실행 안내</summary>
 
-| 플랫폼 | 아카이브 (`SHA256SUMS` 포함) | Target triple |
+| 플랫폼 | 아카이브(`SHA256SUMS` 포함) | 타깃 트리플 |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-- **Windows**: Authenticode 서명 전이므로 [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/SHA256SUMS)를 확인하고 SmartScreen이 표시되면 **추가 정보 -> 실행**을 선택하세요.
-- **macOS**: 검증 후 `xattr -d com.apple.quarantine "$(command -v deskdive)"`를 실행하고 화면 기록 및 손쉬운 사용 권한을 허용하세요. 자세한 내용은 [docs/macos.md](../macos.md).
-- **Linux X11 / Wayland**: `--features wayland`가 포함되며 `GLIBC 2.39`(Ubuntu 24.04) 기준입니다. KDE Plasma 사용자는 `deskdive register`를 한 번 실행하세요. 자세한 내용은 [docs/wayland.md](../wayland.md).
+- **Windows**: 정식 서명 준비 기간에는 GitHub Actions 빌드를 체크섬과 함께 제공합니다. 확인 대상: [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/SHA256SUMS)
+- **macOS**: 아직 서명·공증되지 않았습니다. 체크섬 확인 후 `xattr -d com.apple.quarantine "$(command -v deskdive)"`를 실행하고 화면 기록·손쉬운 사용 권한을 부여하세요. [docs/macos.md](../../docs/macos.md)
+- **Linux X11 / Wayland**: `--features wayland` 포함, `GLIBC 2.39`(Ubuntu 24.04) 기준. KDE Plasma는 최초 1회 `deskdive register`가 필요합니다. [docs/wayland.md](../../docs/wayland.md)
+- 공식 다운로드는 GitHub Releases와 `deskdive.dev`뿐입니다. 서명 상태: [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status)
+
+```sh
+# 소스 빌드(v0.5.2, Rust 1.89+, Linux는 --features wayland 추가)
+cargo install --locked --git https://github.com/lymvista/DeskDive
+```
 
 </details>
 
----
+<sub>v0.4에서 업그레이드하시나요? <a href="https://deskdive.dev/notes/v0-5-architecture/ko/">v0.5.0 아키텍처 및 업그레이드 안내</a>를 참고하세요.</sub>
 
-## 목적에 따른 시작 방법
+### 4가지 사용 방법
 
-| 방식 | 시작 명령 | 제공 기능 |
+![코딩 Agent와 DeskDive를 연결하는 두 가지 방향: 인바운드 stdio MCP와 아웃바운드 포그라운드 CLI](../../assets/deskdive-agent-flow.png)
+
+1. **코딩 Agent에 MCP 데스크톱 도구 연결**: `deskdive connect claude-code`(`codex`, `opencode`, `cursor`, `antigravity`, `github-copilot` 지원; 도구 6개, 최대 12단계 `workflow_v1`).
+2. **설치된 포그라운드 Agent 실행**: `agent_shell`에서 14개 프리셋과 `custom` 제공(기존 인증 유지. CLI별 호환 정보는 [docs/host-protocol.md](../../docs/host-protocol.md#host-and-preset-compatibility-notes) 참고).
+3. **로컬 Ollama 오프라인 실행**: `brain`을 `http://127.0.0.1:11434`로 지정하고 `max_session_micro_usd = 0`으로 과금 클라우드 호출을 차단하며 기본 로컬 `motor`/`verify` 유지([로컬 설정](https://deskdive.dev/local-first/) · [비용 한도](https://deskdive.dev/skydive-cost-math/)).
+4. **실시간 음성, 주석, Guide 모드**: 화면을 강조 표시만 하고 클릭하지 않습니다(모드 변경 전 입력 없음).
+
+| 모드 / 정책 | 동작 | 경계 |
 | --- | --- | --- |
-| **독립 데스크톱 어시스턴트** | `deskdive ui`<br>`deskdive run --text-only` | 3단계 초기 마법사, 7개 언어 UI(러시아어 포함), 4개 뷰 터미널 콘솔(Live / Models / Activity / System), 선택형 로컬 화면 녹화 및 음성/텍스트 세션. |
-| **Coding Agent용 MCP 도구** | `deskdive connect claude-code`<br><sub>지원: `codex`, `opencode`, `cursor`</sub> | `deskdive mcp`의 6개 도구(`desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume`, `session_stop`)를 안전하게 등록. |
-| **스크립트 CLI 및 로컬 ACP** | `deskdive doctor --json`<br>`deskdive uplink list` | 19개 `--json` 지원 명령(`record` 포함)과 `qwen`, `gemini`, `claude-agent-acp`, `codex-acp`, `qodercli` 로컬 ACP 연동. |
-
-자세한 사용법은 [docs/cli-and-tui.md](../cli-and-tui.md)와 [docs/configuration.md](../configuration.md)에 있습니다.
-
----
-
-## 아키텍처 개요
-
-![DeskDive v0.4 4계층 아키텍처](../../assets/deskdive-how-it-works.png)
-
-DeskDive는 진입점 계층(`ui`, `cli`, `mcp`, `uplink`, 네이티브 HUD), 단일 작성자 상주 데몬과 로컬 안전 게이트, 5역할 추론 라우터(`Speech`, `Brain`, `Decide`, `Motor`, `Verify`, `Brain`만 필수), 통합된 4개 데스크톱 백엔드(`X11`, `Wayland`, `macOS`, `Windows`)로 분리됩니다. 자세한 내용은 [docs/architecture.md](../architecture.md)와 [v0.4.0 아키텍처 노트](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ko/)를 확인하세요.
-
----
-
-## 안전과 프라이버시
-
-- **물리 조작 즉시 일시 정지**: 마우스 이동이나 키 입력 시 즉시 멈추고 눌린 입력을 해제합니다.
-- **즉시 종료**: `Escape` 두 번 또는 HUD `Stop` 버튼으로 즉시 중단합니다.
-- **로컬 `Confirm` 게이트**: 위험한 작업은 로컬 오버레이 확인을 기다리며 MCP나 합성 입력으로 승인할 수 없습니다(하드웨어 입력 출처를 확인할 수 없는 Wayland 백엔드에서는 `Unavailable`을 반환합니다).
-- **HUD 제외**: 자체 오버레이는 스크린샷 프레임에서 제외됩니다.
-
----
-
-## DeskDive vs OpenAI Skydive
-
-![DeskDive v0.4와 OpenAI Skydive 비교](../../assets/deskdive-benchmarks.png)
-
-| 항목 | DeskDive | OpenAI Skydive |
-| --- | --- | --- |
-| **라이선스** | `MIT OR Apache-2.0` | 비공개(독점) |
-| **모델** | 5역할 구성으로 모든 모델 사용 가능 | OpenAI 모델 전용 |
-| **플랫폼** | Linux(X11/Wayland), macOS, Windows | macOS 및 Windows ChatGPT 앱(Linux 미지원) |
-| **배포 및 비용** | ~10–14 MB 단일 바이너리, 로컬 $0 또는 BYO 키 | ChatGPT Pro(`$100–$500/월`) 또는 Business Premium(`$125/월`); Plus / Business Standard 2027년 1월 2일까지 주 1시간 한정 체험 |
-| **인터페이스** | TUI(7개 언어), 19개 CLI(`--json`), MCP, 로컬 ACP | 소비자용 데스크톱 UI |
-
-*2026년 12월 20일 기준 비교입니다.*
+| `Standard` | 위험 작업 시 로컬 HUD `Confirm` 요청 | 기본값; MCP 승인 불가 |
+| `Reduced` | 일반 편집 확인 생략 | 명시 규칙·거부 목록·보호 입력 유지 |
+| `Unattended` | 내장 고영향 확인도 생략 | 로컬 시작 전용; 일시 정지 시 `Standard` 복귀 |
+| `Guide` | 관찰 및 화면 표시 전용 | 모드 전환 전 입력 주입 없음 |
+| `Watch` | 수동 조건 감시(기본 꺼짐) | 일반 일시 정지 후에도 계속 실행될 수 있음 |
 
 ---
 
 ## 4개 데스크톱 환경 검증 요약
 
-| 환경 | 바이너리 크기 | 주요 측정 결과 | 현재 경계 |
-| --- | --- | --- | --- |
-| **Linux X11** | `13.8 MiB` | `5.74 ms` 1080p 캡처, `10.74 ms` Stop 응답, `24.83 ms` Dexter | GPU Worker는 선택 사항(CUDA 전용) |
-| **Linux Wayland** | `13.8 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway `1.0 <-> 1.5` 스케일 전환 | 하드웨어 출처 미검증 시 Confirm/ACP 카드 거부 |
-| **macOS Apple Silicon** | `10.2 MiB` | Apple M4 5개 케이스 제어권 해제 `5.57–10.63 ms p50` | quarantine 해제 및 화면 기록/손쉬운 사용 권한 필요 |
-| **Windows 10/11** | `11.4 MiB` | 레이어드 HUD, 트레이 복구, TUI에서 `~872 ms` 데몬 시작 | 다중 모니터 동시 혼합 DPI 검증 대기 |
+![DeskDive 공식 릴리스 바이너리 크기 및 플랫폼 측정값](../../assets/deskdive-benchmarks.png)
 
-전체 방법론, Decider 벤치마크, 알려진 한계는 [docs/benchmarks.md](../benchmarks.md)를 참고하세요.
+공식 릴리스 바이너리 크기는 **`14.8-19.5 MiB`**이며 모두 상한 `25 MiB` 미만입니다.
+
+| 플랫폼 | 바이너리 크기 | 측정 요약 | 지원 범위 |
+| --- | --- | --- | --- |
+| **Linux X11** | `18.51 MiB` | `5.74 ms` 1080p 캡처, `10.74 ms` Stop 응답 | 캡처·입력·HUD·로컬 Confirm 전체 지원 |
+| **Linux Wayland** | `18.51 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway `1.0-1.5x` 배율 | 캡처 전용; 네이티브 입력 실기기 대기 |
+| **macOS Apple Silicon** | `14.80 MiB` | `5.6-10.6 ms p50` 해제, `60.7 ms` Vision OCR | 네이티브 캡처 및 배율; USB HID 미측정 |
+| **Windows x64** | `19.50 MiB` | `2.6 ms` Escape 해제, `69.1 ms` UIA 포커스 확인 | 네이티브 캡처·입력; 세부 한계는 문서 참고 |
+
+전체 빌드 표, 테스트 내역, 하드웨어 한계: [docs/benchmarks.md](../../docs/benchmarks.md) · [inside-deskdive](https://deskdive.dev/inside-deskdive/).
 
 ---
 
-## 문서와 커뮤니티
+## 아키텍처
 
-- **가이드**: [아키텍처](../architecture.md) · [설정(`v1` 및 `v0.3` 마이그레이션)](../configuration.md) · [CLI·TUI·ACP](../cli-and-tui.md) · [벤치마크와 한계](../benchmarks.md) · [macOS](../macos.md) · [Wayland/X11](../wayland.md)
-- **웹 및 AI 인덱스**: [Website](https://lymvista.github.io/DeskDive/) · [v0.4.0 아키텍처 노트(6개 언어)](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ko/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
-- **커뮤니티**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [SECURITY.md](../../SECURITY.md) · [코드 서명 정책](../../SECURITY.md#code-signing-policy) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)
+![DeskDive 4계층 아키텍처](../../assets/deskdive-how-it-works.png)
+
+DeskDive는 안전 검사를 모델 바깥에 둡니다. UI, CLI, MCP 호스트, 포그라운드 Agent의 모든 요청은 단일 로컬 데몬을 거쳐 권한과 로컬 `Confirm`을 확인한 뒤 모델과 네이티브 OS 백엔드로 전달됩니다. [docs/architecture.md](../../docs/architecture.md)를 참고하세요.
+
+---
+
+## 보안 및 데이터 경계
+
+| 명령 / 모드 | 외부로 나가는 데이터 | 대상 |
+| --- | --- | --- |
+| `deskdive self-check` | 없음(완전 오프라인 로컬 점검) | 로컬 |
+| `doctor` / `doctor --auth` | 프로브 / 인증된 HTTP 카탈로그 및 WS 핸드셰이크(미디어 없음) | 설정된 엔드포인트 |
+| 로컬 `Ollama`(`127.0.0.1`) | 기기 외부 전송 없음(LAN은 외부 전송) | 루프백 |
+| 클라우드 HTTP / Realtime API | HUD 제외 프레임, 프롬프트, 선택적 마이크 오디오 | 설정된 URL |
+
+내장 분석·크래시 전송은 없습니다. 상세: [SECURITY.md](../../SECURITY.md) · [what-leaves-your-computer](https://deskdive.dev/what-leaves-your-computer/).
+
+---
+
+## DeskDive vs OpenAI Skydive
+
+| 항목 | DeskDive | OpenAI Skydive |
+| --- | --- | --- |
+| 라이선스 | `MIT OR Apache-2.0` | 독점 상용 |
+| 모델 | 5개 역할에서 로컬/클라우드 모델 자유 교체 | OpenAI 모델 전용 |
+| 플랫폼 | Linux(X11 및 Wayland), macOS, Windows | macOS·Windows ChatGPT 앱(Linux 없음) |
+| 인터페이스 | 8개 언어 TUI, 18/19 CLI(`--json`), MCP, `agent_shell` | 일반 데스크톱 앱 UI |
+| 배포 | 단일 바이너리(`<= 25 MiB`), 자체 키/로컬 | 구독 플랜(날짜별 페이지 참고) |
+
+날짜별 가격·지역 제한·비교: [비교](https://deskdive.dev/openai-skydive-alternative/) · [비용 계산](https://deskdive.dev/skydive-cost-math/) · [EEA/UK/CH](https://deskdive.dev/openai-skydive-alternative-eu-uk/).
+
+---
+
+## 자주 묻는 질문
+
+- **GPU나 유료 API 키가 필요한가요?** 아니요. `self-check`, `doctor`, 기본 `motor`/`verify`는 CUDA가 필요 없으며 `Ollama`로 오프라인 실행됩니다.
+- **기존 코딩 Agent를 대체하나요?** 아니요. 기존 설정을 유지하며 `deskdive mcp`를 연결하거나 설치된 CLI를 실행합니다. CLI별 호환 정보: [docs/host-protocol.md](../../docs/host-protocol.md#host-and-preset-compatibility-notes).
+- **Wayland, macOS, Windows 지원 범위는?** X11 전체 지원, Wayland 캡처 전용, macOS·Windows 네이티브 지원(미측정 항목: [docs/benchmarks.md](../../docs/benchmarks.md)).
+- **어떤 데이터가 기기 밖으로 나가나요?** `127.0.0.1`, `::1`, `localhost`만 기기 안에 남습니다. 상세: [what-leaves-your-computer](https://deskdive.dev/what-leaves-your-computer/).
+- **MCP가 Confirm을 대신 누를 수 있나요?** 아니요. 로컬 HUD 클릭이 필수입니다. `Unattended`는 로컬 시작 전용이며 차단 규칙과 보호 입력은 유지됩니다.
+- **공식 바이너리는 어떻게 검증하나요?** GitHub Releases 또는 `deskdive.dev`에서 받아 `SHA256SUMS`를 대조하세요: [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status).
+
+---
+
+## 문서 및 커뮤니티
+
+- **가이드**: [Architecture](../../docs/architecture.md) · [Configuration](../../docs/configuration.md) · [CLI &amp; TUI](../../docs/cli-and-tui.md) · [Host Protocol](../../docs/host-protocol.md) · [Realtime](../../docs/realtime.md) · [Session Events](../../docs/session-events.md) · [Benchmarks](../../docs/benchmarks.md) · [macOS](../../docs/macos.md) · [Windows](../../docs/windows.md) · [Wayland &amp; X11](../../docs/wayland.md)
+- **웹 및 AI**: [deskdive.dev](https://deskdive.dev/ko/) · [v0.5.0 Note](https://deskdive.dev/notes/v0-5-architecture/ko/) · [Privacy](https://deskdive.dev/what-leaves-your-computer/) · [`latest.json`](https://deskdive.dev/latest.json) · [`llms.txt`](https://deskdive.dev/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
+- **커뮤니티**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [ACCESSIBILITY.md](../../ACCESSIBILITY.md) · [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)
+
+<sub><strong>공식 웹사이트 및 다운로드:</strong> <a href="https://deskdive.dev/">deskdive.dev</a> 및 <a href="https://github.com/lymvista/DeskDive/releases">GitHub Releases</a>.</sub>
+
+---
+
+## Star History
+
+DeskDive가 도움이 되었다면 저장소에 Star를 눌러 응원해 주세요.
+
+<a href="https://www.star-history.com/#lymvista/DeskDive&amp;Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=lymvista/DeskDive&amp;type=Date&amp;theme=dark">
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=lymvista/DeskDive&amp;type=Date">
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=lymvista/DeskDive&amp;type=Date">
+  </picture>
+</a>

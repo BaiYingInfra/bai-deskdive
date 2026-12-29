@@ -13,13 +13,12 @@ use std::{
 
 use deskdive::{
     audio::{AudioBackend, MockAudio, PlaybackPosition},
-    config::{MemoryProfileId, MemoryStore, UplinkKind},
+    config::{MemoryProfileId, MemoryStore},
     control::{
         Action, ActionBlock, ActionBlockStep, ActionPacing, BlockOutcome, ControlConfig,
-        ControlError, ControlHandle, ExecutionMode, ResultMsg, SessionResetOutcome,
-        SessionResetReason, SessionState, Update, start_control,
+        ControlError, ControlHandle, ResultMsg, SessionResetOutcome, SessionResetReason,
+        SessionState, TaskKind, Update, start_control,
     },
-    daemon::{AgentPermissionDecision, AgentPermissionRequest, JobRef, acp::AcpPreset},
     desktop::{FakeDesktop, InputKind, MouseButton, NormPoint, Observation, Rect, WindowInfo},
     frame::{FrameGate, RoiComparison},
     models::{
@@ -30,10 +29,6 @@ use deskdive::{
         brain::history::{AnchorKind, PinnedAnchors, SessionMemory},
         decider::Decider,
         motor::grounding::cache::{CachedGrounding, GroundingCache, GroundingCacheKey},
-    },
-    overlay::{
-        FakeOverlay, HudContext, HudPresentation, Overlay, OverlayEvent, PillState, ReviewDetails,
-        ReviewPrompt, Scene, TrustedPresentation,
     },
     telemetry::quote_micro_usd,
 };
@@ -160,7 +155,7 @@ async fn q3_tier1_voice_routing_and_wake_gating() {
     let mut escape_ms = Vec::with_capacity(100);
     let ctx = Ctx {
         budget: None,
-        execution_mode: ExecutionMode::Standard,
+        task_kind: TaskKind::Run,
         command_origin: None,
         memory: Default::default(),
         session_id: "q3-voice".into(),
@@ -221,7 +216,7 @@ async fn q3_tier1_voice_routing_and_wake_gating() {
             .last()
             .unwrap()
             .1
-            .unbounded_send(BrainEvent::Finished)
+            .unbounded_send(BrainEvent::UtteranceComplete)
             .unwrap();
         wait_state(&control, SessionState::Listening).await;
     }
@@ -507,36 +502,25 @@ async fn q3_tier1_paired_30x7_sparse_streaming_and_frame_gate() {
     );
     assert!(cache_hits >= 150, "expected grounding cache reuse");
 
-    // 5. Verify 3x consecutive ineffective executed action halt via ProgressGuard + ActionBlock.
+    // Unchanged pixels do not cancel legitimate repeated input.
     let io = Arc::new(Harness::default());
-    let control = io
-        .start_with_config(ControlConfig {
-            execution_mode: ExecutionMode::Standard,
-            action_block_enabled: true,
-            ..config()
-        })
-        .await;
-    let block = ActionBlock::new(vec![
-        ActionBlockStep::TypeText { text: "a".into() },
-        ActionBlockStep::TypeText { text: "b".into() },
-        ActionBlockStep::TypeText { text: "c".into() },
-    ])
-    .unwrap();
-    let outcome = control
-        .submit(
-            envelope(&control.status().await.unwrap()),
-            Update::Block(block),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        outcome,
-        ResultMsg::Block(BlockOutcome::Aborted {
-            completed_steps: 3,
-            state: SessionState::Paused,
-            ..
-        })
-    ));
+    let control = io.start().await;
+    for pair in [["a", "b"], ["c", "d"]] {
+        let steps = pair.map(|text| ActionBlockStep::TypeText { text: text.into() });
+        let outcome = control
+            .submit(
+                envelope(&control.status().await.unwrap()),
+                Update::Block(ActionBlock::new(steps.into()).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            ResultMsg::Block(BlockOutcome::Completed { completed_steps: 2 })
+        );
+    }
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+    assert_eq!(io.applied.lock().unwrap().len(), 4);
     control.stop().await.unwrap();
 
     record_q3_section(
@@ -554,7 +538,7 @@ async fn q3_tier1_paired_30x7_sparse_streaming_and_frame_gate() {
             "token_reduction_pct": tok_reduction_pct,
             "grounding_cache_hits": cache_hits,
             "grounding_cache_probes": cache_probes,
-            "anti_loop_3x_halted": true,
+            "repeated_inputs_applied": io.applied.lock().unwrap().len(),
         }),
     );
 }
@@ -630,12 +614,16 @@ async fn q3_tier1_100_interruption_races_and_playback_cut() {
         control.stop().await.unwrap();
     }
 
-    // Group C (30): Spoken confirmation words during Reviewing CANNOT approve destructive action
+    // Group C (30): Spoken confirmation words CANNOT bypass blocked_actions
     let spoken_fakes = ["confirm yes", "confirm", "allow"];
     for idx in 0..30 {
         let rec = WakeRecorder::new();
+        let mut cfg = config();
+        cfg.boundaries
+            .blocked_actions
+            .push(deskdive::control::policy::ActionClass::Key);
         let h = start_control(
-            config(),
+            cfg,
             rec.io.clone(),
             rec.io.clone(),
             Some(rec.io.clone()),
@@ -651,25 +639,20 @@ async fn q3_tier1_100_interruption_races_and_playback_cut() {
         .await
         .unwrap();
         let fake = spoken_fakes[idx % spoken_fakes.len()];
-        let mut task = Box::pin(h.submit(
-            envelope(&h.status().await.unwrap()),
-            Update::Ready(Action::Key {
-                chord: vec!["Return".into()],
-            }),
-        ));
-        tokio::select! {
-            _ = &mut task => {}
-            _ = async {
-                wait_state(&h, SessionState::Reviewing).await;
-                rec.recognition.push(Ok(SpeechEvent::Partial(fake.into())));
-                rec.recognition.push(Ok(SpeechEvent::Final(fake.into())));
-                rec.recognition.push(Ok(SpeechEvent::Partial("stop".into())));
-                wait_state(&h, SessionState::Terminated).await;
-            } => {}
-        }
+        rec.recognition.push(Ok(SpeechEvent::Partial(fake.into())));
+        rec.recognition.push(Ok(SpeechEvent::Final(fake.into())));
+        let _ = h
+            .submit(
+                envelope(&h.status().await.unwrap()),
+                Update::Ready(Action::Key {
+                    chord: vec!["Return".into()],
+                }),
+            )
+            .await;
         if !rec.io.applied.lock().unwrap().is_empty() {
             forged_approvals += 1;
         }
+        h.stop().await.unwrap();
     }
     assert_eq!(forged_approvals, 0);
 
@@ -692,7 +675,7 @@ async fn q3_tier1_100_interruption_races_and_playback_cut() {
         duplex_rec.io.clone(),
         Some(audio.clone()),
         ModelBundle {
-            decider: Arc::new(NoopDecider),
+            decider: Arc::new(LocalDecider::default()),
             speech: duplex_rec.clone(),
             brain: duplex_rec.io.clone(),
             motor: duplex_rec.io.clone(),
@@ -736,8 +719,13 @@ async fn q3_tier1_100_interruption_races_and_playback_cut() {
             samples: expected_samples,
             precision,
         }));
-        let t0 = WallInstant::now();
         brain_tx.unbounded_send(BrainEvent::Interrupted).unwrap();
+        tokio::task::yield_now().await;
+        assert!(audio.is_playing());
+        let t0 = WallInstant::now();
+        brain_tx
+            .unbounded_send(BrainEvent::InputTranscript("open settings".into()))
+            .unwrap();
         timeout(Duration::from_secs(2), async {
             while audio.is_playing() {
                 tokio::task::yield_now().await;
@@ -945,176 +933,6 @@ async fn q3_tier1_200_event_3tier_memory_reset_editor_and_3h_budget() {
             "measured_deepseek_replay_turn_micro_usd": per_turn_micro,
             "projected_3h_360turns_micro_usd": projected_3h_micro,
             "projected_3h_360turns_usd": format!("${:.4}", projected_3h_micro as f64 / 1_000_000.0),
-        }),
-    );
-}
-
-#[tokio::test]
-async fn q3_tier1_acp_5agent_presets_and_permission_isolation() {
-    // 1. All 5 ACP presets remain strictly opt-in (enabled == false) and zero auto-download.
-    let expected = [
-        ("codex", "codex-acp", Vec::<String>::new(), AcpPreset::Codex),
-        (
-            "claude",
-            "claude-agent-acp",
-            Vec::<String>::new(),
-            AcpPreset::ClaudeCode,
-        ),
-        ("qwen", "qwen", vec!["--acp".into()], AcpPreset::QwenCode),
-        (
-            "gemini",
-            "gemini",
-            vec!["--acp".into()],
-            AcpPreset::GeminiCli,
-        ),
-        (
-            "qodercli",
-            "qodercli",
-            vec!["--acp".into()],
-            AcpPreset::QoderCli,
-        ),
-    ];
-    for (bin, exe, argv, preset) in &expected {
-        assert!(AcpPreset::from_binary_name(bin).is_some());
-        let cfg = preset.config();
-        assert!(!cfg.enabled);
-        assert_eq!(cfg.kind, UplinkKind::Acp);
-        assert_eq!(cfg.executable, *exe);
-        assert_eq!(cfg.argv, *argv);
-        assert_eq!(AcpPreset::argv_for_binary(bin), *argv);
-    }
-
-    // 2. TrustedPresentation::{DesktopReview, AgentPermission} mutual exclusion on Overlay.
-    let overlay = FakeOverlay::new();
-    let scene = Scene {
-        revision: 1,
-        bounds: Rect {
-            x: 0,
-            y: 0,
-            width: 1280,
-            height: 720,
-        },
-        shapes: vec![],
-        pill: PillState::Ready,
-    };
-    let review = TrustedPresentation::DesktopReview {
-        prompt: ReviewPrompt {
-            review_id: 1,
-            presentation_id: 101,
-            details: ReviewDetails::from_summary("Click Delete"),
-            deadline: Instant::now() + Duration::from_secs(5),
-        },
-        preview: None,
-    };
-    overlay
-        .present_trusted(scene.clone(), HudContext::default(), review)
-        .await
-        .unwrap();
-    let agent_card = TrustedPresentation::AgentPermission {
-        presentation_id: 102,
-        uplink_name: "codex".into(),
-        request: AgentPermissionRequest {
-            job_ref: JobRef(uuid::Uuid::new_v4()),
-            request_id: "acp-req-1".into(),
-            title: "Run cargo check".into(),
-            allow_once: Some("allow-1".into()),
-            reject_once: Some("deny-1".into()),
-        },
-    };
-    assert!(
-        overlay
-            .present_trusted(scene.clone(), HudContext::default(), agent_card.clone())
-            .await
-            .is_err()
-    );
-    overlay.present(scene.clone()).await.unwrap();
-    overlay
-        .present_trusted(scene.clone(), HudContext::default(), agent_card.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        overlay.presentation(),
-        HudPresentation::Trusted(agent_card.clone())
-    );
-    let mut events = overlay.events();
-    let allow = AgentPermissionDecision::AllowOnce {
-        option_id: "allow-1".into(),
-    };
-    overlay.emit(OverlayEvent::AgentPermissionDecided {
-        presentation_id: 102,
-        decision: allow.clone(),
-    });
-    let ev = events.next().await.unwrap().unwrap();
-    assert_eq!(agent_card.agent_decision(&ev), Some(&allow));
-
-    // 3. Stdio JSON-RPC ACP handshake + prompt serialization check (Unix fixture).
-    #[cfg(unix)]
-    let acp_stdio_ok = {
-        use deskdive::{
-            config::UplinkConfig,
-            daemon::uplink::{UplinkEvent, from_config},
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("acp_fixture.py");
-        fs::write(
-            &script,
-            r#"import json
-def rd(): return json.loads(input())
-def send(**f): print(json.dumps(f), flush=True)
-init = rd()
-assert init["method"] == "initialize"
-send(jsonrpc="2.0", id=init["id"], result={"protocolVersion": 1})
-sess = rd()
-assert sess["method"] == "session/new"
-send(jsonrpc="2.0", id=sess["id"], result={"sessionId": "acp-s1"})
-p1 = rd()
-assert p1["method"] == "session/prompt"
-send(jsonrpc="2.0", id=77, method="session/request_permission", params={
-    "sessionId": "acp-s1",
-    "toolCall": {"title": "Run test"},
-    "options": [{"optionId": "once", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}]
-})
-ans = rd()
-assert ans["id"] == 77 and ans["result"]["outcome"]["optionId"] == "once"
-send(jsonrpc="2.0", id=p1["id"], result={"stopReason": "end_turn"})
-"#,
-        )
-        .unwrap();
-        let adaptor = from_config(&UplinkConfig {
-            enabled: true,
-            kind: UplinkKind::Acp,
-            executable: "python3".into(),
-            argv: vec![script.to_str().unwrap().into()],
-        })
-        .unwrap();
-        let receipt = adaptor.prompt("run check".into()).await.unwrap();
-        let UplinkEvent::Permission(req) = adaptor.next_event().await.unwrap().unwrap() else {
-            panic!("expected permission event");
-        };
-        adaptor
-            .decide_permission(
-                receipt.job_ref,
-                req.request_id,
-                AgentPermissionDecision::AllowOnce {
-                    option_id: req.allow_once.unwrap(),
-                },
-            )
-            .await
-            .unwrap();
-        let finished = adaptor.next_event().await.unwrap().unwrap();
-        assert!(matches!(finished, UplinkEvent::Finished { .. }));
-        true
-    };
-    #[cfg(not(unix))]
-    let acp_stdio_ok = false;
-
-    record_q3_section(
-        "acp_5agent_presets",
-        json!({
-            "presets_verified": 5,
-            "opt_in_only": true,
-            "trusted_slot_mutually_exclusive": true,
-            "acp_stdio_handshake_ok": acp_stdio_ok,
         }),
     );
 }

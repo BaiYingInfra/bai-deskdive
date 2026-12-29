@@ -1,0 +1,44 @@
+# Reproducible single-RTX-4090 (24 GB VRAM) local native omni stack.
+# Default recipe uses a 4-bit quantized Qwen3-Omni-30B-A3B checkpoint (~13.97 GiB weights)
+# in turn-based mode (?duplex=0) with an 8,192-token context to keep >= 1 GiB VRAM headroom.
+# Do NOT substitute unquantized FP8 (~27.94 GiB weights) as a single-card default.
+#
+# Replace the placeholder digest and revision below with your pinned local/mirror digest
+# and cached checkpoint revision before offline replay.
+services:
+  vllm-omni:
+    image: vllm/vllm-omni@${VLLM_OMNI_DIGEST:?pin image digest sha256:... before offline replay}
+    container_name: deskdive-rtx4090-vllm-omni
+    network_mode: host
+    restart: unless-stopped
+    gpus: all
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      NVIDIA_VISIBLE_DEVICES: "all"
+    volumes:
+      - "${HF_HOME:-~/.cache/huggingface}:/root/.cache/huggingface:ro"
+    command:
+      - "--model"
+      - "${OMNI_MODEL_PATH:-Qwen/Qwen3-Omni-30B-A3B-Instruct-4bit}"
+      - "--revision"
+      - "${OMNI_MODEL_REVISION:-main}"
+      - "--quantization"
+      - "awq"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8091"
+      - "--max-model-len"
+      - "8192"
+      - "--gpu-memory-utilization"
+      - "0.90"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "hermes"
+      - "--omni"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8091/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30

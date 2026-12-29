@@ -1,7 +1,8 @@
-use super::{Action, ControlError, Duration, Reason, Target, Update, Work, gate};
-use crate::control::ExecutionMode;
+use super::{Action, ControlError, Duration, Reason, Update, Work, gate};
+use crate::control::{PolicyReason, TaskKind, policy::ActionClass};
+use crate::desktop::TextEntryEvidence;
 use crate::models::{
-    ModelError, RiskEscalation, RiskInput,
+    ModelError,
     motor::{is_explicit, is_explicit_query},
 };
 
@@ -10,15 +11,8 @@ use crate::models::{
 pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
     match update {
         Update::SceneDelta { changes, .. } => !changes.is_empty(),
-        Update::SemanticAction { intent, target, .. }
-            if intent.eq_ignore_ascii_case("click") || gate::destructive(intent) =>
-        {
-            let query = if target.trim().is_empty() {
-                intent
-            } else {
-                target
-            };
-            is_explicit_query(query)
+        Update::SemanticAction { intent, target, .. } if intent.eq_ignore_ascii_case("click") => {
+            is_explicit_query(target)
         }
         Update::Ready(action) => match action {
             Action::Click { target, .. }
@@ -47,103 +41,268 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
     }
 }
 
-/// Final disposition of one step, including the repeat guard.
+/// Final disposition of one step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdmissionDecision {
     Allow,
     Plan(crate::control::ResolvedAction),
-    Review { review_id: u64 },
+    PlanButton { observation_id: u64 },
     Block(Reason),
-    RepeatBlocked,
 }
 
-pub(super) struct SafetyAdmission {
-    pub review_id: u64,
-    pub repeated: bool,
-    pub visual_context: bool,
+tokio::task_local! {
+    static STEP_WINDOW: super::block::StepWindow;
 }
 
-// A risk check needs fresh evidence without replacing a caller's observation.
-async fn risk_capture(work: &mut Work) -> Result<super::Observation, ControlError> {
-    let request = work.capture_request.clone();
-    if work.last.is_some() {
-        work.capture_raw(request, None).await
-    } else {
-        work.capture(request).await
+impl super::Owner {
+    /// Arm the admission job. Subsequent jobs
+    /// inherit the deadline on the same attempt and never start another timer.
+    pub(super) fn schedule_admission(&mut self) {
+        let Some(run) = &mut self.block else { return };
+        if self.job.is_none() {
+            return;
+        }
+        let Some(mut window) = run.arm() else { return };
+        if run.index() == 0 {
+            run.grant = self.authority.current_owner();
+        }
+        if let Some(end) = self.turn.as_ref().and_then(|turn| turn.deadline) {
+            window.expiry = window.expiry.min(end);
+        }
+        if let Some(expiry) = self.authority.expires_at() {
+            window.expiry = window.expiry.min(expiry.into());
+        }
+        let job = self.job.take().unwrap();
+        self.job = Some(Box::pin(async move {
+            let (mut work, mut completion) = STEP_WINDOW.scope(window, job).await;
+            if let super::Completion::Admitted(_, update, decision) = &mut completion {
+                // Return exclusive ownership to the Owner before it builds
+                // the dispatch job.
+                work.attempt.take();
+                let now = super::Instant::now();
+                if !window.contains(now)
+                    || matches!(update, Update::Ready(Action::Wait(delay))
+                    if *delay >= window.expiry.saturating_duration_since(now))
+                {
+                    *decision = Err(ModelError::DeadlineExceeded.into());
+                }
+            }
+            (work, completion)
+        }));
     }
 }
 
-impl SafetyAdmission {
-    pub async fn decide(
-        &self,
+impl AdmissionDecision {
+    pub(super) async fn decide(
         update: &Update,
         work: &mut Work,
     ) -> Result<AdmissionDecision, ControlError> {
+        if let Ok(window) = STEP_WINDOW.try_with(|window| *window) {
+            work.ctx.deadline = work.ctx.deadline.min(window.expiry);
+            if super::Instant::now() < window.due {
+                work.wait(async {
+                    tokio::time::sleep_until(window.due).await;
+                    Ok::<_, ModelError>(())
+                })
+                .await?;
+            }
+            if !window.contains(super::Instant::now()) {
+                return Err(ModelError::DeadlineExceeded.into());
+            }
+            if work.ctx.cancellation_token.is_cancelled() {
+                return Err(ModelError::Cancelled.into());
+            }
+        }
+        let nodes = update.node_ids().next().is_some();
+        let base = Self::safety(update, work, nodes).await?;
+        if base != AdmissionDecision::Allow {
+            return Ok(base);
+        }
+        let Some(attempt) = work.attempt.clone() else {
+            return Ok(base);
+        };
+        let policy = &work.policy.gate.settings;
+        let background = super::ControlValidation::background_target(update).is_some();
+        // Reject forbidden gestures before requesting any trajectory. The Motor
+        // may reveal the pickup and drop in separate bursts.
+        let streaming = if work.continuous
+            && !nodes
+            && attempt.hold.is_none()
+            && attempt.effect == super::Effect::DesktopInput
+            && !uses_frame_coordinates(update)
+        {
+            match update {
+                Update::Ready(Action::Drag { .. }) => Some(ActionClass::Drag),
+                Update::Ready(Action::Click { .. }) => Some(ActionClass::Click),
+                Update::Ready(Action::Move { .. }) => Some(ActionClass::Move),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if streaming.is_some_and(|class| policy.blocked_actions.contains(&class)) {
+            let reason = PolicyReason::ActionNotAllowed;
+            attempt.deny(reason);
+            return Ok(AdmissionDecision::Block(
+                reason.refusal_code().label().into(),
+            ));
+        }
+        // Move and click with app restrictions need a hit before any approach.
+        let streamed = streaming == Some(ActionClass::Drag)
+            || (streaming.is_some() && !work.policy.has_app_rules());
+        let resolve_first = background
+            || work.entry.is_some()
+            || (!streamed && *policy != Default::default())
+            || matches!(update, Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case("launch_app"));
+        // Unrestricted native trajectories resolve at their actual motor edge.
+        if !nodes
+            && !resolve_first
+            && attempt.hold.is_none()
+            && attempt.effect == super::Effect::DesktopInput
+            && (matches!(update, Update::Ready(_))
+                || matches!(update,Update::SemanticAction{intent,..} if intent.eq_ignore_ascii_case("focus_window")))
+        {
+            return Ok(base);
+        }
+        let frame = work.before().await?;
+        let refusal = |err| match attempt.progress.lock().unwrap().refusal {
+            Some(code) => Ok(AdmissionDecision::Block(code.label().into())),
+            None => Err(err),
+        };
+        let decision = if background {
+            let action = match work.resolve_button(update).await {
+                Ok(action) => action,
+                Err(err) => return refusal(err),
+            };
+            match work.evaluate_action(&frame, action, None).await {
+                Ok(decision) => decision,
+                Err(err) => return refusal(err),
+            }
+        } else {
+            let pin = match work.resolve(update, &frame, frame.bounds).await {
+                Ok(pin) => pin,
+                Err(err) => return refusal(err),
+            };
+            let decision = match work.evaluate(&frame, &pin).await {
+                Ok(decision) => decision,
+                Err(err) => return refusal(err),
+            };
+            let _ = attempt.resolved.set(pin);
+            decision
+        };
+        match decision.restrict(base) {
+            Ok(AdmissionDecision::Allow) if nodes => {
+                let live = work.capture(work.capture_request.clone()).await?;
+                if live.bounds != frame.bounds {
+                    let code = super::RefusalCode::StaleTarget;
+                    attempt.refuse(code);
+                    return Ok(AdmissionDecision::Block(code.label().into()));
+                }
+                if let Err(code) = work.check_nodes(update, &live).await {
+                    attempt.refuse(code);
+                    return Ok(AdmissionDecision::Block(code.label().into()));
+                }
+                Ok(AdmissionDecision::Allow)
+            }
+            Ok(admission) => Ok(admission),
+            Err(code) => {
+                attempt.refuse(code);
+                Ok(AdmissionDecision::Block(code.label().into()))
+            }
+        }
+    }
+
+    async fn safety(
+        update: &Update,
+        work: &mut Work,
+        nodes: bool,
+    ) -> Result<AdmissionDecision, ControlError> {
+        if matches!(update, Update::StillExport) {
+            return Ok(AdmissionDecision::Allow);
+        }
         super::ControlValidation::update(update)?;
-        let mode = work.ctx.execution_mode;
-        if mode == ExecutionMode::Guide {
+        let mode = work.ctx.task_kind;
+        if mode == TaskKind::Guide {
             return Ok(AdmissionDecision::Block(
                 "Desktop input is disabled in Guide mode".into(),
             ));
         }
-        if mode == ExecutionMode::DryRun {
+        if nodes {
+            let checked = if work.semantic.is_some() {
+                let frame = work.capture(work.capture_request.clone()).await?;
+                work.check_nodes(update, &frame).await
+            } else {
+                Err(super::RefusalCode::StaleContext)
+            };
+            match checked {
+                Ok(_) => {}
+                Err(code) => {
+                    if let Some(attempt) = &work.attempt {
+                        attempt.refuse(code);
+                    }
+                    return Ok(AdmissionDecision::Block(code.label().into()));
+                }
+            }
+        }
+        if mode == TaskKind::Plan {
             let frame = work.before().await?;
+            if super::ControlValidation::background_target(update).is_some() {
+                work.resolve_button(update).await?;
+                return Ok(AdmissionDecision::PlanButton {
+                    observation_id: frame.observation_id,
+                });
+            }
             let action = match update {
                 Update::Ready(Action::Wait(delay)) => super::ResolvedAction::wait(&frame, *delay),
                 _ => work.resolve(update, &frame, frame.bounds).await?,
             };
             return Ok(AdmissionDecision::Plan(action));
         }
-        if self.repeated {
-            return Ok(AdmissionDecision::RepeatBlocked);
-        }
-        let floor = if mode == ExecutionMode::StepConfirm {
-            true
-        } else if gate::single_backspace(update) {
-            !gate::editable(&work.capture(work.capture_request.clone()).await?)
-        } else {
-            gate::requires_review(update)
-        };
-        // A decider never receives an opportunity to waive the mandatory floor.
-        if !floor {
-            let (editable, frame) = match update {
-                Update::Ready(Action::Text(_)) if mode == ExecutionMode::Standard => {
-                    // Focus evidence is optional: unavailable capture stays None (fail-closed)
-                    // instead of aborting before execution or post-action verification.
-                    let editable = match risk_capture(work).await {
-                        Ok(obs) => Some(gate::editable(&obs)),
-                        Err(ControlError::Desktop(_)) => None,
-                        Err(error) => return Err(error),
-                    };
-                    (editable, None)
+        #[cfg(windows)]
+        if let Some(text) = gate::text_payload(update)
+            && let Some(attempt) = &work.attempt
+            && attempt.effect == super::Effect::DesktopInput
+        {
+            use crate::desktop::win32;
+            let multiline = text.contains(['\r', '\n']);
+            let (entry, target) = work
+                .wait(win32::admit_text(
+                    attempt.step.clone(),
+                    multiline,
+                    work.desktop.text_entry_evidence(),
+                ))
+                .await?;
+            work.entry = Some(entry);
+            match target {
+                // Positive protection must still latch through the common path below.
+                Some(Err(code)) if code != super::RefusalCode::ProtectedEntry => {
+                    attempt.refuse(code);
+                    return Ok(AdmissionDecision::Block(code.label().into()));
                 }
-                Update::Ready(Action::Click {
-                    target: Target::Point(_),
-                    ..
-                }) if self.visual_context => (None, Some(risk_capture(work).await?.frame)),
-                _ => (None, None),
-            };
-            let input = RiskInput {
-                update: update.clone(),
-                frame,
-            };
-            match work
-                .decide(|decider, ctx| decider.risk_escalation_with_focus(ctx, input, editable))
-                .await
-            {
-                Ok(RiskEscalation::Allow) => return Ok(AdmissionDecision::Allow),
-                Ok(RiskEscalation::Review) | Err(ModelError::DeadlineExceeded) => {}
-                Err(ModelError::Transport(reason)) => {
-                    tracing::warn!(%reason, "Risk advice unavailable, requesting review");
-                }
-                Err(error) => return Err(error.into()),
+                _ => {}
             }
-        } else {
-            work.decider_calls_saved += 1;
         }
-        Ok(AdmissionDecision::Review {
-            review_id: self.review_id,
-        })
+        if work.entry.is_none() && gate::protected_entry(update) {
+            work.entry = Some(work.wait(work.desktop.text_entry_evidence()).await?);
+        }
+        let entry = &work.entry;
+        if matches!(entry, Some(TextEntryEvidence::Protected)) {
+            // The native probe can identify the window without acquiring pixels.
+            let known = work
+                .last
+                .as_ref()
+                .and_then(|frame| work.desktop.window_identity(frame));
+            if let Some(window) = TextEntryEvidence::Protected.sampled_window(known) {
+                work.policy
+                    .remember_protected(work.binding.reference, window);
+            }
+            let code = super::RefusalCode::ProtectedEntry;
+            if let Some(attempt) = &work.attempt {
+                attempt.refuse(code);
+            }
+            return Ok(AdmissionDecision::Block(code.label().into()));
+        }
+        Ok(AdmissionDecision::Allow)
     }
 }
 

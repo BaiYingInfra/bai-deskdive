@@ -19,4 +19,4 @@ Allow: /
 User-agent: *
 Allow: /
 
-Sitemap: https://lymvista.github.io/DeskDive/sitemap.xml
+Sitemap: https://deskdive.dev/sitemap.xml

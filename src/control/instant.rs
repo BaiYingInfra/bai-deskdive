@@ -4,6 +4,15 @@ use url::Url;
 use super::{Action, NormPoint, Target, Update};
 use crate::desktop::WindowInfo;
 
+impl Update {
+    pub(crate) fn instant_scroll(delta: i32) -> Self {
+        Self::Ready(Action::Scroll {
+            target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+            delta,
+        })
+    }
+}
+
 pub(super) fn parse(text: &str) -> Option<Update> {
     let text = text.trim();
     if text.is_empty() || text.chars().count() > 80 {
@@ -25,10 +34,7 @@ pub(super) fn parse(text: &str) -> Option<Update> {
     let action = match phrase {
         "clear" | "clear screen" | "clear annotations" | "clear overlay" | "清除标注"
         | "清空标注" => Action::Clear,
-        _ => Action::Scroll {
-            target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
-            delta: scroll_delta(phrase)?,
-        },
+        _ => return Some(Update::instant_scroll(scroll_delta(phrase)?)),
     };
     Some(Update::Ready(action))
 }

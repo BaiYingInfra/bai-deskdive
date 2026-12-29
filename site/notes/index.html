@@ -3,146 +3,164 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Engineering Notes | DeskDive</title>
-  <meta name="description" content="Release changes, architecture limits, protocol experiments, and hardware measurements from building DeskDive.">
-  <link rel="canonical" href="https://lymvista.github.io/DeskDive/notes/">
-  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
+  <title>DeskDive Engineering Notes</title>
+  <meta name="description" content="Architecture, privacy, logging, and benchmark notes for DeskDive v0.5.0, v0.4.0, and v0.3.0.">
+  <link rel="canonical" href="https://deskdive.dev/notes/">
+  <link rel="icon" type="image/png" href="../assets/favicon.png">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms.txt" title="DeskDive LLM Context">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="stylesheet" href="../assets/fonts/fonts.css">
   <link rel="stylesheet" href="../styles.css">
-
-  <meta property="og:title" content="Engineering Notes | DeskDive">
-  <meta property="og:description" content="Release changes, architecture limits, protocol experiments, and hardware measurements from building DeskDive.">
+  <meta property="og:title" content="DeskDive Engineering Notes">
+  <meta property="og:description" content="Architecture, privacy, logging, and benchmark notes for DeskDive v0.5.0, v0.4.0, and v0.3.0.">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="https://lymvista.github.io/DeskDive/notes/">
-  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:url" content="https://deskdive.dev/notes/">
+  <meta property="og:image" content="https://deskdive.dev/assets/og.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
-
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Engineering Notes | DeskDive">
-  <meta name="twitter:description" content="Release changes, architecture limits, protocol experiments, and hardware measurements from building DeskDive.">
-  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
-
+  <meta name="twitter:title" content="DeskDive Engineering Notes">
+  <meta name="twitter:description" content="Architecture, privacy, logging, and benchmark notes for DeskDive v0.5.0, v0.4.0, and v0.3.0.">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
   <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@type": "CollectionPage",
-    "name": "DeskDive Engineering Notes",
-    "url": "https://lymvista.github.io/DeskDive/notes/",
-    "description": "Release changes, architecture limits, protocol experiments, and hardware measurements.",
-    "author": {
-      "@type": "Person",
-      "name": "lymvista"
+{
+  "@context": "https://schema.org",
+  "@type": "CollectionPage",
+  "name": "DeskDive Engineering Notes",
+  "url": "https://deskdive.dev/notes/",
+  "description": "Release changes, architecture limits, protocol experiments, and hardware measurements.",
+  "author": {
+    "@type": "Person",
+    "name": "lymvista"
+  },
+  "hasPart": [
+    {
+      "@type": "TechArticle",
+      "headline": "v0.5.0 Architecture, Logging, and Storage Hardening",
+      "url": "https://deskdive.dev/notes/v0-5-architecture/",
+      "datePublished": "2026-12-26"
     },
-    "hasPart": [
-      {
-        "@type": "TechArticle",
-        "headline": "DeskDive v0.4.0 architecture, upgrade, and next steps",
-        "url": "https://lymvista.github.io/DeskDive/notes/v0-4-architecture/",
-        "datePublished": "2026-12-19"
-      },
-      {
-        "@type": "TechArticle",
-        "headline": "DeskDive v0.3.0 changes and next architecture notes",
-        "url": "https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/",
-        "datePublished": "2026-12-17"
-      },
-      {
-        "@type": "TechArticle",
-        "headline": "Why OpenAI Skydive Fastest costs >$40/hr (and the 0.002 ms OS trick)",
-        "url": "https://lymvista.github.io/DeskDive/skydive-cost-math/",
-        "datePublished": "2026-12-16"
-      }
-    ]
-  }
+    {
+      "@type": "TechArticle",
+      "headline": "DeskDive v0.4.0 architecture, upgrade, and next steps",
+      "url": "https://deskdive.dev/notes/v0-4-architecture/",
+      "datePublished": "2026-12-19"
+    },
+    {
+      "@type": "TechArticle",
+      "headline": "DeskDive v0.3.0 changes and next architecture notes",
+      "url": "https://deskdive.dev/notes/v0-3-and-protocol/",
+      "datePublished": "2026-12-17"
+    },
+    {
+      "@type": "TechArticle",
+      "headline": "Why OpenAI Skydive Fastest costs >$40/hr (and the 0.002 ms OS trick)",
+      "url": "https://deskdive.dev/skydive-cost-math/",
+      "datePublished": "2026-12-16"
+    }
+  ]
+}
   </script>
 </head>
 <body>
   <header class="site-header">
-    <div class="container header-inner">
-      <a class="brand-link" href="../" aria-label="DeskDive Home">
-        <img class="brand-logo" src="../assets/deskdive-logo-light.png" alt="DeskDive logo" width="228" height="60">
-      </a>
+    <div class="wrap header-inner">
+      <a class="brand-mark" href="../" aria-label="DeskDive home"><img class="brand-logo" src="../assets/deskdive-logo-light.png" alt="DeskDive" width="152" height="40"></a>
       <nav class="nav-links" aria-label="Primary">
-        <a href="../">Overview</a>
-        <a href="./" aria-current="page">Notes</a>
-        <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
-        <a href="../skydive-cost-math/">Skydive Cost Math</a>
-        <a href="https://github.com/lymvista/DeskDive">GitHub</a>
+        <a href="../what-leaves-your-computer/">Security</a>
+        <a href="../inside-deskdive/">Inside</a>
+        <a href="../mcp-coding-agents/">MCP</a>
+        <a href="../notes/" aria-current="page">Notes</a>
+        <a class="nav-github" href="https://github.com/lymvista/DeskDive">GitHub ↗</a>
       </nav>
     </div>
   </header>
 
-  <main class="container">
-    <div class="article-shell">
-      <section class="hero" style="padding-bottom: 12px;">
-        <h1>Engineering Notes</h1>
-        <p class="lead">
-          Release changes, architecture limits, protocol experiments, and hardware measurements.
-        </p>
-      </section>
+  <div role="note" style="background:rgba(217,78,40,.08);border-bottom:1px solid rgba(217,78,40,.22);padding:7px 16px;font-size:13px;line-height:1.45;text-align:center">
+    <div class="wrap">Official site: <a href="https://deskdive.dev/">deskdive.dev</a> · <a href="https://github.com/lymvista/DeskDive/releases">github.com/lymvista/DeskDive/releases</a> · <a href="https://deskdive.dev/verify-downloads/">Verify SHA256SUMS</a></div>
+  </div>
 
-      <div class="post-list">
-        <article class="post-item">
-          <p class="article-meta">2026-12-19 · lymvista</p>
-          <h2>
-            <a href="v0-4-architecture/">DeskDive v0.4.0 architecture, upgrade, and next steps</a>
-          </h2>
-          <p>
-            Module boundaries across Linux X11/Wayland, macOS, and Windows, 5-role inference routing, v0.3 config migration, verified measurements and limits, and next steps.
-          </p>
-          <div class="post-langs" aria-label="Available languages">
-            <a href="v0-4-architecture/">English</a>
-            <a href="v0-4-architecture/zh-cn/">简体中文</a>
-            <a href="v0-4-architecture/ja/">日本語</a>
-            <a href="v0-4-architecture/ko/">한국어</a>
-            <a href="v0-4-architecture/es/">Español</a>
-            <a href="v0-4-architecture/pt-br/">Português</a>
-          </div>
-        </article>
-
-        <article class="post-item">
-          <p class="article-meta">2026-12-17 · lymvista</p>
-          <h2>
-            <a href="v0-3-and-protocol/">DeskDive v0.3.0 changes and next architecture notes</a>
-          </h2>
-          <p>
-            Summary of v0.3.0 motion, overlay, capture, and Brain fixes, current turn-based HTTP limits versus streaming protocols, and planned experiments on local transport, Confirm UX, and pacing.
-          </p>
-          <div class="post-langs" aria-label="Available languages">
-            <a href="v0-3-and-protocol/">English</a>
-            <a href="v0-3-and-protocol/zh-cn/">简体中文</a>
-            <a href="v0-3-and-protocol/ja/">日本語</a>
-            <a href="v0-3-and-protocol/ko/">한국어</a>
-            <a href="v0-3-and-protocol/es/">Español</a>
-            <a href="v0-3-and-protocol/pt-br/">Português</a>
-          </div>
-        </article>
-
-        <article class="post-item">
-          <p class="article-meta">2026-12-16 · lymvista</p>
-          <h2>
-            <a href="../skydive-cost-math/">Why OpenAI Skydive Fastest costs &gt;$40/hr (and the 0.002 ms OS trick)</a>
-          </h2>
-          <p>
-            OpenAI Skydive weekly quota math versus splitting OS window checks (2.3 us), local 1080p capture (5.74 ms), and a 0.8B local motor model (24.83 ms).
-          </p>
-        </article>
+  <main>
+    <section class="page-hero">
+      <div class="wrap">
+        <div class="breadcrumb"><a href="../">DeskDive</a> / Engineering Notes</div>
+        <h1 class="page-title">Engineering Notes</h1>
+        <p class="page-lead">Architecture decisions, privacy hardening, benchmarks, and upgrade notes across DeskDive releases.</p>
       </div>
-    </div>
+    </section>
+    <section class="article-body">
+      <div class="wrap">
+        <div class="two-col">
+          <article class="info-card">
+            <div class="article-meta">2026-12-25 · v0.5.0 on main</div>
+            <h3>v0.5.0 Architecture &amp; Privacy</h3>
+            <p>Bounded operational logging, native Win32 DACL storage, zeroize credential buffers, 9 UI locales, and verified 4-platform builds on main.</p>
+            <a href="v0-5-architecture/">Read v0.5.0 note</a>
+            <p style="font-size:12.5px;margin-top:4px;"><a href="v0-5-architecture/">English</a> · <a href="v0-5-architecture/zh-cn/">简体中文</a> · <a href="v0-5-architecture/de/">Deutsch</a> · <a href="v0-5-architecture/ja/">日本語</a> · <a href="v0-5-architecture/ko/">한국어</a> · <a href="v0-5-architecture/es/">Español</a> · <a href="v0-5-architecture/pt-br/">Português</a> · <a href="v0-5-architecture/ru/">Русский</a></p>
+          </article>
+          <article class="info-card">
+            <div class="article-meta">2026-12-19 · lymvista</div>
+            <h3>v0.4.0 Re-Architecture</h3>
+            <p>Four-layer runtime split, 5-role TOML v1 schema, stdio MCP integration, and initial cross-platform benchmarks.</p>
+            <a href="v0-4-architecture/">Read v0.4.0 note</a>
+            <p style="font-size:12.5px;margin-top:4px;"><a href="v0-4-architecture/zh-cn/">简体中文</a> · <a href="v0-4-architecture/ja/">日本語</a> · <a href="v0-4-architecture/ko/">한국어</a> · <a href="v0-4-architecture/es/">Español</a> · <a href="v0-4-architecture/pt-br/">Português</a> · <a href="v0-4-architecture/ru/">Русский</a></p>
+          </article>
+          <article class="info-card">
+            <div class="article-meta">2026-12-17 · lymvista</div>
+            <h3>v0.3.0 Protocol Notes</h3>
+            <p>Realtime streaming protocol handling, frame pacing, and earlier X11 baseline notes.</p>
+            <a href="v0-3-and-protocol/">Read v0.3.0 note</a>
+            <p style="font-size:12.5px;margin-top:4px;"><a href="v0-3-and-protocol/zh-cn/">简体中文</a> · <a href="v0-3-and-protocol/ja/">日本語</a> · <a href="v0-3-and-protocol/ko/">한국어</a> · <a href="v0-3-and-protocol/es/">Español</a> · <a href="v0-3-and-protocol/pt-br/">Português</a></p>
+          </article>
+          <article class="info-card">
+            <div class="article-meta">2026-12-16 · lymvista</div>
+            <h3>Why OpenAI Skydive Fastest costs &gt;$40/hr (and the 0.002 ms OS trick)</h3>
+            <p>OpenAI Skydive weekly quota math versus splitting OS window checks (2.3 us), local 1080p capture (5.74 ms), and a 0.8B local motor model (24.83 ms).</p>
+            <a href="../skydive-cost-math/">Read cost math note</a>
+          </article>
+        </div>
+        <div class="callout" style="margin-top:28px;">
+          <strong>Minor and patch release changelogs</strong>
+          <p>All tagged release changelogs (including <code>v0.4.1</code>, <code>v0.4.2</code>, and future patch releases) live on <a href="https://github.com/lymvista/DeskDive/releases">GitHub Releases</a> alongside official <code>SHA256SUMS</code>.</p>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer class="site-footer">
-    <div class="container footer-inner">
-      <span>DeskDive · Dual-licensed MIT OR Apache-2.0</span>
-      <div class="footer-links">
-        <a href="../">Overview</a>
-        <a href="./">Notes</a>
-        <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
-        <a href="../local-first/">Local-First</a>
-        <a href="https://github.com/lymvista/DeskDive">GitHub</a>
-        <a href="../llms-full.txt">llms-full.txt</a>
+    <div class="wrap footer-inner">
+      <div class="footer-top-row">
+        <div class="footer-links">
+          <a class="footer-brand" href="../">deskdive.dev</a>
+          <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
+          <a href="../what-leaves-your-computer/">Privacy &amp; Security</a>
+          <a href="../inside-deskdive/">Inside DeskDive</a>
+          <a href="../linux/">Linux</a>
+          <a href="../windows/">Windows</a>
+          <a href="../macos/">macOS</a>
+          <a href="../verify-downloads/">Verify Downloads</a>
+          <a href="../media-kit/">Media Kit</a>
+          <a href="../llms.txt">llms.txt</a>
+          <a href="../llms-full.txt">llms-full.txt</a>
+          <a href="../sitemap.xml">sitemap.xml</a>
+          <a href="https://github.com/lymvista/DeskDive/blob/main/skills/deskdive/SKILL.md">SKILL.md</a>
+          <a href="https://github.com/lymvista/DeskDive/blob/main/SECURITY.md">SECURITY.md</a>
+        </div>
+        <span>MIT OR Apache-2.0 · 2026</span>
+      </div>
+      <p style="margin:0;font-size:12px;color:var(--muted,inherit);opacity:.88">Official site: <a href="https://deskdive.dev/">deskdive.dev</a> · <a href="https://github.com/lymvista/DeskDive">github.com/lymvista/DeskDive</a></p>
+      <div class="footer-langs" aria-label="Languages">
+        <a href="../">English</a>
+        <a href="../zh/">简体中文</a>
+        <a href="../de/">Deutsch</a>
+        <a href="../ja/">日本語</a>
+        <a href="../ko/">한국어</a>
+        <a href="../es/">Español</a>
+        <a href="../pt-br/">Português</a>
+        <a href="../ru/">Русский</a>
       </div>
     </div>
   </footer>
+  <script src="../site.js" defer></script>
 </body>
 </html>

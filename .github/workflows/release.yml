@@ -4,13 +4,23 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      signing_policy:
+        description: SignPath signing policy for a Windows test-signing run (does not publish a Release)
+        type: choice
+        default: test-signing
+        options:
+          - test-signing
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
     name: Build ${{ matrix.target }}
+    if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -35,19 +45,17 @@ jobs:
             target: x86_64-apple-darwin
             archive: deskdive-x86_64-apple-darwin.tar.gz
             bin: deskdive
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: deskdive-x86_64-pc-windows-msvc.zip
-            bin: deskdive.exe
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
 
@@ -58,36 +66,174 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.features }}
 
+      - name: Verify unpacked binary size (<= 25 MiB)
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          BYTES=$(wc -c < "$BIN" | tr -d '[:space:]')
+          echo "Unpacked ${{ matrix.target }} binary: ${BYTES} B (limit 26214400 B)"
+          test "$BYTES" -le 26214400
+
       - name: Package Unix archive
-        if: runner.os != 'Windows'
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
           tar -czf "${{ matrix.archive }}" LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_LICENSES -C dist "${{ matrix.bin }}"
 
-      - name: Package Windows archive
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
-          Compress-Archive -Path "dist/${{ matrix.bin }}", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "THIRD_PARTY_LICENSES" -DestinationPath "${{ matrix.archive }}"
-
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.target }}
           path: ${{ matrix.archive }}
 
+  build-windows:
+    name: Build x86_64-pc-windows-msvc
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      SIGNPATH_POLICY: ${{ github.event_name == 'workflow_dispatch' && inputs.signing_policy || 'release-signing' }}
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      # No build cache on the Windows signing job for clean reproducible origin-verified builds.
+      - name: Build release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Verify unpacked binary size (<= 25 MiB)
+        shell: pwsh
+        run: |
+          $bytes = (Get-Item "target/x86_64-pc-windows-msvc/release/deskdive.exe").Length
+          Write-Host "Unpacked x86_64-pc-windows-msvc binary: $bytes B (limit 26214400 B)"
+          if ($bytes -gt 26214400) { exit 1 }
+
+      - name: Verify embedded Windows PE version metadata
+        id: version
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $pkgVersion = ($meta.packages | Where-Object { $_.name -eq "deskdive" }).version
+          if ($pkgVersion -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Unexpected package version: $pkgVersion"
+          }
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_NAME -ne "v$pkgVersion") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version v$pkgVersion"
+          }
+          $winVersion = "$pkgVersion.0"
+          $vi = (Get-Item "target/x86_64-pc-windows-msvc/release/deskdive.exe").VersionInfo
+          Write-Host "PE metadata: ProductName='$($vi.ProductName)' OriginalFilename='$($vi.OriginalFilename)' ProductVersion='$($vi.ProductVersion)' FileVersion='$($vi.FileVersion)'"
+          if ($vi.ProductName -ne "DeskDive") { throw "Unexpected ProductName: $($vi.ProductName)" }
+          if ($vi.OriginalFilename -ne "deskdive.exe") { throw "Unexpected OriginalFilename: $($vi.OriginalFilename)" }
+          if ($vi.ProductVersion -ne $winVersion) { throw "Unexpected ProductVersion: $($vi.ProductVersion) (expected $winVersion)" }
+          if ($vi.FileVersion -ne $winVersion) { throw "Unexpected FileVersion: $($vi.FileVersion) (expected $winVersion)" }
+          "win_version=$winVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload unsigned Windows binary for SignPath
+        id: upload-unsigned
+        if: github.event_name == 'workflow_dispatch' || vars.SIGNPATH_RELEASE_ENABLED == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-x86_64-pc-windows-msvc
+          path: target/x86_64-pc-windows-msvc/release/deskdive.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign Windows binary with SignPath
+        id: signpath
+        if: github.event_name == 'workflow_dispatch' || vars.SIGNPATH_RELEASE_ENABLED == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: "6767de92-cf42-42d3-863a-b35697fd0e1c"
+          project-slug: "DeskDive"
+          signing-policy-slug: ${{ env.SIGNPATH_POLICY }}
+          artifact-configuration-slug: "initial"
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed
+          parameters: |
+            version: "${{ steps.version.outputs.win_version }}"
+
+      - name: Verify Authenticode signature
+        if: github.event_name == 'workflow_dispatch' || vars.SIGNPATH_RELEASE_ENABLED == 'true'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "signed/deskdive.exe")) {
+            throw "Signed binary missing: signed/deskdive.exe"
+          }
+          $sig = Get-AuthenticodeSignature -FilePath "signed/deskdive.exe"
+          Write-Host "Status: $($sig.Status)"
+          Write-Host "StatusMessage: $($sig.StatusMessage)"
+          Write-Host "SignerCertificate.Subject: $($sig.SignerCertificate.Subject)"
+          Write-Host "SignerCertificate.Issuer: $($sig.SignerCertificate.Issuer)"
+          Write-Host "TimeStamperCertificate.Subject: $($sig.TimeStamperCertificate.Subject)"
+          if ($null -eq $sig.SignerCertificate) {
+            throw "Signed binary has no SignerCertificate"
+          }
+          if ($env:SIGNPATH_POLICY -eq "release-signing") {
+            if ($sig.Status -ne "Valid") {
+              throw "Expected Valid signature for release-signing, got $($sig.Status)"
+            }
+          } elseif ($sig.Status -notin @("Valid", "UnknownError")) {
+            throw "Expected Valid or UnknownError signature for test-signing, got $($sig.Status)"
+          }
+
+      - name: Verify signed binary size (<= 25 MiB)
+        if: github.event_name == 'workflow_dispatch' || vars.SIGNPATH_RELEASE_ENABLED == 'true'
+        shell: pwsh
+        run: |
+          $bytes = (Get-Item "signed/deskdive.exe").Length
+          Write-Host "Signed x86_64-pc-windows-msvc binary: $bytes B (limit 26214400 B)"
+          if ($bytes -gt 26214400) { exit 1 }
+
+      - name: Package Windows archive
+        shell: pwsh
+        env:
+          SIGNPATH_RELEASE_ENABLED: ${{ vars.SIGNPATH_RELEASE_ENABLED }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $useSigned = ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') -or ($env:SIGNPATH_RELEASE_ENABLED -eq 'true')
+          if ($useSigned) {
+            if (-not (Test-Path "signed/deskdive.exe")) {
+              throw "Expected signed/deskdive.exe when signing is enabled"
+            }
+            Copy-Item "signed/deskdive.exe" "dist/deskdive.exe"
+          } else {
+            $unsignedPath = "target/x86_64-pc-windows-msvc/release/deskdive.exe"
+            $bytes = (Get-Item $unsignedPath).Length
+            Write-Host "Unsigned x86_64-pc-windows-msvc binary: $bytes B (limit 26214400 B)"
+            if ($bytes -gt 26214400) { exit 1 }
+            Copy-Item $unsignedPath "dist/deskdive.exe"
+          }
+          Compress-Archive -Path "dist/deskdive.exe", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "THIRD_PARTY_LICENSES" -DestinationPath "deskdive-x86_64-pc-windows-msvc.zip"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ github.event_name == 'workflow_dispatch' && 'test-signed-x86_64-pc-windows-msvc' || 'release-x86_64-pc-windows-msvc' }}
+          path: deskdive-x86_64-pc-windows-msvc.zip
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && 7 || 90 }}
+
   publish:
-    needs: build
+    needs: [build, build-windows]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
+          pattern: release-*
           merge-multiple: true
 
       - name: Compute SHA256SUMS
@@ -95,8 +241,15 @@ jobs:
           cd artifacts
           sha256sum deskdive-* > SHA256SUMS
 
+      - name: Generate build provenance attestations
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/deskdive-*
+            artifacts/SHA256SUMS
+
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             artifacts/deskdive-*

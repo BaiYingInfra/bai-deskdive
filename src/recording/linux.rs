@@ -10,12 +10,13 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
-use tokio::sync::watch;
+use tokio::sync::{mpsc::Sender, watch};
+use tokio_util::sync::DropGuard;
 use x11rb::{
     connection::Connection,
     protocol::{randr::ConnectionExt as _, xproto::ConnectionExt as _},
@@ -26,13 +27,35 @@ use super::{
     RecordingOutcome, RecordingStartRequest, RecordingState as State, RecordingStatus,
     audio::{AudioMixer, MIX_RATE_HZ, timestamp_ns},
 };
-use crate::{audio::AudioTap, config::RecordingSettings, desktop::Rect};
+use crate::{audio::AudioTap, config::RecordingSettings, desktop::Rect, session};
 
 type Result<T> = std::result::Result<T, RecordingError>;
 const ENCODER: &str = "FFmpeg X11 / libx264 (software)";
 
 #[derive(Default)]
 pub struct LinuxRecorder;
+
+#[path = "../desktop/macos/voice.rs"]
+pub(crate) mod voice;
+pub use voice::SuppressVoice;
+
+static VOICE_DISPLAY: OnceLock<Sender<SuppressVoice>> = OnceLock::new();
+
+pub fn register_voice_display(display: Sender<SuppressVoice>) -> bool {
+    VOICE_DISPLAY.set(display).is_ok()
+}
+
+fn suppress_voice(display: Option<&Sender<SuppressVoice>>, timeout: Duration) -> Result<DropGuard> {
+    let unconfirmed = || {
+        RecordingError::new(
+            Code::CleanUnsupported,
+            "Voice transcript suppression was not acknowledged",
+        )
+    };
+    display
+        .and_then(|sender| voice::suppress(sender, timeout))
+        .ok_or_else(unconfirmed)
+}
 
 fn unavailable(e: impl ToString) -> RecordingError {
     RecordingError::new(Code::Unavailable, e.to_string())
@@ -60,24 +83,19 @@ fn ffmpeg() -> Result<PathBuf> {
         })
 }
 
-fn display(settings: &RecordingSettings) -> Result<String> {
+fn display(settings: &RecordingSettings) -> Result<&'static str> {
     if !settings.include_hud {
         return Err(RecordingError::new(
             Code::CleanUnsupported,
             "Linux desktop capture cannot reliably exclude the DeskDive HUD",
         ));
     }
-    if env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-        || env::var("XDG_SESSION_TYPE").is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
-    {
+    if !session::x11_session() {
         return Err(unavailable(
-            "Wayland recording requires a compositor-approved capture source",
+            "Recording requires an X11 session. Wayland needs a compositor-approved capture source",
         ));
     }
-    env::var("DISPLAY")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| unavailable("Recording requires an X11 DISPLAY"))
+    session::x11_display().ok_or_else(|| unavailable("Recording requires an X11 DISPLAY"))
 }
 
 // Match X11Desktop's RandR atom names and root fallback without initializing
@@ -184,6 +202,8 @@ struct Process {
     input: Option<UnixStream>,
     errors: UnixStream,
     progress: Option<UnixStream>,
+    // Drop runs after the encoder has exited or been killed and reaped.
+    _voice_latch: Option<DropGuard>,
 }
 
 impl Process {
@@ -210,6 +230,7 @@ impl Process {
             input: Some(input),
             errors,
             progress: None,
+            _voice_latch: None,
         })
     }
 
@@ -217,7 +238,11 @@ impl Process {
         let (output, writer) = UnixStream::pair().map_err(failed)?;
         output.set_nonblocking(true).map_err(failed)?;
         cmd.stdout(OwnedFd::from(writer));
+        // x11grab can sample the root immediately upon spawn. Progress is
+        // already too late to suppress private pixels in the first frame.
+        let latch = suppress_voice(VOICE_DISPLAY.get(), Duration::from_millis(250))?;
         let mut video = Self::spawn(cmd)?;
+        video._voice_latch = Some(latch);
 
         // The MP4 header can precede the first encoded frame.
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -335,10 +360,14 @@ impl Sound {
             .map_err(failed)
     }
 
-    fn mux(mut self, binary: &Path, video: &Path) -> Result<()> {
+    fn mux(mut self, binary: &Path, video: &Path, elapsed: Duration) -> Result<()> {
         self.encoder.take().unwrap().finish(false)?;
         let mut cmd = command(binary);
-        cmd.arg("-i")
+        // X11 keeps sampling until the encoder processes quit. Bound the
+        // video track to the same monotonic stop time as the mixer.
+        cmd.arg("-t")
+            .arg(format!("{}us", elapsed.as_micros()))
+            .arg("-i")
             .arg(video)
             .arg("-itsoffset")
             .arg(format!(
@@ -392,8 +421,8 @@ impl RecordingBackend for LinuxRecorder {
     ) -> Result<Box<dyn ActiveRecordingSession>> {
         let binary = ffmpeg()?;
         let display = display(&req.settings)?;
-        let area = bounds(&display, req.monitor_id.as_deref())?;
-        Self::start_on_display(binary, &display, area, temp_path, tap, status)
+        let area = bounds(display, req.monitor_id.as_deref())?;
+        Self::start_on_display(binary, display, area, temp_path, tap, status)
     }
 }
 
@@ -463,7 +492,7 @@ impl LinuxRecorder {
                         break Ok(());
                     }
                 };
-                let elapsed_secs = started.elapsed().as_secs();
+                let elapsed = started.elapsed();
                 result.and(video.finish(true)).inspect_err(|error| {
                     status.send_modify(|s| {
                         s.error_code = Some(error.code);
@@ -471,14 +500,17 @@ impl LinuxRecorder {
                     })
                 })?;
                 let has_audio = sound.is_some_and(|audio| {
-                    audio.mux(&binary, &path).inspect_err(|error| {
-                        tracing::warn!(%error, "FFmpeg audio mux failed, keeping video-only recording");
-                        status.send_modify(|s| s.has_audio = false);
-                    }).is_ok()
+                    audio
+                        .mux(&binary, &path, elapsed)
+                        .inspect_err(|error| {
+                            tracing::warn!(kind = ?error.code, "audio_mux_failed");
+                            status.send_modify(|s| s.has_audio = false);
+                        })
+                        .is_ok()
                 });
                 Ok(RecordingOutcome {
                     file: path,
-                    elapsed_secs,
+                    elapsed_secs: elapsed.as_secs(),
                     has_audio,
                     encoder: ENCODER.into(),
                 })
@@ -501,11 +533,11 @@ mod tests {
             width: 1280,
             height: 720,
         };
-        let cmd = video_command(Path::new("ffmpeg"), ":98.0", area, path);
+        let cmd = video_command(Path::new("ffmpeg"), "unix/:98.1", area, path);
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
         assert!(args.windows(2).any(|a| a == ["-f", concat!("x11", "grab")]));
         assert!(args.windows(2).any(|a| a == ["-video_size", "1280x720"]));
-        assert!(args.windows(2).any(|a| a == ["-i", ":98.0+1920,120"]));
+        assert!(args.windows(2).any(|a| a == ["-i", "unix/:98.1+1920,120"]));
         assert!(!args.contains(&"-probesize"));
         assert!(args.windows(2).any(|a| a == ["-preset", "ultrafast"]));
         assert!(args.windows(2).any(|a| a == ["-tune", "zerolatency"]));
@@ -520,6 +552,28 @@ mod tests {
         for line in ["frame=0", "frame=-1", "frame=", "frame=1x", "fps=30", "bad"] {
             assert!(!has_frame(line), "{line}");
         }
+    }
+
+    #[test]
+    fn missing_full_disconnected_and_late_display_acks_fail_closed() {
+        let rejected = |sender| {
+            assert!(matches!(
+                suppress_voice(sender, Duration::ZERO),
+                Err(RecordingError {
+                    code: Code::CleanUnsupported,
+                    ..
+                })
+            ));
+        };
+        rejected(None);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        rejected(Some(&tx)); // expires before the HUD reads the request
+        rejected(Some(&tx)); // queue still full
+        let stale = rx.try_recv().unwrap();
+        assert!(stale.until_stop.is_cancelled());
+        assert!(stale.displayed.send(()).is_err());
+        drop(rx);
+        rejected(Some(&tx));
     }
 
     #[test]
@@ -581,7 +635,7 @@ mod tests {
         let mut line = String::new();
         BufReader::new(ready).read_line(&mut line).unwrap();
         assert_eq!(line.trim(), number.to_string());
-        Some((server, display))
+        Some((server, format!("unix/:{number}.0")))
     }
 
     #[test]
@@ -597,6 +651,14 @@ mod tests {
         let Some((_server, display)) = start_xvfb() else {
             return;
         };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<SuppressVoice>(1);
+        assert!(register_voice_display(tx));
+        let hud = thread::spawn(move || {
+            for _ in 0..2 {
+                let request = rx.blocking_recv().unwrap();
+                request.displayed.send(()).unwrap();
+            }
+        });
         let dir = tempfile::tempdir().unwrap();
         for with_audio in [false, true] {
             let tap = with_audio.then(AudioTap::new);
@@ -655,5 +717,6 @@ mod tests {
                 assert!((video - duration(1)).abs() <= 0.4, "{info}");
             }
         }
+        hud.join().unwrap();
     }
 }

@@ -1,6 +1,7 @@
 //! Atomic non-destructive config persistence for runtime settings.
 use super::{
-    AppConfig, ModelEdit, ProviderConfig, RecordingSettings, RoleRoute, credentials, looks_secret,
+    AppConfig, BlockedRegion, ModelEdit, ProviderConfig, RecordingSettings, RoleRoute, credentials,
+    looks_secret,
 };
 use crate::daemon::{RuntimeSettings, RuntimeSettingsPatch};
 use std::{fs, io, path::Path};
@@ -24,11 +25,132 @@ fn field(
         serde_json::Value::Bool(b) => Value::from(b),
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
-    if let Some(old) = table.get(key).and_then(Item::as_value) {
+    if let Some(old) = table.get_mut(key).and_then(Item::as_value_mut) {
         *new.decor_mut() = old.decor().clone();
+        *old = new;
+    } else {
+        table.insert(key, Item::Value(new));
     }
-    table.insert(key, Item::Value(new));
     Ok(())
+}
+
+fn source_or_empty(path: &Path) -> io::Result<String> {
+    match super::read_source(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        other => other,
+    }
+}
+
+fn read_document(path: &Path, allow_profiles: bool) -> io::Result<(DocumentMut, AppConfig)> {
+    let source = source_or_empty(path)?;
+    if !allow_profiles && !super::is_v1(&source.parse().map_err(|_| io::ErrorKind::InvalidData)?) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Run `deskdive config migrate --preview` before editing legacy configuration",
+        ));
+    }
+    super::migrate::parse(&source, false)
+        .map(|(doc, config, _)| (doc, config))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+pub enum BoundaryEdit {
+    BlockApp(String),
+    UnblockApp(String),
+    PrivateApp(String),
+    BlockRegion(BlockedRegion),
+    UnblockRegion(BlockedRegion),
+}
+
+fn region_value(r: &BlockedRegion) -> Value {
+    let mut table = InlineTable::new();
+    table.insert("display", r.display.clone().into());
+    for (key, n) in [
+        ("x", r.x),
+        ("y", r.y),
+        ("width", r.width),
+        ("height", r.height),
+    ] {
+        table.insert(key, i64::from(n).into());
+    }
+    Value::InlineTable(table)
+}
+
+/// Edit only the requested list under the same lock as migration and settings.
+pub fn edit_boundary(path: &Path, edit: BoundaryEdit) -> Result<bool, crate::models::ModelError> {
+    use BoundaryEdit::*;
+    use credentials::io_error;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(io_error)?;
+    }
+    let _guard = credentials::lock(path).map_err(io_error)?;
+    let source = source_or_empty(path).map_err(io_error)?;
+    let (mut doc, app, _) = super::migrate::parse(&source, false)?;
+    let remove = matches!(edit, UnblockApp(_) | UnblockRegion(_));
+    let boundaries = app.boundaries;
+    let (key, value, indices) = match &edit {
+        BlockApp(id) | UnblockApp(id) | PrivateApp(id) => {
+            let (key, apps) = if matches!(edit, PrivateApp(_)) {
+                ("private_apps", &boundaries.private_apps)
+            } else {
+                ("blocked_apps", &boundaries.blocked_apps)
+            };
+            super::policy::validate_app_id(id)?;
+            (key, Value::from(id.as_str()), matches_in(apps, id))
+        }
+        BlockRegion(r) | UnblockRegion(r) => {
+            r.validate()?;
+            (
+                "blocked_regions",
+                region_value(r),
+                matches_in(&boundaries.blocked_regions, r),
+            )
+        }
+    };
+    if (remove && indices.is_empty()) || (!remove && !indices.is_empty()) {
+        return Ok(false);
+    }
+    let table = doc
+        .entry("boundaries")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(|| super::invalid("Invalid boundaries"))?;
+    let item = table
+        .entry(key)
+        .or_insert(toml_edit::value(toml_edit::Array::new()));
+    if let Some(tables) = item.as_array_of_tables_mut() {
+        if remove {
+            for index in indices {
+                tables.remove(index);
+            }
+        } else {
+            tables.push(value.as_inline_table().unwrap().clone().into_table());
+        }
+    } else {
+        let array = item
+            .as_array_mut()
+            .ok_or_else(|| super::invalid("Expected a boundary list"))?;
+        if remove {
+            for index in indices {
+                array.remove(index);
+            }
+        } else {
+            array.push(value);
+        }
+    }
+    let output = doc.to_string();
+    AppConfig::from_toml_str(&output)?;
+    credentials::replace(path, output.as_bytes()).map_err(io_error)?;
+    Ok(true)
+}
+
+fn matches_in<T: PartialEq>(values: &[T], item: &T) -> Vec<usize> {
+    values
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(i, v)| (v == item).then_some(i))
+        .collect()
 }
 
 /// Lock the read/modify/rename sequence using the same lock as config migration.
@@ -52,21 +174,9 @@ pub fn save_runtime_settings_patch(path: &Path, p: &RuntimeSettingsPatch) -> io:
         fs::create_dir_all(dir)?;
     }
     let _guard = credentials::lock(path)?;
-    let source = match fs::read_to_string(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => "version = 1\n[routing]\n".into(),
-        other => other?,
-    };
-    let mut doc = source
-        .parse::<DocumentMut>()
-        .map_err(|_| io::ErrorKind::InvalidData)?;
-    if super::is_v1(&doc) {
-        AppConfig::from_toml_str(&source).map_err(|_| io::ErrorKind::InvalidData)?;
-    } else {
-        doc = super::migrate::migrate_document(&source, doc)
-            .map_err(|_| io::ErrorKind::InvalidData)?;
-    }
+    let (mut doc, _) = read_document(path, true)?;
     if let Some(mode) = p.mode {
-        field(&mut doc, "control", "execution_mode", mode)?;
+        field(&mut doc, "control", "task_kind", mode)?;
     }
     if let Some(pacing) = p.pacing {
         field(&mut doc, "control", "pacing", pacing)?;
@@ -86,9 +196,17 @@ pub fn save_runtime_settings_patch(path: &Path, p: &RuntimeSettingsPatch) -> io:
     if let Some(style) = p.hud_style {
         field(&mut doc, "ui", "hud_style", style)?;
     }
+    save_document(path, doc, io::ErrorKind::InvalidData).map(drop)
+}
+
+// Edit only requested fields, preserving the original spelling and comments of
+// session-only settings, including alias phrases normalized by the runtime.
+fn save_document(path: &Path, doc: DocumentMut, kind: io::ErrorKind) -> io::Result<AppConfig> {
+    let invalid = |e: crate::models::ModelError| io::Error::new(kind, e.to_string());
     let output = doc.to_string();
-    AppConfig::from_toml_str(&output).map_err(|_| io::ErrorKind::InvalidData)?;
-    credentials::replace(path, output.as_bytes())
+    let updated = AppConfig::from_toml_str(&output).map_err(invalid)?;
+    credentials::replace(path, output.as_bytes())?;
+    Ok(updated)
 }
 
 fn valid_provider_name(name: &str) -> bool {
@@ -140,30 +258,40 @@ fn sync_provider_table(target: &mut dyn TableLike, provider: &ProviderConfig) ->
     let parsed = serialized
         .parse::<DocumentMut>()
         .map_err(|_| io::ErrorKind::InvalidData)?;
-    let src = parsed.as_table();
-    let stale: Vec<String> = target
-        .iter()
-        .map(|(k, _)| k.to_owned())
-        .filter(|k| !src.contains_key(k))
-        .collect();
+    sync_provider_fields(target, parsed.into_table());
+    Ok(())
+}
+
+fn sync_provider_fields(target: &mut dyn TableLike, mut fields: Table) {
+    let mut stale = Vec::new();
+    for (key, old) in target.iter_mut() {
+        // Provider and cache keys are lowercase. PublicHttpHeaders normalizes names
+        // on input, so keep the operator's spelling and comments on matching keys.
+        let Some(next) = fields.remove(&key.get().to_ascii_lowercase()) else {
+            stale.push(key.get().to_owned());
+            continue;
+        };
+        match (old.as_table_like_mut(), next) {
+            (Some(table), Item::Table(nested)) => sync_provider_fields(table, nested),
+            (_, mut next) => {
+                if let (Some(before), Some(after)) = (old.as_value(), next.as_value_mut()) {
+                    if (before.is_str() && before.as_str() == after.as_str())
+                        || (before.is_integer() && before.as_integer() == after.as_integer())
+                    {
+                        continue;
+                    }
+                    *after.decor_mut() = before.decor().clone();
+                }
+                *old = next;
+            }
+        }
+    }
     for key in stale {
         target.remove(&key);
     }
-    for (key, item) in src.iter() {
-        if let Some(new_val) = item.as_value() {
-            let mut cloned = new_val.clone();
-            if let Some(old_val) = target.get(key).and_then(Item::as_value) {
-                if old_val.as_str().is_some() && old_val.as_str() == new_val.as_str() {
-                    continue;
-                }
-                *cloned.decor_mut() = old_val.decor().clone();
-            }
-            target.insert(key, Item::Value(cloned));
-        } else {
-            target.insert(key, item.clone());
-        }
+    for (key, item) in fields {
+        target.insert(&key, item);
     }
-    Ok(())
 }
 
 /// Apply one validated provider or role-binding edit atomically without rewriting
@@ -173,22 +301,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
         fs::create_dir_all(dir)?;
     }
     let _guard = credentials::lock(path)?;
-    let source = match fs::read_to_string(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => "version = 1\n[routing]\n".into(),
-        other => other?,
-    };
-    let mut doc = source
-        .parse::<DocumentMut>()
-        .map_err(|_| io::ErrorKind::InvalidData)?;
-    if !super::is_v1(&doc) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Run `deskdive config migrate --preview` before editing legacy configuration",
-        ));
-    }
-    let current = AppConfig::from_toml_str(&source)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-
+    let (mut doc, current) = read_document(path, false)?;
     match edit {
         ModelEdit::Add { name, provider } => {
             if !valid_provider_name(&name) {
@@ -215,8 +328,15 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
         ModelEdit::Edit {
             original,
             name,
-            provider,
+            mut provider,
         } => {
+            // Only Gemini Live uses the voice. Other Gemini protocols reject it, the rest ignore it.
+            if crate::models::Catalog::builtin()
+                .resolve_protocol(&provider)
+                .is_ok_and(|protocol| protocol != crate::models::WireProtocol::GeminiLive)
+            {
+                provider.voice = None;
+            }
             if !current.providers.contains_key(&original) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -311,11 +431,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
         }
     }
 
-    let output = doc.to_string();
-    let updated = AppConfig::from_toml_str(&output)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    credentials::replace(path, output.as_bytes())?;
-    Ok(updated)
+    save_document(path, doc, io::ErrorKind::InvalidInput)
 }
 
 /// Persist operator recording settings without rewriting untouched sections or comments.
@@ -324,21 +440,7 @@ pub fn save_recording_settings(path: &Path, settings: &RecordingSettings) -> io:
         fs::create_dir_all(dir)?;
     }
     let _guard = credentials::lock(path)?;
-    let source = match fs::read_to_string(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => "version = 1\n[routing]\n".into(),
-        other => other?,
-    };
-    let mut doc = source
-        .parse::<DocumentMut>()
-        .map_err(|_| io::ErrorKind::InvalidData)?;
-    if !super::is_v1(&doc) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Run `deskdive config migrate --preview` before editing legacy configuration",
-        ));
-    }
-    AppConfig::from_toml_str(&source)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let (mut doc, _) = read_document(path, false)?;
     let table = doc
         .entry("recording")
         .or_insert(Item::Table(Table::new()))
@@ -376,16 +478,71 @@ pub fn save_recording_settings(path: &Path, settings: &RecordingSettings) -> io:
             table.remove("max_disk_mb");
         }
     }
-    let output = doc.to_string();
-    let updated = AppConfig::from_toml_str(&output)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    credentials::replace(path, output.as_bytes())?;
-    Ok(updated)
+    save_document(path, doc, io::ErrorKind::InvalidInput)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_settings_survive_edits_and_migration_without_rewriting_private_phrases() {
+        let source = r#"version = 1
+[routing]
+prompt_target = "agent_shell"
+[shell]
+selected = "work"
+timeout_secs = 60
+[shells.work]
+kind = "codex"
+desktop = "required"
+[aliases.apps.editor]
+macos = "com.microsoft.VSCode"
+linux = "code"
+[aliases.phrases]
+"Open editor" = { launch_app = "editor" } # keep this phrase
+"show docs" = { open_url = "https://example.org/docs" }
+[ui]
+voice_transcript = true
+native_ocr = true
+[screenshots]
+macos_stream_idle_secs = 3
+[uplinks]
+"#;
+        let app = AppConfig::from_toml_str(source).unwrap();
+        assert_eq!(app.routing.iter().count(), 5);
+        assert!(app.ui.voice_transcript && app.ui.native_ocr);
+        assert_eq!(app.screenshots.macos_stream_idle_secs, 3);
+        assert_eq!(
+            AppConfig::from_toml_str(&toml::to_string(&app).unwrap()).unwrap(),
+            app
+        );
+        let migrated = crate::config::migrate::preview_legacy_toml(source).unwrap();
+        assert!(!migrated.toml.contains("uplinks"));
+        assert_eq!(AppConfig::from_toml_str(&migrated.toml).unwrap(), app);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, source).unwrap();
+        save_runtime_settings_patch(
+            &path,
+            &RuntimeSettingsPatch {
+                motion_trail: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.contains(r#""Open editor" = { launch_app = "editor" } # keep this phrase"#));
+        assert!(!after.contains("uplinks"));
+        let mut updated = AppConfig::from_file(&path).unwrap();
+        assert!(updated.ui.motion_trail);
+        updated.ui.motion_trail = false;
+        assert_eq!(updated, app);
+        let bad = format!("{source}old = {{ program = 'agent' }}\n");
+        fs::write(&path, &bad).unwrap();
+        assert!(save_recording_settings(&path, &RecordingSettings::default()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    }
 
     #[test]
     fn model_edits_preserve_comments_update_bindings_and_reject_legacy() {
@@ -519,7 +676,7 @@ mod tests {
             save_runtime_settings_patch(
                 &path,
                 &RuntimeSettingsPatch {
-                    mode: Some(crate::control::ExecutionMode::Guide),
+                    mode: Some(crate::control::TaskKind::Guide),
                     ..Default::default()
                 },
             )
@@ -527,10 +684,7 @@ mod tests {
             let actual = AppConfig::from_file(&path).unwrap();
             assert_eq!(actual.routing, original.routing);
             assert_eq!(actual.providers, original.providers);
-            assert_eq!(
-                actual.control.execution_mode,
-                crate::control::ExecutionMode::Guide
-            );
+            assert_eq!(actual.control.task_kind, crate::control::TaskKind::Guide);
             let saved = fs::read_to_string(&path).unwrap();
             for line in source.lines().filter(|s| s.contains('#')) {
                 assert!(saved.contains(&line.replace("adapter", "kind")), "{saved}");

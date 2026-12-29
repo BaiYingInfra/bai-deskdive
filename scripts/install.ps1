@@ -10,7 +10,11 @@ $base = if ($env:DESKDIVE_BASE_URL) {
     "$repo/releases/download/$version"
 }
 $bin = if ($env:DESKDIVE_INSTALL_DIR) {
-    $env:DESKDIVE_INSTALL_DIR
+    if ([IO.Path]::IsPathRooted($env:DESKDIVE_INSTALL_DIR)) {
+        $env:DESKDIVE_INSTALL_DIR
+    } else {
+        [IO.Path]::Combine($ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath, $env:DESKDIVE_INSTALL_DIR)
+    }
 } else {
     Join-Path $env:LOCALAPPDATA 'DeskDive\bin'
 }

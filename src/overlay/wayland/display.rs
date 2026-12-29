@@ -23,6 +23,7 @@ pub(super) struct State {
     pub globals: Vec<Global>,
     pub outputs: Vec<Output>,
     pub pointer: super::pointer::Pointer,
+    pub keyboard: super::keyboard::Keyboard,
     pub outputs_changed: bool,
     pub closed: bool,
     synced: bool,

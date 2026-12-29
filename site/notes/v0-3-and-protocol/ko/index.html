@@ -5,46 +5,46 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DeskDive v0.3.0 변경 사항 및 향후 아키텍처 메모 | DeskDive</title>
   <meta name="description" content="DeskDive v0.3.0 변경 내역, 현재 턴 기반 HTTP 한계와 스트리밍 프로토콜 관찰, 로컬 전송·Confirm 마찰 완화·개입 속도 실험 계획 정리.">
-  <link rel="canonical" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/ko/">
-  <link rel="alternate" hreflang="en" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/">
-  <link rel="alternate" hreflang="zh-CN" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/zh-cn/">
-  <link rel="alternate" hreflang="ja" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/ja/">
-  <link rel="alternate" hreflang="ko" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/ko/">
-  <link rel="alternate" hreflang="es" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/es/">
-  <link rel="alternate" hreflang="pt-BR" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/pt-br/">
-  <link rel="alternate" hreflang="x-default" href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/">
-  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="canonical" href="https://deskdive.dev/notes/v0-3-and-protocol/ko/">
+  <link rel="alternate" hreflang="en" href="https://deskdive.dev/notes/v0-3-and-protocol/">
+  <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/notes/v0-3-and-protocol/zh-cn/">
+  <link rel="alternate" hreflang="ja" href="https://deskdive.dev/notes/v0-3-and-protocol/ja/">
+  <link rel="alternate" hreflang="ko" href="https://deskdive.dev/notes/v0-3-and-protocol/ko/">
+  <link rel="alternate" hreflang="es" href="https://deskdive.dev/notes/v0-3-and-protocol/es/">
+  <link rel="alternate" hreflang="pt-BR" href="https://deskdive.dev/notes/v0-3-and-protocol/pt-br/">
+  <link rel="alternate" hreflang="x-default" href="https://deskdive.dev/notes/v0-3-and-protocol/">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
   <link rel="stylesheet" href="../../../styles.css">
 
   <meta property="og:title" content="DeskDive v0.3.0 변경 사항 및 향후 아키텍처 메모">
   <meta property="og:description" content="v0.3.0 변경 내역, 현재 아키텍처 경계 및 프로토콜 실험 방향 정리.">
   <meta property="og:type" content="article">
-  <meta property="og:url" content="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/ko/">
-  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:url" content="https://deskdive.dev/notes/v0-3-and-protocol/ko/">
+  <meta property="og:image" content="https://deskdive.dev/assets/og.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="DeskDive v0.3.0 변경 사항 및 향후 아키텍처 메모">
   <meta name="twitter:description" content="v0.3.0 변경 사항, 프로토콜 한계 및 향후 실험 방향.">
-  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
 
   <script type="application/ld+json">
   {
-    "@context": "https://schema.org",
-    "@type": "TechArticle",
-    "headline": "DeskDive v0.3.0 변경 사항 및 향후 아키텍처 메모",
-    "inLanguage": "ko",
-    "datePublished": "2026-12-17",
-    "dateModified": "2026-12-17",
-    "mainEntityOfPage": "https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/ko/",
-    "image": "https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png",
-    "author": {
-      "@type": "Person",
-      "name": "lymvista"
-    },
-    "description": "DeskDive v0.3.0 변경 내역, 현재 턴 기반 HTTP 구조의 타협점과 향후 프로토콜 실험 계획."
-  }
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "DeskDive v0.3.0 변경 사항 및 향후 아키텍처 메모",
+  "inLanguage": "ko",
+  "datePublished": "2026-12-17",
+  "dateModified": "2026-12-17",
+  "mainEntityOfPage": "https://deskdive.dev/notes/v0-3-and-protocol/ko/",
+  "image": "https://deskdive.dev/assets/og.png",
+  "author": {
+    "@type": "Person",
+    "name": "lymvista"
+  },
+  "description": "DeskDive v0.3.0 변경 내역, 현재 턴 기반 HTTP 구조의 타협점과 향후 프로토콜 실험 계획."
+}
   </script>
 </head>
 <body>

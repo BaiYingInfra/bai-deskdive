@@ -6,7 +6,6 @@ pub(in crate::models) const WINDOW: usize = 8 * 16_000;
 pub(in crate::models) fn payload(previous: &[i16], current: &[i16]) -> Vec<u8> {
     let mut bytes = vec![0; WINDOW * 2];
     for (dest, sample) in bytes
-        .as_mut_slice()
         .as_chunks_mut::<2>()
         .0
         .iter_mut()

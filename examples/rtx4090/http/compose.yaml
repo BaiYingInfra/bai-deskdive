@@ -1,0 +1,86 @@
+# Reproducible single-RTX-4090 (24 GB VRAM) local HTTP streaming stack.
+# Runs four resident loopback services concurrently within 23.1 GiB free VRAM:
+#   - OpenAI-compatible VLM (:8001)
+#   - OpenAI-compatible STT (:8002)
+#   - OpenAI-compatible streaming 24 kHz PCM16 TTS (:8003)
+#   - Holo-3.1 / Holo2 grounding server (:8004) using engine/grounder/serve.py
+#
+# Pin image digests and local model paths before offline replay.
+services:
+  vlm:
+    image: vllm/vllm-openai@${VLLM_IMAGE_DIGEST:?pin image digest sha256:... before offline replay}
+    container_name: deskdive-rtx4090-vlm
+    network_mode: host
+    restart: unless-stopped
+    gpus: all
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+    volumes:
+      - "${HF_HOME:-~/.cache/huggingface}:/root/.cache/huggingface:ro"
+    command:
+      - "--model"
+      - "${VLM_MODEL_PATH:-LiquidAI/LFM3-VL-2B}"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8001"
+      - "--max-model-len"
+      - "8192"
+      - "--gpu-memory-utilization"
+      - "0.45"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8001/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  stt:
+    image: fedirz/faster-whisper-server@${STT_IMAGE_DIGEST:?pin image digest sha256:... before offline replay}
+    container_name: deskdive-rtx4090-stt
+    network_mode: host
+    restart: unless-stopped
+    gpus: all
+    environment:
+      HF_HUB_OFFLINE: "1"
+      UVICORN_HOST: "127.0.0.1"
+      UVICORN_PORT: "8002"
+      WHISPER__MODEL: "${STT_MODEL_ID:-Systran/faster-whisper-small}"
+    volumes:
+      - "${HF_HOME:-~/.cache/huggingface}:/root/.cache/huggingface:ro"
+
+  tts:
+    image: ghcr.io/remsky/kokoro-fastapi-gpu@${TTS_IMAGE_DIGEST:?pin image digest sha256:... before offline replay}
+    container_name: deskdive-rtx4090-tts
+    network_mode: host
+    restart: unless-stopped
+    gpus: all
+    environment:
+      HF_HUB_OFFLINE: "1"
+      HOST: "127.0.0.1"
+      PORT: "8003"
+    volumes:
+      - "${HF_HOME:-~/.cache/huggingface}:/root/.cache/huggingface:ro"
+
+  grounder:
+    image: vllm/vllm-openai@${VLLM_IMAGE_DIGEST:?pin image digest sha256:... before offline replay}
+    container_name: deskdive-rtx4090-grounder
+    network_mode: host
+    restart: unless-stopped
+    gpus: all
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+    volumes:
+      - "${HF_HOME:-~/.cache/huggingface}:/root/.cache/huggingface:ro"
+      - "../../../engine/grounder:/app/grounder:ro"
+    entrypoint:
+      - "python3"
+      - "/app/grounder/serve.py"
+    command:
+      - "--model"
+      - "${GROUNDER_MODEL_PATH:-Hcompany/Holo-3.1-0.8B}"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8004"

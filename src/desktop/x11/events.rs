@@ -5,6 +5,7 @@ use tokio::io::unix::AsyncFd;
 use x11rb::protocol::{
     Event,
     xinput::{self, ConnectionExt as _, Device, DeviceType, EventMask, XIEventMask as Mask},
+    xkb::{self, ConnectionExt as _},
 };
 
 use super::*;
@@ -16,11 +17,17 @@ pub(crate) const PILL_ATOM: &[u8] = b"_DESKDIVE_PILL";
 pub struct XInputSources {
     synthetic: Vec<u16>,
     pointers: Vec<u16>,
+    keyboards: Vec<u16>,
 }
 
 impl XInputSources {
     pub fn from_devices(devices: &[xinput::XIDeviceInfo]) -> Self {
         Self {
+            keyboards: devices
+                .iter()
+                .filter(|d| d.enabled && d.type_ == DeviceType::SLAVE_KEYBOARD)
+                .map(|d| d.deviceid)
+                .collect(),
             pointers: devices
                 .iter()
                 .filter(|d| d.enabled && d.type_ == DeviceType::SLAVE_POINTER)
@@ -46,7 +53,7 @@ impl XInputSources {
         }
     }
 
-    // Unknown sources still cause takeover, but cannot authorize a review.
+    // Unknown sources can interrupt control but cannot verify a local resume.
     pub fn physical_pointer(&self, sourceid: u16) -> bool {
         self.pointers.contains(&sourceid) && self.classify(sourceid) == InputSource::Physical
     }
@@ -59,18 +66,90 @@ impl XInputSources {
         }
     }
 
-    pub(crate) fn query(conn: &RustConnection) -> XResult<Self> {
+    fn verify_version(conn: &RustConnection) -> XResult<()> {
         let version = conn.xinput_xi_query_version(2, 1)?.reply()?;
         if (version.major_version, version.minor_version) < (2, 1) {
             return Err("XI 2.1".into());
         }
+        Ok(())
+    }
+
+    fn can_monitor(&self) -> bool {
+        self.keyboards.iter().any(|id| !self.synthetic.contains(id))
+            && self.pointers.iter().any(|&id| self.physical_pointer(id))
+    }
+
+    pub(crate) fn watch(conn: &RustConnection, root: Window) -> XResult<Self> {
+        Self::verify_version(conn)?;
+        // Subscribe before taking the snapshot: slave IDs can be reused.
+        conn.xinput_xi_select_events(
+            root,
+            &[EventMask {
+                deviceid: Device::ALL.into(),
+                mask: vec![Mask::HIERARCHY],
+            }],
+        )?
+        .check()?;
         Self::devices(conn)
     }
 
-    pub(crate) fn devices(conn: &RustConnection) -> XResult<Self> {
+    pub(crate) fn hierarchy_changed(&mut self, conn: &RustConnection) -> XResult<()> {
+        *self = Self::devices(conn)?;
+        Ok(())
+    }
+
+    fn devices(conn: &RustConnection) -> XResult<Self> {
         Ok(Self::from_devices(
             &conn.xinput_xi_query_device(Device::ALL)?.reply()?.infos,
         ))
+    }
+}
+
+#[derive(Default)]
+struct Hotkeys {
+    escape: u8,
+    f8: Option<u8>,
+    physical: PhysicalF8,
+    // The matching up can arrive after a layout change or from a different
+    // master. Only the original slave and keycode can end this hold.
+    down: Option<(u16, u32)>,
+}
+
+impl Hotkeys {
+    fn key(
+        &mut self,
+        sources: &XInputSources,
+        e: &xinput::RawKeyPressEvent,
+        pressed: bool,
+    ) -> Option<InputKind> {
+        let repeat = e.flags.contains(xinput::KeyEventFlags::KEY_REPEAT);
+        let id = (e.sourceid, e.detail);
+        let source = sources.classify(e.sourceid);
+        if sources.keyboards.contains(&e.sourceid)
+            && source == InputSource::Physical
+            && (self.down == Some(id) || self.f8.map(u32::from) == Some(e.detail))
+        {
+            if !pressed && self.down != Some(id) {
+                return None;
+            }
+            let edge = self.physical.edge(source, pressed, repeat)?;
+            self.down = pressed.then_some(id);
+            return Some(edge);
+        }
+        // Report activity and preserve XI provenance without collecting text.
+        // Unknown devices can interrupt automation but cannot start a cue.
+        if repeat {
+            return None;
+        }
+        let key = if e.detail == u32::from(self.escape) {
+            "Escape"
+        } else {
+            "Key"
+        };
+        Some(InputKind::Key {
+            key: key.into(),
+            pressed,
+        })
     }
 }
 
@@ -78,42 +157,68 @@ struct Subscription {
     conn: RustConnection,
     root: Window,
     sources: XInputSources,
-    escape: u8,
+    xkb: bool,
+    layout: keyboard::LayoutState,
+    keys: Hotkeys,
     pill_atom: u32,
 }
 
 impl Subscription {
     fn open() -> XResult<Self> {
-        let (conn, screen) = x11rb::connect(None)?;
+        let (conn, screen) = session::connect_x11()?;
         let root = conn.setup().roots[screen].root;
-        let sources = XInputSources::query(&conn)?;
-        let escape = keyboard::escape(&conn)?;
+        let sources = XInputSources::watch(&conn, root)?;
+        if !sources.can_monitor() {
+            return Err("XI2 needs a keyboard and pointer independent of XTEST".into());
+        }
+        let xkb = keyboard::enable_xkb(&conn);
+        if xkb {
+            let group = xkb::StatePart::GROUP_STATE;
+            conn.xkb_select_events(
+                xkb::ID::USE_CORE_KBD.into(),
+                xkb::EventType::default(),
+                xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::MAP_NOTIFY,
+                xkb::MapPart::KEY_SYMS,
+                xkb::MapPart::KEY_SYMS,
+                &xkb::SelectEventsAux {
+                    state_notify: Some(xkb::SelectEventsAuxStateNotify {
+                        affect_state: group,
+                        state_details: group,
+                    }),
+                    ..Default::default()
+                },
+            )?
+            .check()?;
+        }
+        let layout = keyboard::LayoutState::read(&conn, xkb)?;
+        let escape = layout.escape;
+        let f8 = layout.f8;
         let pill_atom = conn.intern_atom(false, PILL_ATOM)?.reply()?.atom;
         conn.xinput_xi_select_events(
             root,
-            &[
-                EventMask {
-                    deviceid: Device::ALL_MASTER.into(),
-                    mask: vec![
-                        Mask::RAW_MOTION
-                            | Mask::RAW_BUTTON_PRESS
-                            | Mask::RAW_BUTTON_RELEASE
-                            | Mask::RAW_KEY_PRESS
-                            | Mask::RAW_KEY_RELEASE,
-                    ],
-                },
-                EventMask {
-                    deviceid: Device::ALL.into(),
-                    mask: vec![Mask::HIERARCHY],
-                },
-            ],
+            &[EventMask {
+                deviceid: Device::ALL_MASTER.into(),
+                mask: vec![
+                    Mask::RAW_MOTION
+                        | Mask::RAW_BUTTON_PRESS
+                        | Mask::RAW_BUTTON_RELEASE
+                        | Mask::RAW_KEY_PRESS
+                        | Mask::RAW_KEY_RELEASE,
+                ],
+            }],
         )?
         .check()?;
         Ok(Self {
             conn,
             root,
             sources,
-            escape,
+            xkb,
+            layout,
+            keys: Hotkeys {
+                escape,
+                f8,
+                ..Default::default()
+            },
             pill_atom,
         })
     }
@@ -133,38 +238,24 @@ impl Subscription {
     }
 
     fn convert(&mut self, event: Event) -> XResult<Option<InputEvent>> {
+        let at = Instant::now();
         let pressed = matches!(
             &event,
             Event::XinputRawButtonPress(_) | Event::XinputRawKeyPress(_)
         );
         let (sourceid, server_ms, kind) = match event {
             Event::XinputHierarchy(_) => {
-                self.sources = XInputSources::devices(&self.conn)?;
-                return Ok(None);
-            }
-            Event::MappingNotify(_) => {
-                self.escape = keyboard::escape(&self.conn)?;
+                self.sources.hierarchy_changed(&self.conn)?;
+                if !self.sources.can_monitor() {
+                    return Err("XI2 input monitor lost its keyboard or pointer".into());
+                }
                 return Ok(None);
             }
             Event::XinputRawKeyPress(e) | Event::XinputRawKeyRelease(e) => {
-                // Holding Escape must not count as multiple emergency taps.
-                if pressed && e.flags.contains(xinput::KeyEventFlags::KEY_REPEAT) {
+                let Some(kind) = self.keys.key(&self.sources, &e, pressed) else {
                     return Ok(None);
-                }
-                // Report key activity without collecting text from other apps.
-                let key = if e.detail == u32::from(self.escape) {
-                    "Escape"
-                } else {
-                    "Key"
                 };
-                (
-                    e.sourceid,
-                    e.time,
-                    InputKind::Key {
-                        key: key.into(),
-                        pressed,
-                    },
-                )
+                (e.sourceid, e.time, kind)
             }
             Event::XinputRawMotion(e) => {
                 let (dx, dy) =
@@ -196,15 +287,38 @@ impl Subscription {
         };
         Ok(Some(InputEvent {
             source: self.sources.classify(sourceid),
-            at: Instant::now(),
+            at,
             server_time_ms: Some(server_ms),
             kind,
         }))
     }
 
-    async fn next(&mut self, fd: &AsyncFd<OwnedFd>) -> XResult<InputEvent> {
+    async fn next(&mut self, fd: &AsyncFd<OwnedFd>, desktop: &X11Desktop) -> XResult<InputEvent> {
         loop {
             while let Some(e) = self.conn.poll_for_event()? {
+                // SendEvent has no device provenance. Server-generated
+                // XTEST events carry their own slave ID.
+                if e.sent_event() {
+                    continue;
+                }
+                if matches!(
+                    &e,
+                    Event::XkbNewKeyboardNotify(_)
+                        | Event::XkbMapNotify(_)
+                        | Event::XkbStateNotify(_)
+                ) || matches!(&e, Event::MappingNotify(m) if m.request == xproto::Mapping::KEYBOARD)
+                {
+                    let next = keyboard::LayoutState::read(&self.conn, self.xkb)?;
+                    if self.layout.changed(&next) {
+                        if !desktop.core.held().is_empty() {
+                            desktop.release_all_inputs().await?;
+                        }
+                        self.keys.escape = next.escape;
+                        self.keys.f8 = next.f8;
+                        self.layout = next;
+                    }
+                    continue;
+                }
                 if let Some(event) = self.convert(e)? {
                     return Ok(event);
                 }
@@ -229,7 +343,15 @@ fn displacement(mask: u32, values: &[xinput::Fp3232]) -> (f64, f64) {
     (axis(1), axis(2))
 }
 
-pub(super) fn subscribe() -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+// Exercise the same raw-event registration and Escape mapping as events().
+// Extension presence by itself does not establish either capability.
+pub(super) fn probe() -> XResult<()> {
+    Subscription::open().map(drop)
+}
+
+pub(super) fn subscribe(
+    desktop: X11Desktop,
+) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
     // Install the XI selection before returning, even if the caller applies an
     // action before its first poll. Dropping the stream closes the connection.
     let sub = match Subscription::open() {
@@ -241,8 +363,8 @@ pub(super) fn subscribe() -> BoxStream<'static, Result<InputEvent, DesktopError>
         }
     };
     Box::pin(stream::try_unfold(
-        (sub, None),
-        |(mut sub, fd)| async move {
+        (sub, None, desktop),
+        |(mut sub, fd, desktop)| async move {
             let fd = match fd {
                 Some(fd) => fd,
                 None => {
@@ -256,8 +378,8 @@ pub(super) fn subscribe() -> BoxStream<'static, Result<InputEvent, DesktopError>
                     unsafe { AsyncFd::register(fd) }.map_err(backend)?
                 }
             };
-            let event = sub.next(&fd).await.map_err(backend)?;
-            Ok(Some((event, (sub, Some(fd)))))
+            let event = sub.next(&fd, &desktop).await.map_err(backend)?;
+            Ok(Some((event, (sub, Some(fd), desktop))))
         },
     ))
 }
@@ -265,16 +387,73 @@ pub(super) fn subscribe() -> BoxStream<'static, Result<InputEvent, DesktopError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_f8_tracks_the_original_slave_and_code_across_map_changes() {
+        let keyboard = |deviceid, name: &[u8]| xinput::XIDeviceInfo {
+            deviceid,
+            type_: DeviceType::SLAVE_KEYBOARD,
+            attachment: 3,
+            enabled: true,
+            name: name.to_vec(),
+            classes: vec![],
+        };
+        let sources = XInputSources::from_devices(&[
+            keyboard(5, b"Virtual core XTEST keyboard"),
+            keyboard(8, b"USB keyboard"),
+            keyboard(9, b"Second keyboard"),
+        ]);
+        let mut keys = Hotkeys {
+            f8: Some(74),
+            ..Default::default()
+        };
+        let raw = |sourceid, detail, repeat| xinput::RawKeyPressEvent {
+            sourceid,
+            detail,
+            flags: if repeat {
+                xinput::KeyEventFlags::KEY_REPEAT
+            } else {
+                Default::default()
+            },
+            ..Default::default()
+        };
+        let f8 = |pressed| {
+            Some(InputKind::Key {
+                key: "F8".into(),
+                pressed,
+            })
+        };
+        assert_eq!(sources.classify(5), InputSource::Synthetic);
+        for source in [5, 99] {
+            assert_ne!(keys.key(&sources, &raw(source, 74, false), true), f8(true));
+        }
+        assert_eq!(keys.key(&sources, &raw(8, 74, true), true), None);
+        assert_eq!(keys.key(&sources, &raw(8, 74, false), true), f8(true));
+        assert_eq!(keys.key(&sources, &raw(8, 74, false), true), None);
+        assert_eq!(keys.key(&sources, &raw(8, 74, true), false), None);
+        for source in [5, 9] {
+            assert_ne!(
+                keys.key(&sources, &raw(source, 74, false), false),
+                f8(false)
+            );
+        }
+        keys.f8 = Some(75);
+        assert_eq!(keys.key(&sources, &raw(8, 75, false), false), None);
+        assert_eq!(keys.key(&sources, &raw(8, 74, false), false), f8(false));
+        assert_ne!(keys.key(&sources, &raw(8, 74, false), true), f8(true));
+        assert_eq!(keys.key(&sources, &raw(8, 75, false), true), f8(true));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_drifting_server_never_moves_takeover_into_the_future() {
-        if std::env::var_os("DISPLAY").is_none() {
+        if session::x11_display().is_none() {
             return;
         }
         let mut subscription = Subscription::open().unwrap();
         for time in [42, 90_042, 90_392, u32::MAX - 100, 249] {
             let press = xinput::RawKeyPressEvent {
                 time,
-                detail: u32::from(subscription.escape),
+                detail: u32::from(subscription.keys.escape),
                 ..Default::default()
             };
             let event = subscription

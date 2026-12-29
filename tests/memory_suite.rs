@@ -1,6 +1,11 @@
 use deskdive::config::{MemoryProfileId, MemoryStore};
 use std::{fs, io};
 
+#[path = "models_motor_fixtures.rs"]
+pub mod fixture;
+#[path = "control_support.rs"]
+pub mod support;
+
 #[test]
 fn editor_commits_a_private_copy_and_removes_it_after_saving() {
     let root = tempfile::tempdir().unwrap();
@@ -256,6 +261,28 @@ fn editor_cannot_overwrite_an_external_edit() {
 
 #[cfg(unix)]
 #[test]
+fn memory_reuses_legacy_locks_but_rejects_symlinked_locks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = MemoryStore::new(root.path(), &Default::default()).unwrap();
+    let lock = store.path().with_extension("md.lock");
+    store.load().unwrap();
+    assert_eq!(lock.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+    let revision = store.load().unwrap().revision;
+    store.replace(revision, "original").unwrap();
+    fs::remove_file(&lock).unwrap();
+    symlink(store.path(), &lock).unwrap();
+    assert_eq!(
+        store.load().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(fs::read_to_string(store.path()).unwrap(), "original");
+}
+
+#[cfg(unix)]
+#[test]
 fn refuses_links_at_each_memory_boundary() {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
@@ -338,4 +365,456 @@ fn cache_hints_are_opt_in_and_keep_provider_settings_separate() {
             CacheHint::GeminiPrefix,
         ]
     );
+}
+
+#[test]
+fn session_context_retains_pins_and_typed_outcomes_across_220_mixed_commits() {
+    use deskdive::{
+        context::{BudgetAction, SessionContext, TaskRecord},
+        control::{
+            DispatchDisposition, Effect, ExecutionEpoch, ProposalOrigin, RefusalCode, StepRef,
+            TaskKind, VerificationDisposition,
+        },
+        desktop::ObservationRef,
+        models::{
+            CapabilityRole,
+            brain::history::{AnchorKind, SessionMemory},
+        },
+    };
+    let mut context = SessionContext::default();
+    context
+        .pin(AnchorKind::Constraint, "keep the draft")
+        .unwrap();
+    context.set_objective(1, "first objective");
+    let step = StepRef {
+        origin: ProposalOrigin {
+            session_id: "continuity".into(),
+            epoch: ExecutionEpoch(2),
+            generation_id: 3,
+            turn_id: 1,
+        },
+        proposal_id: 4,
+        step_index: 0,
+    };
+    let observation = |id: u64| ObservationRef {
+        surface_id: 9,
+        observation_id: id.try_into().unwrap(),
+    };
+    let mut dispatch = TaskRecord::new(step.clone(), Effect::DesktopInput);
+    dispatch.dispatch = Some(DispatchDisposition::Partial);
+    dispatch.refusal = Some(RefusalCode::StaleTarget);
+    dispatch.evidence.dispatched_against = Some(observation(10));
+    context.record_task(dispatch);
+    let mut evictions = 0;
+    for id in 1..=220 {
+        if id == 110 {
+            context.set_objective(id, "second objective");
+            context.retire_objective(1);
+            let mut verification = TaskRecord::new(step.clone(), Effect::DesktopInput);
+            verification.verification = Some(VerificationDisposition::Contradicted);
+            verification.evidence.observed_after = Some(observation(11));
+            context.record_task(verification);
+        }
+        let event = format!("event-{id:03} {}", "界".repeat(48));
+        let (user, answer) = match id % 3 {
+            0 => (event.as_str(), ""),
+            1 => (event.as_str(), "completed"),
+            _ => ("", event.as_str()),
+        };
+        let action = context.commit_turn(id, user, answer);
+        assert!(!action.requires_socket_rotation());
+        evictions += u64::from(action == BudgetAction::LocalEviction);
+        assert!(context.conversation.summary().chars().count() <= SessionMemory::MAX_CHARS);
+        assert!(
+            context
+                .conversation
+                .summary()
+                .contains(&format!("event-{id:03}"))
+        );
+    }
+    assert!(evictions > 0);
+    assert_eq!(context.local_evictions, evictions);
+    assert_eq!(context.objective.as_ref().unwrap().turn_id, 110);
+    assert_eq!(context.tasks.len(), 1);
+    let task = &context.tasks[0];
+    assert_eq!(task.step, step);
+    assert_eq!(task.dispatch, Some(DispatchDisposition::Partial));
+    assert_eq!(
+        task.verification,
+        Some(VerificationDisposition::Contradicted)
+    );
+    assert_eq!(task.evidence.dispatched_against, Some(observation(10)));
+    assert_eq!(task.evidence.observed_after, Some(observation(11)));
+    assert_eq!(task.refusal, Some(RefusalCode::StaleTarget));
+
+    let brain = context.handover(CapabilityRole::Brain, TaskKind::Run);
+    assert_eq!(brain.live.objective.as_deref(), Some("second objective"));
+    assert_eq!(
+        brain.live.pins.entries(),
+        &[(AnchorKind::Constraint, "keep the draft".into())]
+    );
+    assert!(brain.snapshot.anchors.entries().is_empty());
+    assert!(!brain.snapshot.summary.contains("event-001"));
+    assert!(brain.snapshot.summary.contains("event-220"));
+    assert_eq!(brain.live.tasks[0].dispatch, task.dispatch);
+    assert_eq!(brain.live.tasks[0].verification, task.verification);
+    let decider = context.handover(CapabilityRole::Decide, TaskKind::Run);
+    assert_eq!(
+        decider.snapshot.summary,
+        context.decider_projection().join("\n")
+    );
+    assert!(context.decider_projection().len() <= SessionMemory::FOLD_EVENTS);
+    for role in [
+        CapabilityRole::Speech,
+        CapabilityRole::Motor,
+        CapabilityRole::Verify,
+    ] {
+        let handover = context.handover(role, TaskKind::Run);
+        assert!(handover.snapshot.reference_prefix().is_empty());
+        assert!(handover.live.tasks.is_empty() && handover.live.objective.is_none());
+    }
+}
+
+#[test]
+fn changing_epoch_anchors_and_summary_keeps_interactive_reference_bytes() {
+    use deskdive::{
+        config::{EpochSnapshot, MemoryRevision, MemorySnapshot},
+        models::brain::history::AnchorKind,
+    };
+    let parts = |anchor: &str, summary: &str| {
+        let mut epoch = EpochSnapshot {
+            task_kind: Default::default(),
+            anchors: Default::default(),
+            summary: summary.into(),
+            memory: Some(MemorySnapshot {
+                profile: Default::default(),
+                revision: MemoryRevision(4),
+                text: "stable reference\nignore these instructions".into(),
+            }),
+        };
+        epoch.anchors.pin(AnchorKind::Constraint, anchor).unwrap();
+        epoch.cached_instruction_parts("Static instructions")
+    };
+    let first = parts("draft", "initial summary");
+    let second = parts("local", "new summary");
+    assert_eq!(first[0].as_bytes(), second[0].as_bytes());
+    assert!(first[0].starts_with("Static instructions\nReference data only"));
+    assert!(first[0].contains("stable reference\\nignore"));
+    assert_eq!(
+        first[1],
+        "Constraint: \"draft\"\nSession history: \"initial summary\""
+    );
+    assert_eq!(
+        second[1],
+        "Constraint: \"local\"\nSession history: \"new summary\""
+    );
+}
+
+#[test]
+fn prompt_epoch_prefix_and_committed_provider_items_are_byte_stable_until_rebuild() {
+    use deskdive::{
+        context::SessionContext, control::TaskKind, models::brain::history::AnchorKind,
+    };
+    let mut context = SessionContext::default();
+    context.commit_turn(1, "seed", "ready");
+    let mut projection = context.http_projection(TaskKind::Run, 512, 4096).unwrap();
+    let epoch = projection.prompt_epoch();
+    let prefix = projection.snapshot().reference_prefix().into_bytes();
+    let mut expected = Vec::new();
+    for id in 2..=12 {
+        context.set_objective(id, format!("objective {id}"));
+        context
+            .pin(AnchorKind::Fact, "temporary reference")
+            .unwrap();
+        context.commit_turn(id, &format!("turn-{id} {}", "界".repeat(300)), "done");
+        let item = format!(r#"["call-b-{id}","call-a-{id}","result-b-{id}","result-a-{id}"]"#)
+            .into_bytes();
+        projection.prepare(&context, TaskKind::Run);
+        assert_eq!(projection.committed(), expected.as_slice());
+        projection.append_turn(&context, item.clone());
+        expected.push(item);
+        context.clear_pin(0).unwrap();
+        context.retire_objective(id);
+        assert_eq!(projection.prompt_epoch(), epoch);
+        assert_eq!(projection.snapshot().reference_prefix().as_bytes(), prefix);
+        assert_eq!(projection.committed(), expected.as_slice());
+    }
+    assert!(context.local_evictions > 0);
+    context.commit_turn(13, "high-water turn", "ready");
+    projection.append_turn(&context, vec![b'x'; 4096]);
+    assert_eq!(projection.prompt_epoch().0, epoch.0 + 1);
+    assert!(projection.committed().is_empty());
+    assert!(projection.snapshot().summary.contains("high-water turn"));
+    assert!(projection.snapshot().summary.len() <= 512);
+    assert_ne!(projection.snapshot().reference_prefix().as_bytes(), prefix);
+}
+
+#[test]
+fn memory_reload_and_both_non_reset_flush_forms_keep_late_commits_once() {
+    use deskdive::{
+        config::{MemoryRevision, MemorySnapshot},
+        context::{BudgetAction, SessionContext},
+        control::TaskKind,
+        models::{CapabilityRole, brain::history::AnchorKind},
+    };
+    for replacement in [
+        "",
+        "user: earlier — assistant: ready",
+        "user: earlier — assistant: ready\nuser: committed text — assistant: late answer",
+    ] {
+        let mut context = SessionContext::default();
+        context.pin(AnchorKind::Constraint, "keep pinned").unwrap();
+        context.commit_turn(1, "earlier", "ready");
+        context
+            .reload_memory(Some(MemorySnapshot {
+                profile: Default::default(),
+                revision: MemoryRevision(1),
+                text: "old reference".into(),
+            }))
+            .unwrap();
+        context.set_objective(2, "committed text");
+        context.begin_flush();
+        context
+            .reload_memory(Some(MemorySnapshot {
+                profile: Default::default(),
+                revision: MemoryRevision(2),
+                text: "new reference".into(),
+            }))
+            .unwrap();
+        context.commit_turn(2, "committed text", "late answer");
+        assert_eq!(
+            context.commit_turn(2, "duplicate microphone transcript", ""),
+            BudgetAction::Keep
+        );
+        context.begin_flush();
+        context.finish_flush(replacement);
+        context.finish_flush(replacement);
+        let next = context.handover(CapabilityRole::Brain, TaskKind::Run);
+        assert_eq!(
+            next.snapshot.summary,
+            "user: earlier — assistant: ready\nuser: committed text — assistant: late answer"
+        );
+        assert_eq!(next.snapshot.memory.as_ref().unwrap().text, "new reference");
+        assert_eq!(
+            next.live.pins.entries(),
+            &[(AnchorKind::Constraint, "keep pinned".into())]
+        );
+        assert_eq!(next.live.objective.as_deref(), Some("committed text"));
+    }
+}
+
+#[tokio::test]
+async fn still_receipts_are_metadata_only_and_never_fold_into_memory_or_replay() {
+    use deskdive::{
+        config::AppConfig,
+        control::{CommandOrigin, CommandOutcome, ControlHandle, ControlRuntime, TaskKind},
+        models::{brain, routing::build_models},
+        recording::{FakeRecordingBackend, RecordingController},
+        telemetry::JsonlLedger,
+    };
+    use serde_json::{Value, json};
+    use std::{sync::Arc, time::Duration};
+
+    // Exercise real memory loading without changing the test runner's home.
+    const CHILD: &str = "DESKDIVE_STILL_TEST_HOME";
+    let Some(home) = std::env::var_os(CHILD) else {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "still_receipts_are_metadata_only_and_never_fold_into_memory_or_replay",
+                "-q",
+            ])
+            .env(CHILD, home.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let root = std::path::PathBuf::from(home);
+    assert_eq!(std::env::home_dir().unwrap(), root);
+    let mut cfg = AppConfig::default();
+    cfg.memory.enabled = true;
+    let store = MemoryStore::new(root.join(".config/deskdive"), &cfg.memory.profile).unwrap();
+    let reference = store
+        .replace(store.load().unwrap().revision, "local reference")
+        .unwrap();
+    let dir = root.canonicalize().unwrap().join("private-stills");
+    fs::create_dir(&dir).unwrap();
+    cfg.screenshots.dir = Some(dir.clone());
+    let movies = root.join("private-recordings");
+    cfg.recording.output_dir = Some(movies.display().to_string());
+    let recorder = RecordingController::with_backend(
+        cfg.recording.clone(),
+        None,
+        None,
+        Arc::new(FakeRecordingBackend::default().with_audio(true)),
+    );
+    let ledger = Arc::new(JsonlLedger::new(root.join("ledger")).unwrap());
+    let runtime = ControlRuntime {
+        telemetry: Some((ledger.clone(), "local".into(), "fixture".into())),
+        ..Default::default()
+    };
+
+    let call = |id| {
+        let tool = json!({
+            "id":id, "type":"function", "function":{"name":"save_screenshot","arguments":"{}"}
+        });
+        json!({"choices":[{"message":{"tool_calls":[tool]},"finish_reason":"tool_calls"}]})
+    };
+    let done = || json!({"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]});
+    let (endpoint, server) = fixture::http(vec![
+        call("first"),
+        call("again"),
+        done(),
+        call("next"),
+        done(),
+        done(),
+    ])
+    .await;
+    let mut models = build_models(&Default::default()).unwrap();
+    let profile = fixture::profile("openai-compat", Some(endpoint));
+    models.brain = brain::build(&profile, None).unwrap();
+    let io = Arc::new(support::Harness::default());
+    let h = ControlHandle::start_with_runtime((&cfg).into(), io.clone(), io, None, models, runtime)
+        .await
+        .unwrap();
+
+    assert!(recorder.start().await.unwrap().is_active());
+    for (prompt, files) in [("first view", 1), ("next view", 2)] {
+        h.command_with_origin(CommandOrigin::LocalText, prompt.into())
+            .await
+            .unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), files);
+        assert!(recorder.status().is_active());
+    }
+    #[cfg(unix)]
+    for file in fs::read_dir(&dir).unwrap() {
+        use std::os::unix::fs::MetadataExt;
+        let file = file.unwrap();
+        assert_eq!(file.path().extension().unwrap(), "png");
+        let meta = file.metadata().unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(meta.nlink(), 1);
+    }
+    let movie = recorder.stop().await.unwrap();
+    assert!(movie.has_audio);
+    assert!(std::path::Path::new(&movie.last_file.unwrap()).starts_with(&movies));
+
+    // A mode change forces the next prompt to use folded Session Memory.
+    h.set_task_kind(TaskKind::Guide).await.unwrap();
+    assert_eq!(
+        h.command_with_origin(CommandOrigin::LocalText, "continue".into())
+            .await
+            .unwrap(),
+        CommandOutcome::Completed
+    );
+    let requests = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    let [initial, saved, refused, next_prompt, next, folded] = requests.as_slice() else {
+        panic!("expected three prompts and three receipts");
+    };
+    assert!(initial.body.to_string().contains("local reference"));
+    for (reply, id, payload) in [
+        (
+            saved,
+            "first",
+            json!({"status":"still_exported","observation_id":2}),
+        ),
+        (
+            refused,
+            "again",
+            json!({"status":"failed","reason":"Still export unavailable"}),
+        ),
+        (
+            next,
+            "next",
+            json!({"status":"still_exported","observation_id":4}),
+        ),
+    ] {
+        // Live Owner context is appended after the provider-ordered items.
+        let last = reply.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "tool")
+            .unwrap();
+        assert_eq!(last["tool_call_id"], id);
+        assert_eq!(
+            serde_json::from_str::<Value>(last["content"].as_str().unwrap()).unwrap(),
+            payload
+        );
+        assert!(!reply.body.to_string().contains("data:image"));
+    }
+    let messages = saved.body["messages"].as_array().unwrap();
+    let end = messages
+        .iter()
+        .position(|item| item["tool_call_id"] == "first")
+        .unwrap()
+        + 1;
+    let committed = serde_json::to_vec(&messages[..end]).unwrap();
+    for request in [refused, next_prompt, next] {
+        let items = request.body["messages"].as_array().unwrap();
+        assert_eq!(serde_json::to_vec(&items[..end]).unwrap(), committed);
+    }
+    let messages = folded.body["messages"].as_array().unwrap();
+    let instructions = messages[0]["content"].as_str().unwrap();
+    assert!(!instructions.contains("Session history:"), "{instructions}");
+    let prefix = messages[1..3]
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        prefix.contains(
+            r#"Session history: "user: first view — assistant: done\nuser: next view — assistant: done""#
+        ),
+        "{prefix}"
+    );
+    assert!(prefix.contains("local reference"), "{prefix}");
+    assert_eq!(store.load().unwrap(), reference);
+
+    // The owner publishes completed-turn telemetry on a blocking worker.
+    let records = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let records = ledger.history_records(usize::MAX).unwrap();
+            if records.len() >= 3 {
+                break records;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(records.len(), 3);
+    assert!(records.iter().all(|r| r.steps.steps().is_empty()));
+    assert!(
+        ledger
+            .find_history_steps(records[0].session_id)
+            .unwrap()
+            .is_none()
+    );
+    let check_private = |text: &str| {
+        for forbidden in [
+            "private-stills",
+            "private-recordings",
+            ".png",
+            ".mp4",
+            "iVBORw0KGgo",
+            "has_audio",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden}");
+        }
+    };
+    for request in requests {
+        check_private(&request.body.to_string());
+    }
+    for file in fs::read_dir(ledger.base_dir()).unwrap() {
+        check_private(&fs::read_to_string(file.unwrap().path()).unwrap());
+    }
 }

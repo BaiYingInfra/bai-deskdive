@@ -1,4 +1,4 @@
-//! A passive observer installed only for the duration of an approved action.
+//! Passive feedback and native input edges for an admitted action.
 use std::{
     sync::{Mutex, atomic::Ordering},
     task::{Poll, ready},
@@ -12,8 +12,51 @@ use crate::{
 
 use super::*;
 
+// The Owner polls the desktop future. A guard covers only the actual backend
+// write, including cancellation, and a pressed button spans adjacent writes.
+#[derive(Default)]
+pub(super) struct InputWindow {
+    started: Option<Instant>,
+    released: Option<Instant>,
+    pressed: bool,
+    pub(super) first: Option<Receipt>,
+}
+
+impl InputWindow {
+    pub(super) fn contains(&self, at: Instant) -> bool {
+        self.started.is_some_and(|start| start <= at) && self.released.is_none_or(|end| at < end)
+    }
+
+    pub(super) fn begin(&mut self, at: Instant) {
+        if !self.pressed {
+            self.started = Some(at);
+        }
+        self.released = None;
+    }
+
+    pub(super) fn release(&mut self) {
+        self.pressed = false;
+        self.end(Instant::now());
+    }
+
+    pub(super) fn end(&mut self, at: Instant) {
+        if !self.pressed {
+            self.released.get_or_insert(at);
+        }
+    }
+}
+
+struct Dispatch<'a>(&'a Mutex<InputWindow>);
+
+impl Drop for Dispatch<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().end(Instant::now());
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Feedback {
+    window: Arc<Mutex<InputWindow>>,
     generation_id: u64,
     motion_trail: bool,
     seq: Arc<AtomicU64>,
@@ -24,6 +67,7 @@ pub(super) struct Feedback {
 impl Owner {
     pub(super) fn feedback(&self) -> Feedback {
         Feedback {
+            window: self.input_window.clone(),
             generation_id: self.status.generation_id,
             motion_trail: self.config.motion_trail,
             seq: self.hud_seq.clone(),
@@ -52,6 +96,7 @@ pub(super) struct ActionFeedback {
     desktop: Arc<dyn DesktopBackend>,
     motor: Arc<dyn Motor>,
     cues: Feedback,
+    workflow: Option<Arc<block::WorkflowScope>>,
     state: Arc<Mutex<ActionState>>,
 }
 
@@ -122,7 +167,11 @@ fn grounded(event: &MotorEvent, source: (u64, Rect)) -> Option<HudTarget> {
 }
 
 impl ActionFeedback {
-    pub(super) fn attach(work: &mut Work, cues: Feedback) {
+    pub(super) fn attach(
+        work: &mut Work,
+        cues: Feedback,
+        workflow: Option<Arc<block::WorkflowScope>>,
+    ) {
         let mut state = ActionState::default();
         if let Some(last) = &work.last {
             state.remember(last);
@@ -131,6 +180,7 @@ impl ActionFeedback {
             desktop: work.desktop.clone(),
             motor: work.motor.clone(),
             cues,
+            workflow,
             state: Arc::new(Mutex::new(state)),
         });
         work.desktop = observer.clone();
@@ -255,6 +305,63 @@ impl Motor for ActionFeedback {
 }
 
 impl DesktopBackend for ActionFeedback {
+    fn preflight<'a>(
+        &'a self,
+        t: &'a crate::desktop::TargetBinding,
+    ) -> BoxFuture<'a, crate::desktop::CheckResult> {
+        if let Some(scope) = &self.workflow {
+            let check = scope.check_target(t);
+            if check != crate::desktop::CheckResult::Matched {
+                return Box::pin(std::future::ready(check));
+            }
+        }
+        self.desktop.preflight(t)
+    }
+
+    fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+        self.desktop.text_entry_evidence()
+    }
+
+    fn binding(&self) -> SurfaceBinding {
+        self.desktop.binding()
+    }
+    fn check_app_exclusion(&self, source: Rect, apps: &[String]) -> crate::desktop::CheckResult {
+        self.desktop.check_app_exclusion(source, apps)
+    }
+    fn app_coverage(&self, source: Rect, apps: &[String]) -> crate::desktop::AppCoverage {
+        self.desktop.app_coverage(source, apps)
+    }
+
+    fn window_identity(&self, frame: &Observation) -> Option<crate::desktop::WindowIdentity> {
+        self.desktop.window_identity(frame)
+    }
+    fn hit_window(
+        &self,
+        point: (i32, i32),
+        foreground: &crate::desktop::WindowIdentity,
+    ) -> Option<crate::desktop::WindowIdentity> {
+        self.desktop.hit_window(point, foreground)
+    }
+    fn window_geometry(&self, id: u64) -> Option<crate::desktop::WindowGeometry> {
+        self.desktop.window_geometry(id)
+    }
+
+    fn open_url<'a>(
+        &'a self,
+        url: &'a str,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<DispatchDisposition, DesktopError>> {
+        self.desktop.open_url(url, cancel)
+    }
+
+    fn layout_revision(&self, id: u64) -> Option<u64> {
+        self.desktop.layout_revision(id)
+    }
+
+    fn source_revision(&self, id: u64) -> u64 {
+        self.desktop.source_revision(id)
+    }
+
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         Box::pin(async move {
             {
@@ -264,9 +371,19 @@ impl DesktopBackend for ActionFeedback {
                 }
             }
             let observation = self.desktop.observe(request).await?;
+            if let Some(scope) = &self.workflow {
+                scope.check_frame(self.desktop.as_ref(), &observation)?;
+            }
             self.state.lock().unwrap().remember(&observation);
             Ok(observation)
         })
+    }
+
+    fn capture_bounds(
+        &self,
+        request: &CaptureRequest,
+    ) -> BoxFuture<'_, Option<crate::desktop::CaptureBoundsResult>> {
+        self.desktop.capture_bounds(request)
     }
 
     fn apply(
@@ -297,6 +414,13 @@ impl DesktopBackend for ActionFeedback {
                         | Primitive::Drag { .. }
                         | Primitive::Scroll { .. }
                 );
+            let pressed = match primitive {
+                Primitive::Press { .. } => Some(true),
+                Primitive::Release { .. } => Some(false),
+                _ => None,
+            };
+            self.cues.window.lock().unwrap().begin(Instant::now());
+            let dispatch = Dispatch(&self.cues.window);
             let action = self.desktop.apply_paced(id, primitive, pacing, token);
             let receipt = if !glide || !self.cues.motion_trail {
                 action.await?
@@ -308,6 +432,17 @@ impl DesktopBackend for ActionFeedback {
                 )
                 .await?
             };
+            {
+                let mut window = self.cues.window.lock().unwrap();
+                if let Some(down) = pressed {
+                    window.pressed = down;
+                }
+                if receipt.observation_id == id {
+                    window.first.get_or_insert(receipt);
+                    window.end(receipt.completed_at);
+                }
+            }
+            drop(dispatch);
             if receipt.observation_id == id {
                 let mut state = self.state.lock().unwrap();
                 state.acted = true;

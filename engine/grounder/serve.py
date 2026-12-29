@@ -19,12 +19,17 @@ def remote_code(config):
     return bool(config.get("auto_map"))
 
 
-def decode_png(url):
-    prefix = "data:image/png;base64,"
-    if not isinstance(url, str) or not url.startswith(prefix):
-        raise ValueError("Expected an inline PNG")
-    raw = base64.b64decode(url[len(prefix):], validate=True)
-    with Image.open(BytesIO(raw), formats=["PNG"]) as image:
+def decode_image(url):
+    if not isinstance(url, str):
+        raise ValueError("Expected an inline image")
+    prefix, _, data = url.partition(",")
+    fmt = {
+        "data:image/png;base64": "PNG",
+        "data:image/jpeg;base64": "JPEG",
+        "data:image/jpg;base64": "JPEG",
+    }[prefix]
+    raw = base64.b64decode(data, validate=True)
+    with Image.open(BytesIO(raw), formats=[fmt]) as image:
         if image.width * image.height > 8192 * 4320:
             raise ValueError("Image too large")
         return image.convert("RGB")
@@ -45,7 +50,7 @@ def conversation(messages):
             if part["type"] == "text" and isinstance(part["text"], str):
                 content.append({"type": "text", "text": part["text"]})
             elif part["type"] == "image_url":
-                image = decode_png(part["image_url"]["url"])
+                image = decode_image(part["image_url"]["url"])
                 content.append({"type": "image", "image": image})
                 has_image = True
             else:
@@ -59,9 +64,11 @@ def conversation(messages):
 def chat_inputs(processor, messages):
     template = processor.apply_chat_template
     params = inspect.signature(template).parameters
+    accepts_kwargs = any(p.kind == p.VAR_KEYWORD for p in params.values())
     options = {}
-    if "enable_thinking" in params or any(p.kind == p.VAR_KEYWORD for p in params.values()):
-        options["enable_thinking"] = False
+    for flag in ("enable_thinking", "thinking"):
+        if flag in params or accepts_kwargs:
+            options[flag] = False
     return template(
         messages, add_generation_prompt=True, tokenize=True,
         return_tensors="pt", return_dict=True, **options,
@@ -98,6 +105,10 @@ def generation_eos_ids(model, processor) -> list[int]:
     return ids
 
 
+def finite_coordinate(value):
+    return type(value) is int or (isinstance(value, float) and math.isfinite(value))
+
+
 def normalize_answer(messages, answer: str) -> str:
     content = next((m["content"] for m in reversed(messages) if m["role"] == "user"), [])
     text = content if isinstance(content, str) else "\n".join(
@@ -109,14 +120,27 @@ def normalize_answer(messages, answer: str) -> str:
         point = json.loads(answer.strip())
     except ValueError:
         return answer
-    if not isinstance(point, dict) or point.keys() != {"x", "y"}:
+    if not isinstance(point, dict):
         return answer
-    if not all(type(v) is int or (isinstance(v, float) and math.isfinite(v)) for v in point.values()):
+    if point.keys() == {"candidates"}:
+        candidates = point["candidates"]
+        if not isinstance(candidates, list) or not candidates:
+            return answer
+        # The client inherits the top-level space. Leave mixed or explicit units alone.
+        if not all(
+            isinstance(item, dict) and item.keys() == {"label", "x", "y"}
+            and isinstance(item["label"], str) and item["label"].strip()
+            and finite_coordinate(item["x"]) and finite_coordinate(item["y"])
+            for item in candidates
+        ):
+            return answer
+        return json.dumps({"candidates": candidates, "space": "norm1000"}, separators=(",", ":"))
+    if point.keys() != {"x", "y"} or not all(map(finite_coordinate, point.values())):
         return answer
     return json.dumps({"x": point["x"], "y": point["y"], "space": "norm1000"}, separators=(",", ":"))
 
 
-def create_app(model_id, generate, memory):
+def create_app(model_id, generate, memory, max_new_tokens=128):
     app = FastAPI(title="DeskDive Grounder")
     lock = Lock()
 
@@ -128,13 +152,16 @@ def create_app(model_id, generate, memory):
     def complete(request: dict):
         if request.get("model", model_id) != model_id or request.get("stream", False):
             raise HTTPException(422, "Expected the loaded model and a non-streaming request")
+        limit = request.get("max_tokens", max_new_tokens)
+        if type(limit) is not int or limit <= 0:
+            raise HTTPException(422, "Expected a positive integer max_tokens")
         start = perf_counter_ns()
         try:
             messages = conversation(request["messages"])
         except (KeyError, TypeError, ValueError, OSError, Image.DecompressionBombError) as exc:
-            raise HTTPException(422, "Expected chat messages with an inline PNG") from exc
+            raise HTTPException(422, "Expected chat messages with an inline PNG or JPEG") from exc
         with lock:
-            answer = generate(messages)
+            answer = generate(messages, min(limit, max_new_tokens))
         answer = normalize_answer(messages, answer)
         elapsed = (perf_counter_ns() - start) / 1_000_000
         return {
@@ -177,18 +204,18 @@ def load(model_id, max_new_tokens, device="cuda:0"):
     model = AutoModelForImageTextToText.from_pretrained(
         model_id, dtype=dtype, device_map=str(target_device), **options,
     ).eval()
-    generation_options = {"max_new_tokens": max_new_tokens, "do_sample": False}
+    generation_options = {"do_sample": False}
     if eos_ids := generation_eos_ids(model, processor):
         generation_options["eos_token_id"] = eos_ids
 
     @torch.inference_mode()
-    def generate(messages):
+    def generate(messages, limit):
         inputs = chat_inputs(processor, messages).to(device=target_device, dtype=dtype)
-        output = model.generate(**inputs, **generation_options)
+        output = model.generate(**inputs, max_new_tokens=limit, **generation_options)
         new_tokens = output[0, inputs["input_ids"].shape[1]:]
         return processor.decode(new_tokens, skip_special_tokens=True)
 
-    return create_app(model_id, generate, lambda: memory_stats(torch, target_device))
+    return create_app(model_id, generate, lambda: memory_stats(torch, target_device), max_new_tokens)
 
 
 def parse_args(argv=None):

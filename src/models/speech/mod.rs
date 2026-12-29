@@ -1,16 +1,18 @@
 mod eot;
-mod keyword;
+pub(crate) mod keyword;
 mod openai;
 
 pub use eot::with_eot;
+pub(crate) use keyword::PlaybackEcho;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures::{StreamExt, stream};
+use tokio::sync::watch;
 
 use super::{
-    Ctx, Input, ModelError, Output, Pcm, ProfileConfig, Speech, SpeechEvent,
-    exchange::usage::Billing,
+    Ctx, Input, ModelError, Output, Pcm, ProfileConfig, Speech, SpeechEvent, VoiceGateHint,
+    VoiceGateState, exchange::usage::Billing,
 };
 
 /// Already-transcribed input bypasses STT. Speech::open accepts only PCM, so
@@ -20,7 +22,7 @@ pub fn passthrough(text: impl Into<String>) -> SpeechEvent {
 }
 
 impl SpeechEvent {
-    /// The frozen event contract uses SpeechStarted to interrupt local playback.
+    /// Speech onset is provisional until recognition confirms a command.
     #[allow(non_upper_case_globals)]
     pub const BargeIn: Self = Self::SpeechStarted;
 }
@@ -52,6 +54,43 @@ impl Speech for Passthrough {
     }
 }
 
+/// Attach the companion control to a built-in adapter that uses `capture`.
+/// Only an explicitly gated microphone installs a sender. File transcription
+/// and ordinary, ungated capture retain their original behavior.
+pub fn with_voice_gate(speech: Arc<dyn Speech>) -> Arc<dyn Speech> {
+    Arc::new(Controlled {
+        speech,
+        hints: Mutex::default(),
+    })
+}
+
+struct Controlled {
+    speech: Arc<dyn Speech>,
+    hints: Mutex<Option<watch::Sender<keyword::Gate>>>,
+}
+
+impl Speech for Controlled {
+    fn voice_gate_hint(&self, hint: VoiceGateHint) -> bool {
+        let hints = self.hints.lock().unwrap();
+        let Some(sender) = hints.as_ref().filter(|tx| !tx.is_closed()) else {
+            return false;
+        };
+        sender.send_modify(|gate| gate.update(hint));
+        true
+    }
+
+    fn open(&self, ctx: Ctx, pcm: Input<Pcm>) -> Output<SpeechEvent> {
+        let _ = POLICY.try_with(|slot| {
+            if let Some(policy) = slot.borrow_mut().as_mut() {
+                // Replacing the sender revokes the previous microphone even
+                // if its stream is still draining.
+                *self.hints.lock().unwrap() = policy.hints.take();
+            }
+        });
+        self.speech.open(ctx, pcm)
+    }
+}
+
 pub fn build(
     profile: &ProfileConfig,
     api_key: Option<&str>,
@@ -64,33 +103,58 @@ pub(super) fn bind(
     api_key: Option<&str>,
     billing: Billing,
 ) -> Result<Arc<dyn Speech>, ModelError> {
-    match profile.adapter.as_str() {
-        "disabled" => Ok(Arc::new(Disabled)),
-        "passthrough" => Ok(Arc::new(Passthrough)),
-        "gemini-live" => Ok(Arc::new(
-            super::brain::gemini_live::Live::new(profile, api_key)?.routed(billing, false),
-        )),
-        "openai-realtime" => Ok(Arc::new(
+    let speech: Arc<dyn Speech> = match profile.adapter.as_str() {
+        "disabled" => return Ok(Arc::new(Disabled)),
+        "passthrough" => Arc::new(Passthrough),
+        "gemini-live" => Arc::new(
+            super::brain::gemini_live::Live::new(profile, api_key)?.routed(
+                billing,
+                false,
+                super::StructuredTools::None,
+            ),
+        ),
+        "openai-realtime" => Arc::new(
             super::wire::realtime::OpenAiRealtime::client(
                 profile,
                 api_key,
                 super::brain::MotorMode::Unspecified,
                 true,
             )?
-            .routed(billing, false),
-        )),
-        "openai-transcription" | "openai-transcribe" | "openai-stt" => Ok(Arc::new(
-            openai::Transcriber::new(profile, api_key, billing)?,
-        )),
-        _ => Err(ModelError::Config("Unknown speech adapter".into())),
-    }
+            .routed(billing, false, super::StructuredTools::None),
+        ),
+        "openai-transcription" | "openai-transcribe" | "openai-stt" => {
+            // A public RoutePlan can change after provider validation.
+            if transcription_language(&billing).is_some_and(|tag| !valid_language_tag(tag)) {
+                return Err(ModelError::Config(
+                    "Invalid transcription language tag".into(),
+                ));
+            }
+            Arc::new(openai::Transcriber::new(profile, api_key, billing)?)
+        }
+        _ => return Err(ModelError::Config("Unknown speech adapter".into())),
+    };
+    Ok(with_voice_gate(speech))
+}
+
+fn transcription_language(billing: &Billing) -> Option<&str> {
+    billing.route()?.transcription_language.as_deref()
+}
+
+fn valid_language_tag(tag: &str) -> bool {
+    let mut parts = tag.split('-');
+    let language = parts.next().unwrap_or_default();
+    (2..=8).contains(&language.len())
+        && language.bytes().all(|b| b.is_ascii_alphabetic())
+        && parts.all(|part| {
+            (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
 // Speech::open is shared with streaming duplex adapters. Bind the per-owner
 // policy only while constructing a stream, never globally across sessions.
 pub type TurnCheck = fn(&[i16]) -> bool;
 
-fn loopback(url: &url::Url) -> bool {
+pub(super) fn loopback(url: &url::Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -101,12 +165,15 @@ fn loopback(url: &url::Url) -> bool {
 
 pub(super) struct CapturePolicy {
     eot: Option<eot::Sidecar>,
+    hints: Option<watch::Sender<keyword::Gate>>,
+    gate: Option<watch::Receiver<keyword::Gate>>,
     early: usize,
     silence: usize,
     minimum: usize,
     check: Option<TurnCheck>,
-    // When wake is required, only a verified local recognizer can take PCM.
-    local_only: Option<Input<Pcm>>,
+    // Only capture() can take restricted PCM and apply the capture gate.
+    restricted: Option<Input<Pcm>>,
+    local_only: bool,
 }
 
 tokio::task_local! {
@@ -130,7 +197,25 @@ pub fn open_with_turncheck(
     config: &crate::control::ControlConfig,
     check: Option<TurnCheck>,
 ) -> Output<SpeechEvent> {
-    let (pcm, local_only) = if config.wake_enabled {
+    open_microphone(speech, ctx, pcm, config, check, None)
+}
+
+pub(crate) fn open_microphone(
+    speech: &dyn Speech,
+    ctx: Ctx,
+    pcm: Input<Pcm>,
+    config: &crate::control::ControlConfig,
+    check: Option<TurnCheck>,
+    // The capture stream carries the active device reference on both duplex
+    // and split routes, regardless of the optional playback backend.
+    _audio: Option<Arc<dyn crate::audio::AudioBackend>>,
+) -> Output<SpeechEvent> {
+    let (hints, gate) = config
+        .companion
+        .voice_gate
+        .then(|| watch::channel(keyword::Gate::default()))
+        .unzip();
+    let (pcm, restricted) = if config.wake_enabled || gate.is_some() {
         (stream::pending().boxed(), Some(pcm))
     } else {
         (pcm, None)
@@ -142,7 +227,10 @@ pub fn open_with_turncheck(
         minimum: samples(config.min_speech_ms),
         check,
         eot: None,
-        local_only,
+        restricted,
+        local_only: config.wake_enabled,
+        hints,
+        gate,
     };
     POLICY.sync_scope(std::cell::RefCell::new(Some(policy)), || {
         speech.open(ctx, pcm)
@@ -160,27 +248,316 @@ pub(super) fn capture(
     let Some(mut policy) = POLICY.try_with(|slot| slot.take()).ok().flatten() else {
         return open(ctx, pcm, None);
     };
-    let pcm = match policy.local_only.take() {
-        Some(local) if loopback_stt => local,
-        Some(_) => {
-            return stream::once(async {
-                Err(ModelError::Config(
-                    "Wake words require local transcription".into(),
-                ))
-            })
-            .boxed();
-        }
-        None => pcm,
-    };
+    if policy.local_only && !loopback_stt {
+        return stream::once(async {
+            Err(ModelError::Config(
+                "Wake words require local transcription".into(),
+            ))
+        })
+        .boxed();
+    }
+    let pcm = policy.restricted.take().unwrap_or(pcm);
     // Match the owner's warm dialogue horizon. Cancellation owns capture,
     // and each HTTP upload gets a fresh deadline in BoundedWire.
     ctx.deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(u32::MAX.into());
-    keyword::monitor(pcm, |pcm| open(ctx, pcm, Some(policy)))
+    keyword::monitor(pcm, policy.gate.clone(), |pcm| open(ctx, pcm, Some(policy)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::ControlConfig;
+    use futures::channel::mpsc::unbounded;
+    use tokio::time::{Duration, Instant, advance, timeout};
+
+    fn context() -> Ctx {
+        Ctx {
+            budget: None,
+            memory: Default::default(),
+            task_kind: Default::default(),
+            command_origin: None,
+            session_id: "microphone".into(),
+            generation_id: 1,
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancellation_token: Default::default(),
+        }
+    }
+
+    fn gated() -> ControlConfig {
+        let mut config = ControlConfig::default();
+        config.companion.enabled = true;
+        config.companion.voice_gate = true;
+        config
+    }
+
+    fn passthrough_adapter() -> Arc<dyn Speech> {
+        build(&toml::from_str("adapter = 'passthrough'").unwrap(), None).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_suppresses_leakage_but_keeps_near_speech() {
+        use crate::audio::{AudioBackend, MockAudio};
+
+        let (mic, pcm) = unbounded();
+        let audio = Arc::new(MockAudio::new());
+        let speaker = vec![4000; 24_000];
+        let echo = PlaybackEcho::default();
+        echo.speaker(&speaker);
+        audio.play_24k(speaker).await.unwrap();
+        let mut events = open_microphone(
+            &*passthrough_adapter(),
+            context(),
+            echo.capture(pcm.boxed()),
+            &Default::default(),
+            None,
+            Some(audio.clone()),
+        );
+        mic.unbounded_send(vec![1000; 320]).unwrap();
+        mic.unbounded_send(vec![7000; 320]).unwrap();
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            SpeechEvent::Audio(vec![7000; 320])
+        );
+        assert!(audio.is_playing());
+        echo.interrupted();
+        mic.unbounded_send(vec![1000; 320]).unwrap();
+        drop(mic);
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            SpeechEvent::Audio(vec![1000; 320])
+        );
+        assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_seam_duplex_uses_device_topology_for_echo() {
+        use crate::{
+            audio::{AudioBackend, MockAudio},
+            config::{AudioTopologyConfig, AudioTopologyProfile},
+        };
+        let audio = MockAudio::new();
+        let session = audio.session().unwrap();
+        let config = AudioTopologyConfig {
+            profile: AudioTopologyProfile::Isolated,
+            verified_input_id: Some("mic".into()),
+            verified_output_id: Some("output".into()),
+        };
+        let pcm = audio.capture_16k().map(Result::unwrap).boxed();
+        let mut events = open_microphone(
+            &*passthrough_adapter(),
+            context(),
+            pcm,
+            &Default::default(),
+            None,
+            None,
+        );
+        audio.play_24k(vec![4000; 24000]).await.unwrap();
+        session.set_topology(&config, Some("loop.monitor"), Some("null"));
+        audio.push_capture(vec![100; 320]).unwrap();
+        assert!(
+            timeout(Duration::from_millis(1), events.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(session.suppressed_count(), 1);
+        session.set_topology(&config, Some("mic"), Some("output"));
+        audio.push_capture(vec![101; 320]).unwrap();
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            SpeechEvent::Audio(vec![101; 320])
+        );
+        assert_eq!(session.suppressed_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_and_stale_gates_forward_no_samples() {
+        let speech = passthrough_adapter();
+        let (mic, pcm) = unbounded();
+        let mut events = open_controlled(&*speech, context(), pcm.boxed(), &gated());
+        mic.unbounded_send(vec![41]).unwrap();
+        assert!(
+            timeout(Duration::from_millis(1), events.next())
+                .await
+                .is_err()
+        );
+        assert!(speech.voice_gate_hint(VoiceGateHint::received(true, Instant::now())));
+        mic.unbounded_send(vec![42; 320]).unwrap();
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            SpeechEvent::Audio(vec![42; 320])
+        );
+
+        advance(VoiceGateHint::MAX_AGE).await;
+        mic.unbounded_send(vec![43]).unwrap();
+        assert!(
+            timeout(Duration::from_millis(1), events.next())
+                .await
+                .is_err()
+        );
+        assert!(speech.voice_gate_hint(VoiceGateHint::received(true, Instant::now())));
+        assert!(speech.voice_gate_hint(VoiceGateHint::default()));
+        mic.unbounded_send(vec![99]).unwrap();
+        drop(mic);
+        assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewals_keep_audio_but_reopening_does_not_release_a_stalled_queue() {
+        let speech = passthrough_adapter();
+        let (mic, pcm) = unbounded();
+        let mut events = open_controlled(&*speech, context(), pcm.boxed(), &gated());
+        let renew =
+            || assert!(speech.voice_gate_hint(VoiceGateHint::received(true, Instant::now())));
+        renew();
+        mic.unbounded_send(vec![1]).unwrap();
+        for _ in 0..5 {
+            tokio::time::sleep(VoiceGateHint::RENEWAL).await;
+            renew();
+        }
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            SpeechEvent::Audio(vec![1])
+        );
+        mic.unbounded_send(vec![2]).unwrap();
+        mic.unbounded_send(vec![3]).unwrap();
+        tokio::time::sleep(VoiceGateHint::RENEWAL).await;
+        assert!(speech.voice_gate_hint(VoiceGateHint::default()));
+        renew();
+        mic.unbounded_send(vec![4]).unwrap();
+        drop(mic);
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            SpeechEvent::Audio(vec![4])
+        );
+        assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_capture_starts_closed_and_revokes_the_old_stream() {
+        let speech = with_eot(
+            passthrough_adapter(),
+            Some(&crate::config::SpeechEotConfig {
+                enabled: true,
+                endpoint: Some("http://127.0.0.1/turn".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let (mic, pcm) = unbounded();
+        let mut first = open_controlled(&*speech, context(), pcm.boxed(), &gated());
+        assert!(speech.voice_gate_hint(VoiceGateHint::received(true, Instant::now())));
+        mic.unbounded_send(vec![1]).unwrap();
+        assert!(matches!(
+            first.next().await.unwrap().unwrap(),
+            SpeechEvent::Audio(_)
+        ));
+        let mut second = open_controlled(
+            &*speech,
+            context(),
+            stream::iter([vec![2]]).boxed(),
+            &gated(),
+        );
+        assert!(second.next().await.is_none());
+        mic.unbounded_send(vec![3]).unwrap();
+        drop(mic);
+        assert!(first.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn ordinary_capture_is_ungated() {
+        let speech = passthrough_adapter();
+        let mut events = open_controlled(
+            &*speech,
+            context(),
+            stream::iter([vec![7]]).boxed(),
+            &Default::default(),
+        );
+        assert!(!speech.voice_gate_hint(VoiceGateHint::default()));
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            SpeechEvent::Audio(vec![7])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_utterance_cannot_start_a_deferred_http_upload() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut profile: ProfileConfig =
+            toml::from_str("adapter='openai-stt'\nmodel='whisper-1'").unwrap();
+        profile.endpoint = Some(format!("http://{}/v1", listener.local_addr().unwrap()));
+        let speech = build(&profile, None).unwrap();
+        let (mic, pcm) = unbounded();
+        let mut config = gated();
+        config.min_speech_ms = 40;
+        config.min_silence_ms = 80;
+        config.early_asr_ms = 80;
+        let mut events = open_controlled(&*speech, context(), pcm.boxed(), &config);
+        assert!(speech.voice_gate_hint(VoiceGateHint::received(true, Instant::now())));
+        mic.unbounded_send([vec![3000; 1600], vec![0; 1600]].concat())
+            .unwrap();
+        // The segmenter runs while the Owner is busy and not polling events.
+        tokio::time::sleep(VoiceGateHint::MAX_AGE).await;
+        drop(mic);
+        assert!(
+            timeout(VoiceGateHint::RENEWAL, events.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            timeout(VoiceGateHint::RENEWAL, listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_while_waiting_for_a_paid_request_slot_prevents_upload() {
+        use crate::models::{CapabilityRole, Catalog, SessionMeter};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = crate::config::ProviderConfig {
+            kind: "openai-compat".into(),
+            endpoint: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
+            model: Some("gpt-4o".into()),
+            ..Default::default()
+        };
+        let route = Catalog::builtin()
+            .resolve_provider("stt", &provider, CapabilityRole::Speech)
+            .unwrap();
+        let pending = Arc::new(tokio::sync::Mutex::new(()));
+        let occupied = pending.lock().await;
+        let billing = Billing::new(&route, &SessionMeter::new(Some(1)), &pending);
+        let mut profile: ProfileConfig = toml::from_str("adapter='openai-stt'").unwrap();
+        profile.endpoint = provider.endpoint;
+        profile.model = provider.model;
+        let speech = bind(&profile, None, billing).unwrap();
+        let pcm = stream::iter([[vec![3000; 3200], vec![0; 9600]].concat()]).boxed();
+        let mut events = open_controlled(&*speech, context(), pcm, &gated());
+        assert!(speech.voice_gate_hint(VoiceGateHint::received(true, Instant::now())));
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            SpeechEvent::SpeechStarted
+        );
+        assert!(
+            timeout(VoiceGateHint::RENEWAL, events.next())
+                .await
+                .is_err()
+        );
+        assert!(speech.voice_gate_hint(VoiceGateHint::default()));
+        drop(occupied);
+        assert!(
+            timeout(VoiceGateHint::RENEWAL, events.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            timeout(VoiceGateHint::RENEWAL, listener.accept())
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn text_passthrough_preserves_whitespace_and_unicode() {

@@ -1,0 +1,576 @@
+//! Evidence for the effect edge, independent of semantic traversal.
+use super::{NormPoint, ObservationRef, Rect, ViewRegion, viewport::ResolvedPoint};
+use crate::surface::{SurfaceBindingRef, SurfaceKind};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowGeometry {
+    pub outer_bounds: Rect,
+    /// Presentation and hit testing only. Capture retains its own origin.
+    pub visible_frame_bounds: Option<Rect>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowIdentity {
+    pub id: String,
+    pub app: Option<String>,
+    pub process_id: Option<u32>,
+    pub lifetime: Option<String>,
+}
+
+impl From<&super::WindowInfo> for WindowIdentity {
+    fn from(window: &super::WindowInfo) -> Self {
+        Self {
+            id: window.id.clone(),
+            app: window.app.clone(),
+            process_id: None,
+            lifetime: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfaceEvidence {
+    pub binding: SurfaceBindingRef,
+    pub topology_revision: u64,
+    pub layout_revision: u64,
+    pub source_revision: u64,
+    pub foreground: Option<WindowIdentity>,
+    pub geometry: Option<WindowGeometry>,
+    pub hit: Option<WindowIdentity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetBinding {
+    pub observation: ObservationRef,
+    pub evidence: SurfaceEvidence,
+    /// Intended press or scroll point in source desktop pixels.
+    pub anchor: Option<(i32, i32)>,
+}
+
+/// Pre-dispatch evidence only. A match cannot confirm an action's effect.
+/// Pixels, titles, pointer styling and editable state are deliberately absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetStability {
+    Matched,
+    Changed,
+    Unavailable,
+    Elevated,
+}
+
+pub use TargetStability as CheckResult;
+
+#[cfg(any(windows, test))]
+pub(super) fn check_integrity(current: Option<u32>, target: Option<u32>) -> CheckResult {
+    match (current, target) {
+        (Some(own), Some(other)) if other > own => CheckResult::Elevated,
+        (Some(_), Some(_)) => CheckResult::Matched,
+        _ => CheckResult::Unavailable,
+    }
+}
+
+impl WindowGeometry {
+    fn contains(self, x: i32, y: i32) -> bool {
+        self.outer_bounds.contains(x, y)
+            && self.visible_frame_bounds.is_none_or(|r| r.contains(x, y))
+    }
+
+    fn valid(self) -> bool {
+        let valid = |b: Rect| NormPoint::from_pixel(b, b.x, b.y).is_ok();
+        valid(self.outer_bounds) && self.visible_frame_bounds.is_none_or(valid)
+    }
+
+    /// Only a stable window can narrow the area used for app exclusion.
+    #[cfg(any(windows, test))]
+    pub(super) fn coverage_bounds(
+        self,
+        source: Rect,
+        display: Option<Rect>,
+        same_window: bool,
+        live_outer: Rect,
+    ) -> Option<Rect> {
+        NormPoint::from_pixel(live_outer, live_outer.x, live_outer.y).ok()?;
+        let contains = |outer: Rect, inner: Rect| {
+            outer.contains(inner.x, inner.y)
+                && inner.width <= outer.width - inner.x.abs_diff(outer.x)
+                && inner.height <= outer.height - inner.y.abs_diff(outer.y)
+        };
+        if same_window
+            && self.outer_bounds == live_outer
+            && let Some(frame) = self.visible_frame_bounds
+            && self.valid()
+            && contains(live_outer, frame)
+            && contains(source, frame)
+            && display.is_some_and(|bounds| contains(bounds, frame))
+        {
+            return Some(frame);
+        }
+        // The outer rectangle already intersects the source. If it spans
+        // displays, keep the whole capture subject to the exclusion check.
+        Some(
+            if display.is_some_and(|bounds| contains(bounds, live_outer)) {
+                live_outer
+            } else {
+                source
+            },
+        )
+    }
+}
+
+fn identity_available(
+    original: Option<&WindowIdentity>,
+    live: Option<&WindowIdentity>,
+    required: bool,
+) -> bool {
+    let Some(original) = original else {
+        return !required;
+    };
+    let Some(live) = live else {
+        return false;
+    };
+    if original.id.trim().is_empty() || live.id.trim().is_empty() {
+        return false;
+    }
+    // A different native ID already proves drift, even if the popup
+    // does not supply all the old window's metadata.
+    original.id != live.id
+        || ((original.app.is_none() || live.app.is_some())
+            && (original.process_id.is_none() || live.process_id.is_some())
+            && (original.lifetime.is_none() || live.lifetime.is_some()))
+}
+
+impl TargetBinding {
+    /// A workflow pointer step must hit the same window as the foreground pin.
+    pub fn same_window(&self) -> CheckResult {
+        let Some(focus) = self
+            .evidence
+            .foreground
+            .as_ref()
+            .filter(|w| !w.id.trim().is_empty())
+        else {
+            return CheckResult::Unavailable;
+        };
+        if self.observation.surface_id != self.evidence.binding.surface_id {
+            return CheckResult::Changed;
+        }
+        let Some(geometry) = self.evidence.geometry.filter(|g| g.valid()) else {
+            return CheckResult::Unavailable;
+        };
+        let Some((x, y)) = self.anchor else {
+            return CheckResult::Matched;
+        };
+        if !geometry.contains(x, y) {
+            return CheckResult::Changed;
+        }
+        match &self.evidence.hit {
+            Some(hit) if hit == focus => CheckResult::Matched,
+            Some(hit) if !hit.id.trim().is_empty() => CheckResult::Changed,
+            _ => CheckResult::Unavailable,
+        }
+    }
+
+    /// Compare both approval and effect-edge samples against the same pin.
+    /// `sampled` identifies the physical point actually probed, with its tile
+    /// resolved in the source raster. Never infer it from the current cursor.
+    pub fn check(
+        &self,
+        kind: SurfaceKind,
+        region: Option<&ViewRegion>,
+        live: &SurfaceEvidence,
+        sampled: Option<&ResolvedPoint<'_>>,
+    ) -> TargetStability {
+        use CheckResult::{Changed, Matched, Unavailable};
+        let original = &self.evidence;
+        if self.observation.surface_id != original.binding.surface_id
+            || live.binding != original.binding
+            || live.topology_revision != original.topology_revision
+            || live.layout_revision != original.layout_revision
+            || live.source_revision != original.source_revision
+        {
+            return Changed;
+        }
+        let native = kind == SurfaceKind::Native;
+        let sampled_region = sampled.and_then(|p| p.region);
+        if kind == SurfaceKind::ExternalCapture
+            || (self.anchor.is_some() && sampled.is_none())
+            || (region.is_some() && sampled_region.is_none())
+            || !identity_available(
+                original.foreground.as_ref(),
+                live.foreground.as_ref(),
+                native,
+            )
+            || !identity_available(
+                original.hit.as_ref(),
+                live.hit.as_ref(),
+                native && self.anchor.is_some(),
+            )
+            || (native && original.geometry.is_none())
+        {
+            return Unavailable;
+        }
+        if let Some(before) = original.geometry {
+            let Some(now) = live.geometry else {
+                return Unavailable;
+            };
+            if !before.valid()
+                || !now.valid()
+                || (before.visible_frame_bounds.is_some() && now.visible_frame_bounds.is_none())
+            {
+                return Unavailable;
+            }
+            // Foreground bounds say nothing about a separately hit window.
+            if let (Some((x, y)), Some(hit), Some(focus)) =
+                (self.anchor, &live.hit, &live.foreground)
+                && hit.id == focus.id
+                && (hit != focus || !now.contains(x, y))
+            {
+                return Changed;
+            }
+        }
+        if self.anchor != sampled.map(|p| p.anchor)
+            || region != sampled_region
+            || original.foreground != live.foreground
+            || original.geometry != live.geometry
+            || original.hit != live.hit
+        {
+            return Changed;
+        }
+        Matched
+    }
+}
+
+/// Caller-supplied measurements only. Motion and release do not run probes.
+#[derive(Default, Debug)]
+pub struct PreflightTiming {
+    pub motion_probes: usize,
+    pub longest_press: Duration,
+}
+
+impl PreflightTiming {
+    pub fn record_motion(&mut self, blocking_probes: usize) {
+        self.motion_probes += blocking_probes;
+    }
+
+    pub fn record_press(&mut self, elapsed: Duration) {
+        self.longest_press = self.longest_press.max(elapsed);
+    }
+
+    pub fn within_budget(&self) -> bool {
+        self.motion_probes == 0 && self.longest_press <= Duration::from_millis(8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::index::fixtures::{stamp, tile};
+    use CheckResult::{Changed, Matched, Unavailable};
+    use SurfaceKind::{ExternalCapture, ExternalControl, Native};
+    use tokio::time::Instant;
+
+    fn pin() -> TargetBinding {
+        let s = stamp(1, Instant::now());
+        let window = WindowIdentity {
+            id: "42".into(),
+            app: Some("editor".into()),
+            process_id: Some(12),
+            lifetime: Some("first".into()),
+        };
+        TargetBinding {
+            observation: s.observation,
+            anchor: Some((-100, 40)),
+            evidence: SurfaceEvidence {
+                binding: SurfaceBindingRef {
+                    surface_id: s.observation.surface_id,
+                    binding_generation: 1,
+                },
+                topology_revision: s.topology_revision,
+                layout_revision: s.layout_revision,
+                source_revision: s.source_revision,
+                foreground: Some(window.clone()),
+                geometry: Some(WindowGeometry {
+                    outer_bounds: Rect {
+                        x: -208,
+                        y: -8,
+                        width: 216,
+                        height: 116,
+                    },
+                    visible_frame_bounds: Some(Rect {
+                        x: -200,
+                        y: 0,
+                        width: 200,
+                        height: 100,
+                    }),
+                }),
+                hit: Some(window),
+            },
+        }
+    }
+
+    #[test]
+    fn same_window_requires_evidence_at_a_pointer_anchor() {
+        let mut target = pin();
+        assert_eq!(target.same_window(), Matched);
+        target.evidence.hit.as_mut().unwrap().id = "popup".into();
+        assert_eq!(target.same_window(), Changed);
+        target.evidence.hit = None;
+        assert_eq!(target.same_window(), Unavailable);
+        target.anchor = None;
+        assert_eq!(target.same_window(), Matched);
+        target.evidence.geometry = None;
+        assert_eq!(target.same_window(), Unavailable);
+        let mut target = pin();
+        target.anchor = Some((50, 40));
+        assert_eq!(target.same_window(), Changed);
+        let mut target = pin();
+        target.evidence.binding.surface_id += 1;
+        assert_eq!(target.same_window(), Changed);
+        let mut target = pin();
+        target.evidence.hit.as_mut().unwrap().lifetime = Some("reused".into());
+        assert_eq!(target.same_window(), Changed);
+    }
+
+    fn sample(target: &TargetBinding) -> ResolvedPoint<'static> {
+        ResolvedPoint {
+            anchor: target.anchor.unwrap(),
+            region: None,
+        }
+    }
+
+    #[test]
+    fn integrity_requires_both_token_levels_and_compares_the_full_rid() {
+        let medium = Some(0x2000);
+        assert_eq!(check_integrity(medium, medium), Matched);
+        assert_eq!(check_integrity(medium, Some(0x1000)), Matched);
+        for higher in [0x2100, 0x3000, 0x4000] {
+            assert_eq!(check_integrity(medium, Some(higher)), CheckResult::Elevated);
+        }
+        for (own, other) in [(None, medium), (medium, None), (None, None)] {
+            assert_eq!(check_integrity(own, other), Unavailable);
+        }
+    }
+
+    #[test]
+    fn app_coverage_only_narrows_to_a_stable_visible_frame_on_one_display() {
+        let geometry = pin().evidence.geometry.unwrap();
+        let outer = geometry.outer_bounds;
+        let frame = geometry.visible_frame_bounds.unwrap();
+        let display = Some(outer);
+        let select = |g: WindowGeometry| g.coverage_bounds(frame, display, true, outer);
+        assert_eq!(select(geometry), Some(frame));
+        for invalid in [
+            None,
+            Some(Rect { width: 0, ..frame }),
+            Some(Rect { height: 0, ..frame }),
+            Some(Rect {
+                x: i32::MAX,
+                ..frame
+            }),
+            Some(Rect {
+                x: outer.x - 1,
+                ..frame
+            }),
+        ] {
+            assert_eq!(
+                select(WindowGeometry {
+                    visible_frame_bounds: invalid,
+                    ..geometry
+                }),
+                Some(outer)
+            );
+        }
+        let moved = Rect {
+            width: outer.width - 1,
+            ..outer
+        };
+        let split = Rect {
+            width: frame.width - 1,
+            ..frame
+        };
+        assert_eq!(
+            geometry.coverage_bounds(frame, display, false, outer),
+            Some(outer)
+        );
+        assert_eq!(
+            geometry.coverage_bounds(frame, display, true, moved),
+            Some(moved)
+        );
+        assert_eq!(
+            geometry.coverage_bounds(outer, Some(split), true, outer),
+            Some(outer)
+        );
+        assert_eq!(
+            geometry.coverage_bounds(outer, Some(frame), true, outer),
+            Some(frame)
+        );
+        assert_eq!(
+            geometry.coverage_bounds(split, None, true, outer),
+            Some(split)
+        );
+        assert_eq!(
+            geometry.coverage_bounds(split, display, true, outer),
+            Some(outer)
+        );
+        assert_eq!(
+            geometry.coverage_bounds(frame, display, true, Rect { width: 0, ..outer }),
+            None
+        );
+    }
+
+    #[test]
+    fn popup_after_approval_or_replaced_window_invalidates_the_press() {
+        let target = pin();
+        let point = sample(&target);
+        let check = |live: &SurfaceEvidence| target.check(Native, None, live, Some(&point));
+        let mut live = target.evidence.clone();
+        assert_eq!(check(&live), Matched);
+        live.hit.as_mut().unwrap().id = "popup".into();
+        live.hit.as_mut().unwrap().lifetime = None;
+        assert_eq!(check(&live), Changed);
+        live = target.evidence.clone();
+        live.foreground.as_mut().unwrap().lifetime = Some("replaced".into());
+        assert_eq!(check(&live), Changed);
+        live = target.evidence.clone();
+        live.hit.as_mut().unwrap().process_id = None;
+        assert_eq!(check(&live), Unavailable);
+        assert_eq!(
+            target.check(Native, None, &target.evidence, None),
+            Unavailable
+        );
+        let displaced = ResolvedPoint {
+            anchor: (-99, 40),
+            region: None,
+        };
+        assert_eq!(
+            target.check(Native, None, &target.evidence, Some(&displaced)),
+            Changed
+        );
+    }
+
+    #[test]
+    fn equality_cannot_supply_missing_native_evidence() {
+        let mut target = pin();
+        let point = sample(&target);
+        let original = target.evidence.clone();
+        for incomplete in [
+            SurfaceEvidence {
+                foreground: None,
+                ..original.clone()
+            },
+            SurfaceEvidence {
+                geometry: None,
+                ..original.clone()
+            },
+            SurfaceEvidence {
+                hit: None,
+                ..original.clone()
+            },
+        ] {
+            target.evidence = incomplete;
+            assert_eq!(
+                target.check(Native, None, &target.evidence, Some(&point)),
+                Unavailable
+            );
+        }
+        // A focus-only effect has no hit probe.
+        target.anchor = None;
+        target.evidence = SurfaceEvidence {
+            hit: None,
+            ..original
+        };
+        assert_eq!(target.check(Native, None, &target.evidence, None), Matched);
+    }
+
+    #[test]
+    fn an_inconsistent_hit_or_frame_cannot_validate_itself() {
+        let mut target = pin();
+        let point = sample(&target);
+        target.evidence.hit.as_mut().unwrap().process_id = Some(81);
+        assert_eq!(
+            target.check(Native, None, &target.evidence, Some(&point)),
+            Changed
+        );
+        let mut target = pin();
+        target.evidence.geometry.as_mut().unwrap().outer_bounds.x = 0;
+        assert_eq!(
+            target.check(Native, None, &target.evidence, Some(&point)),
+            Changed
+        );
+    }
+
+    #[test]
+    fn binding_revisions_and_both_window_rectangles_are_pinned() {
+        let target = pin();
+        let point = sample(&target);
+        let original = &target.evidence;
+        let check = |live: &SurfaceEvidence| target.check(Native, None, live, Some(&point));
+        let changes: [fn(&mut SurfaceEvidence); 6] = [
+            |s| s.binding.binding_generation += 1,
+            |s| s.topology_revision += 1,
+            |s| s.layout_revision += 1,
+            |s| s.source_revision += 1,
+            |s| s.geometry.as_mut().unwrap().outer_bounds.x += 1,
+            |s| {
+                s.geometry
+                    .as_mut()
+                    .unwrap()
+                    .visible_frame_bounds
+                    .as_mut()
+                    .unwrap()
+                    .width -= 1
+            },
+        ];
+        for change in changes {
+            let mut live = original.clone();
+            change(&mut live);
+            assert_eq!(check(&live), Changed);
+        }
+        let mut live = original.clone();
+        live.geometry.as_mut().unwrap().visible_frame_bounds = None;
+        assert_eq!(check(&live), Unavailable);
+        let shadow = TargetBinding {
+            anchor: Some((-204, 40)),
+            ..target
+        };
+        assert_eq!(
+            shadow.check(Native, None, &shadow.evidence, Some(&sample(&shadow))),
+            Changed
+        );
+    }
+
+    #[test]
+    fn external_anchor_requires_the_same_tile_and_control_binding() {
+        let mut target = pin();
+        target.evidence.foreground = None;
+        target.evidence.geometry = None;
+        target.evidence.hit = None;
+        let (left, right) = (tile(0), tile(720));
+        let check = |kind, region| {
+            let sampled = ResolvedPoint {
+                anchor: target.anchor.unwrap(),
+                region,
+            };
+            target.check(kind, Some(&right), &target.evidence, Some(&sampled))
+        };
+        assert_eq!(check(ExternalControl, Some(&right)), Matched);
+        assert_eq!(check(ExternalControl, Some(&left)), Changed);
+        assert_eq!(check(ExternalControl, None), Unavailable);
+        assert_eq!(check(ExternalCapture, Some(&right)), Unavailable);
+    }
+
+    #[test]
+    fn motion_allows_no_blocking_probes_and_each_press_gets_eight_ms() {
+        let mut timing = PreflightTiming::default();
+        timing.record_motion(0);
+        timing.record_press(Duration::from_millis(8));
+        timing.record_press(Duration::from_millis(1));
+        assert_eq!(timing.longest_press, Duration::from_millis(8));
+        assert!(timing.within_budget());
+        timing.record_press(Duration::from_micros(8001));
+        assert!(!timing.within_budget());
+        let mut motion = PreflightTiming::default();
+        motion.record_motion(1);
+        assert!(!motion.within_budget());
+    }
+}

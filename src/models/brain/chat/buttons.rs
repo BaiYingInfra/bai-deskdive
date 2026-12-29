@@ -1,7 +1,6 @@
 //! Experimental single row of separated, solid colour buttons.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::RgbImage;
-use serde_json::Value;
 
 type Rect = (usize, usize, usize, usize);
 
@@ -99,16 +98,12 @@ fn center(im: &RgbImage, answer: &str, command: &str) -> Option<(f64, f64)> {
     ))
 }
 
-pub(super) fn select(turn: &[Value], answer: &str) -> Option<(f64, f64)> {
-    let content = &turn.first()?["content"];
-    let data = content[1]["image_url"]["url"]
-        .as_str()?
-        .strip_prefix("data:image/jpeg;base64,")?;
-    let bytes = STANDARD.decode(data).ok()?;
+pub(super) fn select_raw(command: &str, image_b64: &str, answer: &str) -> Option<(f64, f64)> {
+    let bytes = STANDARD.decode(image_b64).ok()?;
     let im = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
         .ok()?
         .into_rgb8();
-    center(&im, answer, content[0]["text"].as_str()?)
+    center(&im, answer, command)
 }
 
 #[test]

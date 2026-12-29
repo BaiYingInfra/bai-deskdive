@@ -3,23 +3,33 @@
 
 mod capture;
 mod events;
+mod input;
 pub(crate) mod keyboard;
+mod windows;
 
-use std::{ffi::OsString, sync::Mutex};
+use std::sync::Mutex;
 
 use x11rb::{
     connection::Connection,
     protocol::{
         randr::ConnectionExt as _,
         xproto::{self, AtomEnum, ConnectionExt as _, KeyButMask, Window},
-        xtest::ConnectionExt as _,
     },
     rust_connection::RustConnection,
 };
 
-use super::*;
+use super::{
+    driver::{Action, Held},
+    *,
+};
+use crate::{
+    control::policy::{ObservationAllowlist, WindowSurface},
+    session,
+};
 
 pub(crate) use events::PILL_ATOM;
+pub(crate) const CANVAS_ATOM: &[u8] = b"_DESKDIVE_CANVAS";
+pub(crate) const PANEL_ATOM: &[u8] = b"_DESKDIVE_PANEL";
 pub use events::XInputSources;
 
 type XResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -33,7 +43,7 @@ pub(crate) type HideHook = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>
 
 #[derive(Clone, PartialEq, Eq)]
 struct ScreenKey {
-    display: OsString,
+    display: Option<&'static str>,
     screen: usize,
     root: Window,
 }
@@ -41,7 +51,7 @@ struct ScreenKey {
 impl ScreenKey {
     fn new(screen: usize, root: Window) -> Self {
         Self {
-            display: std::env::var_os("DISPLAY").unwrap_or_default(),
+            display: session::x11_display(),
             screen,
             root,
         }
@@ -269,58 +279,141 @@ impl Drop for HudRegistration {
     }
 }
 
+// Keep RandR names usable by monitor_id and the HUD. A name can be reused
+// after a reconfiguration, even when the new output has identical geometry.
+#[derive(Default)]
+struct Topology {
+    monitors: Vec<MonitorInfo>,
+    timestamp: Option<u32>,
+    since: Option<Instant>,
+}
+
 #[derive(Clone)]
 pub struct X11Desktop {
     core: Arc<DesktopCore>,
     conn: Arc<RustConnection>,
     root: Window,
     screen: usize,
-    capture: Arc<Mutex<capture::Capture>>,
+    xkb: bool,
+    input: Option<Arc<input::Worker>>,
+    topology: Arc<Mutex<Topology>>,
+    capture: Arc<capture::Captures>,
     capabilities: Capabilities,
+    semantics: Option<Arc<semantic::SemanticCoordinator>>,
 }
 
 impl X11Desktop {
     pub fn new() -> Result<Self, DesktopError> {
+        Self::with_settings(&Default::default())
+    }
+
+    pub fn with_settings(settings: &crate::config::ControlSettings) -> Result<Self, DesktopError> {
         let (conn, screen) =
-            x11rb::connect(None).map_err(|e| DesktopError::Unavailable(e.to_string()))?;
+            session::connect_x11().map_err(|e| DesktopError::Unavailable(e.to_string()))?;
         let conn = Arc::new(conn);
         let root = conn.setup().roots[screen].root;
-        let capture = capture::Capture::new(&conn, screen).map_err(backend)?;
-        let monitoring = events::XInputSources::query(&conn).is_ok();
+        let capture = capture::Captures::new(&conn, screen).map_err(backend)?;
+        let xkb = keyboard::enable_xkb(&conn);
+        let input = match input::Worker::open(root) {
+            Ok(worker) => Some(Arc::new(worker)),
+            Err(error) => {
+                tracing::warn!(
+                    target: "deskdive::desktop::x11",
+                    %error,
+                    "X11 XTEST input worker unavailable"
+                );
+                None
+            }
+        };
+        let monitoring = match events::probe() {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "X11 input monitoring unavailable");
+                false
+            }
+        };
+        let windows = WindowQuery { conn: &conn, root };
+        let focus = windows.raw_focus_id().ok().flatten().is_some();
+        tracing::info!(
+            keyboard_focus = focus,
+            window_list = matches!(windows.client_list(), Ok(Some(_))),
+            xtest = input.is_some(),
+            xi2 = monitoring,
+            "X11 capture initialized. Input requires a live target check"
+        );
         let capabilities = Capabilities {
             capture: true,
             capture_exclusion: true, // redirected sources or a synchronized hide
-            input_injection: conn
-                .xtest_get_version(2, 2)
-                .is_ok_and(|v| v.reply().is_ok()),
+            input_injection: input.is_some(),
             physical_input_monitoring: monitoring,
-            keyboard_confirmation: false,
             intervention: monitoring.then_some(crate::desktop::InterventionCapability {
                 source: crate::desktop::InterventionSource::XInput2,
                 relinquishment_bound: std::time::Duration::from_millis(100),
             }),
+            ..Default::default()
         };
         Ok(Self {
-            core: Arc::default(),
+            core: DesktopCore::with_source(settings.default_capture_source),
             conn,
             root,
             screen,
-            capture: Arc::new(Mutex::new(capture)),
+            xkb,
+            input,
+            topology: Arc::default(),
+            capture: Arc::new(capture),
             capabilities,
+            semantics: semantic::platform(Instant::now()).map(Arc::new),
         })
     }
 
     /// Reports the effective transport, including fallback after an SHM failure.
     pub fn uses_shm(&self) -> bool {
-        self.capture.lock().unwrap().uses_shm()
+        self.capture.uses_shm()
+    }
+
+    /// Probe the current keyboard target without moving the pointer or reading
+    /// any window titles. A pointer action needs its own hit test later.
+    pub async fn preflight_focus(&self, frame: &Observation) -> CheckResult {
+        let Ok(observation_id) = frame.observation_id.try_into() else {
+            return CheckResult::Unavailable;
+        };
+        let Some(foreground) = self.window_identity(frame) else {
+            return CheckResult::Unavailable;
+        };
+        let Some(geometry) = self.window_geometry(frame.observation_id) else {
+            return CheckResult::Unavailable;
+        };
+        if geometry.outer_bounds.overlap_area(frame.bounds) == 0 {
+            return CheckResult::Unavailable;
+        }
+        let binding = self.binding().reference;
+        self.preflight(&TargetBinding {
+            observation: ObservationRef {
+                surface_id: binding.surface_id,
+                observation_id,
+            },
+            evidence: SurfaceEvidence {
+                binding,
+                topology_revision: 0,
+                layout_revision: 0,
+                source_revision: self.source_revision(frame.observation_id),
+                foreground: Some(foreground),
+                geometry: Some(geometry),
+                hit: None,
+            },
+            anchor: None,
+        })
+        .await
     }
 
     fn displays(&self) -> XResult<Vec<MonitorInfo>> {
         let conn = &*self.conn;
         let mut monitors = Vec::new();
+        let mut timestamp = None;
         if let Ok(cookie) = conn.randr_get_monitors(self.root, true)
             && let Ok(reply) = cookie.reply()
         {
+            timestamp = Some(reply.timestamp);
             for m in reply.monitors {
                 let name = conn.get_atom_name(m.name)?.reply()?.name;
                 monitors.push(MonitorInfo {
@@ -366,11 +459,144 @@ impl X11Desktop {
         if !monitors.iter().any(|m| m.primary) {
             monitors[0].primary = true;
         }
+        let mut topology = self.topology.lock().unwrap();
+        if topology.timestamp != timestamp || topology.monitors != monitors {
+            topology.timestamp = timestamp;
+            topology.monitors.clone_from(&monitors);
+            topology.since = Some(Instant::now());
+        }
         Ok(monitors)
     }
 
-    fn focused(&self) -> XResult<Option<WindowInfo>> {
-        let conn = &*self.conn;
+    fn windows(&self) -> WindowQuery<'_> {
+        WindowQuery {
+            conn: &self.conn,
+            root: self.root,
+        }
+    }
+}
+
+// Semantic-only observations need the same client identity without initializing
+// capture, keyboard state or input monitoring.
+struct WindowQuery<'a> {
+    conn: &'a RustConnection,
+    root: Window,
+}
+
+#[cfg(any(feature = "tray", feature = "wayland"))]
+pub(super) async fn foreground(excluded_apps: &[String]) -> Option<(WindowIdentity, Rect)> {
+    let apps = excluded_apps.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let (conn, screen) = session::connect_x11().ok()?;
+        let windows = WindowQuery {
+            conn: &conn,
+            root: conn.setup().roots[screen].root,
+        };
+        let (info, identity) = windows.focused(&apps, false).ok()??;
+        let policy = driver::semantic_privacy()?;
+        let id = info.id.parse().ok()?;
+        let (instance, class) = windows.wm_class(id).ok()?;
+        if info.app != class
+            || class.as_deref().is_some_and(driver::semantic_protected)
+            || !windows.focus_within(id).ok()?
+            || windows
+                .visibility(
+                    id,
+                    ObservationAllowlist(&policy),
+                    class.as_deref(),
+                    instance.as_deref(),
+                )
+                .ok()?
+                != VisibilityOutcome::Allowed
+        {
+            return None;
+        }
+        Some((identity, info.bounds?))
+    })
+    .await
+    .ok()?
+}
+
+// Match each AT-SPI top-level to one native client by bus PID and screen
+// bounds. Neither focus nor a window title establishes this association.
+#[cfg(any(feature = "tray", feature = "wayland"))]
+pub(super) async fn check_background_windows(
+    pid: u32,
+    bounds: Vec<Rect>,
+    excluded_apps: &[String],
+) -> Option<()> {
+    let apps = excluded_apps.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let privacy = driver::semantic_privacy()?;
+        let (conn, screen) = session::connect_x11().ok()?;
+        let windows = WindowQuery {
+            conn: &conn,
+            root: conn.setup().roots[screen].root,
+        };
+        let mut matched = vec![false; bounds.len()];
+        for id in windows.client_list().ok()?? {
+            let rect = windows.window_bounds(id).ok()?;
+            let Some(index) = bounds.iter().position(|b| *b == rect) else {
+                continue;
+            };
+            if windows.client_identity(id, None).process_id? != pid {
+                continue;
+            }
+            let (instance, class) = windows.wm_class(id).ok()?;
+            if matched[index]
+                || class.as_deref().is_some_and(driver::semantic_protected)
+                || windows
+                    .visibility(
+                        id,
+                        ObservationAllowlist(&privacy),
+                        class.as_deref(),
+                        instance.as_deref(),
+                    )
+                    .ok()?
+                    != VisibilityOutcome::Allowed
+                || semantic::app_excluded(&apps, || class.as_deref())
+                || instance
+                    .as_ref()
+                    .is_some_and(|name| semantic::app_excluded(&apps, || Some(name)))
+            {
+                return None;
+            }
+            matched[index] = true;
+        }
+        matched.into_iter().all(|found| found).then_some(())
+    })
+    .await
+    .ok()?
+}
+
+impl WindowQuery<'_> {
+    fn focus_within(&self, client: Window) -> XResult<bool> {
+        let Some(mut id) = self.raw_focus_id()? else {
+            return Ok(false);
+        };
+        // The pinned client may own a focused child. Bound the walk even
+        // when a client reparents its widgets during the probe.
+        for _ in 0..32 {
+            if id == client {
+                return Ok(true);
+            }
+            let Some(tree) = skip_missing_window(self.conn.query_tree(id)?.reply())? else {
+                return Ok(false);
+            };
+            id = tree.parent;
+            if id == self.root || id == x11rb::NONE {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
+    fn focused(
+        &self,
+        apps: &[String],
+        read_title: bool,
+    ) -> XResult<Option<(WindowInfo, WindowIdentity)>> {
+        let conn = self.conn;
         let atom =
             |name: &[u8]| -> XResult<u32> { Ok(conn.intern_atom(true, name)?.reply()?.atom) };
         let property_reply = |id, name: u32| -> XResult<Option<xproto::GetPropertyReply>> {
@@ -382,44 +608,16 @@ impl X11Desktop {
                     .reply()?,
             ))
         };
-        let mut id = conn.get_input_focus()?.reply()?.focus;
-        if id <= 1 || id == self.root {
-            let Some(reply) = property_reply(self.root, atom(b"_NET_ACTIVE_WINDOW")?)? else {
-                return Ok(None);
-            };
-            let Some(active) = reply.value32().and_then(|mut values| values.next()) else {
-                return Ok(None);
-            };
-            id = active;
-        }
-        if id <= 1 || id == self.root {
+        let Some(mut id) = self.focus_id()? else {
             return Ok(None);
-        }
+        };
         // Normalize focused child widgets to their managed _NET_CLIENT_LIST
         // top-level client XID so post-activation ID verification matches
         // list_windows(), even when a focus child carries its own title or WM_CLASS.
-        let managed_clients: Vec<Window> = {
-            let net_client_list = atom(b"_NET_CLIENT_LIST")?;
-            if net_client_list != x11rb::NONE {
-                let reply = conn
-                    .get_property(
-                        false,
-                        self.root,
-                        net_client_list,
-                        AtomEnum::WINDOW,
-                        0,
-                        u32::MAX,
-                    )?
-                    .reply()?;
-                let window_atom: u32 = AtomEnum::WINDOW.into();
-                if reply.type_ == window_atom && reply.format == 32 {
-                    reply.value32().into_iter().flatten().collect()
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            }
+        let managed_clients = match self.client_list() {
+            Ok(Some(ids)) => ids,
+            Ok(None) | Err(DesktopError::Unavailable(_)) => Vec::new(),
+            Err(e) => return Err(e.into()),
         };
         let mut normalized_to_client = false;
         if !managed_clients.is_empty() {
@@ -437,25 +635,30 @@ impl X11Desktop {
                 cursor = parent;
             }
         }
-        let net_name = atom(b"_NET_WM_NAME")?;
+        let net_name = if read_title {
+            atom(b"_NET_WM_NAME")?
+        } else {
+            x11rb::NONE
+        };
         while id > 1 && id != self.root {
             // Child widgets often own keyboard focus. Walk up to their client
             // when _NET_CLIENT_LIST did not already identify a managed ancestor.
             let mut title = property_reply(id, net_name)?
                 .as_ref()
                 .and_then(decode_text_property);
-            if title.is_none() {
+            if read_title && title.is_none() {
                 title = property_reply(id, AtomEnum::WM_NAME.into())?
                     .as_ref()
                     .and_then(decode_text_property);
             }
-            let class_reply = property_reply(id, AtomEnum::WM_CLASS.into())?;
-            let (instance, class) = class_reply
-                .as_ref()
-                .filter(|reply| reply.format == 8)
-                .map_or((None, None), |reply| {
-                    crate::desktop::focus::parse_x11_wm_class(&reply.value)
-                });
+            let (instance, class) = self.wm_class(id)?;
+            if class
+                .iter()
+                .chain(&instance)
+                .any(|name| semantic::app_excluded(apps, || Some(name)))
+            {
+                return Ok(None);
+            }
             let app = class.or(instance);
             if !normalized_to_client && title.is_none() && app.is_none() {
                 let parent = conn.query_tree(id)?.reply()?.parent;
@@ -464,24 +667,29 @@ impl X11Desktop {
                     continue;
                 }
             }
-            let geom = conn.get_geometry(id)?.reply()?;
-            let pos = conn.translate_coordinates(id, self.root, 0, 0)?.reply()?;
-            return Ok(Some(WindowInfo {
-                editable: None, // WM_CLASS identifies the client, not its focused widget.
-                id: id.to_string(),
-                title: title.unwrap_or_default(),
-                app,
-                bounds: Some(Rect {
-                    x: pos.dst_x.into(),
-                    y: pos.dst_y.into(),
-                    width: geom.width.into(),
-                    height: geom.height.into(),
-                }),
-            }));
+            let bounds = self.window_bounds(id)?;
+            if let Some(name) = app.as_deref()
+                && is_password_manager(name)
+                && !self.manager_visible(id, name, bounds)?
+            {
+                return Ok(None);
+            }
+            return Ok(Some((
+                WindowInfo {
+                    editable: None, // WM_CLASS identifies the client, not its focused widget.
+                    id: id.to_string(),
+                    title: title.unwrap_or_default(),
+                    app: app.clone(),
+                    bounds: Some(bounds),
+                },
+                self.client_identity(id, app),
+            )));
         }
         Ok(None)
     }
+}
 
+impl X11Desktop {
     fn enumerate_windows(&self) -> Result<Vec<FocusCandidate>, DesktopError> {
         let conn = &*self.conn;
         let intern = |name: &[u8]| -> Result<u32, DesktopError> {
@@ -492,31 +700,11 @@ impl X11Desktop {
                 .map_err(backend)?
                 .atom)
         };
-        let net_client_list = intern(b"_NET_CLIENT_LIST")?;
-        if net_client_list == x11rb::NONE {
+        let Some(clients) = self.windows().client_list()? else {
             return Err(DesktopError::Unavailable(
                 "X11 window list (_NET_CLIENT_LIST) is unavailable".into(),
             ));
-        }
-        let clients_reply = conn
-            .get_property(
-                false,
-                self.root,
-                net_client_list,
-                AtomEnum::WINDOW,
-                0,
-                u32::MAX,
-            )
-            .map_err(backend)?
-            .reply()
-            .map_err(backend)?;
-        let window_atom: u32 = AtomEnum::WINDOW.into();
-        if clients_reply.type_ != window_atom || clients_reply.format != 32 {
-            return Err(DesktopError::Unavailable(
-                "X11 window list (_NET_CLIENT_LIST) is unavailable".into(),
-            ));
-        }
-        let clients: Vec<Window> = clients_reply.value32().into_iter().flatten().collect();
+        };
         if clients.is_empty() {
             return Ok(Vec::new());
         }
@@ -576,32 +764,39 @@ impl X11Desktop {
             let Some(title) = title.filter(|value| !value.trim().is_empty()) else {
                 continue;
             };
-            let (instance, class) = if wm_class_reply.format == 8 {
-                crate::desktop::focus::parse_x11_wm_class(&wm_class_reply.value)
-            } else {
-                (None, None)
-            };
+            let (instance, class) = windows::parse_class(&wm_class_reply);
+            // Match the foreground identity. Keep the instance as a second
+            // name for exact focus queries and privacy exclusions.
+            let alias = instance.clone();
             candidates.push(FocusCandidate {
                 id: client.to_string(),
                 title,
-                app: instance,
-                class,
+                app: class.or(instance),
+                class: alias,
             });
         }
         Ok(candidates)
     }
 
-    fn send_button(&self, detail: u8, pressed: bool) -> Result<(), DesktopError> {
-        let event = if pressed {
-            xproto::BUTTON_PRESS_EVENT
-        } else {
-            xproto::BUTTON_RELEASE_EVENT
-        };
-        self.conn
-            .xtest_fake_input(event, detail, 0, self.root, 0, 0, 0)
-            .map_err(backend)?
-            .check()
-            .map_err(backend)
+    fn input(&self) -> Result<&input::Worker, DesktopError> {
+        self.input
+            .as_deref()
+            .ok_or_else(|| DesktopError::Unavailable("XTEST unavailable".into()))
+    }
+
+    fn press(
+        &self,
+        input: Held,
+        resolve: impl FnOnce() -> Result<(Option<u8>, u8), DesktopError>,
+    ) -> Result<(), DesktopError> {
+        self.input()?.press(&input, || {
+            // Release may have won the gap between DesktopCore reserving
+            // this edge and entering the native driver.
+            if !self.core.held().contains(&input) {
+                return Err(DesktopError::Cancelled);
+            }
+            resolve()
+        })
     }
 }
 
@@ -638,25 +833,119 @@ fn scale(w: u16, mm_w: u32, h: u16, mm_h: u32) -> f64 {
 }
 
 impl Driver for X11Desktop {
+    const NATIVE_SEMANTICS: bool = true;
     fn core(&self) -> &DesktopCore {
         &self.core
     }
+    fn supports_bounded_hold(&self) -> bool {
+        true
+    }
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+        // Continuous playback already has a published observation. Only the
+        // effect edge, below, needs to refresh it before dispatch.
+        if <dyn DesktopBackend>::sample_timing() {
+            return Ok(self.topology.lock().unwrap().monitors.clone());
+        }
         self.displays().map_err(backend)
     }
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
-        self.capture
-            .lock()
-            .unwrap()
-            .grab(&self.conn, bounds)
-            .map_err(backend)
+        self.capture_scaled(bounds, (bounds.width, bounds.height))
     }
-    fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
+    fn retire_native_captures(&self) {
+        self.capture.retire(&self.conn);
+    }
+    fn native_captures_idle(&self) -> bool {
+        self.capture.idle(&self.conn)
+    }
+    fn capture_scaled(&self, bounds: Rect, output: (u32, u32)) -> Result<RgbaImage, DesktopError> {
+        self.capture
+            .grab(&self.conn, self.screen, bounds, output)
+            .map_err(|err| {
+                err.downcast::<DesktopError>()
+                    .map(|e| *e)
+                    .unwrap_or_else(backend)
+            })
+    }
+    fn probe_app_exclusion(
+        &self,
+        source: Rect,
+        policy: ObservationAllowlist<'_>,
+    ) -> VisibilityOutcome {
+        self.coverage(source, policy)
+            .unwrap_or(VisibilityOutcome::UnverifiedIdentity)
+    }
+    fn password_manager_visible(&self, source: Rect) -> bool {
+        self.windows()
+            .password_manager_visible(source)
+            .unwrap_or(true)
+    }
+    fn window_visibility(
+        &self,
+        policy: ObservationAllowlist<'_>,
+        id: &str,
+        app: Option<&str>,
+        alias: Option<&str>,
+    ) -> VisibilityOutcome {
+        let Ok(id) = id.parse() else {
+            return VisibilityOutcome::UnverifiedIdentity;
+        };
+        self.windows()
+            .visibility(id, policy, app, alias)
+            .unwrap_or(VisibilityOutcome::UnverifiedIdentity)
+    }
+    fn preflight_target<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        let desktop = self.clone();
+        let target = target.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || desktop.check_target(&target))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(CheckResult::Unavailable)
+        })
+    }
+    fn active_window(
+        &self,
+        apps: &[String],
+    ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
         // A focused client can disappear between GetInputFocus and GetProperty.
-        self.focused().or_else(|e| {
+        self.windows().focused(apps, true).or_else(|e| {
             if matches!(e.downcast_ref::<x11rb::errors::ReplyError>(),
                 Some(x11rb::errors::ReplyError::X11Error(x)) if x.error_kind == x11rb::protocol::ErrorKind::Window)
             { Ok(None) } else { Err(backend(e)) }
+        })
+    }
+    async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
+        use semantic::SemanticProvider;
+        let Some(provider) = &self.semantics else {
+            return Ok(TextEntryEvidence::Unavailable);
+        };
+        let desktop = self.clone();
+        let mut before = None;
+        let probe = async {
+            // Protected can use this XID immediately. Clear requires AT-SPI
+            // to verify it again, even for windows of the same process.
+            before = tokio::task::spawn_blocking(move || desktop.windows().focused(&[], false))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .map(|(_, identity)| identity);
+            provider.focused_entry().await
+        };
+        let result = tokio::time::timeout(crate::subprocess::STATELESS_TIMEOUT, probe).await;
+        Ok(match result {
+            Ok(Ok(entry)) if entry.sample.state == EntryState::Protected => {
+                TextEntryEvidence::Protected.sampled_in(entry.window.or(before))
+            }
+            Ok(Ok(entry))
+                if entry.sample.state == EntryState::Clear
+                    && before.is_some()
+                    && before == entry.window =>
+            {
+                TextEntryEvidence::Clear.sampled_in(entry.window)
+            }
+            _ => TextEntryEvidence::Unavailable.sampled_in(before),
         })
     }
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
@@ -676,45 +965,55 @@ impl Driver for X11Desktop {
     fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {
         let pixel =
             |v| i16::try_from(v).map_err(|_| DesktopError::InvalidInput(format!("XTest {v}")));
-        self.conn
-            .xtest_fake_input(
-                xproto::MOTION_NOTIFY_EVENT,
-                0,
-                0,
-                self.root,
-                pixel(x)?,
-                pixel(y)?,
-                0,
-            )
-            .map_err(backend)?
-            .check()
-            .map_err(backend)
+        self.input()?.motion(pixel(x)?, pixel(y)?)
     }
     fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
-        self.send_button(
-            match button {
-                MouseButton::Left => 1,
-                MouseButton::Middle => 2,
-                MouseButton::Right => 3,
-            },
-            pressed,
-        )
+        let input = Held::Button(button);
+        if !pressed {
+            return self.priority_release(&input);
+        }
+        self.press(input, || {
+            Ok((
+                None,
+                match button {
+                    MouseButton::Left => 1,
+                    MouseButton::Middle => 2,
+                    MouseButton::Right => 3,
+                },
+            ))
+        })
     }
     fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
-        let button = if delta > 0 { 4 } else { 5 };
-        self.send_button(button, true)?;
-        self.send_button(button, false)
+        self.input()?.wheel(if delta > 0 { 4 } else { 5 })
     }
     fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
-        keyboard::key(&self.conn, key, pressed)
+        let input = Held::Key(key.into());
+        if !pressed {
+            return self.priority_release(&input);
+        }
+        self.press(input, || keyboard::strokes(self, key))
     }
-    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
-        keyboard::type_text(&self.conn, self.root, text)
-            .await
-            .map_err(backend)
+    fn priority_release(&self, input: &Held) -> Result<(), DesktopError> {
+        self.input()?.release(input)
+    }
+    fn button_needs_release(&self, button: MouseButton) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(|w| w.held(&Held::Button(button)))
+    }
+    fn hit_test(&self, point: (i32, i32), foreground: &WindowIdentity) -> Option<WindowIdentity> {
+        self.window_at(point, foreground).ok().flatten()
+    }
+    fn key_needs_release(&self, key: &str) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(|w| w.held(&Held::Key(key.into())))
+    }
+    async fn type_text(&self, text: &str, edge: &Action<'_, Self>) -> Result<(), DesktopError> {
+        keyboard::type_text(self, text, edge).await
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-        events::subscribe()
+        events::subscribe(self.clone())
     }
     fn caps(&self) -> Capabilities {
         self.capabilities
@@ -729,6 +1028,7 @@ impl Driver for X11Desktop {
     async fn focus_window_by_id(&self, id: &str) -> Result<bool, DesktopError> {
         let target = crate::desktop::focus::format_wmctrl_window_id(id);
         let status = tokio::process::Command::new("wmctrl")
+            .env("DISPLAY", session::x11_display().unwrap_or_default())
             .args(["-i", "-a", &target])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -837,6 +1137,625 @@ mod tests {
     const RED: [u8; 4] = [255, 0, 0, 255];
     const GREEN: [u8; 4] = [0, 255, 0, 255];
 
+    fn client(c: &RustConnection, parent: Window, class: &[u8]) -> XResult<Window> {
+        let id = c.generate_id()?;
+        c.create_window(
+            0,
+            id,
+            parent,
+            0,
+            0,
+            200,
+            140,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )?
+        .check()?;
+        if !class.is_empty() {
+            c.change_property8(
+                PropMode::REPLACE,
+                id,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                class,
+            )?
+            .check()?;
+        }
+        c.map_window(id)?.check()?;
+        Ok(id)
+    }
+
+    async fn target(
+        d: &X11Desktop,
+        id: Window,
+        anchor: Option<(i32, i32)>,
+    ) -> XResult<TargetBinding> {
+        d.conn
+            .set_input_focus(xproto::InputFocus::PARENT, id, x11rb::CURRENT_TIME)?
+            .check()?;
+        let obs = d.observe(Default::default()).await?;
+        let binding = d.binding().reference;
+        let w = obs.active_window.unwrap();
+        let foreground = WindowIdentity {
+            id: w.id,
+            app: w.app,
+            process_id: None,
+            lifetime: None,
+        };
+        Ok(TargetBinding {
+            observation: ObservationRef {
+                surface_id: binding.surface_id,
+                observation_id: obs.observation_id.try_into()?,
+            },
+            evidence: SurfaceEvidence {
+                binding,
+                topology_revision: 1,
+                layout_revision: 1,
+                source_revision: d.source_revision(obs.observation_id),
+                geometry: d.window_geometry(obs.observation_id),
+                hit: anchor.map(|_| foreground.clone()),
+                foreground: Some(foreground),
+            },
+            anchor,
+        })
+    }
+
+    #[cfg(any(feature = "tray", feature = "wayland"))]
+    #[tokio::test]
+    async fn isolated_xvfb_background_window_exclusions() -> XResult<()> {
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb("isolated_xvfb_background_window_exclusions", "buttons", "");
+        }
+        let (c, screen) = session::connect_x11()?;
+        let root = c.setup().roots[screen].root;
+        let front = client(&c, root, b"visible\0Public\0")?;
+        let back = client(&c, root, b"hidden\0Private\0")?;
+        c.configure_window(back, &ConfigureWindowAux::new().x(300))?
+            .check()?;
+        c.set_input_focus(xproto::InputFocus::PARENT, front, x11rb::CURRENT_TIME)?
+            .check()?;
+        let list = c.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+        let owner = c.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
+        let pid = std::process::id();
+        c.change_property32(
+            PropMode::REPLACE,
+            root,
+            list,
+            AtomEnum::WINDOW,
+            &[front, back],
+        )?
+        .check()?;
+        for id in [front, back] {
+            c.change_property32(PropMode::REPLACE, id, owner, AtomEnum::CARDINAL, &[pid])?
+                .check()?;
+        }
+        async fn allowed(pid: u32, bounds: Vec<Rect>, excluded: &str) -> bool {
+            check_background_windows(pid, bounds, &[excluded.into()])
+                .await
+                .is_some()
+        }
+        let windows = WindowQuery { conn: &c, root };
+        let a = windows.window_bounds(front)?;
+        let b = windows.window_bounds(back)?;
+        for excluded in [" PRIVATE ", "Hidden"] {
+            assert!(allowed(pid, vec![a], excluded).await);
+            assert!(!allowed(pid, vec![a, b], excluded).await);
+        }
+        assert!(allowed(pid, vec![b], "Public").await);
+        assert!(!allowed(pid + 1, vec![b], "Public").await);
+        c.configure_window(front, &ConfigureWindowAux::new().x(300))?
+            .check()?;
+        assert!(!allowed(pid, vec![b], "Other").await);
+        c.configure_window(front, &ConfigureWindowAux::new().x(0))?
+            .check()?;
+        c.delete_property(back, AtomEnum::WM_CLASS.into())?
+            .check()?;
+        assert!(!allowed(pid, vec![b], "Public").await);
+        assert_eq!(c.get_input_focus()?.reply()?.focus, front);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolated_xvfb_observation_allowlist() -> XResult<()> {
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb("isolated_xvfb_observation_allowlist", "visibility", "");
+        }
+        let d = X11Desktop::new()?;
+        let c = &d.conn;
+        let app = client(c, d.root, b"viewer\0Shared\0")?;
+        c.configure_window(app, &ConfigureWindowAux::new().width(640).height(240))?
+            .check()?;
+        c.set_input_focus(xproto::InputFocus::PARENT, app, x11rb::CURRENT_TIME)?
+            .check()?;
+        let initial = d.visibility_revision();
+        d.configure_visibility(&crate::config::PrivacyConfig {
+            allowed_apps: vec!["Shared".into()],
+            excluded_apps: vec!["private".into()],
+            ..Default::default()
+        })?;
+        assert_ne!(d.visibility_revision(), initial);
+        let frame = d.observe(Default::default()).await?;
+        assert_eq!(frame.bounds, BOUNDS);
+        assert_eq!(frame.active_window.unwrap().app.as_deref(), Some("Shared"));
+        c.configure_window(app, &ConfigureWindowAux::new().width(639))?
+            .check()?;
+        assert!(d.observe(Default::default()).await.is_err());
+        c.configure_window(app, &ConfigureWindowAux::new().width(640))?
+            .check()?;
+        let kind = c.intern_atom(false, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
+        for atom in [
+            b"_NET_WM_WINDOW_TYPE_DESKTOP".as_slice(),
+            b"_NET_WM_WINDOW_TYPE_DOCK",
+        ] {
+            let value = c.intern_atom(false, atom)?.reply()?.atom;
+            c.change_property32(PropMode::REPLACE, app, kind, AtomEnum::ATOM, &[value])?
+                .check()?;
+            assert!(d.observe(Default::default()).await.is_err());
+            #[cfg(any(feature = "tray", feature = "wayland"))]
+            assert!(foreground(&[]).await.is_none());
+        }
+        c.delete_property(app, kind)?.check()?;
+        for class in [b"private\0Shared\0".as_slice(), b"other\0Other\0", b""] {
+            let popup = client(c, d.root, class)?;
+            assert!(d.observe_passive(Default::default()).await.is_err());
+            assert!(d.observe(Default::default()).await.is_err());
+            c.destroy_window(popup)?.check()?;
+        }
+        assert_eq!(d.observe(Default::default()).await?.observation_id, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolated_xvfb_capture_without_xtest_or_focus() -> XResult<()> {
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb(
+                "isolated_xvfb_capture_without_xtest_or_focus",
+                "read-only",
+                "-extension XTEST",
+            );
+        }
+        let d = X11Desktop::new()?;
+        let caps = d.capabilities();
+        assert!(caps.capture && !caps.input_injection && !d.supports_hold());
+        let frame = d.observe(Default::default()).await?;
+        assert_eq!(frame.bounds, BOUNDS);
+        assert!(frame.active_window.is_none());
+        assert_eq!(d.preflight_focus(&frame).await, CheckResult::Unavailable);
+        assert!(d.move_to(10, 10).is_err());
+        d.release_all_inputs().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolated_xvfb_app_coverage() -> XResult<()> {
+        use AppCoverage::{Covered, Excluded, Uncertain};
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb("isolated_xvfb_app_coverage", "coverage", "");
+        }
+        let d = X11Desktop::new()?;
+        let c = &d.conn;
+        let apps = ["Private".to_owned()];
+        let left = Rect {
+            width: 320,
+            ..BOUNDS
+        };
+        let frame = client(c, d.root, b"")?;
+        let app = client(c, frame, b"editor\0Public\0")?;
+        let list = c.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+        c.change_property32(PropMode::REPLACE, d.root, list, AtomEnum::WINDOW, &[app])?
+            .check()?;
+        let popup = shaped_popup(c, d.root)?;
+        // Empty exclusions skip all native queries only when the independent
+        // password manager preset has also been disabled.
+        assert_eq!(d.app_coverage(left, &[]), Covered);
+        d.configure_boundaries(&crate::config::BoundariesConfig {
+            protect_password_managers: false,
+            ..Default::default()
+        });
+        let seq = c.get_input_focus()?.sequence_number();
+        assert_eq!(d.app_coverage(left, &[]), Covered);
+        assert_eq!(c.get_input_focus()?.sequence_number(), seq + 1);
+        assert_eq!(d.app_coverage(left, &apps), Uncertain);
+        c.change_property8(
+            PropMode::REPLACE,
+            popup,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"truncated",
+        )?
+        .check()?;
+        assert_eq!(d.app_coverage(left, &apps), Uncertain);
+        c.change_property8(
+            PropMode::REPLACE,
+            popup,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"menu\0PRIVATE\0",
+        )?
+        .check()?;
+        assert_eq!(d.app_coverage(left, &apps), Excluded);
+        c.configure_window(popup, &ConfigureWindowAux::new().x(320))?
+            .check()?;
+        assert_eq!(d.app_coverage(left, &apps), Covered);
+        assert_eq!(d.app_coverage(BOUNDS, &apps), Excluded);
+        d.configure_exclusions(&apps)?;
+        assert!(d.observe(Default::default()).await.is_err());
+        assert!(d.observe_passive(Default::default()).await.is_err());
+        assert!(d.core.metadata().is_empty());
+        c.unmap_window(popup)?.check()?;
+        assert_eq!(d.app_coverage(BOUNDS, &apps), Covered);
+        c.change_property8(
+            PropMode::REPLACE,
+            app,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"editor\0Private\0",
+        )?
+        .check()?;
+        assert_eq!(d.app_coverage(left, &apps), Excluded);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolated_xvfb_drag_hits_an_unfocused_client_until_it_is_obscured() -> XResult<()> {
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb(
+                "isolated_xvfb_drag_hits_an_unfocused_client_until_it_is_obscured",
+                "drag",
+                "",
+            );
+        }
+        let d = X11Desktop::new()?;
+        let c = &d.conn;
+        let source = client(c, d.root, b"editor\0Editor\0")?;
+        let frame = client(c, d.root, b"")?;
+        c.configure_window(frame, &ConfigureWindowAux::new().x(300))?
+            .check()?;
+        let files = client(c, frame, b"folder\0Files\0")?;
+        client(c, files, b"widget\0Widget\0")?;
+        let list = c.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+        c.change_property32(
+            PropMode::REPLACE,
+            d.root,
+            list,
+            AtomEnum::WINDOW,
+            &[source, files],
+        )?
+        .check()?;
+        let from = (50, 30);
+        let to = (350, 30);
+        let pin = target(&d, source, Some(from)).await?;
+        let focus = pin.evidence.foreground.as_ref().unwrap();
+        let mut drop_target = pin.clone();
+        drop_target.anchor = Some(to);
+        drop_target.evidence.hit = d.hit_window(to, focus);
+        let hit = drop_target.evidence.hit.as_ref().unwrap();
+        assert_eq!(hit.id, files.to_string());
+        assert_eq!(hit.app.as_deref(), Some("Files"));
+        assert_eq!(d.preflight(&drop_target).await, CheckResult::Matched);
+        let drag = Primitive::Drag {
+            from: NormPoint::from_pixel(BOUNDS, from.0, from.1)?,
+            to: NormPoint::from_pixel(BOUNDS, to.0, to.1)?,
+            button: MouseButton::Left,
+        };
+        <dyn DesktopBackend>::with_target_detail(
+            pin.clone(),
+            Some(drop_target.clone()),
+            Instant::now() + std::time::Duration::from_secs(3),
+            Arc::default(),
+            Arc::default(),
+            d.apply(
+                pin.observation.observation_id.get(),
+                drag,
+                Default::default(),
+            ),
+        )
+        .await?;
+        assert_eq!(d.pointer()?, Some((to.0, to.1, false, false)));
+        let popup = client(c, d.root, b"private\0Private\0")?;
+        c.configure_window(popup, &ConfigureWindowAux::new().x(300))?
+            .check()?;
+        assert_eq!(d.hit_window(to, focus).unwrap().id, popup.to_string());
+        assert_eq!(d.preflight(&drop_target).await, CheckResult::Changed);
+        d.configure_exclusions(&["private".into()])?;
+        assert!(d.hit_window(to, focus).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolated_xvfb_preflight_at_anchor() -> XResult<()> {
+        use CheckResult::{Changed, Matched, Unavailable};
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb("isolated_xvfb_preflight_at_anchor", "preflight", "");
+        }
+        let d = X11Desktop::new()?;
+        let c = &d.conn;
+        let frame = client(c, d.root, b"")?;
+        let app = client(c, frame, b"editor\0Editor\0")?;
+        let pin = target(&d, app, Some((50, 30))).await?;
+        // The pointer is deliberately away from the intended press.
+        d.move_to(400, 180)?;
+        let seq = c.get_input_focus()?.sequence_number();
+        <dyn DesktopBackend>::with_sample_timing(async {
+            assert_eq!(d.monitors().unwrap()[0].bounds, BOUNDS);
+        })
+        .await;
+        assert_eq!(c.get_input_focus()?.sequence_number(), seq + 1);
+        let child = client(c, app, b"widget\0Widget\0")?;
+        c.set_input_focus(xproto::InputFocus::PARENT, child, x11rb::CURRENT_TIME)?
+            .check()?;
+        assert_eq!(d.preflight(&pin).await, Matched);
+        let popup = shaped_popup(c, d.root)?;
+        assert_eq!(d.preflight(&pin).await, Changed);
+        let button = crate::control::HeldGroup::Button {
+            button: MouseButton::Left,
+            anchor: NormPoint::from_pixel(BOUNDS, 50, 30)?,
+        };
+        assert!(matches!(
+            d.press_group(button.clone(), pin.clone(), CancellationToken::new())
+                .await,
+            Err(DesktopError::Preflight(
+                crate::control::RefusalCode::StaleTarget
+            ))
+        ));
+        assert_eq!(d.pointer()?, Some((400, 180, false, false)));
+        c.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, popup, 0, 0, &[])?
+            .check()?;
+        assert_eq!(d.preflight(&pin).await, Matched, "click-through overlay");
+        d.press_group(button, pin.clone(), CancellationToken::new())
+            .await?;
+        assert!(d.pointer()?.unwrap().2);
+        d.release_all_inputs().await?;
+        assert!(!d.pointer()?.unwrap().2);
+        let mut focus_only = pin.clone();
+        focus_only.anchor = None;
+        focus_only.evidence.hit = None;
+        assert_eq!(d.preflight(&focus_only).await, Matched);
+        c.destroy_window(popup)?.check()?;
+        let mut missing = pin.clone();
+        missing.evidence.hit = None;
+        assert_eq!(d.preflight(&missing).await, Unavailable);
+        c.configure_window(frame, &ConfigureWindowAux::new().x(10))?
+            .check()?;
+        assert_eq!(d.preflight(&pin).await, Changed);
+        c.configure_window(frame, &ConfigureWindowAux::new().x(0))?
+            .check()?;
+        assert_eq!(d.preflight(&pin).await, Matched);
+        let replacement = client(c, d.root, b"editor\0Editor\0")?;
+        c.set_input_focus(xproto::InputFocus::PARENT, replacement, x11rb::CURRENT_TIME)?
+            .check()?;
+        assert_eq!(d.preflight(&focus_only).await, Changed);
+        c.set_input_focus(xproto::InputFocus::PARENT, app, x11rb::CURRENT_TIME)?
+            .check()?;
+        c.destroy_window(replacement)?.check()?;
+        assert_eq!(d.preflight(&pin).await, Matched);
+        {
+            let mut topology = d.topology.lock().unwrap();
+            topology.timestamp = Some(topology.timestamp.unwrap_or_default().wrapping_add(1));
+        }
+        assert_eq!(d.preflight(&pin).await, Changed);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn isolated_xvfb_text_drift_finishes_only_the_sent_prefix() -> XResult<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb(
+                "isolated_xvfb_text_drift_finishes_only_the_sent_prefix",
+                "text",
+                "",
+            );
+        }
+        let d = X11Desktop::new()?;
+        let c = &d.conn;
+        let app = client(c, d.root, b"editor\0Editor\0")?;
+        let child = client(c, app, b"widget\0Widget\0")?;
+        let other = client(c, d.root, b"other\0Other\0")?;
+        let pin = target(&d, app, None).await?;
+        let id = pin.observation.observation_id.get();
+        c.set_input_focus(xproto::InputFocus::PARENT, child, x11rb::CURRENT_TIME)?
+            .check()?;
+        c.change_window_attributes(
+            other,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS),
+        )?
+        .check()?;
+        let sent = Arc::new(AtomicBool::new(false));
+        let mut typing = Box::pin(<dyn DesktopBackend>::with_target(
+            pin,
+            Instant::now() + Duration::from_secs(5),
+            sent.clone(),
+            d.apply(id, Primitive::Text("界A".into()), Default::default()),
+        ));
+        // Stop polling at the yield between complete units, without a timing race.
+        while !sent.load(Ordering::Relaxed) {
+            assert!(futures::poll!(&mut typing).is_pending());
+            tokio::task::yield_now().await;
+        }
+        c.set_input_focus(xproto::InputFocus::PARENT, other, x11rb::CURRENT_TIME)?
+            .check()?;
+        let start = Instant::now();
+        assert!(matches!(
+            typing.await,
+            Err(DesktopError::Preflight(
+                crate::control::RefusalCode::StaleTarget
+            ))
+        ));
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+        assert_eq!(c.query_keymap()?.reply()?.keys, [0; 32]);
+        while let Some(event) = c.poll_for_event()? {
+            assert!(!matches!(event, Event::KeyPress(_)));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolated_xvfb_priority_release_bypasses_stalled_down_check() -> XResult<()> {
+        use std::{sync::mpsc, thread, time::Duration};
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb(
+                "isolated_xvfb_priority_release_bypasses_stalled_down_check",
+                "priority",
+                "",
+            );
+        }
+        let mut desktop = X11Desktop::new()?;
+        let (conn, _) = session::connect_x11()?;
+        assert_ne!(
+            desktop.conn.setup().resource_id_base,
+            conn.setup().resource_id_base
+        );
+        let (ready, stalled) = mpsc::channel();
+        let (resume, gate) = mpsc::channel::<()>();
+        let worker = input::Worker::start(conn, desktop.root, move |replies| {
+            for (cookie, done) in replies {
+                // The writer has flushed DOWN. Hold its ordinary check until
+                // the independent release check and QueryKeymap both finish.
+                let _ = ready.send(());
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+                let _ = done.send(cookie.check());
+            }
+        })?;
+        desktop.input = Some(Arc::new(worker));
+        let before = desktop.conn.query_keymap()?.reply()?.keys;
+        desktop.core.retain_key("!");
+        let other = desktop.clone();
+        let down = thread::spawn(move || other.key("!", true));
+        stalled.recv_timeout(Duration::from_secs(2))?;
+        let shift = desktop.input()?.keycode("!").unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        while desktop.conn.query_keymap()?.reply()?.keys == before {
+            assert!(Instant::now() < until, "Shift DOWN did not reach Xvfb");
+        }
+        assert_eq!(shift, keyboard::strokes(&desktop, "shift")?.1);
+        let other = desktop.clone();
+        let (completed, up) = mpsc::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let release = thread::spawn(move || {
+            let _ = completed.send(runtime.block_on(other.release_all_inputs()));
+        });
+        up.recv_timeout(Duration::from_secs(1))??;
+        assert_eq!(desktop.conn.query_keymap()?.reply()?.keys, before);
+        assert!(!down.is_finished());
+        drop(resume);
+        assert!(matches!(down.join().unwrap(), Err(DesktopError::Cancelled)));
+        release.join().unwrap();
+        assert_eq!(desktop.conn.query_keymap()?.reply()?.keys, before);
+        assert!(!desktop.key_needs_release("!"));
+        assert!(desktop.core.held().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolated_xvfb_hold_release_after_remap() -> XResult<()> {
+        use crate::control::{HeldGroup, HeldKeys, Modifier};
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb("isolated_xvfb_hold_release_after_remap", "hold", "");
+        }
+        let d = X11Desktop::new()?;
+        let c = &d.conn;
+        let app = client(c, d.root, b"editor\0Editor\0")?;
+        let pin = target(&d, app, None).await?;
+        let group = |key: &str| HeldGroup::Keys {
+            keys: HeldKeys::One([key.to_owned()]),
+            modifier: Some(Modifier::Control),
+        };
+        assert!(d.supports_hold());
+        let initial = c.query_keymap()?.reply()?.keys;
+        d.press_group(group("a"), pin.clone(), CancellationToken::new())
+            .await?;
+        assert!(d.key_needs_release("a") && d.key_needs_release("ctrl"));
+        let held = c.query_keymap()?.reply()?.keys;
+        assert_ne!(held, initial);
+        let a = d.input()?.keycode("a").unwrap();
+        let map = c.get_keyboard_mapping(a, 1)?.reply()?;
+        assert_eq!(map.keysyms[0], 'a' as u32);
+        assert_ne!(held[usize::from(a / 8)] & (1 << (a % 8)), 0);
+        c.change_keyboard_mapping(1, a, map.keysyms_per_keycode, &vec![0; map.keysyms.len()])?
+            .check()?;
+        d.clone().release_all_inputs().await?;
+        assert!(!d.key_needs_release("a") && !d.key_needs_release("ctrl"));
+        assert_eq!(c.query_keymap()?.reply()?.keys, initial);
+        // A rejected second edge rolls the modifier back immediately.
+        assert!(
+            d.press_group(group("no-such-key"), pin, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert!(!d.key_needs_release("ctrl"));
+        assert_eq!(c.query_keymap()?.reply()?.keys, initial);
+        assert!(d.held_inputs().unwrap().clear());
+        d.clone().release_all_inputs().await?;
+        assert_eq!(c.query_keymap()?.reply()?.keys, initial);
+        assert!(d.held_inputs().unwrap().clear());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolated_xvfb_xkb_group_and_xtest_f8() -> XResult<()> {
+        use crate::control::{HeldGroup, HeldKeys};
+        use futures::StreamExt;
+        use x11rb::{connection::RequestConnection, protocol::xkb};
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb("isolated_xvfb_xkb_group_and_xtest_f8", "xkb", "");
+        }
+        let d = X11Desktop::new()?;
+        let c = &d.conn;
+        let status = std::process::Command::new("setxkbmap")
+            .args(["-layout", "us,de"])
+            .status();
+        if matches!(&status, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            eprintln!("Skipping grouped XKB test because setxkbmap is unavailable.");
+            return Ok(());
+        }
+        assert!(status?.success());
+        let mut events = d.events();
+        let app = client(c, d.root, b"editor\0Editor\0")?;
+        let pin = target(&d, app, None).await?;
+        let initial = c.query_keymap()?.reply()?.keys;
+        d.core.retain_key("F8");
+        d.key("F8", true)?;
+        d.release_all_inputs().await?;
+        let group = HeldGroup::Keys {
+            keys: HeldKeys::One(["y".into()]),
+            modifier: None,
+        };
+        d.press_group(group.clone(), pin.clone(), CancellationToken::new())
+            .await?;
+        let first = c.query_keymap()?.reply()?.keys;
+        assert_ne!(first, initial);
+        c.send_trait_request_without_reply(xkb::LatchLockStateRequest {
+            device_spec: xkb::ID::USE_CORE_KBD.into(),
+            lock_group: true,
+            group_lock: xkb::Group::M2,
+            ..Default::default()
+        })?
+        .check()?;
+        for pressed in [true, false, true, false] {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.next())
+                .await?
+                .unwrap()?;
+            assert_eq!(event.source, InputSource::Synthetic);
+            assert_eq!(event.f8_edge(true), None);
+            assert!(matches!(event.kind, InputKind::Key { pressed: p, .. } if pressed == p));
+        }
+        assert!(d.held_inputs().unwrap().clear());
+        assert_eq!(c.query_keymap()?.reply()?.keys, initial);
+        d.press_group(group, pin, CancellationToken::new()).await?;
+        assert_ne!(
+            c.query_keymap()?.reply()?.keys,
+            first,
+            "German Y must use a different code"
+        );
+        d.release_all_inputs().await?;
+        assert_eq!(c.query_keymap()?.reply()?.keys, initial);
+        Ok(())
+    }
+
     #[test]
     fn gnome_blank_capture_distinguishes_portal_capture_from_visible_desktop_control() {
         let frame = RgbaImage::new(1, 1);
@@ -850,7 +1769,7 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             return run_xvfb("isolated_xvfb_plain_capture", "plain", "");
         }
-        let (c, _) = x11rb::connect(None)?;
+        let (c, _) = session::connect_x11()?;
         let desktop = X11Desktop::new()?;
         let clean = desktop.capture(BOUNDS)?;
         let lower = X11Overlay::new()?;
@@ -895,7 +1814,7 @@ mod tests {
         desktop: &X11Desktop,
         first: &HudWindows,
     ) -> XResult<()> {
-        let (other, screen) = x11rb::connect(None)?;
+        let (other, screen) = session::connect_x11()?;
         let root = desktop.root;
         let canvas = shaped_popup(&other, root)?;
         let pill = shaped_popup(&other, root)?;
@@ -965,7 +1884,7 @@ mod tests {
     }
 
     async fn composited_session(shm: bool) -> XResult<()> {
-        let (c, screen) = x11rb::connect(None)?;
+        let (c, screen) = session::connect_x11()?;
         let root = c.setup().roots[screen].root;
         let (app, cm) = redirected_app(&c, root)?;
         let desktop = X11Desktop::new()?;
@@ -981,6 +1900,17 @@ mod tests {
         let huds = [first, watch_hud(&c, &desktop, &next).await?];
         assert!(desktop.capture(BOUNDS)?.pixels().all(|p| p.0 == RED));
         verify_mixed(&c, &desktop)?;
+        assert_eq!(desktop.uses_shm(), shm);
+        desktop.retire_native_captures();
+        assert!(desktop.native_captures_idle());
+        assert!(!desktop.uses_shm());
+        assert!(
+            desktop
+                .capture_scaled(BOUNDS, (160, 60))?
+                .pixels()
+                .all(|p| p.0 == RED)
+        );
+        assert_eq!(desktop.uses_shm(), shm);
         check_windows(&c, &huds, false)?;
         verify_fallback(&c, &desktop, &huds, app, cm)?;
         overlay.restore_after_capture().await?;
@@ -1108,6 +2038,9 @@ mod tests {
         assert!((18..74).any(|y| (80..560).any(|x| raw.get_pixel(x, y) & 0xffffff != 0xff)));
         let image = desktop.capture(BOUNDS)?;
         assert!(image.pixels().all(|p| p.0 == BLUE));
+        let scaled = desktop.capture_scaled(BOUNDS, (320, 120))?;
+        assert_eq!(scaled.dimensions(), (320, 120));
+        assert!(scaled.pixels().all(|p| p.0 == BLUE));
         c.change_window_attributes(
             app,
             &ChangeWindowAttributesAux::new().background_pixel(0xff0000),
@@ -1210,6 +2143,11 @@ mod tests {
                 };
                 assert_eq!(p.0, expected, "at {x},{y}");
             }
+        }
+        let reference = desktop.capture(crop)?;
+        let scaled = desktop.capture_scaled(crop, (64, 25))?;
+        for (x, y) in [(0, 0), (12, 4), (15, 4), (38, 3), (60, 23)] {
+            assert_eq!(scaled.get_pixel(x, y), reference.get_pixel(2 * x, 2 * y));
         }
         c.destroy_window(alpha)?.check()?;
         c.destroy_window(popup)?.check()?;
@@ -1330,7 +2268,7 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             return run_xvfb("isolated_xvfb_window_list_and_errors", "windows", "");
         }
-        let (c, _) = x11rb::connect(None)?;
+        let (c, _) = session::connect_x11()?;
         let desktop = X11Desktop::new()?;
 
         // Without an EWMH _NET_CLIENT_LIST property, enumeration must fail
@@ -1481,14 +2419,26 @@ mod tests {
         let candidates = DesktopBackend::list_windows(&desktop)
             .await?
             .expect("X11 desktop supports window enumeration");
+        c.map_window(browser_nautilus)?.check()?;
+        c.set_input_focus(
+            xproto::InputFocus::PARENT,
+            browser_nautilus,
+            x11rb::CURRENT_TIME,
+        )?
+        .check()?;
+        let (_, identity) = desktop.active_window(&[])?.unwrap();
+        assert_eq!(identity.app.as_deref(), Some("firefox"));
+        assert_eq!(candidates[0].app, identity.app);
+        assert!(candidates[0].excluded(&["Navigator".into()]));
+        assert!(candidates[0].excluded(&["firefox".into()]));
         assert_eq!(
             candidates,
             vec![
                 FocusCandidate {
                     id: browser_nautilus.to_string(),
                     title: "Notes - org.gnome.Nautilus".into(),
-                    app: Some("Navigator".into()),
-                    class: Some("firefox".into()),
+                    app: Some("firefox".into()),
+                    class: Some("Navigator".into()),
                 },
                 FocusCandidate {
                     id: nautilus.to_string(),
@@ -1499,8 +2449,8 @@ mod tests {
                 FocusCandidate {
                     id: browser_vbox.to_string(),
                     title: "Notes - VirtualBox Machine".into(),
-                    app: Some("Navigator".into()),
-                    class: Some("firefox".into()),
+                    app: Some("firefox".into()),
+                    class: Some("Navigator".into()),
                 },
                 FocusCandidate {
                     id: vbox.to_string(),
@@ -1511,8 +2461,8 @@ mod tests {
                 FocusCandidate {
                     id: malformed_net_name.to_string(),
                     title: "Fallback Title".into(),
-                    app: Some("fallback".into()),
-                    class: Some("FallbackApp".into()),
+                    app: Some("FallbackApp".into()),
+                    class: Some("fallback".into()),
                 },
             ]
         );
@@ -1565,8 +2515,8 @@ mod tests {
             .check()?;
         assert_eq!(c.get_input_focus()?.reply()?.focus, focus_child);
 
-        let active = desktop
-            .active_window()?
+        let (active, _) = desktop
+            .active_window(&[])?
             .expect("focused child must resolve to active managed window");
         assert_eq!(active.id, nautilus.to_string());
         assert_eq!(active.title, "Home");

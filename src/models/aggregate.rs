@@ -8,10 +8,20 @@
 //! WS clients half-close with input.type = "end", servers send "end" or close.
 //! Verify returns a single serialized Verdict. PCM arrays use signed mono i16,
 //! 16 kHz up and 24 kHz down. Images are base64 JPEGs with source geometry.
+//!
+//! A Brain can declare `{"type":"capabilities","lifecycle":{...}}` as its
+//! first reply. Predeclare with `build_with_lifecycle` to install before
+//! the first input. A gateway acknowledges `install_snapshot` with `installed`
+//! (echoing epoch and context_revision), `drain` with `drained` (echoing the
+//! retiring epoch), and an image with `frame_delivery` (echoing delivery).
+//! These are separate records, never tool calls or implicit transport ACKs.
 
 use std::{
     collections::{HashSet, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};
@@ -19,41 +29,505 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::{
-    Brain, BrainEvent, BrainInput, CapabilityRole, Check, Ctx, Input, ModelBundle,
+    Brain, BrainEvent, BrainInput, BrainVisual, CapabilityRole, Check, Ctx, FrameDelivery,
+    FrameView, Input, LifecycleAck, LifecycleCapabilities, LifecycleOperation, ModelBundle,
     ModelCapabilities, ModelError, Motor, MotorEvent, MotorGoal, MotorStatus, NoopDecider,
-    OsPredicate, Output, Pcm, ProfileConfig, Speech, SpeechEvent, Verdict, Verify,
+    OsPredicate, Output, Pcm, ProfileConfig, ResponseBinding, Speech, SpeechEvent, UsageScope,
+    Verdict, Verify,
     brain::{
-        MotorMode, Usage, UsageMeter,
-        history::{declarations_for_mode, guide_tool},
+        EpochRotation, MotorMode, PromptEpoch, Usage, UsageMeter,
+        history::{EpochId, EpochRotationReason, declarations_for_mode, guide_tool},
         media::{jpeg, tool_result},
-        tools::{feedback, gateway_update, valid_point},
-        transport::{Recovery, Transport, invalid_response, output, receive, send},
+        tools::{gateway_update, valid_point},
+        transport::{Events, Recovery, Transport, invalid_response, output, receive, send},
     },
     exchange::{
+        CleanSource, ExchangeContext, ExchangeSnapshot, ToolBatches,
         bounded::{BoundedWire, Reports},
         usage::Billing,
     },
 };
 use crate::{
-    control::{Action, Envelope, ExecutionMode, Update},
+    config::EpochSnapshot,
+    control::{Action, Envelope, PointingCue, ResultMsg, TaskKind, Update},
     desktop::{Observation, Rect},
+    surface::{SurfaceBindingRef, frame::FrameSequence},
 };
 
+/// Totals exposed by Brain::usage span completed attempts and prompt epochs.
+/// They never measure live context occupancy.
+pub const USAGE_SCOPE: UsageScope = UsageScope::Cumulative;
+
+enum Outbound {
+    Message(Value),
+    ToolResult(String, ResultMsg),
+    Flush(EpochRotation, Arc<EpochSnapshot>),
+    Rotate(EpochRotation),
+    Frame {
+        image: Value,
+        source: Box<CleanSource>,
+        binding: Option<(ResponseBinding, SurfaceBindingRef)>,
+        pointing: Option<(PromptEpoch, PointingCue)>,
+    },
+}
+
+struct FrameOffer {
+    binding: ResponseBinding,
+    surface: SurfaceBindingRef,
+    source: CleanSource,
+}
+
+impl From<Value> for Outbound {
+    fn from(value: Value) -> Self {
+        Self::Message(value)
+    }
+}
+
+/// Only one lifecycle request is outstanding on a stream. Keep the response
+/// origin local, even when the gateway echoes the complete delivery receipt.
 #[derive(Default)]
-struct Corrections {
+struct Lifecycle {
+    capabilities: LifecycleCapabilities,
+    received: bool,
+    owner: Option<ExchangeContext>,
+    response: Option<ResponseBinding>,
+    interrupted: bool,
+    epoch: Option<PromptEpoch>,
+    pending: Option<LifecycleAck>,
+    replacement: Option<(EpochRotation, Arc<EpochSnapshot>)>,
+    mode: TaskKind,
+    sequence: u64,
+    offered: Option<FrameOffer>,
+    clean: Option<FrameOffer>,
+    marked: bool,
+    batches: ToolBatches,
+}
+
+fn epoch_id(epoch: PromptEpoch) -> Value {
+    json!({"connection_id":epoch.connection_id, "prompt_epoch":epoch.prompt_epoch.0.to_string()})
+}
+
+impl Lifecycle {
+    // An initial install may be negotiated in reply to the first input.
+    // Complete only the provisional epoch on that same connection.
+    fn resolve_opening_epoch(binding: &mut ResponseBinding, epoch: PromptEpoch) {
+        if binding.exchange.prompt_epoch == EpochId(0)
+            && binding.exchange.connection_id == epoch.connection_id
+        {
+            binding.exchange.prompt_epoch = epoch.prompt_epoch;
+        }
+    }
+
+    fn generation(&self, ctx: &Ctx) -> u64 {
+        self.response
+            .as_ref()
+            .map_or(ctx.generation_id, |binding| binding.origin.generation_id)
+    }
+
+    fn latest(&self, ctx: &Ctx) -> Result<Option<ExchangeSnapshot>, ModelError> {
+        let Some(owner) = &self.owner else {
+            return Ok(None);
+        };
+        let mut snapshot = owner.latest().ok_or(ModelError::Cancelled)?;
+        // Owner initially opens a provisional epoch zero; publication of
+        // EpochStarted can race the first observation on the same stream.
+        if let Some(epoch) = self.epoch {
+            Self::resolve_opening_epoch(&mut snapshot.response, epoch);
+        }
+        if snapshot.handover.role != CapabilityRole::Brain
+            || snapshot.response.origin.session_id != ctx.session_id
+            || (self.epoch.is_none() && snapshot.response.origin.generation_id != ctx.generation_id)
+        {
+            return Err(ModelError::Cancelled);
+        }
+        Ok(Some(snapshot))
+    }
+
+    fn install(&mut self, ctx: &Ctx) -> Result<Value, ModelError> {
+        self.capabilities
+            .require(LifecycleOperation::InstallSnapshot)?;
+        let projection = self.latest(ctx)?;
+        let handover = projection.as_ref().map(|p| &p.handover);
+        if handover.is_some_and(|h| h.overflow) {
+            return Err(crate::context::replay::overflow());
+        }
+        let context_revision = handover.map_or(0, |h| h.context_revision);
+        let opening = projection.as_ref().map(|p| p.response.exchange);
+        let epoch = PromptEpoch {
+            connection_id: opening.map_or(super::ConnectionId(1), |e| e.connection_id),
+            prompt_epoch: match self.epoch {
+                Some(old) => EpochId(old.prompt_epoch.0 + 1),
+                None => EpochId(opening.map_or(1, |e| e.prompt_epoch.0.max(1))),
+            },
+        };
+        let mut live = handover.map(|h| h.live.clone()).unwrap_or_default();
+        let mut snapshot = match &self.replacement {
+            Some((rotation, replacement)) => {
+                let mut next = (**replacement).clone();
+                // A memory reload replaces only durable data. The Owner's
+                // latest fold already includes any commits made during drain.
+                if rotation.reason == EpochRotationReason::SessionReset {
+                    live = Default::default();
+                } else if (next.summary.is_empty()
+                    || rotation.reason == EpochRotationReason::MemoryReloaded)
+                    && let Some(h) = handover
+                {
+                    next.summary = h
+                        .brain_snapshot(crate::context::replay::MAX_CONTEXT)
+                        .summary;
+                }
+                next
+            }
+            None => match handover {
+                Some(h) => h.brain_snapshot(crate::context::replay::MAX_CONTEXT),
+                None => EpochSnapshot {
+                    task_kind: ctx.task_kind,
+                    anchors: Default::default(),
+                    summary: String::new(),
+                    memory: ctx.memory.snapshot.clone(),
+                },
+            },
+        };
+        check_memory(ctx, &snapshot)?;
+        self.mode = snapshot.task_kind;
+        if !snapshot.anchors.entries().is_empty() {
+            live.pins = std::mem::take(&mut snapshot.anchors);
+        }
+        let pins: Vec<_> = live
+            .pins
+            .entries()
+            .iter()
+            .map(|(kind, text)| json!({"kind":format!("{kind:?}"),"text":text}))
+            .collect();
+        let tasks: Vec<_> = live
+            .tasks
+            .iter()
+            .map(|task| {
+                json!({
+                    "effect": task.effect, "dispatch": task.dispatch,
+                    "verification": task.verification, "refusal": task.refusal,
+                })
+            })
+            .collect();
+        self.pending = Some(LifecycleAck::Installed {
+            epoch,
+            context_revision,
+        });
+        Ok(json!({
+            "type":"install_snapshot", "epoch":epoch_id(epoch),
+            "context_revision":context_revision.to_string(),
+            "task_kind":self.mode, "reference_prefix":snapshot.reference_prefix(),
+            "live":{"objective":live.objective, "pins":pins, "tasks":tasks}
+        }))
+    }
+
+    fn prepare(
+        &mut self,
+        ctx: &Ctx,
+        input: Outbound,
+        ready: bool,
+    ) -> Result<Option<Value>, ModelError> {
+        let message = match input {
+            Outbound::Flush(rotation, replacement) => {
+                self.capabilities
+                    .require(LifecycleOperation::InstallSnapshot)?;
+                self.capabilities.require(LifecycleOperation::Drain)?;
+                if self.epoch != Some(rotation.epoch()) {
+                    return Ok(None);
+                }
+                check_memory(ctx, &replacement)?;
+                self.replacement = Some((rotation, replacement));
+                self.drain(rotation)
+            }
+            Outbound::Rotate(grant) => {
+                self.capabilities.require(LifecycleOperation::Drain)?;
+                self.capabilities
+                    .require(LifecycleOperation::InstallSnapshot)?;
+                if !ready || !self.replacement.as_ref().is_some_and(|(r, _)| *r == grant) {
+                    return Ok(None);
+                }
+                let install = self.install(ctx)?;
+                // The matching drain and Owner grant retire the old epoch.
+                // Its replacement becomes active only on the install ACK.
+                self.epoch = None;
+                install
+            }
+            Outbound::Frame {
+                image,
+                source,
+                binding,
+                pointing,
+            } => {
+                // The Owner can change turns while JPEG encoding is in flight.
+                let current = self.latest(ctx)?;
+                if let Some((mut before, surface)) = binding {
+                    if let Some(epoch) = self.epoch {
+                        Self::resolve_opening_epoch(&mut before, epoch);
+                    }
+                    if current
+                        .as_ref()
+                        .is_none_or(|s| s.response != before || s.surface != surface)
+                    {
+                        return Ok(None);
+                    }
+                }
+                self.frame(current, image, *source, pointing)?
+            }
+            Outbound::ToolResult(id, result) => {
+                // A late result cannot start a continuation after withdrawal or takeover.
+                if self
+                    .latest(ctx)?
+                    .is_some_and(|s| Some(&s.response) != self.response.as_ref())
+                    || !self.batches.settle(&id, Some(&result))?
+                {
+                    return Ok(None);
+                }
+                response(id, tool_result(result))
+            }
+            Outbound::Message(message) => {
+                // Pin proposals to the input that opened this response. A
+                // later Owner projection cannot authorize an earlier reply.
+                if matches!(
+                    message["type"].as_str(),
+                    Some("text" | "audio" | "continue")
+                ) {
+                    let next = self.latest(ctx)?.map(|s| s.response);
+                    if message["type"] == "text" || self.response != next {
+                        self.batches = ToolBatches::default();
+                    }
+                    self.response = next;
+                }
+                message
+            }
+        };
+        Ok(Some(message))
+    }
+
+    fn drain(&mut self, rotation: EpochRotation) -> Value {
+        self.pending = Some(LifecycleAck::Drained(rotation.epoch()));
+        json!({"type":"drain","epoch":epoch_id(rotation.epoch())})
+    }
+
+    fn frame(
+        &mut self,
+        current: Option<ExchangeSnapshot>,
+        image: Value,
+        source: CleanSource,
+        pointing: Option<(PromptEpoch, PointingCue)>,
+    ) -> Result<Value, ModelError> {
+        let mut input = json!({"type":"observation","scene_revision":source.revision});
+        input["observation"] = image;
+        if pointing.is_some() {
+            self.capabilities.require(LifecycleOperation::Pointing)?;
+        } else if self.capabilities == LifecycleCapabilities::default() {
+            // Existing gateways accept ordinary images without receipts.
+            return Ok(input);
+        }
+        self.capabilities
+            .require(LifecycleOperation::FrameDelivery)?;
+        let current = current.ok_or_else(|| {
+            ModelError::Config("Frame delivery requires an Owner exchange".into())
+        })?;
+        let binding = current.response;
+        if self.epoch.is_some_and(|e| {
+            e.connection_id != binding.exchange.connection_id
+                || e.prompt_epoch != binding.exchange.prompt_epoch
+        }) {
+            return Err(ModelError::Cancelled);
+        }
+        let view = if let Some((epoch, cue)) = pointing {
+            if self.epoch != Some(epoch)
+                || cue.observation_id != source.id
+                || (cue.point.is_none() && !self.marked)
+                || !self.clean.as_ref().is_some_and(|clean| {
+                    clean.binding == binding
+                        && clean.surface == current.surface
+                        && clean.source.same_source(&source)
+                })
+            {
+                return Err(ModelError::Cancelled);
+            }
+            input["type"] = json!("pointing");
+            if cue.point.is_some() {
+                FrameView::Decorated
+            } else {
+                FrameView::CleanPostPointing
+            }
+        } else {
+            FrameView::Clean
+        };
+        self.sequence += 1;
+        let delivery = FrameDelivery::inference(
+            binding.exchange,
+            FrameSequence {
+                stream_generation: binding.origin.generation_id,
+                sequence: self.sequence,
+            },
+            current.surface.surface_id,
+            source.id,
+            view,
+        )?;
+        input["delivery"] = json!(delivery);
+        self.offered = Some(FrameOffer {
+            binding,
+            surface: current.surface,
+            source,
+        });
+        self.pending = Some(LifecycleAck::Delivered(delivery));
+        Ok(input)
+    }
+
+    fn acknowledge(
+        &mut self,
+        ctx: &Ctx,
+        value: &mut Value,
+        usage: &UsageMeter,
+    ) -> Result<Option<BrainEvent>, ModelError> {
+        let event = match self.pending {
+            Some(LifecycleAck::Installed {
+                epoch,
+                context_revision,
+            }) if value["type"] == "installed"
+                && value["epoch"] == epoch_id(epoch)
+                && value["context_revision"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    == Some(context_revision) =>
+            {
+                if self.replacement.take().is_some() {
+                    usage.record_rotation();
+                } else if let Some(response) = &mut self.response {
+                    Self::resolve_opening_epoch(response, epoch);
+                }
+                self.epoch = Some(epoch);
+                Some(BrainEvent::EpochStarted {
+                    connection_id: epoch.connection_id,
+                    prompt_epoch: epoch.prompt_epoch,
+                })
+            }
+            Some(LifecycleAck::Drained(epoch))
+                if value["type"] == "drained" && value["epoch"] == epoch_id(epoch) =>
+            {
+                let (rotation, _) = self.replacement.as_ref().ok_or_else(invalid_response)?;
+                self.clean = None;
+                self.marked = false;
+                Some(BrainEvent::BarrierReady(*rotation))
+            }
+            Some(LifecycleAck::Delivered(offered)) if value["type"] == "frame_delivery" => {
+                let ack: FrameDelivery = read(value["delivery"].take())?;
+                if ack != offered {
+                    return Ok(None);
+                }
+                let offer = self.offered.take().ok_or_else(invalid_response)?;
+                let current = self.latest(ctx)?.ok_or(ModelError::Cancelled)?;
+                self.pending = None;
+                if current.response != offer.binding || current.surface != offer.surface {
+                    return Ok(None);
+                }
+                let exchange = offer.binding.exchange;
+                let epoch = PromptEpoch {
+                    connection_id: exchange.connection_id,
+                    prompt_epoch: exchange.prompt_epoch,
+                };
+                self.marked = ack.view == FrameView::Decorated;
+                if ack.inference_ack(exchange, offered.frame, None).is_some() {
+                    self.clean = Some(offer);
+                }
+                Some(BrainEvent::FrameReceipt {
+                    epoch,
+                    delivery: ack,
+                })
+            }
+            _ if value["type"] == "frame_delivery" => return Ok(None),
+            _ => return Err(invalid_response()),
+        };
+        self.pending = None;
+        Ok(event)
+    }
+
+    fn check_ack(&self) -> Result<(), ModelError> {
+        if self.pending.is_some() {
+            return Err(ModelError::Protocol(
+                "Missing gateway acknowledgement".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn check_memory(ctx: &Ctx, snapshot: &EpochSnapshot) -> Result<(), ModelError> {
+    if let Some(memory) = &snapshot.memory
+        && (!ctx.memory.enabled || memory.profile != ctx.memory.profile)
+    {
+        return Err(ModelError::Config("Memory profile mismatch".into()));
+    }
+    Ok(())
+}
+
+struct GatewayStream<T> {
+    lifecycle: Lifecycle,
+    barrier: Option<T>,
     pending: VecDeque<Value>,
-    recovery: Recovery,
+    schema_streak: usize,
     pending_retry: Option<Result<(), ModelError>>,
     suppress_next_finished: bool,
 }
 
-impl Corrections {
-    fn before_send(&mut self, ctx: &Ctx, usage: &UsageMeter) -> Result<(), ModelError> {
+impl<T: Clone> GatewayStream<T> {
+    async fn next(
+        &mut self,
+        ctx: &Ctx,
+        inputs: &mut Input<Result<impl Into<Outbound>, ModelError>>,
+        events: &Events<T>,
+    ) -> Result<Option<Value>, ModelError> {
+        loop {
+            if self.lifecycle.capabilities.install_snapshot && self.lifecycle.epoch.is_none() {
+                return self.lifecycle.install(ctx).map(Some);
+            }
+            // Work arriving between the ACK and the grant invalidates the
+            // offer. Obtain a fresh drain ACK before offering it again.
+            if let Some((rotation, _)) = self.lifecycle.replacement.as_ref()
+                && self.barrier.is_none()
+                && self.lifecycle.pending.is_none()
+            {
+                return Ok(Some(self.lifecycle.drain(*rotation)));
+            }
+            // Owner may still be playing audio or settling a tool when the
+            // drain ACK arrives. Re-offer locally without another paid call.
+            let item = if let Some(event) = &self.barrier {
+                tokio::select! {
+                    item = inputs.try_next() => item?,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                        events.emit(event.clone()).await?;
+                        continue;
+                    }
+                }
+            } else {
+                inputs.try_next().await?
+            };
+            let Some(item) = item else { return Ok(None) };
+            if let Some(message) =
+                self.lifecycle
+                    .prepare(ctx, item.into(), self.barrier.is_some())?
+            {
+                self.barrier = None;
+                if message["type"] == "text" {
+                    self.schema_streak = 0;
+                }
+                return Ok(Some(message));
+            }
+        }
+    }
+
+    async fn before_send(&mut self, ctx: &Ctx, usage: &UsageMeter) -> Result<(), ModelError> {
         // Report exhaustion after delivering controls, before sending any feedback.
         let retry = self.pending_retry.take().transpose()?;
         ctx.check_budget()?;
         // A rejected batch can have several results, but only one retry.
         if retry.is_some() {
+            if let Some(owner) = &self.lifecycle.owner {
+                owner.reset_for_correction(ctx).await?;
+            }
             usage.record_retry();
         }
         Ok(())
@@ -64,6 +538,8 @@ impl Corrections {
 pub(super) struct Gateway {
     motor: MotorMode,
     blocks: bool,
+    tools: bool,
+    still: bool,
     billing: Billing,
     timeout_secs: Option<u64>,
     vision_max_edge: u32,
@@ -71,11 +547,24 @@ pub(super) struct Gateway {
     transport: Transport,
     model: Option<String>,
     usage: UsageMeter,
+    lifecycle: LifecycleCapabilities,
+    pointing: Arc<AtomicBool>,
+    reload: Arc<AtomicBool>,
 }
 
 /// All four trait objects share one authenticated client.
 pub fn build(profile: &ProfileConfig, api_key: Option<&str>) -> Result<ModelBundle, ModelError> {
-    let gateway = Gateway::new(profile, api_key, Billing::default())?;
+    build_with_lifecycle(profile, api_key, profile.lifecycle.unwrap_or_default())
+}
+
+/// Bind a gateway's explicit declaration. The endpoint scheme alone implies
+/// neither a stateful context nor delivery receipts.
+pub fn build_with_lifecycle(
+    profile: &ProfileConfig,
+    api_key: Option<&str>,
+    lifecycle: LifecycleCapabilities,
+) -> Result<ModelBundle, ModelError> {
+    let gateway = Gateway::build_with_lifecycle(profile, api_key, Billing::default(), lifecycle)?;
     Ok(ModelBundle {
         speech: gateway.clone(),
         brain: gateway.clone(),
@@ -89,15 +578,18 @@ pub fn build(profile: &ProfileConfig, api_key: Option<&str>) -> Result<ModelBund
             brain_video: true,
             continuous_motor: true,
             visual_verification: true,
+            declared: super::WireProtocol::Aggregate
+                .brain_declaration(profile.tools, profile.duplex),
         },
     })
 }
 
 impl Gateway {
-    pub(super) fn new(
+    pub(super) fn build_with_lifecycle(
         profile: &ProfileConfig,
         api_key: Option<&str>,
         billing: Billing,
+        lifecycle: LifecycleCapabilities,
     ) -> Result<Arc<Self>, ModelError> {
         let endpoint = profile
             .endpoint
@@ -106,9 +598,13 @@ impl Gateway {
         let key = api_key
             .filter(|k| !k.trim().is_empty())
             .ok_or_else(|| ModelError::Config("The aggregate profile needs an API key".into()))?;
+        let transport =
+            Transport::new(endpoint, Some(key), "authorization")?.with_http_headers(&billing);
         Ok(Arc::new(Gateway {
             motor: MotorMode::Unspecified,
             blocks: false,
+            tools: profile.tools != Some(false),
+            still: false,
             timeout_secs: profile.timeout_secs,
             vision_max_edge: billing
                 .route()
@@ -117,9 +613,12 @@ impl Gateway {
                 .unwrap_or(u32::MAX),
             billing,
             verify_roi: None,
-            transport: Transport::new(endpoint, Some(key), "authorization")?,
+            transport,
             model: profile.model.clone(),
             usage: UsageMeter::default(),
+            lifecycle,
+            pointing: Default::default(),
+            reload: Default::default(),
         }))
     }
 
@@ -138,12 +637,12 @@ impl Gateway {
         })
     }
 
-    fn exchange<T: Send + 'static, Batch>(
+    fn exchange<T: Send + Sync + Clone + 'static, Batch>(
         &self,
         ctx: Ctx,
         role: CapabilityRole,
-        mut inputs: Input<Result<Value, ModelError>>,
-        decode: impl Fn(&Ctx, Value, &mut Corrections) -> Result<Batch, ModelError>
+        mut inputs: Input<Result<impl Into<Outbound> + Send + 'static, ModelError>>,
+        decode: impl Fn(&Ctx, Value, &mut GatewayStream<T>, &Gateway) -> Result<Batch, ModelError>
         + Send
         + Sync
         + 'static,
@@ -154,21 +653,51 @@ impl Gateway {
     {
         let mut client = self.clone();
         client.billing = self.billing.for_role(role);
+        client.still = role == CapabilityRole::Brain && super::brain::still_enabled();
         let path = format!("/{}", role.as_str());
+        let mut state = GatewayStream {
+            lifecycle: Lifecycle {
+                capabilities: if role == CapabilityRole::Brain {
+                    self.lifecycle
+                } else {
+                    LifecycleCapabilities::default()
+                },
+                owner: (role == CapabilityRole::Brain)
+                    .then(ExchangeContext::current)
+                    .flatten(),
+                mode: ctx.task_kind,
+                ..Default::default()
+            },
+            barrier: None,
+            pending: VecDeque::new(),
+            schema_streak: 0,
+            pending_retry: None,
+            suppress_next_finished: false,
+        };
         output(ctx.clone(), move |events| async move {
-            let mut declarations = (role == CapabilityRole::Brain).then(|| {
+            let tools = |mode| {
+                if !client.tools {
+                    return Value::Array(Vec::new());
+                }
                 Value::Array(declarations_for_mode(
                     client.motor,
-                    ctx.execution_mode,
+                    mode,
                     client.blocks,
+                    client.still,
                 ))
-            });
-            let mut request = |input: Value| {
-                if role == CapabilityRole::Brain && input["type"] == "observation" {
+            };
+            let mut declarations = (role == CapabilityRole::Brain).then(|| tools(ctx.task_kind));
+            let mut request = |input: Value, lifecycle: &Lifecycle| {
+                if input["type"] == "install_snapshot" {
+                    declarations = Some(tools(lifecycle.mode));
+                }
+                if role == CapabilityRole::Brain
+                    && matches!(input["type"].as_str(), Some("observation" | "pointing"))
+                {
                     client.usage.record_image();
                 }
                 let mut message = json!({
-                    "session_id": ctx.session_id, "generation_id":ctx.generation_id,
+                    "session_id": ctx.session_id, "generation_id":lifecycle.generation(&ctx),
                     "model":client.model, "input":input
                 });
                 let tools = if client.transport.websocket() {
@@ -183,39 +712,49 @@ impl Gateway {
             };
             // A brain "finished" closes one turn. The gateway can still have
             // more turns queued after the client has finished sending input.
-            let mut corrections = Corrections::default();
             let meter = (role == CapabilityRole::Brain).then_some(&client.usage);
             let deliver =
-                async |value: Value, corrections: &mut Corrections| -> Result<bool, ModelError> {
+                async |value: Value, state: &mut GatewayStream<T>| -> Result<bool, ModelError> {
                     if value["type"] == "end" {
+                        state.lifecycle.check_ack()?;
                         return Ok(true);
                     }
                     let finished = role == CapabilityRole::Motor && value["type"] == "finished";
                     // Decode the complete response before handing off even the first call.
-                    let batch = decode(&ctx, value, corrections)?;
+                    let batch = decode(&ctx, value, state, &client)?;
                     for event in batch {
                         events.emit(event).await?;
                     }
-                    Ok(finished)
+                    // The gateway has no response IDs. Close WebSocket and Owner-managed
+                    // streams on interruption so a replacement exchange starts clean.
+                    Ok(finished
+                        || (state.lifecycle.interrupted
+                            && (client.transport.websocket() || state.lifecycle.owner.is_some())))
                 };
             if !client.transport.websocket() {
                 loop {
-                    let input = match corrections.pending.pop_front() {
+                    let input = match state.pending.pop_front() {
                         Some(feedback) => feedback,
-                        None => match inputs.try_next().await? {
-                            Some(input) => input,
+                        None if state.lifecycle.interrupted => return Ok(()),
+                        None => match state.next(&ctx, &mut inputs, &events).await? {
+                            Some(message) => message,
                             None => return Ok(()),
                         },
                     };
                     if role == CapabilityRole::Brain {
-                        corrections.before_send(&ctx, &client.usage)?;
+                        state.before_send(&ctx, &client.usage).await?;
                     }
                     let mut records = BoundedWire::start(
                         &ctx,
                         &client.billing,
                         client.timeout_secs,
                         Reports::Gateway(meter),
-                        || client.transport.post(&path).json(&request(input)),
+                        || {
+                            client
+                                .transport
+                                .post(&path)
+                                .json(&request(input, &state.lifecycle))
+                        },
                     )
                     .await
                     .map_err(|e| e.error)?;
@@ -237,7 +776,9 @@ impl Gateway {
                                     Some("update") if emergency(&item["update"]) => {}
                                     _ => continue,
                                 }
-                                deliver(item, &mut corrections).await?;
+                                if deliver(item, &mut state).await? && state.pending.is_empty() {
+                                    return Ok(());
+                                }
                             }
                             continue;
                         }
@@ -254,7 +795,9 @@ impl Gateway {
                             }
                             match value["type"].as_str() {
                                 Some("update") if !emergency(&value["update"]) => {
-                                    updates.push(value);
+                                    if !state.lifecycle.interrupted {
+                                        updates.push(value);
+                                    }
                                     continue;
                                 }
                                 Some("interrupted") => updates.clear(),
@@ -262,13 +805,10 @@ impl Gateway {
                                 Some("update" | "tool_withdrawn" | "finished" | "end")
                                     if !updates.is_empty() =>
                                 {
-                                    deliver(
-                                        Value::Array(std::mem::take(&mut updates)),
-                                        &mut corrections,
-                                    )
-                                    .await?;
+                                    deliver(Value::Array(std::mem::take(&mut updates)), &mut state)
+                                        .await?;
                                     // Never suppress a stop, cancellation or withdrawal.
-                                    if !corrections.pending.is_empty()
+                                    if !state.pending.is_empty()
                                         && matches!(
                                             value["type"].as_str(),
                                             Some("finished" | "end")
@@ -280,17 +820,18 @@ impl Gateway {
                                 _ => {}
                             }
                         }
-                        if deliver(value, &mut corrections).await? {
+                        if deliver(value, &mut state).await? && state.pending.is_empty() {
                             return Ok(());
                         }
-                        if !corrections.pending.is_empty() {
+                        if !state.pending.is_empty() {
                             rejected = true;
                             updates.clear();
                         }
                     }
                     if !updates.is_empty() {
-                        deliver(Value::Array(updates), &mut corrections).await?;
+                        deliver(Value::Array(updates), &mut state).await?;
                     }
+                    state.lifecycle.check_ack()?;
                 }
             }
 
@@ -298,7 +839,7 @@ impl Gateway {
             let mut sending = true;
             loop {
                 tokio::select! {
-                    input = inputs.try_next(), if sending => {
+                    input = state.next(&ctx, &mut inputs, &events), if sending && state.lifecycle.pending.is_none() => {
                         let input = input?.unwrap_or_else(|| {
                             sending = false;
                             json!({"type":"end"})
@@ -307,20 +848,26 @@ impl Gateway {
                             client.billing.reserve()?;
                             ctx.check_budget()?;
                         }
-                        send(&mut socket, request(input)).await?;
+                        send(&mut socket, request(input, &state.lifecycle)).await?;
                     }
                     message = receive(&mut socket) => {
-                        let Some(value) = message? else {return Ok(())};
+                        let Some(value) = message? else {return state.lifecycle.check_ack()};
                         client.billing.gateway_usage(meter,&value);
-                        if deliver(value, &mut corrections).await? { return Ok(()); }
-                        // A rejected Live batch can have a separate turn marker.
-                        if !corrections.pending.is_empty() {
-                            corrections.suppress_next_finished = true;
+                        let done = deliver(value, &mut state).await?;
+                        if done {
+                            // Report exhausted retries after controls, without
+                            // starting a correction on the retired socket.
+                            state.pending_retry.take().transpose()?;
+                            return Ok(());
                         }
-                        while let Some(feedback) = corrections.pending.pop_front() {
-                            corrections.before_send(&ctx, &client.usage)?;
+                        // A rejected Live batch can have a separate turn marker.
+                        if !state.pending.is_empty() {
+                            state.suppress_next_finished = true;
+                        }
+                        while let Some(feedback) = state.pending.pop_front() {
+                            state.before_send(&ctx, &client.usage).await?;
                             client.billing.reserve()?;
-                            send(&mut socket, request(feedback)).await?;
+                            send(&mut socket, request(feedback, &state.lifecycle)).await?;
                         }
                     }
                 }
@@ -339,18 +886,24 @@ fn read<T: DeserializeOwned>(value: Value) -> Result<T, ModelError> {
 }
 
 async fn observation(o: Observation, edge: u32) -> Result<Value, ModelError> {
-    let image = jpeg(o.frame, edge).await?;
-    Ok(json!({
+    let image = jpeg(o.frame.clone(), edge).await?;
+    Ok(observation_payload(&o, image))
+}
+
+fn observation_payload(o: &Observation, image: String) -> Value {
+    let mut payload = json!({
         "observation_id":o.observation_id, "bounds":o.bounds, "monitors":o.monitors,
-        "active_window":o.active_window, "pointer":o.pointer, "jpeg":image
-    }))
+        "active_window":o.active_window, "pointer":o.pointer
+    });
+    payload["jpeg"] = Value::String(image);
+    payload
 }
 
 impl Speech for Gateway {
     fn open(&self, ctx: Ctx, pcm: Input<Pcm>) -> Output<SpeechEvent> {
         crate::models::speech::capture(ctx, pcm, false, |ctx, pcm, _| {
             let inputs = pcm.map(|pcm| Ok(json!({"type":"audio","pcm":pcm}))).boxed();
-            self.exchange(ctx, CapabilityRole::Speech, inputs, |_, mut value, _| {
+            self.exchange(ctx, CapabilityRole::Speech, inputs, |_, mut value, _, _| {
                 Ok([match value["type"].as_str() {
                     Some("partial") => SpeechEvent::Partial(read(value["text"].take())?),
                     Some("final") => SpeechEvent::Final(read(value["text"].take())?),
@@ -364,33 +917,222 @@ impl Speech for Gateway {
     }
 }
 
+async fn brain_input(
+    item: BrainInput,
+    edge: u32,
+    owner: Option<ExchangeContext>,
+) -> Result<Outbound, ModelError> {
+    let (frame, revision, pointing) = match item {
+        BrainInput::FlushEpoch {
+            rotation,
+            replacement,
+        } => return Ok(Outbound::Flush(rotation, replacement)),
+        BrainInput::RotateEpoch(grant) => return Ok(Outbound::Rotate(grant)),
+        BrainInput::Continue => return Ok(json!({"type":"continue"}).into()),
+        BrainInput::Text(text) => {
+            crate::context::replay::check_objective(&text)?;
+            return Ok(json!({"type":"text","text":text}).into());
+        }
+        BrainInput::Audio(pcm) => return Ok(json!({"type":"audio","pcm":pcm}).into()),
+        BrainInput::ToolResult { command_id, result } => {
+            return Ok(Outbound::ToolResult(command_id, result));
+        }
+        BrainInput::Observation {
+            observation,
+            scene_revision,
+        } => (observation, scene_revision, None),
+        BrainInput::Pointing {
+            epoch,
+            observation,
+            scene_revision,
+            cue,
+        } => (observation, scene_revision, Some((epoch, cue))),
+    };
+    let binding = owner
+        .and_then(|o| o.latest())
+        .map(|s| (s.response, s.surface));
+    let visual = BrainVisual {
+        source: &frame,
+        scene_revision: revision,
+    };
+    let image = visual
+        .http_jpeg(edge, pointing.and_then(|(_, cue)| cue.point))
+        .await?;
+    Ok(Outbound::Frame {
+        source: Box::new(CleanSource::capture(visual.source, visual.scene_revision)),
+        image: observation_payload(&frame, image),
+        binding,
+        pointing,
+    })
+}
+
 impl Brain for Gateway {
+    fn check_memory_reload(&self) -> Result<(), ModelError> {
+        if self.reload.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.lifecycle
+            .require(LifecycleOperation::InstallSnapshot)?;
+        self.lifecycle.require(LifecycleOperation::Drain)
+    }
+
+    fn supports_pointing(&self) -> bool {
+        (self.lifecycle.frame_delivery && self.lifecycle.pointing)
+            || self.pointing.load(Ordering::Relaxed)
+    }
+
     fn usage(&self) -> Usage {
         self.usage.snapshot()
     }
 
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
         let edge = self.vision_max_edge;
-        let inputs = input.then(move |input| async move {
-            Ok(match input {
-                BrainInput::FlushEpoch { .. } | BrainInput::RotateEpoch(_) => return Err(invalid_response()),
-                BrainInput::Text(text) => json!({"type":"text","text":text}),
-                BrainInput::Audio(pcm) => json!({"type":"audio","pcm":pcm}),
-                BrainInput::Observation {observation:o, scene_revision} => json!({
-                    "type":"observation","observation":observation(o, edge).await?,"scene_revision":scene_revision
-                }),
-                BrainInput::ToolResult{command_id,result} => response(command_id, tool_result(result)),
-            })
-        }).boxed();
-        let motor = self.motor;
-        let blocks = self.blocks;
-        self.exchange(
+        self.pointing.store(false, Ordering::Relaxed);
+        self.reload.store(false, Ordering::Relaxed);
+        let owner = ExchangeContext::current();
+        let inputs = input
+            .then(move |item| brain_input(item, edge, owner.clone()))
+            .boxed();
+        super::brain::history::guard_output(self.exchange(
             ctx,
             CapabilityRole::Brain,
             inputs,
-            move |ctx, value, corrections| brain_batch(ctx, motor, blocks, value, corrections),
-        )
+            |ctx, value, state, client| state.brain_reply(ctx, client, value),
+        ))
     }
+}
+
+impl GatewayStream<BrainEvent> {
+    fn brain_reply(
+        &mut self,
+        ctx: &Ctx,
+        gateway: &Gateway,
+        mut value: Value,
+    ) -> Result<Vec<BrainEvent>, ModelError> {
+        let lifecycle = &mut self.lifecycle;
+        // An interruption retires the entire standalone HTTP array, even
+        // when the rejected call precedes it. Keep validating controls.
+        let interrupted_batch = lifecycle.owner.is_none()
+            && !gateway.transport.websocket()
+            && value
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["type"] == "interrupted"));
+        if interrupted_batch {
+            self.pending.clear();
+            self.pending_retry = None;
+        }
+        if lifecycle.interrupted || interrupted_batch {
+            let keep = |record: &Value| match record["type"].as_str() {
+                Some("interrupted" | "tool_withdrawn" | "finished") => true,
+                Some("update") => emergency(&record["update"]),
+                _ => false,
+            };
+            if let Value::Array(items) = &mut value {
+                items.retain(keep);
+                if items.is_empty() {
+                    return Ok(Vec::new());
+                }
+            } else if !keep(&value) {
+                return Ok(Vec::new());
+            }
+        }
+        let first = !std::mem::replace(&mut lifecycle.received, true);
+        if first && value["type"] == "capabilities" {
+            let declared: LifecycleCapabilities = read(value["lifecycle"].take())?;
+            for operation in [
+                LifecycleOperation::InstallSnapshot,
+                LifecycleOperation::Drain,
+                LifecycleOperation::FrameDelivery,
+                LifecycleOperation::Pointing,
+            ] {
+                if lifecycle.capabilities.require(operation).is_ok() {
+                    declared.require(operation)?;
+                }
+            }
+            lifecycle.capabilities = declared;
+            gateway.reload.store(
+                declared.install_snapshot && declared.drain,
+                Ordering::Relaxed,
+            );
+            gateway.pointing.store(
+                declared.pointing && declared.frame_delivery,
+                Ordering::Relaxed,
+            );
+            return Ok(Vec::new());
+        }
+        if value["type"] == "unsupported" {
+            return Err(ModelError::Unsupported(read(value["operation"].take())?));
+        }
+        if matches!(
+            value["type"].as_str(),
+            Some("installed" | "drained" | "frame_delivery")
+        ) {
+            let event = self
+                .lifecycle
+                .acknowledge(ctx, &mut value, &gateway.usage)?;
+            match event {
+                Some(BrainEvent::BarrierReady(_)) => self.barrier = event.clone(),
+                Some(delivered @ BrainEvent::FrameReceipt { epoch, .. })
+                    if self.lifecycle.epoch.is_none() =>
+                {
+                    self.lifecycle.epoch = Some(epoch);
+                    return Ok(vec![
+                        BrainEvent::EpochStarted {
+                            connection_id: epoch.connection_id,
+                            prompt_epoch: epoch.prompt_epoch,
+                        },
+                        delivered,
+                    ]);
+                }
+                _ => {}
+            }
+            return Ok(event.into_iter().collect());
+        }
+        if matches!(lifecycle.pending, Some(LifecycleAck::Installed { .. })) {
+            return Err(invalid_response());
+        }
+        let mut batch = brain_batch(ctx, gateway, value, self)?;
+        if !batch.is_empty() || !self.pending.is_empty() {
+            self.barrier = None;
+        }
+        if self.lifecycle.interrupted || batch.contains(&BrainEvent::Interrupted) {
+            // An interrupted batch or trailing HTTP records cannot supply new
+            // proposals for a replacement response.
+            let already = self.lifecycle.interrupted;
+            self.lifecycle.interrupted = true;
+            self.lifecycle.batches = ToolBatches::default();
+            self.lifecycle.offered = None;
+            self.lifecycle.clean = None;
+            self.lifecycle.marked = false;
+            self.lifecycle.pending = None;
+            self.lifecycle.replacement = None;
+            batch.retain(|event| {
+                brain_control(event) || (already && matches!(event, BrainEvent::UtteranceComplete))
+            });
+            if gateway.transport.websocket() || self.lifecycle.owner.is_some() {
+                self.pending.clear();
+            }
+        } else {
+            for event in &batch {
+                if let BrainEvent::ToolWithdrawn { command_id, .. } = event {
+                    self.lifecycle.batches.settle(command_id, None)?;
+                }
+            }
+        }
+        Ok(batch)
+    }
+}
+
+fn brain_control(event: &BrainEvent) -> bool {
+    matches!(
+        event,
+        BrainEvent::ToolWithdrawn { .. }
+            | BrainEvent::Interrupted
+            | BrainEvent::Update {
+                update: Update::Ready(Action::Stop) | Update::Cancelled(_),
+                ..
+            }
+    )
 }
 
 fn response(command_id: String, result: Value) -> Value {
@@ -409,16 +1151,17 @@ fn guide_allows(update: &Value) -> bool {
 
 fn brain_batch(
     ctx: &Ctx,
-    motor: MotorMode,
-    blocks: bool,
+    gateway: &Gateway,
     value: Value,
-    corrections: &mut Corrections,
+    corrections: &mut GatewayStream<BrainEvent>,
 ) -> Result<Vec<BrainEvent>, ModelError> {
+    let (motor, blocks, still) = (gateway.motor, gateway.blocks, gateway.still);
     let batch = match value {
         Value::Array(events) if events.is_empty() => return Err(invalid_response()),
         Value::Array(events) => events,
         event => vec![event],
     };
+    let standalone = batch.iter().filter(|item| item["type"] == "update").count() == 1;
     let mut commands = HashSet::new();
     let mut staged = Vec::with_capacity(batch.len());
     let mut calls = Vec::new();
@@ -440,18 +1183,71 @@ fn brain_batch(
                 command_id: read(value["command_id"].take())?,
                 turn_id: read(value["turn_id"].take())?,
             },
-            Some("finished") => BrainEvent::Finished,
+            Some("finished") => BrainEvent::UtteranceComplete,
             Some("update") => {
                 let envelope: Envelope = read(value["envelope"].take())?;
+                let lifecycle = &corrections.lifecycle;
+                if let Some(current) = lifecycle.latest(ctx)?
+                    && (lifecycle.response.as_ref() != Some(&current.response)
+                        || envelope.generation_id != current.response.origin.generation_id)
+                {
+                    continue;
+                }
                 if envelope.session_id != ctx.session_id
-                    || envelope.generation_id != ctx.generation_id
+                    || envelope.generation_id != lifecycle.generation(ctx)
                 {
                     return Err(ModelError::Protocol("Mismatched gateway generation".into()));
                 }
                 let update = value["update"].take();
-                let guide = ctx.execution_mode == ExecutionMode::Guide && !guide_allows(&update);
-                let restricted = guide || (!blocks && update.get("block").is_some());
-                let result = if restricted {
+                let mode = corrections.lifecycle.mode;
+                if let Some(args) = update.get(super::FINISH_TOOL_NAME) {
+                    if envelope.command_id.trim().is_empty()
+                        || !update.as_object().is_some_and(|obj| obj.len() == 1)
+                    {
+                        return Err(invalid_response());
+                    }
+                    let finish = super::brain::tools::finish(
+                        args.clone(),
+                        standalone
+                            && gateway.tools
+                            && mode == TaskKind::Run
+                            && lifecycle.batches.idle(),
+                    )?;
+                    corrections.suppress_next_finished = true;
+                    staged.push(BrainEvent::TaskFinish(finish));
+                    continue;
+                }
+                let guide = mode == TaskKind::Guide && !guide_allows(&update);
+                let hold = update.get("hold");
+                let restricted = guide
+                    || (!blocks && update.get("block").is_some())
+                    || (hold.is_some()
+                        && !(standalone
+                            && lifecycle.batches.idle()
+                            && super::brain::history::tool_allowed("hold", mode, blocks, still)));
+                let result = if let Some(args) = hold {
+                    if restricted || !update.as_object().is_some_and(|obj| obj.len() == 1) {
+                        Err(ModelError::Protocol("Hold unavailable".into()).into())
+                    } else {
+                        super::brain::tools::checked(motor, "hold", args.clone())
+                    }
+                } else if let Some(args) = update.get("save_screenshot") {
+                    if update.as_object().is_some_and(|obj| obj.len() == 1)
+                        && super::brain::history::tool_allowed(
+                            "save_screenshot",
+                            mode,
+                            blocks,
+                            still,
+                        )
+                    {
+                        super::brain::tools::checked(motor, "save_screenshot", args.clone())
+                    } else {
+                        Err(
+                            ModelError::Protocol(crate::control::STILL_EXPORT_UNAVAILABLE.into())
+                                .into(),
+                        )
+                    }
+                } else if restricted {
                     let reason = if guide {
                         "Guide permits inspection and annotations only"
                     } else {
@@ -461,6 +1257,14 @@ fn brain_batch(
                 } else {
                     gateway_update(motor, update)
                 };
+                if !gateway.tools
+                    && !matches!(
+                        result,
+                        Ok(Update::Ready(Action::Stop) | Update::Cancelled(_))
+                    )
+                {
+                    return Err(ModelError::Protocol("Structured tools are disabled".into()));
+                }
                 if !matches!(
                     result,
                     Ok(Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_))
@@ -478,8 +1282,10 @@ fn brain_batch(
                         calls.push((envelope.command_id, Err(failure)));
                         continue;
                     }
-                    if !matches!(result, Ok(Update::Ready(Action::Stop))) {
-                        calls.push((id.clone(), Ok(())));
+                    if let Ok(update) = &result
+                        && !matches!(update, Update::Ready(Action::Stop))
+                    {
+                        calls.push((id.clone(), Ok(update.clone())));
                     }
                 }
                 BrainEvent::Update {
@@ -493,38 +1299,37 @@ fn brain_batch(
     }
     if calls.iter().any(|(_, result)| result.is_err()) {
         // Only ordinary calls are rejected as a batch.
-        let mut rejection = None;
+        let fresh = if corrections.lifecycle.owner.is_some() {
+            Ok(false)
+        } else {
+            Recovery::schema(&mut corrections.schema_streak)
+        };
         for (id, result) in calls {
-            corrections
-                .pending
-                .push_back(response(id, feedback(&result)));
-            if let Err(failure) = result {
-                rejection = Some(failure.error);
-            }
+            corrections.pending.push_back(response(
+                id,
+                super::brain::tools::correction(&result, matches!(fresh, Ok(true))),
+            ));
         }
-        corrections.pending_retry = Some(corrections.recovery.retry(rejection.unwrap()));
+        corrections.pending_retry = Some(fresh.map(|_| ()));
         // Validated controls may still need to stop work from an earlier turn.
-        staged.retain(|event| {
-            matches!(
-                event,
-                BrainEvent::ToolWithdrawn { .. }
-                    | BrainEvent::Interrupted
-                    | BrainEvent::Update {
-                        update: Update::Ready(Action::Stop) | Update::Cancelled(_),
-                        ..
-                    }
-            )
-        });
+        staged.retain(brain_control);
         return Ok(staged);
     }
-    // A corrected turn can end with a text answer instead of a tool call.
     if !calls.is_empty()
         || staged
             .iter()
-            .any(|event| matches!(event, BrainEvent::Finished | BrainEvent::Interrupted))
+            .any(|event| matches!(event, BrainEvent::TaskFinish(_)))
     {
-        corrections.recovery = Recovery::default();
+        corrections.schema_streak = 0;
     }
+    // Only accepted calls have local tool results. A protocol correction
+    // cannot advance the action refusal streak.
+    corrections.lifecycle.batches.admit(
+        calls
+            .into_iter()
+            .filter_map(|(id, result)| result.ok().map(|update| (id, update)))
+            .collect(),
+    );
     Ok(staged)
 }
 
@@ -542,7 +1347,7 @@ impl Motor for Gateway {
                 async move { Ok(json!({"goal":goal,"observation":observation(o, edge).await?})) }
             })
             .boxed();
-        self.exchange(ctx, CapabilityRole::Motor, inputs, |_, mut value, _| {
+        self.exchange(ctx, CapabilityRole::Motor, inputs, |_, mut value, _, _| {
             let event = match value["type"].as_str() {
                 Some("target") => MotorEvent::Target {
                     observation_id: read(value["observation_id"].take())?,
@@ -591,10 +1396,10 @@ impl Verify for Gateway {
         Box::pin(async move {
             if roi.is_some() || check.target_roi.is_some() {
                 let local = super::motor::cancellable(&ctx, async {
-                    Ok(super::verify::evaluate(&check, roi))
+                    Ok(super::verify::local_verdict(&check, roi))
                 })
                 .await?;
-                if !matches!(local, Verdict::Uncertain { .. }) {
+                if let Some(local) = local {
                     return Ok(local);
                 }
             }
@@ -621,7 +1426,7 @@ impl Verify for Gateway {
             })
             .boxed();
             let mut responses =
-                client.exchange(ctx, CapabilityRole::Verify, inputs, |_, mut v, _| {
+                client.exchange(ctx, CapabilityRole::Verify, inputs, |_, mut v, _, _| {
                     // Usage has already settled. The externally tagged Verdict has one key.
                     if let Some(fields) = v.as_object_mut() {
                         fields.remove("usage");
@@ -636,34 +1441,476 @@ impl Verify for Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        context::SessionContext,
+        control::{ExecutionEpoch, ProposalOrigin},
+        desktop::NormPoint,
+        models::{ConnectionId, ExchangeRef, FrameRecipient, brain::history::AnchorKind},
+        surface::SurfaceBindingRef,
+    };
     use futures::SinkExt;
     use std::time::Duration;
     use tokio::{net::TcpListener, time::Instant};
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-    async fn grounded_gateway(mode: ExecutionMode) -> (TcpListener, Ctx, Arc<dyn Brain>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut profile: ProfileConfig = toml::from_str("adapter='aggregate'").unwrap();
-        profile.endpoint = Some(format!("ws://{}", listener.local_addr().unwrap()));
-        let brain = Gateway::new(&profile, Some("test"), Billing::default())
-            .unwrap()
-            .brain(MotorMode::Grounded, false);
-        let ctx = Ctx {
+    fn context(mode: TaskKind) -> Ctx {
+        Ctx {
             budget: None,
-            execution_mode: mode,
+            task_kind: mode,
             command_origin: None,
             memory: Default::default(),
             session_id: "test".into(),
             generation_id: 7,
             deadline: Instant::now() + Duration::from_secs(5),
             cancellation_token: Default::default(),
-        };
-        (listener, ctx, brain)
+        }
     }
 
-    async fn grounded_stream(
-        mode: ExecutionMode,
-    ) -> (TcpListener, Output<BrainEvent>, Arc<dyn Brain>) {
+    async fn grounded_gateway(mode: TaskKind) -> (TcpListener, Ctx, Arc<dyn Brain>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut profile: ProfileConfig = toml::from_str("adapter='aggregate'").unwrap();
+        profile.endpoint = Some(format!("ws://{}", listener.local_addr().unwrap()));
+        let brain = Gateway::build_with_lifecycle(
+            &profile,
+            Some("test"),
+            Billing::default(),
+            Default::default(),
+        )
+        .unwrap()
+        .brain(MotorMode::Grounded, false);
+        (listener, context(mode), brain)
+    }
+
+    const CAPABLE: LifecycleCapabilities = LifecycleCapabilities {
+        install_snapshot: true,
+        drain: true,
+        frame_delivery: true,
+        pointing: true,
+    };
+    const ROTATION: EpochRotation = EpochRotation {
+        connection_id: ConnectionId(3),
+        prompt_epoch: EpochId(1),
+        reason: EpochRotationReason::MemoryReloaded,
+    };
+
+    fn projection(context: &SessionContext) -> ExchangeSnapshot {
+        ExchangeSnapshot {
+            handover: Arc::new(context.handover(CapabilityRole::Brain, TaskKind::Run)),
+            response: ResponseBinding {
+                exchange: ExchangeRef {
+                    connection_id: ROTATION.connection_id,
+                    prompt_epoch: ROTATION.prompt_epoch,
+                    stream_turn: 4,
+                    exchange_id: 5,
+                },
+                origin: ProposalOrigin {
+                    session_id: "test".into(),
+                    epoch: ExecutionEpoch(99),
+                    generation_id: 7,
+                    turn_id: 42,
+                },
+            },
+            surface: SurfaceBindingRef {
+                surface_id: 8,
+                binding_generation: 9,
+            },
+            deadline: None,
+            playback: None,
+            playback_precision: Default::default(),
+            heard_revision: 0,
+            tool: None,
+        }
+    }
+
+    async fn capable_gateway() -> (TcpListener, Arc<dyn Brain>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut profile: ProfileConfig = toml::from_str("adapter='aggregate'").unwrap();
+        profile.endpoint = Some(format!("ws://{}", listener.local_addr().unwrap()));
+        let brain = build_with_lifecycle(&profile, Some("test"), CAPABLE)
+            .unwrap()
+            .brain;
+        (listener, brain)
+    }
+
+    type TestSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    async fn request(ws: &mut TestSocket) -> Value {
+        let frame = ws.next().await.unwrap().unwrap();
+        let mut message: Value = serde_json::from_slice(&frame.into_data()).unwrap();
+        message["input"].take()
+    }
+
+    async fn reply(ws: &mut TestSocket, event: Value) {
+        ws.send(Message::text(event.to_string())).await.unwrap();
+    }
+
+    fn installed(request: &Value) -> Value {
+        assert_eq!(request["type"], "install_snapshot");
+        json!({"type":"installed","epoch":request["epoch"],"context_revision":request["context_revision"]})
+    }
+
+    fn started(n: u64) -> BrainEvent {
+        BrainEvent::EpochStarted {
+            connection_id: ROTATION.connection_id,
+            prompt_epoch: EpochId(n),
+        }
+    }
+
+    fn open_projected(
+        brain: &dyn Brain,
+        state: &SessionContext,
+        inputs: Input<BrainInput>,
+    ) -> (
+        tokio::sync::watch::Sender<ExchangeSnapshot>,
+        Output<BrainEvent>,
+    ) {
+        ExchangeContext::open(
+            projection(state),
+            || None,
+            || brain.open(context(TaskKind::Run), inputs),
+        )
+    }
+
+    #[tokio::test]
+    async fn snapshot_rotation_requires_drain_ack_and_a_current_owner_grant() {
+        let (listener, brain) = capable_gateway().await;
+        let mut state = SessionContext::default();
+        state.commit_turn(1, "original", "");
+        state.pin(AnchorKind::Fact, "pinned").unwrap();
+        let replacement = Arc::new(projection(&state).handover.snapshot.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let inputs = stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed();
+        let (owner, mut events) = open_projected(&*brain, &state, inputs);
+        let client = async {
+            let mut event = async || events.try_next().await.unwrap();
+            assert_eq!(event().await, Some(started(1)));
+            tx.send(BrainInput::FlushEpoch {
+                rotation: ROTATION,
+                replacement,
+            })
+            .unwrap();
+            assert_eq!(event().await, Some(BrainEvent::BarrierReady(ROTATION)));
+            // A busy Owner misses the first offer. No second paid drain.
+            assert_eq!(event().await, Some(BrainEvent::BarrierReady(ROTATION)));
+            tx.send(BrainInput::Text("new work".into())).unwrap();
+            assert_eq!(event().await, Some(BrainEvent::UtteranceComplete));
+            assert_eq!(event().await, Some(BrainEvent::BarrierReady(ROTATION)));
+            let stale = EpochRotation {
+                connection_id: ConnectionId(4),
+                ..ROTATION
+            };
+            tx.send(BrainInput::RotateEpoch(stale)).unwrap();
+            tx.send(BrainInput::RotateEpoch(ROTATION)).unwrap();
+            assert_eq!(event().await, Some(started(2)));
+            drop(tx);
+            assert_eq!(event().await, None);
+        };
+        let server = async {
+            let mut ws = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let first = request(&mut ws).await;
+            assert_eq!(first["epoch"], epoch_id(ROTATION.epoch()));
+            assert_eq!(first["context_revision"], "2");
+            assert_eq!(
+                first["reference_prefix"],
+                r#"Session history: "user: original""#
+            );
+            assert_eq!(first["live"]["pins"][0]["text"], "pinned");
+            assert!(!first.to_string().contains("turn_id"));
+            reply(&mut ws, installed(&first)).await;
+            let drain = json!({"type":"drain","epoch":first["epoch"]});
+            let drained = json!({"type":"drained","epoch":first["epoch"]});
+            assert_eq!(request(&mut ws).await, drain);
+            reply(&mut ws, drained.clone()).await;
+            assert_eq!(request(&mut ws).await["text"], "new work");
+            reply(&mut ws, json!({"type":"finished"})).await;
+            assert_eq!(request(&mut ws).await, drain);
+            state.commit_turn(2, "late", "");
+            owner.send(projection(&state)).unwrap();
+            reply(&mut ws, drained).await;
+            let next = request(&mut ws).await;
+            assert_eq!(next["epoch"]["prompt_epoch"], "2");
+            assert_eq!(next["context_revision"], "3");
+            let prefix = next["reference_prefix"].as_str().unwrap();
+            assert_eq!(prefix.matches("user: late").count(), 1);
+            reply(&mut ws, installed(&next)).await;
+            assert_eq!(request(&mut ws).await["type"], "end");
+            reply(&mut ws, json!({"type":"end","usage":{"output_tokens":2}})).await;
+        };
+        tokio::join!(client, server);
+        assert_eq!(brain.usage().rotations, 1);
+        assert_eq!(brain.usage().output_tokens, 2);
+    }
+
+    #[test]
+    fn wrong_revision_and_foreign_drain_cannot_advance_the_epoch() {
+        let ctx = context(TaskKind::Run);
+        let usage = UsageMeter::default();
+        let mut state = Lifecycle {
+            capabilities: CAPABLE,
+            ..Default::default()
+        };
+        let initial = state.install(&ctx).unwrap();
+        let mut bad = installed(&initial);
+        bad["context_revision"] = json!("10");
+        assert!(state.acknowledge(&ctx, &mut bad, &usage).is_err());
+        assert_eq!(state.epoch, None);
+        state
+            .acknowledge(&ctx, &mut installed(&initial), &usage)
+            .unwrap();
+        let epoch = state.epoch.unwrap();
+        let rotation = EpochRotation {
+            connection_id: epoch.connection_id,
+            ..ROTATION
+        };
+        let snapshot = projection(&SessionContext::default())
+            .handover
+            .snapshot
+            .clone();
+        state
+            .prepare(&ctx, Outbound::Flush(rotation, Arc::new(snapshot)), false)
+            .unwrap();
+        let mut foreign = json!({"type":"drained","epoch":epoch_id(ROTATION.epoch())});
+        assert!(state.acknowledge(&ctx, &mut foreign, &usage).is_err());
+        assert_eq!(state.epoch, Some(epoch));
+        assert_eq!(state.pending, Some(LifecycleAck::Drained(epoch)));
+        assert_eq!(usage.snapshot().rotations, 0);
+    }
+
+    fn screen() -> Observation {
+        Observation {
+            observation_id: 17,
+            captured_at: Instant::now(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 32,
+            },
+            frame: Arc::new(image::RgbaImage::new(32, 32)),
+            monitors: vec![],
+            active_window: None,
+            pointer: None,
+        }
+    }
+
+    fn pointing(observation: Observation, point: Option<NormPoint>) -> BrainInput {
+        BrainInput::Pointing {
+            epoch: ROTATION.epoch(),
+            observation,
+            scene_revision: 6,
+            cue: PointingCue {
+                observation_id: 17,
+                point,
+                region: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_receipts_distinguish_marked_and_clean_replacement_views() {
+        let (listener, brain) = capable_gateway().await;
+        assert!(brain.supports_pointing());
+        let state = SessionContext::default();
+        let recipient = FrameRecipient::Inference(projection(&state).response.exchange);
+        let source = screen();
+        let inputs = stream::iter([
+            BrainInput::Observation {
+                observation: source.clone(),
+                scene_revision: 6,
+            },
+            pointing(source.clone(), Some(NormPoint { x: 0.5, y: 0.5 })),
+            pointing(source, None),
+        ]);
+        let (_owner, events) = open_projected(&*brain, &state, inputs.boxed());
+        let server = async {
+            let mut ws = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let first = request(&mut ws).await;
+            reply(&mut ws, installed(&first)).await;
+            let mut clean = Value::Null;
+            let views = [
+                FrameView::Clean,
+                FrameView::Decorated,
+                FrameView::CleanPostPointing,
+            ];
+            for (i, view) in views.into_iter().enumerate() {
+                let input = request(&mut ws).await;
+                let jpeg = &input["observation"]["jpeg"];
+                match view {
+                    FrameView::Clean => clean = jpeg.clone(),
+                    FrameView::Decorated => assert_ne!(*jpeg, clean),
+                    FrameView::CleanPostPointing => assert_eq!(*jpeg, clean),
+                }
+                let delivery: FrameDelivery = read(input["delivery"].clone()).unwrap();
+                assert_eq!(delivery.recipient, recipient);
+                assert_eq!(delivery.view, view);
+                assert_eq!(delivery.source.surface_id, 8);
+                assert_eq!(delivery.source.observation_id.get(), 17);
+                assert_eq!(delivery.frame.stream_generation, 7);
+                assert_eq!(delivery.frame.sequence, i as u64 + 1);
+                let mut foreign = delivery;
+                foreign.recipient =
+                    FrameRecipient::FrameTap(crate::host::ClientId(uuid::Uuid::nil()));
+                for ack in [foreign, delivery] {
+                    reply(&mut ws, json!({"type":"frame_delivery","delivery":ack})).await;
+                }
+            }
+            assert_eq!(request(&mut ws).await["type"], "end");
+            reply(&mut ws, json!({"type":"end"})).await;
+        };
+        let (result, ()) = tokio::join!(events.try_collect::<Vec<_>>(), server);
+        let result = result.unwrap();
+        assert_eq!(result[0], started(1));
+        assert_eq!(result.len(), 4);
+        for (event, view) in result[1..].iter().zip([
+            FrameView::Clean,
+            FrameView::Decorated,
+            FrameView::CleanPostPointing,
+        ]) {
+            assert!(
+                matches!(event, BrainEvent::FrameReceipt {epoch, delivery} if *epoch == ROTATION.epoch() && delivery.view == view && delivery.source.observation_id.get() == 17)
+            );
+        }
+        assert_eq!(brain.usage().images_sent, 3);
+    }
+
+    #[test]
+    fn gateway_rejects_replaced_pixels_and_rebound_surface_receipts() {
+        let initial = projection(&SessionContext::default());
+        let (owner, current) = ExchangeContext::open(initial, || None, ExchangeContext::current);
+        let mut state = Lifecycle {
+            owner: current,
+            capabilities: CAPABLE,
+            epoch: Some(ROTATION.epoch()),
+            ..Default::default()
+        };
+        let ctx = context(TaskKind::Run);
+        let source = screen();
+        let current = state.latest(&ctx).unwrap();
+        let offer = |state: &mut Lifecycle, observation: &Observation, cue| {
+            state.frame(
+                current.clone(),
+                Value::Null,
+                CleanSource::capture(observation, 6),
+                cue,
+            )
+        };
+        let acknowledge = |state: &mut Lifecycle, frame: Value| {
+            let mut ack = json!({"type":"frame_delivery", "delivery":frame["delivery"]});
+            state
+                .acknowledge(&ctx, &mut ack, &UsageMeter::default())
+                .unwrap()
+        };
+        let clean = offer(&mut state, &source, None).unwrap();
+        assert!(acknowledge(&mut state, clean).is_some());
+        let cue = |point| {
+            Some((
+                ROTATION.epoch(),
+                PointingCue {
+                    observation_id: 17,
+                    point,
+                    region: None,
+                },
+            ))
+        };
+        assert!(matches!(
+            offer(&mut state, &source, cue(None)),
+            Err(ModelError::Cancelled)
+        ));
+        let mark = cue(Some(NormPoint { x: 0.5, y: 0.5 }));
+        assert!(matches!(
+            offer(&mut state, &screen(), mark),
+            Err(ModelError::Cancelled)
+        ));
+        let decorated = offer(&mut state, &source, mark).unwrap();
+        owner.send_modify(|s| s.surface.binding_generation += 1);
+        assert!(acknowledge(&mut state, decorated).is_none());
+        assert!(!state.marked);
+    }
+
+    #[test]
+    fn retired_origin_cannot_acknowledge_a_frame_on_the_same_exchange() {
+        let initial = projection(&SessionContext::default());
+        let (owner, current) = ExchangeContext::open(initial, || None, ExchangeContext::current);
+        let mut state = Lifecycle {
+            owner: current,
+            capabilities: CAPABLE,
+            ..Default::default()
+        };
+        let ctx = context(TaskKind::Run);
+        let frame = state
+            .frame(
+                state.latest(&ctx).unwrap(),
+                Value::Null,
+                CleanSource::capture(&screen(), 6),
+                None,
+            )
+            .unwrap();
+        owner.send_modify(|s| s.response.origin.turn_id += 1);
+        let mut ack = json!({"type":"frame_delivery", "delivery":frame["delivery"]});
+        let event = state
+            .acknowledge(&ctx, &mut ack, &UsageMeter::default())
+            .unwrap();
+        assert_eq!(event, None);
+        assert!(state.clean.is_none());
+    }
+
+    #[tokio::test]
+    async fn routed_gateway_declaration_does_not_count_as_an_install_ack() {
+        let (listener, events, brain) = grounded_stream(TaskKind::Run).await;
+        let server = async {
+            let mut ws = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert_eq!(request(&mut ws).await["type"], "text");
+            reply(&mut ws, json!({"type":"capabilities", "lifecycle":CAPABLE})).await;
+            assert_eq!(request(&mut ws).await["type"], "install_snapshot");
+            assert!(brain.supports_pointing());
+            reply(&mut ws, json!({"type":"end"})).await;
+        };
+        let (result, ()) = tokio::join!(events.try_collect::<Vec<_>>(), server);
+        assert!(matches!(result, Err(ModelError::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn legacy_gateway_reports_the_missing_operation_before_upload() {
+        let profile: ProfileConfig =
+            toml::from_str("adapter='aggregate'\nendpoint='http://127.0.0.1:1'").unwrap();
+        let brain = build(&profile, Some("test")).unwrap().brain;
+        assert!(!brain.supports_pointing());
+        let replacement = Arc::new(
+            projection(&SessionContext::default())
+                .handover
+                .snapshot
+                .clone(),
+        );
+        let flush = BrainInput::FlushEpoch {
+            rotation: ROTATION,
+            replacement,
+        };
+        for (input, op) in [
+            (flush, LifecycleOperation::InstallSnapshot),
+            (BrainInput::RotateEpoch(ROTATION), LifecycleOperation::Drain),
+            (pointing(screen(), None), LifecycleOperation::Pointing),
+        ] {
+            let mut events = brain.open(context(TaskKind::Run), stream::iter([input]).boxed());
+            assert!(
+                matches!(events.try_next().await, Err(ModelError::Unsupported(missing)) if missing == op)
+            );
+        }
+        let mut partial = Lifecycle::default();
+        partial.capabilities.pointing = true;
+        let result = partial.frame(None, Value::Null, CleanSource::capture(&screen(), 6), None);
+        assert!(matches!(
+            result,
+            Err(ModelError::Unsupported(LifecycleOperation::FrameDelivery))
+        ));
+    }
+
+    async fn grounded_stream(mode: TaskKind) -> (TcpListener, Output<BrainEvent>, Arc<dyn Brain>) {
         let (listener, ctx, brain) = grounded_gateway(mode).await;
         let input = stream::iter([BrainInput::Text("find save".into())])
             .chain(stream::pending())
@@ -674,7 +1921,7 @@ mod tests {
     #[tokio::test]
     async fn websocket_budget_blocks_new_brain_input_but_allows_end() {
         for end in [false, true] {
-            let (listener, mut ctx, brain) = grounded_gateway(ExecutionMode::Standard).await;
+            let (listener, mut ctx, brain) = grounded_gateway(TaskKind::Run).await;
             ctx.budget = Some(crate::models::BudgetGuard::new(|| true));
             let input = (!end).then(|| BrainInput::Text("paid".into()));
             let events = brain.open(ctx, stream::iter(input).boxed());
@@ -704,7 +1951,7 @@ mod tests {
 
     #[tokio::test]
     async fn grounded_gateway_declares_only_inspection_and_canvas_in_guide() {
-        for mode in [ExecutionMode::Guide, ExecutionMode::Standard] {
+        for mode in [TaskKind::Guide, TaskKind::Run] {
             let (listener, events, _) = grounded_stream(mode).await;
             let server = async {
                 let mut ws = accept_async(listener.accept().await.unwrap().0)
@@ -724,13 +1971,8 @@ mod tests {
                 .iter()
                 .map(|tool| tool["name"].as_str().unwrap())
                 .collect();
-            if mode == ExecutionMode::Guide {
-                assert_eq!(
-                    names,
-                    HashSet::from([
-                        "inspect", "circle", "box", "arrow", "label", "annotate", "clear"
-                    ])
-                );
+            if mode == TaskKind::Guide {
+                assert_eq!(names, HashSet::from(["inspect", "annotate", "clear"]));
             } else {
                 assert!(names.contains("click") && names.contains("drag"));
             }
@@ -752,8 +1994,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_seam_gateway_continuation_rebinds_and_finish_consumes_trailing_marker() {
+        let (listener, _, brain) = grounded_gateway(TaskKind::Run).await;
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let (owner, mut events) = open_projected(&*brain, &SessionContext::default(), rx.boxed());
+        tx.unbounded_send(BrainInput::Text("work".into())).unwrap();
+        let server = async {
+            let mut ws = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert_eq!(request(&mut ws).await["type"], "text");
+            reply(&mut ws, json!({"type":"finished"})).await;
+            assert_eq!(request(&mut ws).await["type"], "continue");
+            reply(
+                &mut ws,
+                update(1, json!({"finish":{"status":"completed","summary":"done"}})),
+            )
+            .await;
+            reply(&mut ws, json!({"type":"finished"})).await;
+            reply(&mut ws, json!({"type":"end"})).await;
+        };
+        let client = async {
+            assert_eq!(
+                events.try_next().await.unwrap(),
+                Some(BrainEvent::UtteranceComplete)
+            );
+            owner.send_modify(|s| s.response.exchange.stream_turn += 1);
+            tx.unbounded_send(BrainInput::Continue).unwrap();
+            assert!(
+                matches!(events.try_next().await.unwrap(),Some(BrainEvent::TaskFinish(f)) if f.summary=="done")
+            );
+            assert!(events.try_next().await.unwrap().is_none());
+        };
+        tokio::join!(server, client);
+    }
+
+    #[tokio::test]
     async fn guide_rejects_mutating_batches_and_accepts_a_corrected_annotation() {
-        let (listener, mut events, _) = grounded_stream(ExecutionMode::Guide).await;
+        let (listener, mut events, _) = grounded_stream(TaskKind::Guide).await;
         let server = async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
@@ -801,8 +2079,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_call_keeps_interruption_and_emergency_controls_without_skipping_stop() {
-        let (listener, events, _) = grounded_stream(ExecutionMode::Standard).await;
+    async fn warm_gateway_matches_tools_to_the_response_that_requested_them() {
+        let (listener, _, brain) = grounded_gateway(TaskKind::Run).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let inputs = stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed();
+        let (owner, mut events) = open_projected(&*brain, &SessionContext::default(), inputs);
+        owner.send_modify(|s| s.response.exchange.prompt_epoch = EpochId(0));
+        let (advanced, ready) = tokio::sync::oneshot::channel();
+        tx.send(BrainInput::Text("first".into())).unwrap();
+        let client = async {
+            assert_eq!(events.try_next().await.unwrap(), Some(started(1)));
+            assert!(matches!(
+                events.try_next().await.unwrap(),
+                Some(BrainEvent::Update { envelope, .. }) if envelope.command_id == "tool-0"
+            ));
+            owner.send_modify(|s| s.response.exchange.stream_turn += 1);
+            advanced.send(()).unwrap();
+            assert_eq!(
+                events.try_next().await.unwrap(),
+                Some(BrainEvent::UtteranceComplete)
+            );
+            owner.send_modify(|s| {
+                s.response.origin.turn_id += 1;
+                s.response.origin.generation_id = 8;
+            });
+            tx.send(BrainInput::Text("second".into())).unwrap();
+            assert!(matches!(
+                events.try_next().await.unwrap(),
+                Some(BrainEvent::Update { envelope, .. })
+                    if envelope.command_id == "tool-3" && envelope.generation_id == 8
+            ));
+            assert_eq!(events.try_next().await.unwrap(), None);
+        };
+        let server = async {
+            let mut ws = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert_eq!(request(&mut ws).await["text"], "first");
+            reply(&mut ws, json!({"type":"capabilities", "lifecycle":CAPABLE})).await;
+            let install = request(&mut ws).await;
+            reply(&mut ws, installed(&install)).await;
+            let proposal = |id| update(id, json!({"ready":"clear"}));
+            reply(&mut ws, proposal(0)).await;
+            ready.await.unwrap();
+            reply(&mut ws, json!([proposal(1), {"type":"finished"}])).await;
+            let msg = ws.next().await.unwrap().unwrap();
+            let second: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            assert_eq!(second["input"]["text"], "second");
+            assert_eq!(second["generation_id"], 8);
+            let mut fresh = proposal(3);
+            fresh["envelope"]["generation_id"] = json!(8);
+            reply(&mut ws, json!([proposal(2), fresh])).await;
+            reply(&mut ws, json!({"type":"end"})).await;
+        };
+        tokio::join!(client, server);
+    }
+
+    #[tokio::test]
+    async fn interruption_retires_an_atomic_batch_and_late_proposals_on_that_stream() {
+        let (listener, events, _) = grounded_stream(TaskKind::Run).await;
+        let server = async {
+            let mut ws = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            request(&mut ws).await;
+            let proposal = |id| update(id, json!({"ready":{"text":"obsolete"}}));
+            let batch = json!([proposal(1), {"type":"interrupted"}, proposal(2)]);
+            ws.feed(Message::text(batch.to_string())).await.unwrap();
+            reply(&mut ws, proposal(3)).await;
+            assert!(!matches!(ws.next().await, Some(Ok(_))));
+        };
+        let (events, ()) = tokio::join!(events.try_collect::<Vec<_>>(), server);
+        assert_eq!(events.unwrap(), [BrainEvent::Interrupted]);
+    }
+
+    #[tokio::test]
+    async fn rejected_interrupted_websocket_batch_keeps_controls_without_feedback() {
+        let (listener, events, brain) = grounded_stream(TaskKind::Run).await;
         let server = async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
@@ -816,13 +2169,10 @@ mod tests {
             let cancel = update(3, json!({"cancelled":"abort"}));
             let batch = json!([stop, bad, {"type":"interrupted"}, cancel, {"type":"finished"}]);
             ws.send(Message::text(batch.to_string())).await.unwrap();
-            let frame = ws.next().await.unwrap().unwrap();
-            let feedback: Value = serde_json::from_slice(&frame.into_data()).unwrap();
-            assert_eq!(feedback["input"]["command_id"], "tool-2");
-            assert_eq!(feedback["input"]["result"]["code"], "TARGET_MODE_MISMATCH");
-            ws.send(Message::text(r#"{"type":"end"}"#)).await.unwrap();
+            assert!(!matches!(ws.next().await, Some(Ok(frame)) if frame.is_text()));
         };
         let (events, ()) = tokio::join!(events.try_collect::<Vec<_>>(), server);
+        assert_eq!(brain.usage().retries, 0);
         let events = events.unwrap();
         assert!(
             matches!(events.as_slice(), [
@@ -834,9 +2184,99 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gateway_profile_controls_declaration_and_inbound_tools() {
+        use crate::models::StructuredTools;
+        let mut profile: ProfileConfig =
+            toml::from_str("adapter='aggregate'\nendpoint='http://127.0.0.1:1'").unwrap();
+        for (tools, expected) in [
+            (None, StructuredTools::Declared),
+            (Some(false), StructuredTools::None),
+        ] {
+            profile.tools = tools;
+            let bundle = build(&profile, Some("test")).unwrap();
+            assert_eq!(bundle.capabilities.declared.structured_tools, expected);
+        }
+        let gateway =
+            Gateway::build_with_lifecycle(&profile, Some("test"), Billing::default(), CAPABLE)
+                .unwrap();
+        let mut state = GatewayStream {
+            lifecycle: Lifecycle::default(),
+            barrier: None,
+            pending: VecDeque::new(),
+            schema_streak: 0,
+            pending_retry: None,
+            suppress_next_finished: false,
+        };
+        let ctx = context(TaskKind::Run);
+        let call = update(1, json!({"ready":{"inspect":{}}}));
+        assert!(
+            matches!(brain_batch(&ctx, &gateway, call, &mut state), Err(ModelError::Protocol(message)) if message == "Structured tools are disabled")
+        );
+        assert!(
+            brain_batch(
+                &ctx,
+                &gateway,
+                update(2, json!({"ready":"stop"})),
+                &mut state
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_http_stream_ignores_trailing_calls_before_correction() {
+        let profile = toml::from_str("adapter='aggregate'\nendpoint='http://127.0.0.1:1'").unwrap();
+        let mut gateway = Gateway::build_with_lifecycle(
+            &profile,
+            Some("test"),
+            Billing::default(),
+            Default::default(),
+        )
+        .unwrap();
+        Arc::get_mut(&mut gateway).unwrap().motor = MotorMode::Grounded;
+        let ctx = context(TaskKind::Run);
+        let mut state = GatewayStream {
+            lifecycle: Lifecycle {
+                mode: ctx.task_kind,
+                ..Default::default()
+            },
+            barrier: None,
+            pending: VecDeque::new(),
+            schema_streak: 0,
+            pending_retry: None,
+            suppress_next_finished: false,
+        };
+        assert_eq!(
+            state
+                .brain_reply(&ctx, &gateway, json!({"type":"interrupted"}))
+                .unwrap(),
+            [BrainEvent::Interrupted]
+        );
+        let bad = update(
+            1,
+            json!({"ready":{"move":{"target":{"point":{"x":0.5,"y":0.5}}}}}),
+        );
+        let stop = update(2, json!({"ready":"stop"}));
+        let batch = state
+            .brain_reply(&ctx, &gateway, json!([bad, stop, {"type":"finished"}]))
+            .unwrap();
+        assert!(state.pending.is_empty() && state.pending_retry.is_none());
+        assert!(matches!(
+            batch.as_slice(),
+            [
+                BrainEvent::Update {
+                    update: Update::Ready(Action::Stop),
+                    ..
+                },
+                BrainEvent::UtteranceComplete
+            ]
+        ));
+    }
+
     #[tokio::test]
     async fn grounded_rejection_does_not_swallow_a_prior_turn_withdrawal() {
-        let (listener, events, _) = grounded_stream(ExecutionMode::Standard).await;
+        let (listener, events, _) = grounded_stream(TaskKind::Run).await;
         let server = async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
@@ -870,7 +2310,7 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_counts_usage_and_one_retry_per_rejected_batch() {
-        let (listener, events, brain) = grounded_stream(ExecutionMode::Standard).await;
+        let (listener, events, brain) = grounded_stream(TaskKind::Run).await;
         let server = async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
@@ -907,7 +2347,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_text_only_correction_renews_grounded_retries_for_the_next_turn() {
-        let (listener, events, _) = grounded_stream(ExecutionMode::Standard).await;
+        let (listener, events, _) = grounded_stream(TaskKind::Run).await;
         let server = async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
@@ -935,7 +2375,7 @@ mod tests {
         let (events, _socket) = tokio::join!(events.try_collect::<Vec<_>>(), server);
         assert!(matches!(events.unwrap().as_slice(), [
             BrainEvent::TextDelta(_),
-            BrainEvent::Finished,
+            BrainEvent::UtteranceComplete,
             BrainEvent::Update {envelope, ..}
         ] if envelope.command_id == "tool-4"));
     }

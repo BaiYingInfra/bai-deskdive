@@ -26,8 +26,8 @@ use x11rb::{
         xproto::{
             AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
             ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
-            GetInputFocusReply, InputFocus, KeyButMask, NotifyMode, PixmapWrapper, PropMode,
-            Rectangle, StackMode, Visualid, Window, WindowClass,
+            GetInputFocusReply, InputFocus, KeyButMask, NotifyDetail, NotifyMode, PixmapWrapper,
+            PropMode, Rectangle, StackMode, Visualid, Window, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -40,7 +40,7 @@ use super::{
 };
 use crate::desktop::{
     InputSource,
-    x11::{HideHook, HudRegistration, PILL_ATOM, XInputSources, keyboard},
+    x11::{CANVAS_ATOM, HideHook, HudRegistration, PANEL_ATOM, PILL_ATOM, XInputSources, keyboard},
 };
 
 type XResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -256,6 +256,33 @@ impl<'c> Frame<'c> {
         Ok(())
     }
 
+    fn clear_canvas(&mut self, layer: &mut Layer) -> XResult<()> {
+        let window = layer.window;
+        // A window background holds a server reference even after FreePixmap.
+        // Remove it before shrinking the empty, non-interactive canvas.
+        self.pending.push(self.conn.change_window_attributes(
+            window,
+            &ChangeWindowAttributesAux::new().background_pixel(0),
+        )?);
+        self.pending
+            .push(self.conn.clear_area(false, window, 0, 0, 0, 0)?);
+        self.pending.push(self.conn.shape_rectangles(
+            SO::SET,
+            SK::BOUNDING,
+            ClipOrdering::UNSORTED,
+            window,
+            0,
+            0,
+            &[],
+        )?);
+        self.pending.push(
+            self.conn
+                .configure_window(window, &ConfigureWindowAux::new().width(1).height(1))?,
+        );
+        layer.backing = None;
+        Ok(())
+    }
+
     fn repair(&mut self, layer: &Layer, region: Rect) -> XResult<()> {
         if let Some(backing) = &layer.backing
             && let Some(r) = clip(region, backing.bounds)?
@@ -375,7 +402,7 @@ impl Windows {
     }
 
     fn connect() -> XResult<Self> {
-        let (conn, screen) = x11rb::connect(None)?;
+        let (conn, screen) = crate::session::connect_x11()?;
         let root = conn.setup().roots[screen].root;
         let version = conn.shape_query_version()?.reply()?;
         if (version.major_version, version.minor_version) < (1, 1) {
@@ -453,17 +480,11 @@ impl Windows {
                 .check()?;
             Ok(id)
         };
-        let canvas = make(b"_DESKDIVE_CANVAS", EventMask::NO_EVENT)?;
-        conn.shape_rectangles(
-            SO::SET,
-            SK::INPUT,
-            ClipOrdering::UNSORTED,
-            canvas,
-            0,
-            0,
-            &[],
-        )?
-        .check()?;
+        let canvas = make(CANVAS_ATOM, EventMask::NO_EVENT)?;
+        for kind in [SK::INPUT, SK::BOUNDING] {
+            conn.shape_rectangles(SO::SET, kind, ClipOrdering::UNSORTED, canvas, 0, 0, &[])?
+                .check()?;
+        }
         let pill = make(
             PILL_ATOM,
             EventMask::KEY_PRESS
@@ -472,7 +493,7 @@ impl Windows {
                 | EventMask::LEAVE_WINDOW
                 | EventMask::POINTER_MOTION,
         )?;
-        let panel = make(b"_DESKDIVE_PANEL", EventMask::LEAVE_WINDOW)?;
+        let panel = make(PANEL_ATOM, EventMask::LEAVE_WINDOW)?;
         conn.change_property32(
             PropMode::REPLACE,
             panel,
@@ -489,19 +510,13 @@ impl Windows {
             }],
         )?
         .check()?;
-        let sources = XInputSources::query(&conn)?;
+        let sources = XInputSources::watch(&conn, root)?;
         conn.xinput_xi_select_events(
             pill,
-            &[
-                xinput::EventMask {
-                    deviceid: Device::ALL_MASTER.into(),
-                    mask: vec![Mask::BUTTON_PRESS | Mask::BUTTON_RELEASE | Mask::MOTION],
-                },
-                xinput::EventMask {
-                    deviceid: Device::ALL.into(),
-                    mask: vec![Mask::HIERARCHY],
-                },
-            ],
+            &[xinput::EventMask {
+                deviceid: Device::ALL_MASTER.into(),
+                mask: vec![Mask::BUTTON_PRESS | Mask::BUTTON_RELEASE | Mask::MOTION],
+            }],
         )?
         .check()?;
         conn.change_window_attributes(
@@ -710,6 +725,7 @@ impl Windows {
         marker.check()?;
         while let Some(event) = self.conn.poll_for_event()? {
             if let Event::PropertyNotify(e) = &event
+                && e.response_type & 0x80 == 0
                 && e.window == self.pill.window
                 && e.atom == self.timestamp_atom
                 && e.sequence == sequence
@@ -779,7 +795,7 @@ impl Windows {
                     self.ensure_above(e.window)?;
                 }
                 Event::XinputHierarchy(_) => {
-                    self.sources = XInputSources::devices(&self.conn)?;
+                    self.sources.hierarchy_changed(&self.conn)?;
                 }
                 Event::EnterNotify(e) if e.event == self.pill.window => {
                     inputs.push(UiInput::Motion(e.root_x.into(), e.root_y.into()));
@@ -826,18 +842,20 @@ impl Windows {
                 }
                 Event::XinputButtonPress(e)
                     if e.response_type & 0x80 == 0
+                        && !pre_marker
+                        && self.visible
+                        && self.panel_mapped
+                        && e.event == self.panel.window
                         && self.sources.physical_pointer(e.sourceid)
                         && matches!(e.detail, 4 | 5) =>
                 {
                     let delta = if e.detail == 4 { -1 } else { 1 };
-                    if e.event == self.panel.window {
-                        inputs.push(UiInput::PanelScroll(delta));
-                    } else if e.event == self.pill.window && self.face == FaceKind::Trusted {
-                        inputs.push(UiInput::CardScroll(delta));
-                    }
+                    inputs.push(UiInput::PanelScroll(delta));
                 }
                 Event::XinputButtonPress(e)
                     if e.response_type & 0x80 == 0
+                        && !pre_marker
+                        && self.panel_mapped
                         && e.event == self.panel.window
                         && e.detail == 1
                         && self.sources.physical_pointer(e.sourceid) =>
@@ -846,6 +864,7 @@ impl Windows {
                 }
                 Event::XinputButtonPress(e)
                     if e.response_type & 0x80 == 0
+                        && !pre_marker
                         && e.event == self.pill.window
                         && e.detail == 3
                         && self.sources.physical_pointer(e.sourceid) =>
@@ -857,16 +876,16 @@ impl Windows {
                         && e.event == self.pill.window
                         && e.detail == 1 =>
                 {
-                    let physical = self.sources.physical_pointer(e.sourceid);
-                    if physical {
+                    // Keep Stop reachable on every down. Only a known physical
+                    // pointer can start dragging the HUD or verify a local resume.
+                    let source = if self.sources.physical_pointer(e.sourceid) {
                         inputs.push(UiInput::Press(e.root_x >> 16, e.root_y >> 16));
-                    }
+                        InputSource::Physical
+                    } else {
+                        InputSource::Synthetic
+                    };
                     inputs.push(UiInput::RootClick {
-                        source: if physical {
-                            InputSource::Physical
-                        } else {
-                            InputSource::Synthetic
-                        },
+                        source,
                         // XI2 positions are signed 16.16 fixed point.
                         local: (e.event_x >> 16, e.event_y >> 16),
                         root: (e.root_x >> 16, e.root_y >> 16),
@@ -895,7 +914,10 @@ impl Windows {
                 Event::FocusOut(e)
                     if e.event == self.pill.window
                         && e.mode == NotifyMode::NORMAL
-                        && self.target.is_some()
+                        && (self.target.is_some()
+                            || (self.visible
+                                && !pre_marker
+                                && e.detail != NotifyDetail::POINTER))
                         && self.conn.get_input_focus()?.reply()?.focus != self.pill.window =>
                 {
                     self.target = None;
@@ -1206,6 +1228,19 @@ impl Surfaces for Windows {
         self.timestamp().map(Some).map_err(backend)
     }
 
+    fn confirm_pill_visible(&mut self) -> ResultOf<()> {
+        let attributes = self
+            .conn
+            .get_window_attributes(self.pill.window)
+            .map_err(backend)?
+            .reply()
+            .map_err(backend)?;
+        if attributes.map_state != x11rb::protocol::xproto::MapState::VIEWABLE {
+            return Err(OverlayError::sharing_unavailable());
+        }
+        Ok(())
+    }
+
     fn capture_strategy(&self) -> Result<CaptureStrategy, OverlayError> {
         // A newly started compositor must have reached the capture registry.
         // A recently exited one must still pass a fresh ownership check.
@@ -1406,7 +1441,10 @@ impl Windows {
                 }
             }
         }
-        if let Some(canvas) = update.canvas {
+        // Empty damage preserves both pixels and the uncomposited shape.
+        if let Some(canvas) = update.canvas
+            && !matches!(update.damage, Some([]))
+        {
             frame
                 .draw(
                     &mut self.canvas,
@@ -1416,6 +1454,8 @@ impl Windows {
                     !self.compositor,
                 )
                 .map_err(backend)?;
+        } else if update.damage.is_none() && self.canvas.backing.is_some() {
+            frame.clear_canvas(&mut self.canvas).map_err(backend)?;
         }
         if update.pill_dirty || self.reset {
             // Only the orb pulses. Its pixels never change the outer shape.
@@ -1561,6 +1601,32 @@ mod tests {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    #[tokio::test]
+    async fn isolated_xvfb_frame_tap_ack_matches_displayed_pixels() -> XResult<()> {
+        if !isolated("isolated_xvfb_frame_tap_ack_matches_displayed_pixels")? {
+            return Ok(());
+        }
+        let (conn, screen) = crate::session::connect_x11()?;
+        let root = &conn.setup().roots[screen];
+        let options = HudOptions {
+            style: crate::config::HudStyle::Pill,
+            scale: Some(1.),
+            ..Default::default()
+        };
+        let hud = NativeOverlay::with_options(options)?;
+        let has_badge = || -> XResult<bool> {
+            let image = Image::get(&conn, root.root, 0, 0, root.width_in_pixels, 80)?.0;
+            Ok((0..80).any(|y| {
+                (0..root.width_in_pixels).any(|x| image.get_pixel(x, y) & 0xffffff == 0xffd394)
+            }))
+        };
+        hud.set_frame_tap(FrameTapState::Sharing).await?;
+        assert!(has_badge()?);
+        hud.set_frame_tap(FrameTapState::Revoked).await?;
+        assert!(!has_badge()?);
+        Ok(())
     }
 
     #[test]
@@ -1726,7 +1792,7 @@ mod tests {
         // preserve both the original bounding shape and surrounding colors.
         hud.draw_update(DrawUpdate {
             canvas: None,
-            damage: None,
+            damage: Some(&[]),
             pill: &pill,
             panel: None,
             panel_dirty: false,
@@ -1765,6 +1831,18 @@ mod tests {
         hud.poll()?;
         assert_eq!(pixel(window, 31, 23)?, 0xff4d5863);
         assert_eq!(pixel(window, 1, 1)?, 0);
+
+        // A full update with no raster releases the server-side background
+        // and leaves no stale pixels for Expose or remap to restore.
+        hud.draw(None, &pill, workspace, pill_bounds)?;
+        assert!(hud.canvas.backing.is_none());
+        assert!(conn.get_geometry(backing)?.reply().is_err());
+        let empty = conn.get_geometry(window)?.reply()?;
+        assert_eq!((empty.width, empty.height), (1, 1));
+        assert!(shape(SK::BOUNDING)?.is_empty());
+        assert!(shape(SK::INPUT)?.is_empty());
+        hud.poll()?;
+        assert!(hud.canvas.backing.is_none());
 
         conn.set_selection_owner(x11rb::NONE, hud.cm, x11rb::CURRENT_TIME)?
             .check()?;
@@ -1812,6 +1890,8 @@ mod tests {
             },
         )?;
         assert_eq!(input()?, [(0, 0, 1, 1)]);
+        assert!(hud.canvas.backing.is_none());
+        assert!(shape(SK::BOUNDING)?.is_empty());
         hud.set_visible(false)?;
         assert!(input()?.is_empty());
         hud.draw(None, &pill, workspace, pill_bounds)?;
@@ -1875,7 +1955,7 @@ mod tests {
             panel_input: None,
         })?;
         assert!(input()?.is_empty());
-        hud.draw_update(DrawUpdate {
+        let face = |face| DrawUpdate {
             canvas: None,
             pill: &pill,
             panel: None,
@@ -1886,7 +1966,7 @@ mod tests {
             pill_dirty: false,
             pill_damage: None,
             dock_id: "",
-            face: super::FaceKind::Pill,
+            face,
             pill_input: Some(super::InputShape {
                 rect: Rect {
                     x: 2,
@@ -1897,7 +1977,8 @@ mod tests {
                 radius_px: 0,
             }),
             panel_input: None,
-        })?;
+        };
+        hud.draw_update(face(FaceKind::Pill))?;
         hud.set_visible(false)?;
         hud.set_visible(true)?;
         assert!(matches!(
@@ -1998,7 +2079,7 @@ mod tests {
                 radius_px: 8,
             }),
         })?;
-        for name in [PILL_ATOM, b"_DESKDIVE_PANEL"] {
+        for name in [PILL_ATOM, PANEL_ATOM] {
             let atom = conn.intern_atom(true, name)?.reply()?.atom;
             let tag = conn
                 .get_property(false, hud.panel.window, atom, AtomEnum::CARDINAL, 0, 1)?

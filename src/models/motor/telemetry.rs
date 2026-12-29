@@ -15,6 +15,7 @@ pub(crate) struct Trace {
     pub model: Option<String>,
     pub server_latency_ms: Option<f64>,
     pub handshake: Option<Duration>,
+    pub delivered_frames: u64,
     pub steps: Vec<Step>,
     pub vla_frame_age_ms: Vec<f64>,
     pub vla_first_row_ready_lag_ms: Vec<f64>,

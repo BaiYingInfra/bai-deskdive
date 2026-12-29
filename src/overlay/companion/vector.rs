@@ -123,12 +123,6 @@ impl Brush<'_> {
                             .unwrap();
                     self.path(circle, ICE, 1.8, (255. * (1. - p)) as u8);
                 }
-                Confirm => self.path(
-                    PathBuilder::from_circle(48., 48., 35. + d * 2.).unwrap(),
-                    RED,
-                    2.,
-                    255,
-                ),
                 _ => {}
             }
         }

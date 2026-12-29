@@ -3,248 +3,228 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Why OpenAI Skydive Fastest costs &gt;$40/hr (and the 0.002 ms OS trick)</title>
-  <meta name="description" content="OpenAI Skydive streams live desktop video into GPT-6.1 Terra (~2.7 hrs/wk on $500 Pro Fastest). Here is the quota math and how splitting OS checks (0.002 ms) + a 0.8B local motor model (25 ms) cuts continuous frame burn.">
-  <link rel="canonical" href="https://lymvista.github.io/DeskDive/skydive-cost-math/">
-  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
+  <title>OpenAI Skydive Cost Math vs Layered Local OS Checks | DeskDive</title>
+  <meta name="description" content="Subscription quota math for OpenAI Skydive Fastest mode compared against splitting 2.3 us OS verification, transparent BYOM cost tiers, and max_session_micro_usd session budget caps in DeskDive.">
+  <link rel="canonical" href="https://deskdive.dev/skydive-cost-math/">
+  <link rel="icon" type="image/png" href="../assets/favicon.png">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms.txt" title="DeskDive LLM Context">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="stylesheet" href="../assets/fonts/fonts.css">
   <link rel="stylesheet" href="../styles.css">
-
-  <meta property="og:title" content="Why OpenAI Skydive Fastest costs &gt;$40/hr (and the 0.002 ms OS trick)">
-  <meta property="og:description" content="OpenAI Skydive streams live desktop video into GPT-6.1 Terra (~2.7 hrs/wk on $500 Pro Fastest). Here is the quota math and how splitting OS checks (0.002 ms) + a 0.8B local motor model (25 ms) cuts continuous frame burn.">
+  <meta property="og:title" content="OpenAI Skydive Cost Math vs Layered Local OS Checks | DeskDive">
+  <meta property="og:description" content="Subscription quota math for OpenAI Skydive Fastest mode compared against splitting 2.3 us OS verification, transparent BYOM cost tiers, and max_session_micro_usd session budget caps in DeskDive.">
   <meta property="og:type" content="article">
-  <meta property="og:url" content="https://lymvista.github.io/DeskDive/skydive-cost-math/">
-  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/skydive-cost-math-cover.png">
+  <meta property="og:url" content="https://deskdive.dev/skydive-cost-math/">
+  <meta property="og:image" content="https://deskdive.dev/assets/skydive-cost-math-cover.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Why OpenAI Skydive Fastest costs &gt;$40/hr (and the 0.002 ms OS trick)">
-  <meta name="twitter:description" content="OpenAI Skydive streams live desktop video into GPT-6.1 Terra (~2.7 hrs/wk on $500 Pro Fastest). Here is the quota math and how splitting OS checks (0.002 ms) + a 0.8B local motor model (25 ms) cuts continuous frame burn.">
-  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/skydive-cost-math-cover.png">
-
+  <meta name="twitter:title" content="OpenAI Skydive Cost Math vs Layered Local OS Checks | DeskDive">
+  <meta name="twitter:description" content="Subscription quota math for OpenAI Skydive Fastest mode compared against splitting 2.3 us OS verification, transparent BYOM cost tiers, and max_session_micro_usd session budget caps in DeskDive.">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/skydive-cost-math-cover.png">
   <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@type": "Article",
-    "headline": "Why OpenAI Skydive Fastest costs >$40/hr (and the 0.002 ms OS trick)",
-    "datePublished": "2026-12-16",
-    "dateModified": "2026-12-19",
-    "mainEntityOfPage": "https://lymvista.github.io/DeskDive/skydive-cost-math/",
-    "image": "https://lymvista.github.io/DeskDive/assets/skydive-cost-math-cover.png",
-    "author": {
-      "@type": "Person",
-      "name": "lymvista"
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Article",
+      "headline": "OpenAI Skydive Cost Math vs Layered Local OS Checks",
+      "description": "How separating OS state checks from continuous multimodal streaming cuts idle token burn, plus three transparent BYOM cost tiers and max_session_micro_usd caps.",
+      "datePublished": "2026-12-16",
+      "dateModified": "2026-12-26",
+      "mainEntityOfPage": "https://deskdive.dev/skydive-cost-math/",
+      "image": "https://deskdive.dev/assets/skydive-cost-math-cover.png",
+      "author": {
+        "@type": "Person",
+        "name": "lymvista"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "DeskDive",
+        "url": "https://deskdive.dev/",
+        "sameAs": [
+          "https://github.com/lymvista/DeskDive"
+        ]
+      }
     },
-    "description": "OpenAI Skydive streams live desktop video into GPT-6.1 Terra (~2.7 hrs/wk on $500 Pro Fastest). Here is the quota math and how splitting OS checks (0.002 ms) + a 0.8B local motor model (25 ms) cuts continuous frame burn."
-  }
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {
+          "@type": "ListItem",
+          "position": 1,
+          "name": "DeskDive",
+          "item": "https://deskdive.dev/"
+        },
+        {
+          "@type": "ListItem",
+          "position": 2,
+          "name": "OpenAI Skydive Cost Math vs Layered Local OS Checks",
+          "item": "https://deskdive.dev/skydive-cost-math/"
+        }
+      ]
+    }
+  ]
+}
   </script>
 </head>
 <body>
   <header class="site-header">
-    <div class="container header-inner">
-      <a class="brand-link" href="../" aria-label="DeskDive Home">
-        <img class="brand-logo" src="../assets/deskdive-logo-light.png" alt="DeskDive logo" width="228" height="60">
-      </a>
+    <div class="wrap header-inner">
+      <a class="brand-mark" href="../" aria-label="DeskDive home"><img class="brand-logo" src="../assets/deskdive-logo-light.png" alt="DeskDive" width="152" height="40"></a>
       <nav class="nav-links" aria-label="Primary">
-        <a href="../">Overview</a>
+        <a href="../what-leaves-your-computer/">Security</a>
+        <a href="../inside-deskdive/">Inside</a>
+        <a href="../mcp-coding-agents/">MCP</a>
         <a href="../notes/">Notes</a>
-        <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
-        <a href="./" aria-current="page">Skydive Cost Math</a>
-        <a href="https://github.com/lymvista/DeskDive">GitHub</a>
-        <a href="../zh/">简体中文</a>
-        <a href="../llms-full.txt">llms-full.txt</a>
+        <a class="nav-github" href="https://github.com/lymvista/DeskDive">GitHub ↗</a>
       </nav>
     </div>
   </header>
 
-  <main class="container">
-    <section class="hero">
-      <span class="eyebrow">Architecture &amp; Benchmarks · December 2026</span>
-      <h1>Why OpenAI Skydive Fastest costs &gt;$40/hr (and the 0.002 ms OS trick)</h1>
-      <p class="lead">
-        Everyone talks about computer use like it's still a slow screenshot polling loop. OpenAI Skydive isn't doing that, which explains why it feels fast and why Fastest mode chews through a $500/mo quota in under three hours a week.
-      </p>
-      <div class="media-frame">
-        <img src="../assets/skydive-cost-math-cover.png" alt="Continuous frontier stream heat compared against precision local OS execution" width="1200" height="630">
+  <div role="note" style="background:rgba(217,78,40,.08);border-bottom:1px solid rgba(217,78,40,.22);padding:7px 16px;font-size:13px;line-height:1.45;text-align:center">
+    <div class="wrap">Official site: <a href="https://deskdive.dev/">deskdive.dev</a> · <a href="https://github.com/lymvista/DeskDive/releases">github.com/lymvista/DeskDive/releases</a> · <a href="https://deskdive.dev/verify-downloads/">Verify SHA256SUMS</a></div>
+  </div>
+
+  <main>
+    <section class="page-hero">
+      <div class="wrap">
+        <div class="breadcrumb"><a href="../">DeskDive</a> / Skydive Cost Math</div>
+        <h1 class="page-title">Continuous stream caps vs splitting OS checks from inference</h1>
+        <p class="page-lead">Why monolithic live-video streaming burns through high-tier subscription caps quickly, and how delegating trivial checks to 2.3 us OS queries changes the cost curve.</p>
       </div>
     </section>
 
-    <section aria-labelledby="stream-heading">
-      <h2 id="stream-heading">1. No, Skydive isn't a screenshot loop</h2>
-      <p>
-        Old computer-use demos took a PNG, uploaded it over HTTP, waited two seconds for JSON coordinates, clicked, and started over. From what OpenAI disclosed about Skydive inside the macOS and Windows ChatGPT apps, it skips that turn-based loop and pipes live desktop video frames plus parallel audio straight into <code>GPT-6.1 Terra</code> in a continuous multimodal stream.
-      </p>
-      <p>
-        That single architectural choice is why it feels 10x to 26x snappier than screenshot polling and why you can talk over it and redirect a task mid-sentence. You're watching a continuously connected stream, not a request/response script.
-      </p>
-    </section>
-
-    <section aria-labelledby="quota-heading">
-      <h2 id="quota-heading">2. The quota math on $500/mo Pro Fastest</h2>
-      <p>
-        Continuous video plus audio ingestion comes with a direct compute bill, and OpenAI's published Pro caps spell out how steep it gets once you turn up the speed dial:
-      </p>
-      <p>
-        On the <strong>$100/mo Pro</strong> tier, you get around <strong>5 hours a week</strong> of Skydive at Default speed. Step up to the <strong>$500/mo Pro</strong> tier and that weekly cap moves to roughly <strong>25 hours a week</strong> at Default speed. Flip on <strong>Fastest mode</strong>, though, and quota burns roughly 90% faster, cutting $500/mo Pro down to about <strong>2.7 hours a week</strong>.
-      </p>
-      <p>
-        Multiply 2.7 hours by 4.33 weeks and you're looking at ~11.7 active hours a month for $500, which works out to <strong>over $40 per active hour</strong>. On top of that, Skydive draws from the same shared weekly pool as Codex and ChatGPT Work, so heavy desktop runs directly shrink your coding-agent budget.
-      </p>
-      <p>
-        With OpenAI's December 18, 2026 Windows rollout, eligible ChatGPT Plus and Business Standard accounts also received a 1 hr/week holiday promo at Default speed through January 2, 2027. Personal Plus and Pro accounts remain excluded in the EEA, UK, and Switzerland, Linux is still unsupported, and ongoing full access continues to require Pro or Business Premium.
-      </p>
-    </section>
-
-    <section aria-labelledby="waste-heading">
-      <h2 id="waste-heading">3. Where frontier frames get wasted</h2>
-      <p>
-        If a frontier multimodal model is staring at a live video stream the entire session, idle wall time costs the same per second as hard reasoning.
-      </p>
-      <p>
-        Waiting for Vite or Cargo to compile, waiting for a browser tab to paint, checking whether a Save dialog actually closed, or nudging a pointer 12 pixels onto a small slider don't need a frontier brain processing video tokens at full tilt. The stream stays hot simply because everything lives inside one monolithic loop.
-      </p>
-    </section>
-
-    <section aria-labelledby="layers-heading">
-      <h2 id="layers-heading">4. Splitting the loop across 4 layers (Linux X11, i9-14900KF + RTX 4090)</h2>
-      <p>
-        When I built DeskDive in Rust, I went the opposite route: keep planning in the cloud when needed, move execution and cursor micro-adjustment local, and verify trivial state changes straight through OS queries before touching pixels or GPU VRAM.
-      </p>
-      <p>
-        Measured with <code>deskdive bench</code> and real Google Chrome + Excalidraw desktop workloads on an <strong>Intel Core i9-14900KF + NVIDIA RTX 4090 (24 GiB)</strong> running Linux X11:
-      </p>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Layer / Model</th>
-              <th>Condition</th>
-              <th>Measured latency &amp; footprint</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td data-label="Layer / Model">OS window &amp; focus check (<code>verify_os</code>)</td>
-              <td data-label="Condition">Local X11 window / focus state</td>
-              <td data-label="Measured latency &amp; footprint"><strong>0.002 ms</strong> (2.3 µs) p50 · 0 VRAM · 0 tokens</td>
-            </tr>
-            <tr>
-              <td data-label="Layer / Model">Local 1080p capture (MIT-SHM)</td>
-              <td data-label="Condition">Shared-memory X11 framebuffer</td>
-              <td data-label="Measured latency &amp; footprint"><strong>5.74 ms</strong> p50</td>
-            </tr>
-            <tr>
-              <td data-label="Layer / Model">Isolated 20-step GUI loop (<code>os_gui_20</code>)</td>
-              <td data-label="Condition">Capture + OS action + verify cycle</td>
-              <td data-label="Measured latency &amp; footprint"><strong>49.32 ms / step</strong> (~20 actions/sec)</td>
-            </tr>
-            <tr>
-              <td data-label="Layer / Model">Emergency HUD Stop ack</td>
-              <td data-label="Condition">Physical cursor / double-Escape pause</td>
-              <td data-label="Measured latency &amp; footprint"><strong>10.74 ms</strong></td>
-            </tr>
-            <tr>
-              <td data-label="Layer / Model"><code>SteelmanLabs/Dexter-1-0.8B</code></td>
-              <td data-label="Condition">RTX 4090, 3,082 MiB peak VRAM</td>
-              <td data-label="Measured latency &amp; footprint">Cold 40.97 ms -&gt; cached <strong>24.83 ms</strong> (~40 steps/sec)</td>
-            </tr>
-            <tr>
-              <td data-label="Layer / Model"><code>omlab/VLX-Decide-1.0-2B</code> verifier</td>
-              <td data-label="Condition">RTX 4090, 5,700 MiB peak VRAM fallback</td>
-              <td data-label="Measured latency &amp; footprint"><strong>403.71 ms</strong> p50 warm RTT · 12/12 verdict accuracy</td>
-            </tr>
-            <tr>
-              <td data-label="Layer / Model">Cloud planner (<code>deepseek-chat</code>, n=5)</td>
-              <td data-label="Condition">Fast vs low-reasoning API sessions</td>
-              <td data-label="Measured latency &amp; footprint">1,358.83 ms p50 TTFT (fast) · 1,489.22 ms (thinking=true, low)</td>
-            </tr>
-            <tr>
-              <td data-label="Layer / Model">Cloud voice/live (<code>models/gemini-4-live</code>)</td>
-              <td data-label="Condition">16 kHz PCM in / 24 kHz out WebSocket</td>
-              <td data-label="Measured latency &amp; footprint">1,622.71 ms setup / 2,426.12 ms first audio</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section aria-labelledby="failed-heading">
-      <h2 id="failed-heading">5. What failed in our tests</h2>
-      <p>
-        Splitting layers doesn't give you magic vision for free, and a couple of assumptions broke during testing:
-      </p>
-      <p>
-        First, <strong>OS queries are blind inside custom Canvas and WebGL apps</strong>. X11 window metadata tells you whether Excalidraw or Chrome has focus in 2.3 microseconds, not whether a stroke landed inside the canvas. When OS checks can't tell if an action succeeded, DeskDive escalates strictly on demand to the 2B local vision verifier (<code>VLX-Decide-1.0-2B</code>, ~404 ms warm RTT, 12/12 accuracy) instead of polling on every step.
-      </p>
-      <p>
-        Second, <strong>local small-model click grounding isn't a drop-in replacement yet</strong>. When we benchmarked <code>Qwen/Qwen3.5-4B</code> as a local grounder, it led marker calibration cleanly yet missed all four native dialog controls in our live control check. So we defaulted motor control to direct planner coordinates paired with OS checks, and left local grounding profiles strictly opt-in if you want to experiment with your own weights.
-      </p>
-    </section>
-
-    <section aria-labelledby="config-heading">
-      <h2 id="config-heading">6. Minimal routing config (<code>deskdive.example.toml</code>)</h2>
-      <p>
-        The whole split lives in one flat TOML config. Point <code>brain</code> at DeepSeek, Gemini Live, Ollama, or any OpenAI-compatible HTTP endpoint, keep motor direct, and verify at the OS layer first:
-      </p>
-      <div class="card">
-        <pre><code># Run with: deskdive run --config deskdive.example.toml
-[routing]
-speech = "disabled"
-brain = "fast"
-motor = "direct"
-verify = "os"
-
-[profiles.fast]
-adapter = "deepseek-chat"
-model = "deepseek-chat"
-thinking = false
-api_key_env = "DEEPSEEK_API_KEY"
-
-[profiles.dexter]
-adapter = "vla-msgpack"
-model = "SteelmanLabs/Dexter-1-0.8B"
-endpoint = "ws://127.0.0.1:8765/ws"
-
-# Escalate to the 2B local vision check only when OS checks are inconclusive.
-[profiles.os_then_vlx]
-adapter = "os_then_vlx"
-model = "omlab/VLX-Decide-1.0-2B"
-endpoint = "http://127.0.0.1:8000/v1/systemone"</code></pre>
-      </div>
-      <p style="margin-top: 16px;">
-        If you already live inside Claude Code or Codex, the same ~10–14 MB binary also exposes a built-in stdio MCP server so your coding agent can inspect and drive desktop windows directly:
-      </p>
-      <div class="card">
-        <pre><code>deskdive mcp --config deskdive.example.toml</code></pre>
-      </div>
-    </section>
-
-    <section aria-labelledby="repo-cta">
-      <article class="card">
-        <h2 id="repo-cta" style="margin-top: 0;">Try the split yourself</h2>
-        <p>
-          DeskDive v0.4.1 is dual-licensed MIT OR Apache-2.0 and compiles to a single ~10–14 MB Rust binary across Linux, Windows, and macOS. Clone the repo, run <code>deskdive bench</code> on your own machine, or star it if this breakdown helped.
-        </p>
-        <div class="cta-row" style="margin-bottom: 0;">
-          <a class="btn btn-primary" href="https://github.com/lymvista/DeskDive">View on GitHub</a>
-          <a class="btn btn-secondary" href="../openai-skydive-alternative/">Side-by-side vs Skydive</a>
+    <section class="article-body">
+      <div class="wrap">
+        <div class="article-section">
+          <div class="media-card">
+            <img src="../assets/skydive-cost-math-cover.png" alt="Continuous frontier streaming compared against layered local OS execution" width="1200" height="630">
+          </div>
+          <h2>Published Pro quota math (as of December 25, 2026)</h2>
+          <p>On OpenAI's $100/mo Pro tier, Skydive includes roughly 5 hours/week at Default speed; on $500/mo Pro, roughly 25 hours/week. Enabling Fastest mode consumes quota much faster (~2.7 hours/week on $500/mo Pro, over $40 per active hour across 4.33 weeks/month). Waiting on builds, tab paints, or small cursor checks costs the same per second as hard reasoning when one continuous video stream carries every step.</p>
         </div>
-      </article>
+        <div class="article-section">
+          <h2>Splitting the loop across independent roles</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Role</th><th>Default in DeskDive</th><th>Measured latency (Linux X11, RTX 4090)</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>Focus &amp; OS predicates (<code>verify = "os"</code>)</strong></td><td>Local OS query</td><td><strong>2.3 us p50</strong> (0.002 ms, 0 VRAM, 0 tokens)</td></tr>
+                <tr><td><strong>Capture (<code>MIT-SHM</code>)</strong></td><td>Local framebuffer</td><td><strong>5.74 ms p50</strong> / 8.71 ms p95</td></tr>
+                <tr><td><strong>Isolated 20-step GUI loop (<code>os_gui_20</code>)</strong></td><td>Capture + OS action + verify</td><td><strong>49.32 ms / step</strong> (~20 actions/sec)</td></tr>
+                <tr><td><strong>Emergency Stop / Cancel ack</strong></td><td>Chrome + Excalidraw (X11)</td><td><strong>10.74 ms</strong> Stop / <strong>15.89 ms</strong> Cancel</td></tr>
+                <tr><td><strong>Optional pointer worker</strong></td><td><code>SteelmanLabs/Dexter-1-0.8B</code></td><td><strong>24.83 ms</strong> cached (40.97 ms cold, ~40 steps/s)</td></tr>
+                <tr><td><strong>Optional visual verifier</strong></td><td><code>omlab/VLX-Decide-1.0-2B</code></td><td><strong>403.71 ms p50</strong> (12/12 verdict accuracy)</td></tr>
+                <tr><td><strong>Cloud planner (<code>deepseek-chat</code>, n=5)</strong></td><td>Fast vs low reasoning API</td><td><strong>1,358.83 ms p50</strong> TTFT (1,489.22 ms low)</td></tr>
+                <tr><td><strong>Cloud voice/live (<code>models/gemini-4-live</code>)</strong></td><td>16 kHz PCM in / 24 kHz out WS</td><td><strong>1,622.71 ms</strong> setup / <strong>2,426.12 ms</strong> first audio</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>What failed in our tests</h3>
+          <p>First, <strong>OS queries are blind inside custom Canvas and WebGL apps</strong>. X11 metadata tells you whether Chrome has focus in 2.3 microseconds, not whether a stroke landed on the canvas, so DeskDive escalates on demand to <code>VLX-Decide-1.0-2B</code> (~404 ms warm RTT, 12/12 accuracy) instead of polling every step.</p>
+          <p>Second, <strong>small local click grounding is not a drop-in default yet</strong>. In our test, <code>Qwen/Qwen3.5-4B</code> led marker calibration yet missed all four native dialog controls, so DeskDive defaults to direct planner coordinates paired with OS checks and keeps local grounding opt-in.</p>
+        </div>
+        <div class="article-section">
+          <h2>Three transparent BYOM cost tiers</h2>
+          <p>Because DeskDive does not bundle a subscription or hosted control plane, your inference bill follows whichever provider you route to each role.</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Tier</th><th>Typical setup</th><th>Billing basis</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>1. Zero-cost local</strong></td><td>Loopback Ollama, vLLM, or llama.cpp (<code>127.0.0.1</code>, <code>::1</code>, <code>localhost</code>)</td><td>USD 0 model billing. Lock <code>max_session_micro_usd = 0</code> so even a misconfigured cloud route cannot send a metered request.</td></tr>
+                <tr><td><strong>2. Metered cloud BYOM</strong></td><td>HTTP planners with local <code>verify = "os"</code> (<code>2.3 us</code>, 0 tokens) and direct OS actions</td><td>Only planning and escalation turns call the API. Estimate from your provider's published rates: <code>session_cost = model_calls * (avg_input_tokens * input_rate + avg_output_tokens * output_rate)</code>.</td></tr>
+                <tr><td><strong>3. Realtime voice and vision</strong></td><td>Continuous audio and screen streaming (adaptive <code>frame_pacer</code> defaults to 15 FPS; HTTP image detail defaults to <code>auto</code>)</td><td>Frame cadence and resolution scale image token volume quickly. Pair realtime routes with a strict per-session spend cap.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="article-section">
+          <h2>Hard session budget fuse (<code>max_session_micro_usd</code>)</h2>
+          <p>Set <code>max_session_micro_usd</code> under <code>[control]</code> in <code>deskdive.toml</code> (in micro-USD, where <code>1_000_000</code> equals USD 1.00). Setting <code>0</code> allows free local routes only and blocks metered or unpriced cloud calls. Setting a positive cap blocks new billable requests once the session estimate reaches the limit.</p>
+          <pre><code>[control]
+# 0 = free local routes only (blocks metered and unpriced cloud calls)
+max_session_micro_usd = 0
+
+# Example hard cap: 500_000 micro-USD = USD 0.50 per session
+# max_session_micro_usd = 500_000</code></pre>
+          <p><strong>Honest limits:</strong> an already in-flight provider request may finish above the estimate before the next gate triggers. When driving DeskDive over stdio MCP, the external MCP host bills its own model loop separately, so stop DeskDive and cancel the host job separately.</p>
+        </div>
+        <div class="article-section" id="byom-calculator" data-cost-calc>
+          <h2>Interactive BYOM budget calculator and TOML generator</h2>
+          <p>Enter your provider's published rates (USD per 1M tokens) and expected session shape. Calculation runs entirely in your browser with zero external requests, and excludes local electricity or hardware depreciation.</p>
+          <div class="cost-calc-presets" role="group" aria-label="Example rate presets">
+            <button class="btn btn-secondary cost-preset-btn" type="button" data-preset="local">USD 0 local only</button>
+            <button class="btn btn-secondary cost-preset-btn" type="button" data-preset="planner">Sample planner ($0.28 / $0.42)</button>
+            <button class="btn btn-secondary cost-preset-btn" type="button" data-preset="heavy">Heavy vision ($1.50 / $6.00)</button>
+          </div>
+          <div class="cost-calc-grid">
+            <label class="cost-calc-field"><span>Input rate (USD / 1M tokens)</span><input type="number" step="0.01" min="0" value="0.28" data-calc="inRate"></label>
+            <label class="cost-calc-field"><span>Output rate (USD / 1M tokens)</span><input type="number" step="0.01" min="0" value="0.42" data-calc="outRate"></label>
+            <label class="cost-calc-field"><span>Avg input tokens / call</span><input type="number" step="100" min="0" value="2000" data-calc="inTok"></label>
+            <label class="cost-calc-field"><span>Avg output tokens / call</span><input type="number" step="50" min="0" value="350" data-calc="outTok"></label>
+            <label class="cost-calc-field"><span>Model calls / session</span><input type="number" step="1" min="1" value="30" data-calc="calls"></label>
+            <label class="cost-calc-field"><span>Sessions / month</span><input type="number" step="1" min="1" value="40" data-calc="sessions"></label>
+          </div>
+          <div class="cost-calc-out">
+            <div><span class="cost-calc-label">Estimated session cost</span><strong data-out="session">$0.0212</strong></div>
+            <div><span class="cost-calc-label">Estimated monthly cost</span><strong data-out="monthly">$0.85</strong></div>
+            <div><span class="cost-calc-label">Recommended <code>max_session_micro_usd</code> (2x buffer)</span><strong data-out="cap">42,420</strong></div>
+          </div>
+          <div class="code-panel">
+            <div class="code-panel-head"><span>Generated deskdive.toml cap snippet</span><button class="copy-btn" type="button" data-copy-target="calc-toml-out">Copy</button></div>
+            <pre id="calc-toml-out"><code data-out="toml">[control]
+max_session_micro_usd = 42420</code></pre>
+          </div>
+          <p class="cost-calc-note">Presets are illustrative only; verify current pricing directly on your provider's pricing page. Setting <code>max_session_micro_usd = 0</code> blocks metered and unpriced cloud calls. An in-flight request can exceed the estimate before the next gate triggers, and external MCP hosts bill separately.</p>
+          <div class="cta-strip">
+            <a class="btn btn-primary" href="../inside-deskdive/">See full benchmarks</a>
+            <a class="btn btn-secondary" href="../openai-skydive-alternative/">Compare vs Skydive</a>
+            <a class="btn btn-secondary" href="../local-first/">Local and DeepSeek recipes</a>
+          </div>
+        </div>
+      </div>
     </section>
   </main>
 
   <footer class="site-footer">
-    <div class="container footer-inner">
-      <span>DeskDive v0.4.1 · Dual-licensed MIT OR Apache-2.0</span>
-      <div class="footer-links">
-        <a href="../">Overview</a>
-        <a href="../notes/">Notes</a>
-        <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
-        <a href="https://github.com/lymvista/DeskDive">GitHub</a>
-        <a href="../llms.txt">llms.txt</a>
-        <a href="../llms-full.txt">llms-full.txt</a>
+    <div class="wrap footer-inner">
+      <div class="footer-top-row">
+        <div class="footer-links">
+          <a class="footer-brand" href="../">deskdive.dev</a>
+          <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
+          <a href="../what-leaves-your-computer/">Privacy &amp; Security</a>
+          <a href="../inside-deskdive/">Inside DeskDive</a>
+          <a href="../linux/">Linux</a>
+          <a href="../windows/">Windows</a>
+          <a href="../macos/">macOS</a>
+          <a href="../verify-downloads/">Verify Downloads</a>
+          <a href="../media-kit/">Media Kit</a>
+          <a href="../llms.txt">llms.txt</a>
+          <a href="../llms-full.txt">llms-full.txt</a>
+          <a href="../sitemap.xml">sitemap.xml</a>
+          <a href="https://github.com/lymvista/DeskDive/blob/main/skills/deskdive/SKILL.md">SKILL.md</a>
+          <a href="https://github.com/lymvista/DeskDive/blob/main/SECURITY.md">SECURITY.md</a>
+        </div>
+        <span>MIT OR Apache-2.0 · 2026</span>
+      </div>
+      <p style="margin:0;font-size:12px;color:var(--muted,inherit);opacity:.88">Official site: <a href="https://deskdive.dev/">deskdive.dev</a> · <a href="https://github.com/lymvista/DeskDive">github.com/lymvista/DeskDive</a></p>
+      <div class="footer-langs" aria-label="Languages">
+        <a href="../">English</a>
+        <a href="../zh/">简体中文</a>
+        <a href="../de/">Deutsch</a>
+        <a href="../ja/">日本語</a>
+        <a href="../ko/">한국어</a>
+        <a href="../es/">Español</a>
+        <a href="../pt-br/">Português</a>
+        <a href="../ru/">Русский</a>
       </div>
     </div>
   </footer>
+  <script src="../site.js" defer></script>
 </body>
 </html>

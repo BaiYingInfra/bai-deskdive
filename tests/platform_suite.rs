@@ -7,7 +7,9 @@ use deskdive::{
     ui_copy::*,
 };
 use futures::{StreamExt, poll};
-use tokio::time::{Instant, timeout};
+#[cfg(target_os = "linux")]
+use tokio::time::Instant;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "linux")]
@@ -109,6 +111,7 @@ async fn cropped_observation_keeps_original_bounds_and_expires_on_dpi_change() {
     let mut req = CaptureRequest {
         monitor_id: Some("right".into()),
         max_size: None,
+        full_desktop: false,
     };
     let full = d.observe(req.clone()).await.unwrap();
     assert_eq!(full.frame.get_pixel(0, 0).0, [40, 80, 120, 255]);
@@ -176,7 +179,13 @@ fn drag() -> Primitive {
 #[tokio::test]
 async fn click_and_scroll_in_a_virtual_desktop_gap_do_not_move_or_press() {
     let desktop = FakeDesktop::with_monitors(displays()).unwrap();
-    let obs = desktop.observe(Default::default()).await.unwrap();
+    let obs = desktop
+        .observe(CaptureRequest {
+            full_desktop: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     let point = NormPoint::from_pixel(obs.bounds, -50, 120).unwrap();
     let mut events = desktop.events();
     for action in [
@@ -202,7 +211,13 @@ async fn click_and_scroll_in_a_virtual_desktop_gap_do_not_move_or_press() {
 #[tokio::test(start_paused = true)]
 async fn drag_has_ordered_intermediate_motion_and_a_receipt() {
     let d = FakeDesktop::with_monitors(displays()).unwrap();
-    let obs = d.observe(Default::default()).await.unwrap();
+    let obs = d
+        .observe(CaptureRequest {
+            full_desktop: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     let mut events = d.events();
     let receipt = apply(&d, obs.observation_id, drag()).await.unwrap();
     assert!(receipt.started_at < receipt.completed_at);
@@ -229,7 +244,14 @@ async fn drag_has_ordered_intermediate_motion_and_a_receipt() {
 #[tokio::test]
 async fn cancellation_drop_and_failure_release_all_inputs() {
     let d = FakeDesktop::with_monitors(displays()).unwrap();
-    let id = d.observe(Default::default()).await.unwrap().observation_id;
+    let id = d
+        .observe(CaptureRequest {
+            full_desktop: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .observation_id;
     let token = CancellationToken::new();
     let mut pending = d.apply(id, drag(), token.clone());
     assert!(poll!(&mut pending).is_pending());
@@ -390,16 +412,7 @@ fn center(r: Rect) -> (i32, i32) {
     (r.x + (r.width / 2) as i32, r.y + (r.height / 2) as i32)
 }
 
-fn review(id: u64, deadline: Instant) -> PillState {
-    PillState::Reviewing(ReviewPrompt {
-        review_id: id,
-        presentation_id: id + 100,
-        details: ReviewDetails::from_summary(STATUS_REVIEWING),
-        deadline,
-    })
-}
-
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn overlay_rasterizes_four_shapes_and_hides_nested_captures() {
     let overlay = FakeOverlay::new();
     let mut events = overlay.events();
@@ -424,7 +437,6 @@ async fn overlay_rasterizes_four_shapes_and_hides_nested_captures() {
         [outline.red(), outline.green(), outline.blue()],
         [244, 241, 234]
     );
-    assert!(frame.layout.confirm.is_none());
     let (x, y) = center(frame.layout.editor.unwrap());
     overlay.click(x, y);
     assert_eq!(
@@ -446,77 +458,22 @@ async fn overlay_rasterizes_four_shapes_and_hides_nested_captures() {
     overlay.click(x, y);
     assert_eq!(
         events.next().await.unwrap().unwrap(),
-        OverlayEvent::ResumeClicked
+        OverlayEvent::ResumeClicked {
+            verified_origin: true,
+        }
     );
-    s.pill = review(23, Instant::now() + Duration::from_secs(5));
-    overlay.present(s.clone()).await.unwrap();
-    let (x, y) = center(PillLayout::new(&s, WORKSPACE).confirm.unwrap());
+    let noop = NoopOverlay::new();
+    let (x, y) = center(PillLayout::new(&s, WORKSPACE).stop.unwrap());
     overlay.click(x, y);
     assert_eq!(
         events.next().await.unwrap().unwrap(),
-        OverlayEvent::ConfirmClicked(ReviewActivation {
-            review_id: 23,
-            presentation_id: 123,
-            verified_origin: true,
-        })
+        OverlayEvent::StopClicked
     );
-    let noop = NoopOverlay::new();
-    assert!(!noop.supports_confirmation());
     noop.present(s).await.unwrap();
     assert!(
         timeout(Duration::from_millis(5), noop.events().next())
             .await
             .is_err()
-    );
-}
-
-#[test]
-fn review_countdown_and_buttons_never_confirm_a_timeout() {
-    let now = Instant::now();
-    let deadline = now + Duration::from_millis(2001);
-    let s = scene(review(23, deadline));
-    let layout = PillLayout::new(&s, WORKSPACE);
-    assert!(layout.editor.is_none() && layout.resume.is_none());
-    assert_eq!(
-        s.pill.countdown(now),
-        Some(FMT_AUTO_CANCEL.replace("{}", "3"))
-    );
-    assert_eq!(
-        s.pill.countdown(deadline),
-        Some(FMT_AUTO_CANCEL.replace("{}", "0"))
-    );
-    let (x, y) = center(layout.cancel.unwrap());
-    assert_eq!(
-        layout.hit_test(&s.pill, x, y, now, InputSource::Synthetic),
-        None
-    );
-    let hit = |rect: Rect, when| {
-        let (x, y) = center(rect);
-        layout.hit_test(&s.pill, x, y, when, InputSource::Physical)
-    };
-    assert_eq!(
-        hit(layout.confirm.unwrap(), now),
-        Some(OverlayEvent::ConfirmClicked(ReviewActivation {
-            review_id: 23,
-            presentation_id: 123,
-            verified_origin: true
-        }))
-    );
-    assert_eq!(
-        hit(layout.cancel.unwrap(), now),
-        Some(OverlayEvent::CancelClicked(23))
-    );
-    assert_eq!(
-        hit(layout.confirm.unwrap(), deadline),
-        Some(OverlayEvent::CancelClicked(23))
-    );
-    assert_eq!(
-        hit(layout.stop.unwrap(), deadline),
-        Some(OverlayEvent::StopClicked)
-    );
-    assert_eq!(
-        layout.hit_test(&s.pill, -1, 30, now, InputSource::Physical),
-        None
     );
 }
 
@@ -616,12 +573,279 @@ printf '\001\200\377\177'"#,
     assert!(!Path::new(&format!("/proc/{pid}")).exists());
 }
 
-/// Runs only inside a live Wayland session that has its capture tool installed.
-/// Everywhere else it skips itself, as the X11 smoke test does on Wayland-only
-/// machines.
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 mod wayland_tests {
     use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+    // Isolate compositor detection and PATH from the host and other tests.
+    fn run_session(desktop: &str, helpers: &[(&str, &str)]) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, script) in helpers {
+            let path = dir.path().join(name);
+            fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .current_dir(dir.path())
+            .env("DESKDIVE_WAYLAND_FIXTURE", desktop)
+            .env("PATH", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env("XDG_CURRENT_DESKTOP", desktop)
+            .env("WAYLAND_DISPLAY", "missing")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+            .env_remove("SWAYSOCK");
+        if desktop == "Hyprland" {
+            child.env("HYPRLAND_INSTANCE_SIGNATURE", "fixture");
+        }
+        assert!(child.status().unwrap().success());
+    }
+
+    fn assert_capture_only(d: &dyn DesktopBackend) {
+        assert_eq!(
+            d.capabilities(),
+            Capabilities {
+                capture: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn gnome_and_kwin_fallback_defer_portal_until_capture() {
+        let Ok(session) = std::env::var("DESKDIVE_WAYLAND_FIXTURE") else {
+            for desktop in ["GNOME", "KDE"] {
+                run_session(
+                    desktop,
+                    &[
+                        ("gst-inspect-1.0", "echo portal >> calls; exit 1"),
+                        ("spectacle", "echo spectacle >> calls; exit 1"),
+                    ],
+                );
+            }
+            return;
+        };
+        let d = desktop_for(deskdive::session::Session::Wayland).unwrap();
+        assert_capture_only(&*d);
+        assert!(d.capture_backend().is_some());
+        assert!(d.list_windows().await.unwrap().is_none());
+        assert!(!d.focus_window_by_id("unavailable").await.unwrap());
+        assert!(
+            apply(&*d, 1, Primitive::Move { point: START })
+                .await
+                .is_err()
+        );
+        d.release_all_inputs().await.unwrap();
+        let invalid = CaptureRequest {
+            max_size: Some((1, 0)),
+            ..Default::default()
+        };
+        assert!(matches!(
+            d.observe(invalid).await,
+            Err(DesktopError::InvalidInput(_))
+        ));
+        assert!(!Path::new("calls").exists());
+        let err = d.observe(CaptureRequest::default()).await.unwrap_err();
+        assert!(matches!(err, DesktopError::Unavailable(_)), "{err}");
+        let expected = if session == "GNOME" {
+            "portal\n"
+        } else {
+            "portal\nspectacle\n"
+        };
+        assert_eq!(fs::read_to_string("calls").unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn hyprland_observes_native_pixels_and_focus_without_input() {
+        if std::env::var_os("DESKDIVE_WAYLAND_FIXTURE").is_none() {
+            return run_session(
+                "Hyprland",
+                &[
+                    (
+                        "hyprctl",
+                        r#"test "$1" = -j || exit 1
+case "$2" in
+    monitors|activewindow|clients) exec /bin/cat "$2.json" ;;
+    *) exit 1 ;;
+esac"#,
+                    ),
+                    (
+                        "grim",
+                        r#"test "$1" = -o || exit 1
+if [ "$2" = small ] && [ "$3 $4" != '-s 0.75' ]; then exit 1; fi
+exec /bin/cat "$2.png""#,
+                    ),
+                ],
+            );
+        }
+        fs::write("clients.json", "[]").unwrap();
+        fs::write("monitors.json", r#"[
+            {"id":3,"activeWorkspace":{"id":3},"name":"right","width":12,"height":8,"x":3840,"y":0,"scale":1,"transform":1},
+            {"id":1,"activeWorkspace":{"id":1},"name":"left","width":12,"height":12,"x":-10,"y":-5,"scale":1.2,"transform":0,"focused":true},
+            {"id":2,"activeWorkspace":{"id":2},"name":"main","width":4608,"height":12,"x":0,"y":0,"scale":1.2,"transform":0},
+            {"id":4,"activeWorkspace":{"id":4},"name":"small","width":6,"height":12,"x":3860,"y":0,"scale":0.75,"transform":0}
+        ]"#).unwrap();
+        for (name, width, color) in [
+            ("left", 12, 11),
+            ("main", 4608, 22),
+            ("right", 8, 33),
+            ("small", 6, 44),
+        ] {
+            image::RgbaImage::from_pixel(width, 12, image::Rgba([color, 0, 0, 255]))
+                .save(format!("{name}.png"))
+                .unwrap();
+        }
+        fs::write("activewindow.json", r#"{"address":"0xabc","title":"Notes","class":"editor","at":[-8,-4],"size":[5,5],"monitor":1}"#).unwrap();
+        let d = desktop_for(deskdive::session::Session::Wayland).unwrap();
+        let obs = d
+            .observe(CaptureRequest {
+                full_desktop: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_capture_only(&*d);
+        assert_eq!(d.capture_backend(), Some("grim"));
+        assert_eq!(
+            obs.bounds,
+            Rect {
+                x: -12,
+                y: -6,
+                width: 4650,
+                height: 18
+            }
+        );
+        assert_eq!(obs.monitors[0].scale_factor, 1.2);
+        assert!(
+            obs.monitors
+                .iter()
+                .all(|m| !m.primary && m.work_area.is_none())
+        );
+        assert_eq!(
+            obs.monitors[2].bounds,
+            Rect {
+                x: 4608,
+                y: 0,
+                width: 8,
+                height: 12
+            }
+        );
+        assert_eq!(obs.frame[(0, 0)][0], 11);
+        assert_eq!(obs.frame[(12 + 4607, 6)][0], 22);
+        assert_eq!(obs.frame[(12 + 4608, 6)][0], 33);
+        assert_eq!(obs.frame[(12 + 4631, 6)][0], 0);
+        assert_eq!(obs.frame[(12 + 4632, 6)][0], 44);
+        assert_eq!(obs.frame[(12, 0)][0], 0);
+        assert_eq!(
+            obs.active_window,
+            Some(WindowInfo {
+                id: "0xabc".into(),
+                title: "Notes".into(),
+                app: Some("editor".into()),
+                bounds: Some(Rect {
+                    x: -10,
+                    y: -5,
+                    width: 6,
+                    height: 6
+                }),
+                editable: None,
+            })
+        );
+        assert!(obs.pointer.is_none());
+        assert!(
+            apply(&*d, obs.observation_id, Primitive::Move { point: START })
+                .await
+                .is_err()
+        );
+        assert!(!d.focus_window_by_id("0xabc").await.unwrap());
+
+        let left = obs.monitors.iter().find(|m| m.id == "left").unwrap().bounds;
+        let right = obs
+            .monitors
+            .iter()
+            .find(|m| m.id == "right")
+            .unwrap()
+            .bounds;
+        assert_eq!(d.observe(Default::default()).await.unwrap().bounds, left);
+        fs::write("clients.json", r#"[{"class":"org.keepassxc.KeePassXC","at":[3840,0],"size":[4,4],"mapped":true,"hidden":false}]"#).unwrap();
+        assert_eq!(d.app_coverage(left, &[]), AppCoverage::Covered);
+        assert_eq!(d.app_coverage(right, &[]), AppCoverage::Excluded);
+        assert_eq!(d.observe(Default::default()).await.unwrap().bounds, left);
+        let request = CaptureRequest {
+            monitor_id: Some("right".into()),
+            ..Default::default()
+        };
+        assert!(d.observe_passive(request.clone()).await.is_err());
+        let revision = d.visibility_revision();
+        d.configure_boundaries(&deskdive::config::BoundariesConfig {
+            protect_password_managers: false,
+            ..Default::default()
+        });
+        assert_ne!(d.visibility_revision(), revision);
+        assert_eq!(d.observe(request.clone()).await.unwrap().bounds, right);
+        d.configure_boundaries(&Default::default());
+        fs::write(
+            "clients.json",
+            r#"[{"class":"Bitwarden","mapped":true,"workspace":{"id":5}}]"#,
+        )
+        .unwrap();
+        assert_eq!(d.app_coverage(right, &[]), AppCoverage::Covered);
+        fs::write(
+            "clients.json",
+            r#"[{"class":"Bitwarden","mapped":true,"workspace":{"id":3}}]"#,
+        )
+        .unwrap();
+        assert_eq!(d.app_coverage(right, &[]), AppCoverage::Excluded);
+        fs::write(
+            "clients.json",
+            r#"[{"class":"Bitwarden","mapped":true,"hidden":true}]"#,
+        )
+        .unwrap();
+        assert_eq!(d.observe(request).await.unwrap().bounds, right);
+        fs::write("clients.json", "[]").unwrap();
+
+        fs::write("activewindow.json", r#"{"address":"0xdef","title":"Mail"}"#).unwrap();
+        let passive = d.observe_passive(CaptureRequest::default()).await.unwrap();
+        assert_eq!(passive.observation_id, 0);
+        let focus = passive.active_window.unwrap();
+        assert_eq!(focus.id, "0xdef");
+        assert_eq!(
+            (focus.app, focus.editable, focus.bounds),
+            (None, None, None)
+        );
+        for unknown in [
+            "{}",
+            r#"{"title":"Notes"}"#,
+            r#"{"address":"0x0","title":"invalid"}"#,
+            "invalid",
+        ] {
+            fs::write("activewindow.json", unknown).unwrap();
+            let frame = d
+                .observe(CaptureRequest {
+                    monitor_id: Some("left".into()),
+                    max_size: None,
+                    full_desktop: false,
+                })
+                .await
+                .unwrap();
+            assert!(frame.active_window.is_none() && frame.pointer.is_none());
+        }
+        // Missing native scale must not turn into 1x or reuse the stale layout.
+        fs::write(
+            "monitors.json",
+            r#"[{"name":"left","width":12,"height":12,"x":-10,"y":-5,"transform":0}]"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            d.observe(CaptureRequest::default()).await,
+            Err(DesktopError::Unavailable(_))
+        ));
+    }
 
     #[tokio::test]
     async fn live_wayland_read_only_smoke() {
@@ -651,14 +875,14 @@ mod wayland_tests {
             .observe(CaptureRequest {
                 monitor_id: None,
                 max_size: Some((480, 270)),
+                full_desktop: false,
             })
             .await
             .unwrap();
         let caps = d.capabilities();
         assert!(caps.capture && !o.monitors.is_empty());
         assert!(o.frame.width() <= 480 && o.frame.height() <= 270);
-        // Input is not implemented yet. This pins that honesty: nothing may
-        // claim a capability the backend cannot deliver.
+        // Screen sharing alone grants no input or takeover capability.
         assert!(!caps.input_injection && !caps.physical_input_monitoring);
         eprintln!("Wayland {caps:?}, {} monitor(s)", o.monitors.len());
     }
@@ -739,6 +963,7 @@ mod x11_tests {
             .observe(CaptureRequest {
                 monitor_id: None,
                 max_size: Some((480, 270)),
+                full_desktop: false,
             })
             .await
             .unwrap();
@@ -800,7 +1025,9 @@ mod x11_tests {
         assert!(devices.infos.iter().any(|d| d.name == b"Xvfb mouse"));
         let d = X11Desktop::new().unwrap();
         let mut events = d.events();
+        let target = test_window(&conn, root);
         let obs = d.observe(Default::default()).await.unwrap();
+        assert_eq!(obs.active_window.as_ref().unwrap().title, STATUS_READY);
         assert_eq!(d.uses_shm(), shm);
         assert_eq!(obs.frame.dimensions(), (960, 540));
         assert!(d.capabilities().physical_input_monitoring && d.capabilities().input_injection);
@@ -908,8 +1135,31 @@ mod x11_tests {
             }
         }
         assert_eq!(scroll, -2);
+        conn.destroy_window(target).unwrap().check().unwrap();
+        foreign_hud_blocks_root_capture(&conn, root, &d).await;
         isolated_hud(&conn, root, &d).await;
         split_displays(&conn, root, &d).await;
+    }
+
+    // This separate X connection owns no in-process HudRegistration.
+    async fn foreign_hud_blocks_root_capture(conn: &RustConnection, root: Window, d: &X11Desktop) {
+        for name in [
+            b"_DESKDIVE_PILL".as_slice(),
+            b"_DESKDIVE_CANVAS",
+            b"_DESKDIVE_PANEL",
+        ] {
+            let window = test_window(conn, root);
+            let atom = conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+            conn.change_property32(PropMode::REPLACE, window, atom, AtomEnum::CARDINAL, &[1])
+                .unwrap()
+                .check()
+                .unwrap();
+            assert!(matches!(d.observe(Default::default()).await,
+                Err(DesktopError::Unavailable(message)) if message == "Another DeskDive HUD is visible on X11"));
+            conn.unmap_window(window).unwrap().check().unwrap();
+            d.observe(Default::default()).await.unwrap();
+            conn.destroy_window(window).unwrap().check().unwrap();
+        }
     }
 
     async fn split_displays(conn: &RustConnection, root: Window, d: &X11Desktop) {
@@ -954,6 +1204,7 @@ mod x11_tests {
             .observe(CaptureRequest {
                 monitor_id: Some("right".into()),
                 max_size: Some((280, 300)),
+                full_desktop: false,
             })
             .await
             .unwrap();
@@ -1280,10 +1531,6 @@ mod x11_tests {
         assert_centered(&initial.pill);
         for (state, bounds) in [
             (PillState::Running, WORKSPACE),
-            (
-                review(40, Instant::now() + Duration::from_secs(5)),
-                WORKSPACE,
-            ),
             (PillState::Paused, empty),
             (PillState::Terminated, empty),
         ] {
@@ -1380,8 +1627,10 @@ mod x11_tests {
         s.pill = PillState::Editing;
         overlay.present(s.clone()).await.unwrap();
         assert_eq!(focus(), pill);
+        // Editing moves keyboard focus from the test client to the pill.
+        let editor_id = d.observe(Default::default()).await.unwrap().observation_id;
         X11Desktop::set_repeat_key_gap_ms(25);
-        let prefix = grouped_text(conn, pill, d, id).await;
+        let prefix = grouped_text(conn, pill, d, editor_id).await;
         let map = || {
             conn.get_keyboard_mapping(8, 248)
                 .unwrap()
@@ -1392,7 +1641,7 @@ mod x11_tests {
         let initial_map = map();
         let started = Instant::now();
         let message = "hello bookkeeper Ab界界面操作测试😀字Ω";
-        apply(d, id, Primitive::Text(format!("{message}!")))
+        apply(d, editor_id, Primitive::Text(format!("{message}!")))
             .await
             .unwrap();
         // ll, oo, kk, ee and the temporary Unicode keycode for 界.
@@ -1400,7 +1649,7 @@ mod x11_tests {
         for key in ["Backspace", "Enter"] {
             apply(
                 d,
-                id,
+                editor_id,
                 Primitive::Key {
                     chord: vec![key.into()],
                 },
@@ -1434,30 +1683,13 @@ mod x11_tests {
         overlay.present(s.clone()).await.unwrap();
         let paused = PillLayout::new(&s, WORKSPACE);
         check(&paused, paused.resume.unwrap()).await;
-        assert_eq!(next_overlay(&mut events).await, OverlayEvent::ResumeClicked);
-        assert_eq!(focus(), target);
-        // XTest cannot dismiss a review. The next event still refers to the
-        // same presentation and carries no physical evidence.
-        s.pill = review(41, Instant::now() + Duration::from_secs(4));
-        overlay.present(s.clone()).await.unwrap();
-        let controls = PillLayout::new(&s, WORKSPACE);
-        check(&controls, controls.cancel.unwrap()).await;
-        check(&controls, controls.confirm.unwrap()).await;
         assert_eq!(
             next_overlay(&mut events).await,
-            OverlayEvent::ConfirmClicked(ReviewActivation {
-                review_id: 41,
-                presentation_id: 141,
-                verified_origin: false
-            })
+            OverlayEvent::ResumeClicked {
+                verified_origin: false,
+            }
         );
         assert_eq!(focus(), target);
-        s.pill = review(43, Instant::now() + Duration::from_millis(40));
-        overlay.present(s.clone()).await.unwrap();
-        assert_eq!(
-            next_overlay(&mut events).await,
-            OverlayEvent::CancelClicked(43)
-        );
         let controls = PillLayout::new(&s, WORKSPACE);
         check(&controls, controls.stop.unwrap()).await;
         assert_eq!(next_overlay(&mut events).await, OverlayEvent::StopClicked);

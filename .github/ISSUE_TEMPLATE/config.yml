@@ -6,6 +6,9 @@ contact_links:
   - name: Setup & MCP Integration Guide
     url: https://github.com/lymvista/DeskDive/blob/main/skills/deskdive/SKILL.md
     about: Step-by-step installation, deskdive doctor --json, and stdio MCP config
+  - name: Privacy & Security Guide
+    url: https://deskdive.dev/what-leaves-your-computer/
+    about: Data-flow boundaries, on-disk permissions, and reproducible safety tests
   - name: Security Vulnerability Reporting
     url: https://github.com/lymvista/DeskDive/blob/main/SECURITY.md
     about: Do not disclose credentials or security vulnerabilities in public issues

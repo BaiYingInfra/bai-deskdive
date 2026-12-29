@@ -16,10 +16,12 @@ pub enum Locale {
     Es,
     PtBr,
     Ru,
+    De,
+    Tr,
 }
 
 impl Locale {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::En,
         Self::ZhCn,
         Self::Ja,
@@ -27,6 +29,8 @@ impl Locale {
         Self::Es,
         Self::PtBr,
         Self::Ru,
+        Self::De,
+        Self::Tr,
     ];
 
     pub fn tag(self) -> &'static str {
@@ -38,6 +42,8 @@ impl Locale {
             Self::Es => "es",
             Self::PtBr => "pt-BR",
             Self::Ru => "ru",
+            Self::De => "de",
+            Self::Tr => "tr",
         }
     }
 
@@ -50,6 +56,8 @@ impl Locale {
             Self::Es => "Español",
             Self::PtBr => "Português (BR)",
             Self::Ru => "Русский",
+            Self::De => "Deutsch",
+            Self::Tr => "Türkçe",
         }
     }
 
@@ -62,6 +70,8 @@ impl Locale {
             Self::Es => "Spanish",
             Self::PtBr => "Portuguese (BR)",
             Self::Ru => "Russian",
+            Self::De => "German",
+            Self::Tr => "Turkish",
         }
     }
 
@@ -75,6 +85,8 @@ impl Locale {
             "es" => Some(Self::Es),
             "pt" => Some(Self::PtBr),
             "ru" => Some(Self::Ru),
+            "de" => Some(Self::De),
+            "tr" => Some(Self::Tr),
             _ => None,
         }
     }
@@ -115,8 +127,6 @@ macro_rules! msg_keys {
 }
 
 msg_keys! {
-    // 44 preserved keys
-    Confirm,
     Cancel,
     Ready,
     StatusReady,
@@ -124,21 +134,14 @@ msg_keys! {
     StatusRunning,
     StatusPaused,
     StatusStopped,
-    BtnConfirm,
-    BtnCancel,
     BtnStop,
     BtnPause,
     BtnResume,
-    BtnAllowOnce,
-    BtnDeny,
     HintDoubleEsc,
-    HintAutoCancel,
-    ErrDrift,
     ModeGuide,
     ModeStandard,
     ModeGuideDesc,
     ModeDryRunDesc,
-    ModeStepDesc,
     PacingCalm,
     PacingStandard,
     PacingFast,
@@ -157,20 +160,17 @@ msg_keys! {
     PhaseScrolling,
     PhaseTyping,
     PhaseChecking,
+    PhaseWaiting,
+    PhaseBackground,
     TuiMemoryAdd,
     TuiMemoryForget,
     TuiMemoryReload,
-    // 32 updated keys
     StatusEditing,
-    StatusReviewing,
-    CardAgentPerm,
-    PanelOpenPerm,
     PanelMicMute,
     PanelSkinDefault,
     PanelQuit,
     BtnReplay,
     ReplayHint,
-    ModeStepConfirm,
     ModeDryRun,
     ModeStdDesc,
     SetupTitle,
@@ -193,7 +193,7 @@ msg_keys! {
     TabHistory,
     TabDiagnostics,
     TabMemory,
-    // 249 added keys — Desktop chrome and selectors
+    // Desktop chrome and selectors
     StatusPausedShort,
     StatusMicMuted,
     PanelTitle,
@@ -205,7 +205,6 @@ msg_keys! {
     PanelTrayOnly,
     PanelShowHud,
     PanelRouteNone,
-    PanelJobs,
     PanelReplayBusy,
     PanelNoTrace,
     HudStyle,
@@ -220,30 +219,11 @@ msg_keys! {
     HudBottomRight,
     SkinUnavailable,
     SkinDiscoveryFailed,
-    // Trusted cards and action names
+    // Action names
     ReviewMove,
-    ReviewClick,
     ReviewDrag,
-    ReviewScroll,
-    ReviewKey,
-    ReviewText,
-    ReviewPaste,
-    ReviewPasteText,
-    ReviewWait,
-    ReviewLaunchApp,
-    ReviewOpenUrl,
     ReviewFocusWindow,
-    ReviewBlock,
-    ReviewLeftButton,
-    ReviewRightButton,
-    ReviewMiddleButton,
     ReviewDisplay,
-    ReviewPoint,
-    ReviewVector,
-    ReviewEffect,
-    ReviewClickHint,
-    ReviewUplink,
-    ReviewRequestUntitled,
     // Navigation, editing and state
     TabModels,
     TabModelsCompact,
@@ -298,9 +278,7 @@ msg_keys! {
     LiveActiveRoute,
     LiveLastRun,
     LiveStale,
-    LiveUplinkIdle,
     SetupCustom,
-    SetupDetectedAcp,
     SetupFinish,
     SetupExistingKey,
     SetupConflict,
@@ -308,7 +286,6 @@ msg_keys! {
     // Models and keys
     ModelsProviders,
     ModelsRoles,
-    ModelsUplinks,
     ModelsAdd,
     ModelsEdit,
     ModelsDelete,
@@ -386,13 +363,11 @@ msg_keys! {
     CheckHud,
     CheckExclusion,
     CheckMonitor,
-    CheckApproval,
     CheckPassed,
     CheckFailed,
     CheckUnavailable,
     CheckRunning,
     CheckDisplayMissing,
-    CheckWaylandLimited,
     CheckGnomeLimited,
     CheckDesktopAccess,
     CheckAuthPassed,
@@ -477,11 +452,6 @@ msg_keys! {
     WatchLocalOnly,
     WatchUnavailable,
     // v0.4.x ACP progress & steering (5)
-    UplinkProgress,
-    UplinkSteer,
-    UplinkSteerQueued,
-    UplinkSteerForwarded,
-    UplinkSteerFailed,
     // v0.4.x Typed doctor & CLI human labels (41)
     DoctorTitle,
     DoctorStatusOk,
@@ -514,7 +484,6 @@ msg_keys! {
     CliLabelBackup,
     CliLabelProfile,
     CliLabelEntries,
-    CliLabelJob,
     CliLabelRoute,
     CliLabelRecording,
     CliLabelElapsed,
@@ -524,6 +493,109 @@ msg_keys! {
     CliLabelDetail,
     CliLabelYes,
     CliLabelNo,
+    // v0.4.2 Pause, review, pointing, sharing, still export, brain, remote desktop (24)
+    PausePhysicalInput,
+    PauseExternalInput,
+    PauseMonitorLost,
+    PauseNoProgress,
+    ReviewFocusChanged,
+    ReviewDisplayChanged,
+    ReviewTargetChanged,
+    ReviewEvidenceUnavailable,
+    ReviewExpired,
+    ReviewWithdrawn,
+    ReviewAuthorityLost,
+    ReviewEntryBlocked,
+    PointingActive,
+    ReviewUnknownFocus,
+    ShareAnnotationsActive,
+    ShareAnnotationsUnavailable,
+    ReviewStillExport,
+    StillExportSaving,
+    StillExportSaved,
+    StillExportFailed,
+    StillExportUnavailable,
+    BrainUnavailable,
+    DoctorCheckRemoteDesktop,
+    DoctorDetailDeviceTypes,
+    // v0.5.0 Frame Tap, external status, companion gate, local policy (22)
+    FrameTapLiveBadge,
+    FrameTapSharing,
+    FrameTapRevoked,
+    ExternalWorking,
+    ExternalHeld,
+    ExternalReleasePending,
+    HudAutoHidden,
+    CompanionConnected,
+    CompanionDisconnected,
+    SpeechGateOpen,
+    SpeechGateClosed,
+    SpeechGateStale,
+    PolicyAppNotAllowed,
+    PolicyUrlHostNotAllowed,
+    PolicyActionNotAllowed,
+    PolicyIdentityUnavailable,
+    PolicyProtectedEntry,
+    PolicyEntryEvidenceRequired,
+    PolicyExternalDenied,
+    PolicyEvaluatorUnavailable,
+    PolicyExpired,
+    PolicyReviewActionRestricted,
+    PolicyReviewEvaluatorRequested,
+    LogClientOverrideNotice,
+    StatusPausedError,
+    StatusPausedErrorShort,
+    // Doctor routed checks & local microphone labels (19)
+    DoctorCheckRoutedReachability,
+    DoctorCheckHttpAuth,
+    DoctorCheckCatalog,
+    DoctorCheckModelCapability,
+    DoctorDetailAuthenticated,
+    DoctorDetailRejected,
+    DoctorDetailKeyless,
+    DoctorDetailUnknown,
+    DoctorDetailNotApplicable,
+    DoctorDetailListed,
+    DoctorDetailNotListed,
+    DoctorDetailSessionAccepted,
+    DoctorDetailSessionFailed,
+    CliLabelMicrophones,
+    CliLabelDevice,
+    CliLabelDeviceId,
+    CliLabelSampleRateHz,
+    CliLabelPackets,
+    CliLabelPeak,
+    // App scope and manual entry handoff
+    AppScopeUnrestricted,
+    AppScopeDenylist,
+    AppScopeAllowlist,
+    AppScopeAllowlistAndDenylist,
+    ReviewLocalResumeRequired,
+    HandoffPendingNotice,
+    HandoffReadyNotice,
+    HandoffStopFailedNotice,
+    TuiClientConfigPath,
+    ShellDestination,
+    ShellLocalBrain,
+    ShellAgentShell,
+    ShellAssistant,
+    ShellRelayUnsupported,
+    ShellRelayUnconfigured,
+    ShellRelayRequiresTurnHttp,
+    ShellRelayUnsupportedDialect,
+    ShellRelayMissingCredential,
+    ShellContinuousBackend,
+    PromptChecking,
+    ShellScopeDisclosure,
+    SpeechNotAddressed,
+    DoctorCheckSupervisedActions,
+    McpMotionExemptActive,
+    ObservationAllowlistActive,
+    ObservationCoverageIncomplete,
+    DisplaySwitchedNotice,
+    AudioTopologyIsolated,
+    AudioTopologyConservative,
+    SpeechEotFallbackNotice,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -553,28 +625,23 @@ impl I18nCatalog {
     pub fn ascii_text(&self, key: MsgKey) -> &'static str {
         catalog::lookup_ascii(self.locale, key)
     }
-
-    pub fn format_auto_cancel(&self, secs: u64) -> String {
-        self.text(MsgKey::HintAutoCancel)
-            .replacen("{}", &secs.to_string(), 1)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
     use unicode_width::UnicodeWidthStr;
 
-    fn slots(s: &str) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
+    fn slots(s: &str) -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
         let bytes = s.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'{'
                 && let Some(end) = bytes[i..].iter().position(|&b| b == b'}')
             {
-                out.insert(s[i..=i + end].to_string());
+                *out.entry(s[i..=i + end].to_string()).or_default() += 1;
                 i += end + 1;
                 continue;
             }
@@ -584,8 +651,15 @@ mod tests {
     }
 
     #[test]
-    fn all_395_keys_have_clean_translations_and_ascii_fallbacks() {
-        assert_eq!(MsgKey::ALL.len(), 395);
+    fn slots_check_uses_multiset_counts() {
+        assert_ne!(slots("{} {}"), slots("{}"));
+        assert_eq!(slots("{a} {b} {a}"), slots("{b} {a} {a}"));
+    }
+
+    #[test]
+    fn all_keys_have_clean_translations_and_ascii_fallbacks() {
+        assert_eq!(Locale::ALL.len(), 9);
+        assert_eq!(MsgKey::ALL.len(), 453);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {

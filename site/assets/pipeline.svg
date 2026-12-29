@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" fill="none" role="img" aria-label="DeskDive capture, routing, local confirmation, OS actuation, and physical takeover release pipeline">
+  <rect x="0" y="0" width="960" height="220" rx="10" fill="#181C26" stroke="#282F3F" stroke-width="1"/>
+  <defs>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#6E778B"/>
+    </marker>
+    <marker id="arrow-ember" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#E05A33"/>
+    </marker>
+  </defs>
+
+  <g font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace">
+    <!-- Node 1: Capture -->
+    <rect x="36" y="42" width="184" height="66" rx="8" fill="#11141B" stroke="#5BA4CF" stroke-width="1.5"/>
+    <text x="128" y="69" text-anchor="middle" fill="#F3F5F8" font-size="14" font-weight="500">Capture</text>
+    <text x="128" y="92" text-anchor="middle" fill="#5BA4CF" font-size="12">5.74 ms p50 (X11)</text>
+
+    <!-- Connector 1-2 -->
+    <line x1="220" y1="75" x2="262" y2="75" stroke="#6E778B" stroke-width="1.5" marker-end="url(#arrow-muted)"/>
+
+    <!-- Node 2: Model Route -->
+    <rect x="266" y="42" width="184" height="66" rx="8" fill="#11141B" stroke="#343D52" stroke-width="1.5"/>
+    <text x="358" y="69" text-anchor="middle" fill="#F3F5F8" font-size="14" font-weight="500">Model Route</text>
+    <text x="358" y="92" text-anchor="middle" fill="#9AA3B5" font-size="12">5 swappable roles</text>
+
+    <!-- Connector 2-3 -->
+    <line x1="450" y1="75" x2="492" y2="75" stroke="#6E778B" stroke-width="1.5" marker-end="url(#arrow-muted)"/>
+
+    <!-- Node 3: Policy & Confirm -->
+    <rect x="496" y="42" width="204" height="66" rx="8" fill="#11141B" stroke="#E05A33" stroke-width="1.5"/>
+    <text x="598" y="69" text-anchor="middle" fill="#F3F5F8" font-size="14" font-weight="500">Policy &amp; Confirm</text>
+    <text x="598" y="92" text-anchor="middle" fill="#E05A33" font-size="12">Local-only approval</text>
+
+    <!-- Connector 3-4 -->
+    <line x1="700" y1="75" x2="742" y2="75" stroke="#6E778B" stroke-width="1.5" marker-end="url(#arrow-muted)"/>
+
+    <!-- Node 4: OS Actuate -->
+    <rect x="746" y="42" width="178" height="66" rx="8" fill="#11141B" stroke="#343D52" stroke-width="1.5"/>
+    <text x="835" y="69" text-anchor="middle" fill="#F3F5F8" font-size="14" font-weight="500">OS Actuate</text>
+    <text x="835" y="92" text-anchor="middle" fill="#9AA3B5" font-size="12">Native input + verify</text>
+
+    <!-- Interrupt cutoff branch from Policy & Confirm -->
+    <path d="M 552 108 L 552 156 L 578 156" stroke="#E05A33" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#arrow-ember)"/>
+    <rect x="584" y="134" width="340" height="44" rx="7" fill="#2A1713" stroke="#E05A33" stroke-width="1.25"/>
+    <text x="754" y="161" text-anchor="middle" fill="#FFD5C9" font-size="12" font-weight="500">Physical input / Esc x2 -&gt; &lt;=100 ms supervised bound</text>
+
+    <!-- Side note under Capture -->
+    <text x="36" y="161" fill="#9AA3B5" font-size="11.5">OS focus check: 2.3 us p50 (0 VRAM, 0 tokens)</text>
+  </g>
+</svg>

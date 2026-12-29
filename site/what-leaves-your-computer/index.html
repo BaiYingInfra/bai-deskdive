@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>What Leaves Your Computer | DeskDive Security and Privacy</title>
+  <meta name="description" content="Complete data-flow matrix, on-disk ACLs, zeroize limits, OWASP Agentic ASI01-ASI10 mapping, and reproducible cargo test suites for DeskDive v0.5.0.">
+  <link rel="canonical" href="https://deskdive.dev/what-leaves-your-computer/">
+  <link rel="icon" type="image/png" href="../assets/favicon.png">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms.txt" title="DeskDive LLM Context">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="stylesheet" href="../assets/fonts/fonts.css">
+  <link rel="stylesheet" href="../styles.css">
+  <meta property="og:title" content="What Leaves Your Computer | DeskDive Security and Privacy">
+  <meta property="og:description" content="Complete data-flow matrix, on-disk ACLs, zeroize limits, OWASP Agentic ASI01-ASI10 mapping, and reproducible cargo test suites for DeskDive v0.5.0.">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://deskdive.dev/what-leaves-your-computer/">
+  <meta property="og:image" content="https://deskdive.dev/assets/og.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="What Leaves Your Computer | DeskDive Security and Privacy">
+  <meta name="twitter:description" content="Complete data-flow matrix, on-disk ACLs, zeroize limits, OWASP Agentic ASI01-ASI10 mapping, and reproducible cargo test suites for DeskDive v0.5.0.">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Article",
+      "headline": "What Leaves Your Computer with DeskDive",
+      "description": "Source-grounded privacy, storage, logging, and OWASP Agentic security boundaries for DeskDive v0.5.0.",
+      "datePublished": "2026-12-26",
+      "dateModified": "2026-12-26",
+      "mainEntityOfPage": "https://deskdive.dev/what-leaves-your-computer/",
+      "image": "https://deskdive.dev/assets/og.png",
+      "author": {
+        "@type": "Person",
+        "name": "lymvista"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "DeskDive",
+        "url": "https://deskdive.dev/",
+        "sameAs": [
+          "https://github.com/lymvista/DeskDive"
+        ]
+      }
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {
+          "@type": "ListItem",
+          "position": 1,
+          "name": "DeskDive",
+          "item": "https://deskdive.dev/"
+        },
+        {
+          "@type": "ListItem",
+          "position": 2,
+          "name": "What Leaves Your Computer with DeskDive",
+          "item": "https://deskdive.dev/what-leaves-your-computer/"
+        }
+      ]
+    }
+  ]
+}
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand-mark" href="../" aria-label="DeskDive home"><img class="brand-logo" src="../assets/deskdive-logo-light.png" alt="DeskDive" width="152" height="40"></a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../what-leaves-your-computer/" aria-current="page">Security</a>
+        <a href="../inside-deskdive/">Inside</a>
+        <a href="../mcp-coding-agents/">MCP</a>
+        <a href="../notes/">Notes</a>
+        <a class="nav-github" href="https://github.com/lymvista/DeskDive">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div role="note" style="background:rgba(217,78,40,.08);border-bottom:1px solid rgba(217,78,40,.22);padding:7px 16px;font-size:13px;line-height:1.45;text-align:center">
+    <div class="wrap">Official site: <a href="https://deskdive.dev/">deskdive.dev</a> · <a href="https://github.com/lymvista/DeskDive/releases">github.com/lymvista/DeskDive/releases</a> · <a href="https://deskdive.dev/verify-downloads/">Verify SHA256SUMS</a></div>
+  </div>
+
+  <main>
+    <section class="page-hero">
+      <div class="wrap">
+        <div class="breadcrumb"><a href="../">DeskDive</a> / Privacy and Security</div>
+        <h1 class="page-title">What leaves your computer</h1>
+        <p class="page-lead">Source-grounded data boundaries, on-disk storage permissions, honest memory-clearing limits, OWASP Agentic controls, and reproducible cargo test commands for DeskDive v0.5.0.</p>
+      </div>
+    </section>
+
+    <section class="article-body">
+      <div class="wrap">
+        <div class="article-section">
+          <h2>Three separate privacy statements</h2>
+          <p>Privacy promises should not be blended into one sentence. DeskDive separates automatic reporting, operational logs, and other local files:</p>
+          <div class="card-grid-3">
+            <article class="info-card">
+              <h3>Automatic reporting</h3>
+              <p>No built-in analytics SDK or crash-report uploader. Local usage and session-history JSONL files stay under <code>~/.config/deskdive/telemetry/</code>.</p>
+            </article>
+            <article class="info-card">
+              <h3>Operational logs</h3>
+              <p><code>src/logging/</code> records structural diagnostics, timings, counts, and error categories without prompts, replies, screenshots, audio, clipboard contents, or API keys.</p>
+            </article>
+            <article class="info-card">
+              <h3>Other local storage</h3>
+              <p>Credentials, optional memory, recordings, exported stills, and Wayland capture intermediates are separate paths. Setting <code>max_file_bytes = 0</code> disables log files only.</p>
+            </article>
+          </div>
+          <div class="callout">
+            <strong>Operational log vs interactive stderr</strong>
+            <p>Operational-log redaction does not cover arbitrary human-readable stderr messages echoing bounded provider error codes. Review provider terms before sending sensitive content.</p>
+          </div>
+        </div>
+
+        <div class="article-section">
+          <h2>Data flow by role and mode</h2>
+          <p>Ordinary TOML defaults are <code>speech = "disabled"</code>, <code>brain = "disabled"</code>, <code>decide = "local"</code>, <code>motor = "direct"</code>, and <code>verify = "os"</code>. Only loopback hosts (<code>127.0.0.1</code>, <code>::1</code>, <code>localhost</code>) stay on device; private LAN hosts receive traffic outside this computer.</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Role / Feature</th>
+                  <th>Outbound content</th>
+                  <th>Boundary and stop rule</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Brain (HTTP)</strong></td>
+                  <td>Commands, tool definitions/results, optional memory, current JPEG frame.</td>
+                  <td>Turn-based; prior frames pruned from replay. <code>store: false</code> is a request parameter, not vendor retention proof.</td>
+                </tr>
+                <tr>
+                  <td><strong>Brain (Realtime)</strong></td>
+                  <td>Session config, tools, eligible JPEG frames, microphone PCM when enabled.</td>
+                  <td>Pause, physical takeover, or Stop cancels work and drops audio capture.</td>
+                </tr>
+                <tr>
+                  <td><strong>Decide</strong></td>
+                  <td>Transcript/context, action summaries, candidates, optional PNGs.</td>
+                  <td>Local-first; consults a remote secondary only when configured. Failed remote risk check escalates to review.</td>
+                </tr>
+                <tr>
+                  <td><strong>Motor (<code>direct</code> / grounding / Dexter)</strong></td>
+                  <td><code>direct</code> makes no network calls. Grounding sends query + PNG. Dexter sends geometry, frames, pointer state.</td>
+                  <td>Dexter connections can stay warm between goals.</td>
+                </tr>
+                <tr>
+                  <td><strong>Verify (<code>os</code> / visual)</strong></td>
+                  <td><code>os</code> stays completely local. Visual verifier sends before/after images and expected effect.</td>
+                  <td>Hybrid mode escalates only when local OS evidence is inconclusive.</td>
+                </tr>
+                <tr>
+                  <td><strong>Wake words</strong></td>
+                  <td>Transcript matching runs locally; controlled STT and <code>speech_eot</code> require loopback endpoints.</td>
+                  <td>Non-loopback speech endpoints are rejected when <code>wake_enabled = true</code>.</td>
+                </tr>
+                <tr>
+                  <td><strong>CLI diagnostics</strong></td>
+                  <td><code>self-check</code> is local. <code>doctor</code> probes configured endpoints (<code>--auth</code> opens an authenticated realtime handshake with no user media). <code>bench</code> can send real desktop captures.</td>
+                  <td>No automatic failover switches to an unrelated inference provider.</td>
+                </tr>
+                <tr>
+                  <td><strong><code>run --text-only</code> caveat</strong></td>
+                  <td>Standalone mode disables audio initialization.</td>
+                  <td>Attaching to an already-running voice daemon does not change the daemon's active microphone config.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="article-section">
+          <h2>Where data lives on disk</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Path (<code>D = ~/.config/deskdive</code>)</th>
+                  <th>Contents</th>
+                  <th>Access control</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>D/env</code></td>
+                  <td>Plaintext named API credentials (env vars take precedence)</td>
+                  <td>Unix <code>0600</code> / protected Win32 current-user DACL (no PowerShell); symlink and reparse-point rejection</td>
+                </tr>
+                <tr>
+                  <td><code>D/deskdive.toml</code></td>
+                  <td>Routing, provider endpoints, policies, UI settings</td>
+                  <td>Managed rewrites use atomic private replacement</td>
+                </tr>
+                <tr>
+                  <td><code>D/memory/&lt;profile&gt;.md</code></td>
+                  <td>Optional reference notes (1,500-character limit)</td>
+                  <td>Private dir + upgrading read; conflict drafts preserved</td>
+                </tr>
+                <tr>
+                  <td><code>D/telemetry/*-YYYY-MM-DD.jsonl</code></td>
+                  <td>Usage token/cost estimates and action history metadata</td>
+                  <td>Private daily append; no prompt text or screenshots</td>
+                </tr>
+                <tr>
+                  <td><code>D/run/daemon.log</code> (+ <code>.1</code>)</td>
+                  <td>Operational diagnostics (<code>2 MiB x 2</code>; <code>0</code> disables files)</td>
+                  <td>Exclusive writer lock, 256-slot nonblocking queue</td>
+                </tr>
+                <tr>
+                  <td><code>D/run/deskdive.sock</code> / Named Pipe</td>
+                  <td>Local daemon IPC endpoint</td>
+                  <td>Unix <code>0700</code>/<code>0600</code> + UID check; Windows current-user DACL + owner SID check</td>
+                </tr>
+                <tr>
+                  <td><code>D/recordings/*.mp4</code></td>
+                  <td>Opt-in recordings (disabled by default)</td>
+                  <td>Separate native media writers; no universal <code>private_fs</code> parity or crash cleanup guarantee</td>
+                </tr>
+                <tr>
+                  <td><code>$XDG_RUNTIME_DIR/deskdive-shot-*</code></td>
+                  <td>KDE Spectacle temporary capture and config dir</td>
+                  <td>Mode <code>0700</code>; removed on normal drop</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>Memory clearing limits (<code>zeroize 1.9.2</code>)</h3>
+          <p>DeskDive clears selected credential buffers when they are dropped, including stored API-key values, credential-file working buffers, and selected authentication request buffers (11 references across 3 files). This reduces sensitive-data lifetime in application memory. It does not guarantee removal of every copy from OS environment variables, allocator reallocations, initial stdin or TUI strings, retained HTTP/Dexter header maps, TLS or kernel buffers, swap, or crash dumps.</p>
+        </div>
+
+        <div class="article-section">
+          <h2>OWASP Agentic (ASI01-ASI10) controls</h2>
+          <p>No LLM-based desktop agent can guarantee complete immunity to indirect prompt steering from web pages or app UI text. DeskDive limits blast radius in OS and execution-layer code.</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Category</th>
+                  <th>Implemented control</th>
+                  <th>Regression suite (declaration count)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>ASI01</strong> Goal Hijack</td><td>Screen content treated as data; memory framed as non-authoritative reference.</td><td><code>tests/safety_v04_suite.rs</code></td></tr>
+                <tr><td><strong>ASI02</strong> Tool Misuse</td><td>Typed parsing, execution modes, local escalation, target preflight.</td><td><code>tests/mcp_suite.rs</code>, <code>tests/block_suite.rs</code></td></tr>
+                <tr><td><strong>ASI03</strong> Identity &amp; Privilege</td><td>Single foreground grant, revocable epochs, UID/SID IPC checks.</td><td><code>tests/authority_suite.rs</code>, <code>tests/daemon_suite.rs</code></td></tr>
+                <tr><td><strong>ASI04</strong> Supply Chain</td><td>Preset validation, installer <code>SHA256SUMS</code> verification, gated signing job.</td><td><code>src/connect/descriptor.rs</code>, <code>tests/shell_suite.rs</code>, <code>tests/installer_bad_checksum.rs</code></td></tr>
+                <tr><td><strong>ASI05</strong> Unexpected Code Exec</td><td>Explicit argv arrays, native target validation, Job Objects on Windows.</td><td><code>tests/supervised_suite.rs</code></td></tr>
+                <tr><td><strong>ASI06</strong> Memory Poisoning</td><td>Trusted write origins, revision-checked replacement, reference framing.</td><td><code>tests/memory_suite.rs</code>, <code>tests/reset_session_suite.rs</code></td></tr>
+                <tr><td><strong>ASI07</strong> Inter-Agent Comm</td><td>Closed IPC enum, bounded framing, daemon nonce validation.</td><td><code>tests/daemon_suite.rs</code></td></tr>
+                <tr><td><strong>ASI08</strong> Cascading Failures</td><td>Deadlines, spend limits, uncertain outcomes preserved without blind retry.</td><td><code>tests/fault_matrix_suite.rs</code>, <code>tests/host_suite.rs</code></td></tr>
+                <tr><td><strong>ASI09</strong> Trust Exploitation</td><td>Private <code>ReviewApproval</code> type; physical HUD click only; zero MCP confirm tool.</td><td><code>tests/mcp_suite.rs</code>, <code>tests/control_suite.rs</code></td></tr>
+                <tr><td><strong>ASI10</strong> Rogue Agents</td><td>Physical takeover, double-Escape (350 ms window), HUD Stop, hold release.</td><td><code>tests/authority_suite.rs</code>, <code>tests/safety_v04_suite.rs</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="article-section">
+          <h2>Verify it yourself</h2>
+          <div class="code-panel">
+            <div class="code-panel-head"><span>cargo test (reproducible locally)</span><button class="copy-btn" type="button" data-copy-target="verify-cmds">Copy</button></div>
+            <pre id="verify-cmds"><code>cargo test --locked --lib private_fs::
+cargo test --locked --lib config::credentials::
+cargo test --locked --lib logging::
+cargo test --locked --test logging_suite
+cargo test --locked --test safety_v04_suite
+cargo test --locked --test authority_suite
+cargo test --locked --test mcp_suite
+cargo test --locked --test memory_suite</code></pre>
+          </div>
+          <p>For strict zero-egress validation, pair loopback-only routing with OS firewall rules or packet capture on the target host. Running inside <code>--network none</code> proves offline execution works, not that a binary never attempts outbound requests under other settings.</p>
+          <h3>Current signing and audit disclosures</h3>
+          <ul>
+            <li><strong>Windows signing:</strong> Release signing integration via SignPath Foundation is in place; the Windows release signing certificate is completing issuance via SignPath Foundation (Beat 1 ships GitHub Actions builds verified via SHA256SUMS). Verify builds via <code>SHA256SUMS</code>.</li>
+            <li><strong>macOS signing:</strong> macOS archives are currently unsigned and not notarized. Clear quarantine via <code>xattr -d com.apple.quarantine</code> or build from source.</li>
+            <li><strong>Third-party audits:</strong> No paid independent penetration test has been completed yet. Source, lockfile (<code>389</code> packages), and test suites are public.</li>
+          </ul>
+          <div class="cta-strip">
+            <a class="btn btn-primary" href="https://github.com/lymvista/DeskDive/blob/main/SECURITY.md">Read full SECURITY.md on GitHub</a>
+            <a class="btn btn-secondary" href="https://github.com/lymvista/DeskDive/security/advisories/new">Report a vulnerability privately</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div class="footer-top-row">
+        <div class="footer-links">
+          <a class="footer-brand" href="../">deskdive.dev</a>
+          <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
+          <a href="../what-leaves-your-computer/">Privacy &amp; Security</a>
+          <a href="../inside-deskdive/">Inside DeskDive</a>
+          <a href="../linux/">Linux</a>
+          <a href="../windows/">Windows</a>
+          <a href="../macos/">macOS</a>
+          <a href="../verify-downloads/">Verify Downloads</a>
+          <a href="../media-kit/">Media Kit</a>
+          <a href="../llms.txt">llms.txt</a>
+          <a href="../llms-full.txt">llms-full.txt</a>
+          <a href="../sitemap.xml">sitemap.xml</a>
+          <a href="https://github.com/lymvista/DeskDive/blob/main/skills/deskdive/SKILL.md">SKILL.md</a>
+          <a href="https://github.com/lymvista/DeskDive/blob/main/SECURITY.md">SECURITY.md</a>
+        </div>
+        <span>MIT OR Apache-2.0 · 2026</span>
+      </div>
+      <p style="margin:0;font-size:12px;color:var(--muted,inherit);opacity:.88">Official site: <a href="https://deskdive.dev/">deskdive.dev</a> · <a href="https://github.com/lymvista/DeskDive">github.com/lymvista/DeskDive</a></p>
+      <div class="footer-langs" aria-label="Languages">
+        <a href="../">English</a>
+        <a href="../zh/">简体中文</a>
+        <a href="../de/">Deutsch</a>
+        <a href="../ja/">日本語</a>
+        <a href="../ko/">한국어</a>
+        <a href="../es/">Español</a>
+        <a href="../pt-br/">Português</a>
+        <a href="../ru/">Русский</a>
+      </div>
+    </div>
+  </footer>
+  <script src="../site.js" defer></script>
+</body>
+</html>

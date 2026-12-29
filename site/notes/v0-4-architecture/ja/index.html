@@ -5,46 +5,47 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DeskDive v0.4.0 アーキテクチャ変更、アップグレードと今後の計画 | DeskDive</title>
   <meta name="description" content="DeskDive v0.4.0 における 4 プラットフォーム分離と 5 ロール推論ルーター、v0.3 からの移行方法、実測値と現在の制限、今後の計画。">
-  <link rel="canonical" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ja/">
-  <link rel="alternate" hreflang="en" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/">
-  <link rel="alternate" hreflang="zh-CN" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/zh-cn/">
-  <link rel="alternate" hreflang="ja" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ja/">
-  <link rel="alternate" hreflang="ko" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ko/">
-  <link rel="alternate" hreflang="es" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/es/">
-  <link rel="alternate" hreflang="pt-BR" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/pt-br/">
-  <link rel="alternate" hreflang="x-default" href="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/">
-  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="canonical" href="https://deskdive.dev/notes/v0-4-architecture/ja/">
+  <link rel="alternate" hreflang="en" href="https://deskdive.dev/notes/v0-4-architecture/">
+  <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/notes/v0-4-architecture/zh-cn/">
+  <link rel="alternate" hreflang="ja" href="https://deskdive.dev/notes/v0-4-architecture/ja/">
+  <link rel="alternate" hreflang="ko" href="https://deskdive.dev/notes/v0-4-architecture/ko/">
+  <link rel="alternate" hreflang="es" href="https://deskdive.dev/notes/v0-4-architecture/es/">
+  <link rel="alternate" hreflang="pt-BR" href="https://deskdive.dev/notes/v0-4-architecture/pt-br/">
+  <link rel="alternate" hreflang="ru" href="https://deskdive.dev/notes/v0-4-architecture/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://deskdive.dev/notes/v0-4-architecture/">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
   <link rel="stylesheet" href="../../../styles.css">
 
   <meta property="og:title" content="DeskDive v0.4.0 アーキテクチャ変更、アップグレードと今後の計画">
   <meta property="og:description" content="DeskDive v0.4.0 における 4 プラットフォーム分離と 5 ロール推論ルーター、v0.3 からの移行方法、実測値と現在の制限、今後の計画。">
   <meta property="og:type" content="article">
-  <meta property="og:url" content="https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ja/">
-  <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta property="og:url" content="https://deskdive.dev/notes/v0-4-architecture/ja/">
+  <meta property="og:image" content="https://deskdive.dev/assets/og.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="DeskDive v0.4.0 アーキテクチャ変更、アップグレードと今後の計画">
   <meta name="twitter:description" content="DeskDive v0.4.0 における 4 プラットフォーム分離と 5 ロール推論ルーター、v0.3 からの移行方法、実測値と現在の制限、今後の計画。">
-  <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
 
   <script type="application/ld+json">
   {
-    "@context": "https://schema.org",
-    "@type": "TechArticle",
-    "headline": "DeskDive v0.4.0 アーキテクチャ変更、アップグレードと今後の計画",
-    "inLanguage": "ja",
-    "datePublished": "2026-12-19",
-    "dateModified": "2026-12-19",
-    "mainEntityOfPage": "https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ja/",
-    "image": "https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png",
-    "author": {
-      "@type": "Person",
-      "name": "lymvista"
-    },
-    "description": "DeskDive v0.4.0 における 4 プラットフォーム分離と 5 ロール推論ルーター、v0.3 からの移行方法、実測値と現在の制限、今後の計画。"
-  }
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "DeskDive v0.4.0 アーキテクチャ変更、アップグレードと今後の計画",
+  "inLanguage": "ja",
+  "datePublished": "2026-12-19",
+  "dateModified": "2026-12-19",
+  "mainEntityOfPage": "https://deskdive.dev/notes/v0-4-architecture/ja/",
+  "image": "https://deskdive.dev/assets/og.png",
+  "author": {
+    "@type": "Person",
+    "name": "lymvista"
+  },
+  "description": "DeskDive v0.4.0 における 4 プラットフォーム分離と 5 ロール推論ルーター、v0.3 からの移行方法、実測値と現在の制限、今後の計画。"
+}
   </script>
 </head>
 <body>
@@ -75,6 +76,7 @@
           <a class="lang-link" href="../ko/">한국어</a>
           <a class="lang-link" href="../es/">Español</a>
           <a class="lang-link" href="../pt-br/">Português</a>
+          <a class="lang-link" href="../ru/">Русский</a>
         </nav>
       </header>
 
@@ -123,7 +125,7 @@
       <text x="532" y="40" class="cs">Pill / Tray</text>
     </g>
 
-    <text x="440" y="114" text-anchor="middle" class="arr">local IPC v2 (0700 Unix socket with SUN_LEN fallback / SID-locked Named Pipe)</text>
+    <text x="440" y="114" text-anchor="middle" class="arr">local IPC v2 (0600 Unix socket in 0700 dir with SUN_LEN fallback / SID-locked Named Pipe)</text>
 
     <rect x="24" y="124" width="832" height="82" rx="12" fill="#FFFFFF" stroke="#D94E28" stroke-width="2"/>
     <text x="44" y="152" class="num">LAYER 02 · CORE</text>
@@ -196,14 +198,14 @@
 </figure>
         <ul>
           <li><strong>入口層</strong>：<code>deskdive ui</code>（3 ステップ設定と 4 画面）、18 コマンドの <code>--json</code> CLI、<code>deskdive connect</code>（Claude Code / Codex / OpenCode / Cursor）、ローカル ACP 連携、ネイティブ HUD / トレイが同一の IPC 経路を共有します。</li>
-          <li><strong>常駐デーモンと安全ゲート</strong>：<code>runtime.lock</code> による単一ライター制御、<code>0700</code> Unix socket（<code>SUN_LEN</code> 超過時は自動フォールバック）または現 SID 制限付き Windows Named Pipe。物理入力での停止、実行モード、<code>Calm</code> 300 ms ガードはモデルと MCP の外側に置かれます。</li>
+          <li><strong>常駐デーモンと安全ゲート</strong>：<code>runtime.lock</code> による単一ライター制御、<code>0700</code> ディレクトリ内の <code>0600</code> Unix socket（<code>SUN_LEN</code> 超過時は自動フォールバック）または現 SID 制限付き Windows Named Pipe。物理入力での停止、実行モード、<code>Calm</code> 300 ms ガードはモデルと MCP の外側に置かれます。</li>
           <li><strong>5 ロール推論ルーター</strong>：<code>version = 1</code> 設定から <code>Speech</code> / <code>Brain</code> / <code>Decide</code> / <code>Motor</code> / <code>Verify</code> を解決します。必須は <code>Brain</code> のみで、標準の <code>direct</code> / <code>os</code> は CUDA 不要です。</li>
           <li><strong>4 OS バックエンド</strong>：X11・Wayland・macOS・Windows が同一契約を実装し、未対応の安全要件はエラーとして返します。</li>
         </ul>
 
         <h2>v0.3 からのアップグレード</h2>
         <ul>
-          <li><code>v0.3</code> 設定（<code>[profiles.*]</code>）はそのまま読み込まれます。<code>deskdive config migrate</code> で差分確認、<code>--apply</code> でバックアップ付き移行が可能です。</li>
+          <li><code>v0.3</code> 設定（<code>[profiles.*]</code>）はそのまま読み込まれます。<code>deskdive config migrate --preview</code> で差分確認、<code>--apply</code> でバックアップ付き移行が可能です。</li>
           <li><code>deskdive run</code>、<code>deskdive mcp</code>（6 ツール）、<code>deskdive doctor</code> は互換性を維持しています。新機能は任意利用です。</li>
           <li><code>openai-compat</code>、<code>openai-responses</code>、<code>anthropic</code>、<code>gemini-http</code>、<code>ollama</code>、<code>openai-transcribe</code>、<code>cerebras</code> は <code>model</code> の明示が必要です。</li>
         </ul>
@@ -213,7 +215,7 @@
           <li><strong>バイナリサイズ</strong>：Linux x86_64 <strong>18.1 MiB</strong>（Wayland 同梱）、macOS Apple Silicon <strong>13.4 MiB</strong>、Windows x64 <strong>14.8 MiB</strong>。</li>
           <li><strong>Linux X11</strong>：5.74 ms 1080p 取得、2.3 us フォーカス確認、10.74 ms Stop 応答、24.83 ms Dexter、TUI 72/72。</li>
           <li><strong>Linux Wayland</strong>：公式 Linux パッケージに同梱。KWin <code>ScreenShot2</code> 21.24 ms、Sway 動的スケール確認、GNOME Portal 266.5 ms。<strong>制限</strong>：GNOME は <code>wlr-layer-shell</code> 非対応で、物理入力由来を確認できない Wayland では Confirm/ACP カードが <code>Unavailable</code> を返します（XWayland では <code>--session x11</code> を使用可能）。</li>
-          <li><strong>macOS Apple M4</strong>：250/250 + 113/113 テスト通過、<code>ScreenCaptureKit</code> HUD 除外、5 ケースで <strong>5.57–10.63 ms p50</strong> の制御権解放、Calm が 3 px 移動でキャンセル。</li>
+          <li><strong>macOS Apple M4</strong>：250/250 + 113/113 テスト通過、<code>ScreenCaptureKit</code> HUD 除外、5 ケースで <strong>5.57-10.63 ms p50</strong> の制御権解放、Calm が 3 px 移動でキャンセル。</li>
           <li><strong>Windows 10/11</strong>：54/54 テスト通過、100%/150% DPI HUD、トレイ復旧、UTF-8 入力、<code>dry_run</code>、TUI から ~872 ms で起動。<strong>制限</strong>：同時混在 DPI マルチモニタは未検証です。</li>
           <li><strong>Decider（RTX 4090、46 ケース）</strong>：<code>d1-2B</code> 41/46、<code>strands-decider-E2B</code> 40/46（Apache-2.0）、<code>VLX-Decide-1.0-2B</code> 38/46。SystemOne ホスト経路はテキスト 28/28（画像拒否）。</li>
         </ul>

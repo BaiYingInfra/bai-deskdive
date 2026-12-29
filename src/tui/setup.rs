@@ -1,11 +1,14 @@
 use super::*;
-use crate::config::{UplinkConfig, UplinkKind};
 use models::{FormEvent, ProviderForm, credential};
 use std::{fs, io::Write};
 
 pub fn detect_config(path: &Path) -> io::Result<Option<AppConfig>> {
-    match fs::read_to_string(path) {
-        Ok(raw) => AppConfig::from_toml_str(&raw)
+    detect_settings(path, true)
+}
+
+pub(super) fn detect_settings(path: &Path, explicit: bool) -> io::Result<Option<AppConfig>> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => crate::cli::owner_settings(explicit.then_some(path))
             .map(Some)
             .map_err(|_| io::ErrorKind::InvalidData.into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -23,13 +26,12 @@ pub enum Preset {
     Gemini,
     GeminiHttp,
     DashScope(QwenRegion),
-    Acp(PathBuf),
     Custom,
     Skip,
 }
 impl Preset {
     pub fn choices() -> Vec<Self> {
-        let mut list = vec![
+        vec![
             Self::SglangOmni,
             Self::Ollama,
             Self::OpenAI,
@@ -38,25 +40,9 @@ impl Preset {
             Self::Gemini,
             Self::GeminiHttp,
             Self::DashScope(QwenRegion::Beijing),
-        ];
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        for name in [
-            "codex-acp",
-            "claude-agent-acp",
-            "qwen",
-            "gemini",
-            "qodercli",
-        ] {
-            let bin = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-            if let Some(file) = std::env::split_paths(&path)
-                .map(|dir| dir.join(&bin))
-                .find(|p| p.is_file())
-            {
-                list.push(Self::Acp(file));
-            }
-        }
-        list.extend([Self::Custom, Self::Skip]);
-        list
+            Self::Custom,
+            Self::Skip,
+        ]
     }
     fn kind(&self) -> &'static str {
         match self {
@@ -73,10 +59,6 @@ impl Preset {
     }
     fn label(&self, ui: Ui) -> String {
         match self {
-            Self::Acp(bin) => ui.text(K::SetupDetectedAcp).replace(
-                "{name}",
-                &ui.safe(&bin.file_name().unwrap_or_default().to_string_lossy()),
-            ),
             Self::Custom => ui.text(K::SetupCustom).into(),
             Self::Skip => ui.text(K::SetupStep2Skip).into(),
             _ => models::protocol(self.kind(), ui),
@@ -88,15 +70,12 @@ pub enum Step {
     #[default]
     Language,
     Model,
-    Mode,
 }
 pub struct Wizard {
     pub step: Step,
     pub locale: Locale,
     pub presets: Vec<Preset>,
     pub selected: usize,
-    pub mode: ExecutionMode,
-    pub pacing: ActionPacing,
     pub display: Display,
     pub notice: Option<K>,
     pub(super) checks: Checks,
@@ -124,8 +103,6 @@ impl Wizard {
             locale: Locale::detect_system(),
             presets: Preset::choices(),
             selected: 0,
-            mode: ExecutionMode::Standard,
-            pacing: ActionPacing::Standard,
             display: Display::detect(),
             form: None,
             custom: None,
@@ -143,7 +120,13 @@ impl Wizard {
         form.refresh_source(&self.store, &AppConfig::default());
         self.form = Some(form)
     }
-    pub(super) fn paste(&mut self, text: &str) {
+    pub(super) fn accepts_paste(&self) -> bool {
+        self.step == Step::Model && self.form.as_ref().is_some_and(ProviderForm::accepts_paste)
+    }
+    pub(super) fn writing(&self) -> bool {
+        self.form.as_ref().is_some_and(ProviderForm::writing)
+    }
+    pub fn paste(&mut self, text: &str) {
         if self.step == Step::Model
             && let Some(form) = &mut self.form
         {
@@ -154,10 +137,7 @@ impl Wizard {
         use WizardAction::*;
         self.notice = None;
         let page = self.scroll.page.get().max(1);
-        if key == Char('h')
-            && !self.form.as_ref().is_some_and(ProviderForm::writing)
-            && !self.checks.running
-        {
+        if key == Char('h') && !self.writing() && !self.checks.running {
             self.checks = Checks {
                 running: true,
                 ..Default::default()
@@ -184,7 +164,7 @@ impl Wizard {
                         &self.store,
                         page,
                     ) {
-                        Ok(FormEvent::Save) => self.step = Step::Mode,
+                        Ok(FormEvent::Save) => return Save,
                         Ok(FormEvent::Close) => self.form = None,
                         Err(k) => self.notice = Some(k),
                         _ => {}
@@ -204,24 +184,11 @@ impl Wizard {
                 } else if key == Enter {
                     match &self.presets[self.selected] {
                         Preset::Custom => self.custom = Some(0),
-                        Preset::Skip | Preset::Acp(_) => self.step = Step::Mode,
+                        Preset::Skip => return Save,
                         p => self.begin_form(p.kind()),
                     }
                 } else {
                     navigate(key, &mut self.selected, self.presets.len(), page);
-                }
-            }
-            Step::Mode => {
-                if key == Esc {
-                    self.step = Step::Model
-                } else if key == Char('c') {
-                    self.pacing = PACING[(index(&PACING, &self.pacing) + 1) % PACING.len()]
-                } else if key == Enter {
-                    return Save;
-                } else {
-                    let mut i = index(&MODES, &self.mode);
-                    navigate(key, &mut i, MODES.len(), page);
-                    self.mode = MODES[i]
                 }
             }
         }
@@ -231,8 +198,6 @@ impl Wizard {
         let mut cfg = AppConfig::default();
         cfg.ui.locale = Some(self.locale.tag().into());
         cfg.ui.onboarding_completed = true;
-        cfg.control.execution_mode = self.mode;
-        cfg.control.pacing = self.pacing;
         let mut pending = None;
         if let Some(form) = &self.form {
             let p = form.prepared();
@@ -259,20 +224,6 @@ impl Wizard {
                 store.resolve(&p)?;
             }
             cfg.providers.insert(form.name.clone(), p);
-        } else if let Preset::Acp(bin) = &self.presets[self.selected] {
-            let name = bin
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-            cfg.uplinks.insert(
-                name.into(),
-                UplinkConfig {
-                    enabled: true,
-                    kind: UplinkKind::Acp,
-                    executable: bin.to_string_lossy().into_owned(),
-                    argv: crate::daemon::acp::AcpPreset::argv_for_binary(name),
-                },
-            );
         } else if self.presets[self.selected] != Preset::Skip {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         }
@@ -326,27 +277,6 @@ impl Wizard {
                     )
                 }
             }
-            Step::Mode => {
-                page.body.heading(t(K::SetupStep3));
-                page.body.blank();
-                page.body.push(self.form.as_ref().map_or_else(
-                    || self.presets[self.selected].label(ui),
-                    |f| ui.safe(&f.name),
-                ));
-                page.body.blank();
-                for mode in MODES {
-                    page.body.item(mode == self.mode, t(mode_keys(mode).0))
-                }
-                page.body.blank();
-                page.body.push(t(mode_keys(self.mode).1));
-                page.body.blank();
-                page.body.push(format!(
-                    "[c] {}   {}",
-                    t(K::PanelPacing),
-                    t(pacing_key(self.pacing))
-                ));
-                page.hints.extend([("Enter", K::SetupFinish), BACK]);
-            }
         }
         if !self.form.as_ref().is_some_and(ProviderForm::writing) {
             page.hints.push(("h", K::SelfCheckBtn))
@@ -359,9 +289,30 @@ impl Wizard {
             self.checks.lines(ui).join("   /   ")
         };
         let header = Line::styled(
-            format!("{}    {}/3", t(K::SetupTitle), self.step as usize + 1),
+            format!("{}    {}/2", t(K::SetupTitle), self.step as usize + 1),
             Style::default().bold(),
         );
         page.draw(frame, header, &self.scroll)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ollama_save_keeps_the_draft_and_moves_to_model_id() {
+    let home = tempfile::tempdir().unwrap();
+    let mut wizard = Wizard::new(home.path());
+    wizard.presets = vec![Preset::Ollama];
+    for key in [Enter, Enter, End, Enter] {
+        wizard.handle(key);
+    }
+    assert_eq!(wizard.step, Step::Model);
+    assert_eq!(wizard.notice, Some(K::ModelsRequired));
+    for key in [Enter, Char('a'), Enter, End] {
+        wizard.handle(key);
+    }
+    assert_eq!(wizard.handle(Enter), WizardAction::Save);
+    let form = wizard.form.unwrap();
+    assert_eq!(form.name, "ollama");
+    assert_eq!(form.provider.model.as_deref(), Some("a"));
+    assert!(home.path().read_dir().unwrap().next().is_none());
 }
