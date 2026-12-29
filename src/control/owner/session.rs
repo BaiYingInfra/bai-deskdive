@@ -63,6 +63,7 @@ impl FailedActions {
 
 pub(super) struct Task {
     pub(super) failed_actions: FailedActions,
+    pub(super) next_button: Option<(WindowIdentity, String)>,
     pub(super) click: ClickBudget,
     admission: AdmissionStamp,
     pub(super) still_requested: bool,
@@ -1323,6 +1324,7 @@ impl Owner {
             self.turn = Some(Task {
                 click: ClickBudget::default(),
                 failed_actions: Default::default(),
+                next_button: None,
                 admission: self.admission,
                 deadline: deadlines.task_end,
                 deadlines,

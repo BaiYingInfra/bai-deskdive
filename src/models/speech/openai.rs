@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -286,9 +286,30 @@ impl VoiceGate {
     }
 }
 
+// Only tune default endpointing for the local BaiStudio recognizer. A
+// hypothesis can adjust a pause, never issue an action or commit a segment.
+fn pause_samples(text: &str) -> usize {
+    if text.trim_end().ends_with(['，', ',']) {
+        return RATE;
+    }
+    let text = text.trim().trim_end_matches(['。', '！', '.', '!']);
+    let sequence = text.starts_with('先');
+    if (sequence && !text.contains("然后")) || text.ends_with("然后") {
+        return RATE;
+    }
+    let last = text.rsplit_once("然后").map_or(text, |(_, s)| s);
+    if (last.starts_with("点击") && last.ends_with("按钮"))
+        || (last.starts_with('按') && last.ends_with('键'))
+    {
+        RATE * 2 / 5
+    } else {
+        RATE * 3 / 5
+    }
+}
+
 enum Segment {
     Start,
-    Early(Pcm),
+    Early(Pcm, Option<Arc<AtomicUsize>>),
     Retract,
     Upload { samples: Pcm, finish: bool },
 }
@@ -298,6 +319,7 @@ fn segments(
     mut pcm: Input<Pcm>,
     mut policy: Option<super::CapturePolicy>,
     local: bool,
+    adaptive: bool,
 ) -> Output<(u64, Segment)> {
     output(ctx, move |events| async move {
         let mut gate = VoiceGate::new();
@@ -310,6 +332,13 @@ fn segments(
         let (early, silence, minimum, check) = policy.map_or((SILENCE, SILENCE, 0, None), |cfg| {
             (cfg.early, cfg.silence, cfg.minimum, cfg.check)
         });
+        let adaptive = adaptive
+            && check.is_none()
+            && eot.is_none()
+            && early == RATE / 4
+            && silence == RATE * 3 / 5;
+        let early = if adaptive { RATE * 16 / 100 } else { early };
+        let mut hint: Option<Arc<AtomicUsize>> = None;
         let mut block = Vec::with_capacity(BLOCK);
         let mut speculative = false;
         let mut rolled = false;
@@ -398,7 +427,12 @@ fn segments(
             }
             block.clear();
             let full = gate.samples.len() >= MAX_SAMPLES;
-            let mut pause = gate.quiet >= silence && check.is_none_or(|test| test(&gate.samples));
+            let threshold = if speculative {
+                hint.as_ref().map_or(silence, |h| h.load(Ordering::Relaxed))
+            } else {
+                silence
+            };
+            let mut pause = gate.quiet >= threshold && check.is_none_or(|test| test(&gate.samples));
             if pause
                 && voiced >= minimum
                 && let Some(sidecar) = &eot
@@ -458,7 +492,9 @@ fn segments(
                 && gate.samples.len() > gate.quiet
             {
                 speculative = true;
-                emit(Segment::Early(gate.samples.clone())).await?;
+                // A late reply for an earlier pause cannot shorten this one.
+                hint = adaptive.then(|| Arc::new(AtomicUsize::new(silence)));
+                emit(Segment::Early(gate.samples.clone(), hint.clone())).await?;
             }
             if eof {
                 break;
@@ -509,7 +545,13 @@ impl Transcriber {
                 .billing
                 .route()
                 .is_none_or(|r| matches!(r.tariff, None | Some(crate::models::Tariff::FreeLocal)));
-        let chunks = segments(ctx.clone(), pcm, policy, free);
+        let chunks = segments(
+            ctx.clone(),
+            pcm,
+            policy,
+            free,
+            free && self.model == "bai-qwen-qwen3-asr-1-7b-safetensors",
+        );
         let mut chunks = if controlled {
             continuous(chunks)
         } else {
@@ -530,6 +572,7 @@ impl Transcriber {
                     .boxed()
             };
             // Dropping this single speculative future cancels its HTTP request.
+            let mut hint: Option<Arc<AtomicUsize>> = None;
             let mut active: Option<BoxFuture<'_, Result<String, ModelError>>> = None;
             let mut text: Option<String> = None;
             let mut prefix = String::new();
@@ -545,6 +588,7 @@ impl Transcriber {
                         if let Ok(done) = result {
                             let mut hypothesis = preview(&prefix);
                             append_segment(&mut hypothesis, &done);
+                            if let Some(h)=hint.take(){h.store(pause_samples(&hypothesis),Ordering::Relaxed);}
                             events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
                             text = Some(done);
                         }
@@ -567,7 +611,8 @@ impl Transcriber {
                 }
                 match segment {
                     Segment::Start => events.emit(SpeechEvent::SpeechStarted).await?,
-                    Segment::Early(samples) => {
+                    Segment::Early(samples, current_hint) => {
+                        hint = current_hint;
                         if !discard {
                             active = Some(request(samples, prefix.is_empty(), epoch));
                         }
@@ -680,5 +725,23 @@ mod tests {
         ] {
             assert!(!stream_rejected(other));
         }
+    }
+}
+
+#[test]
+fn prop_sequence_pause_outlasts_simple_command() {
+    for suffix in ["", "。", "！", "."] {
+        for lead in ["先点击查询按钮", "先点击查询按钮，然后", "点击打开按钮然后"]
+        {
+            assert!(pause_samples(&format!("{lead}{suffix}")) > RATE * 3 / 5);
+        }
+        for full in [
+            "点击查询按钮",
+            "先点击查询按钮，然后点击返回按钮",
+            "按两次左方向键",
+        ] {
+            assert_eq!(pause_samples(&format!("{full}{suffix}")), RATE * 2 / 5);
+        }
+        assert_eq!(pause_samples(&format!("请打开文件{suffix}")), RATE * 3 / 5);
     }
 }

@@ -102,6 +102,140 @@ fn unique_button(tree: &SemanticSnapshot, label: &str) -> Option<crate::desktop:
     node.bounds
 }
 
+use crate::desktop::Rect;
+
+fn ordinal(s: &str) -> Option<usize> {
+    ["一", "二", "三", "四", "五", "六", "七", "八", "九"]
+        .iter()
+        .position(|&n| n == s)
+        .or_else(|| s.parse::<usize>().ok()?.checked_sub(1))
+}
+
+fn spatial(label: &str) -> bool {
+    let s = label.trim_end_matches('的');
+    matches!(
+        s,
+        "中间" | "最左边" | "最右边" | "最左" | "最右" | "左上角" | "右上角" | "左下角" | "右下角"
+    ) || s.ends_with("按钮左边")
+        || s.ends_with("按钮右边")
+        || s.starts_with('第') && (s.contains('行') || s.ends_with('个'))
+}
+
+// Accept a single, unoccluded sibling grid. Tree traversal order need not
+// match screen order. Ragged or overlapping rows are ambiguous.
+fn grid_button(tree: &SemanticSnapshot, label: &str) -> Option<Rect> {
+    if tree.truncated {
+        return None;
+    }
+    let allowed = tree.unprotected_ids();
+    let mut nodes: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.role.as_str(), "push button" | "button"))
+        .collect();
+    let parent = nodes.first()?.parent?;
+    if nodes.len() > 64
+        || nodes.iter().any(|n| {
+            n.parent != Some(parent)
+                || !allowed.contains(&n.id)
+                || n.bounds.is_none()
+                || n.name.is_none()
+        })
+    {
+        return None;
+    }
+    nodes.sort_by_key(|n| n.bounds.unwrap().y);
+    let mut rows: Vec<Vec<&semantic::SemanticNode>> = Vec::new();
+    let mut bottom = i64::MIN;
+    for n in nodes {
+        let b = n.bounds?;
+        if b.width == 0 || b.height == 0 {
+            return None;
+        }
+        if i64::from(b.y) >= bottom {
+            rows.push(Vec::new())
+        }
+        let row = rows.last_mut()?;
+        if let Some(first) = row.first() {
+            if first.bounds?.y.abs_diff(b.y) > 3 {
+                return None;
+            }
+        }
+        bottom = bottom.max(i64::from(b.y) + i64::from(b.height));
+        row.push(n);
+    }
+    let cols = rows.first()?.len();
+    for row in &mut rows {
+        if row.len() != cols {
+            return None;
+        }
+        row.sort_by_key(|n| n.bounds.unwrap().x);
+        for pair in row.windows(2) {
+            let a = pair[0].bounds?;
+            if i64::from(a.x) + i64::from(a.width) > i64::from(pair[1].bounds?.x) {
+                return None;
+            }
+        }
+    }
+    if rows.iter().skip(1).any(|row| {
+        row.iter()
+            .zip(&rows[0])
+            .any(|(a, b)| a.bounds.unwrap().x.abs_diff(b.bounds.unwrap().x) > 3)
+    }) {
+        return None;
+    }
+    let s = label.strip_suffix('的').unwrap_or(label);
+    if let Some(anchor) = s
+        .strip_suffix("按钮左边")
+        .or_else(|| s.strip_suffix("按钮右边"))
+    {
+        let base = unique_button(tree, anchor)?;
+        let row = rows
+            .iter()
+            .find(|r| r.iter().any(|n| n.bounds == Some(base)))?;
+        let index = row.iter().position(|n| n.bounds == Some(base))?;
+        return row
+            .get(if s.ends_with("左边") {
+                index.checked_sub(1)?
+            } else {
+                index + 1
+            })?
+            .bounds;
+    }
+    let last = rows.len() - 1;
+    let (r, col) = match s {
+        "左上角" => (0, "最左"),
+        "右上角" => (0, "最右"),
+        "左下角" => (last, "最左"),
+        "右下角" => (last, "最右"),
+        _ => match s.strip_prefix('第').and_then(|s| s.split_once('行')) {
+            Some((n, c)) => (ordinal(n)?, c.strip_prefix('的').unwrap_or(c)),
+            None if last == 0 => (0, s),
+            _ => return None,
+        },
+    };
+    let index = match col {
+        "中间" if cols % 2 == 1 => cols / 2,
+        "最左" | "最左边" => 0,
+        "最右" | "最右边" => cols - 1,
+        _ => ordinal(
+            col.strip_prefix("左边")
+                .unwrap_or(col)
+                .strip_prefix('第')?
+                .strip_suffix('个')?,
+        )?,
+    };
+    rows.get(r)?.get(index)?.bounds
+}
+
+fn locate(tree: &SemanticSnapshot, label: &str) -> Option<Rect> {
+    if spatial(label) && named_buttons(tree, label).next().is_none() {
+        grid_button(tree, label)
+    } else {
+        unique_button(tree, label)
+    }
+}
+
 impl Reader {
     pub(super) async fn snapshot(&self) -> Option<SemanticSnapshot> {
         self.provider
@@ -123,7 +257,13 @@ impl Reader {
         early: Option<Preview>,
         live: SemanticSnapshot,
     ) -> Result<Option<Update>, ControlError> {
-        if named_buttons(&live, label).next().is_none() {
+        if named_buttons(&live, label).next().is_none()
+            && (!spatial(label)
+                || !live
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n.role.as_str(), "push button" | "button")))
+        {
             return Ok(None);
         }
         self.confirm_button(label, frame, early, live)
@@ -145,7 +285,7 @@ impl Reader {
         if live.window.id != window.id || live.window.id.is_empty() {
             return None;
         }
-        let bounds = unique_button(&live, label)?;
+        let bounds = locate(&live, label)?;
         crate::models::motor::center(bounds, window.bounds?).ok()?;
         let point = crate::models::motor::center(bounds, frame.bounds).ok()?;
         let other = match early {
@@ -160,7 +300,19 @@ impl Reader {
             }
             _ => self.snapshot().await?,
         };
-        if other.window != live.window || unique_button(&other, label) != Some(bounds) {
+        let target_name = |tree: &SemanticSnapshot| {
+            tree.nodes
+                .iter()
+                .find(|n| {
+                    matches!(n.role.as_str(), "button" | "push button") && n.bounds == Some(bounds)
+                })
+                .and_then(|n| n.name.clone())
+        };
+        if other.window != live.window
+            || other.topology_revision != live.topology_revision
+            || locate(&other, label) != Some(bounds)
+            || target_name(&other) != target_name(&live)
+        {
             return None;
         }
         tracing::info!(target:"deskdive::control","semantic_button_matched");
@@ -214,5 +366,67 @@ fn prop_exact_button_requires_one_complete_visible_match() {
             );
             assert!(unique_button(&sample, "查").is_none());
         }
+    }
+}
+
+#[test]
+fn prop_grid_is_order_independent_and_fails_closed() {
+    use semantic::SemanticNode;
+    let root = SemanticNode {
+        id: 1,
+        parent: None,
+        role: "panel".into(),
+        name: None,
+        protected: false,
+        bounds: None,
+    };
+    for cols in 1..=6 {
+        let mut sample = SemanticSnapshot {
+            binding: SurfaceBindingRef {
+                surface_id: 1,
+                binding_generation: 1,
+            },
+            sampled_mono_us: 1,
+            topology_revision: 1,
+            window: WindowIdentity {
+                id: "w".into(),
+                app: None,
+                process_id: None,
+                lifetime: None,
+            },
+            truncated: false,
+            nodes: vec![root.clone()],
+        };
+        for i in 0..cols * 3 {
+            sample.nodes.push(SemanticNode {
+                id: i as u32 + 2,
+                parent: Some(1),
+                role: "button".into(),
+                name: Some(i.to_string()),
+                protected: false,
+                bounds: Some(Rect {
+                    x: i % cols * 40,
+                    y: i / cols * 30,
+                    width: 32,
+                    height: 20,
+                }),
+            });
+        }
+        for _ in 0..cols * 3 {
+            sample.nodes[1..].rotate_left(1);
+            assert_eq!(
+                locate(&sample, "第二行最右边的").map(|r| r.x),
+                Some((cols - 1) * 40)
+            );
+            assert_eq!(locate(&sample, "第三行中间的").is_some(), cols % 2 == 1);
+            assert!(locate(&sample, "第四行最左边").is_none());
+            assert_eq!(locate(&sample, "0按钮右边的").is_some(), cols > 1);
+            assert!(locate(&sample, "0按钮左边的").is_none());
+            sample.nodes[1].protected = true;
+            assert!(locate(&sample, "左上角的").is_none());
+            sample.nodes[1].protected = false;
+        }
+        sample.nodes[1].bounds = sample.nodes[2].bounds;
+        assert!(locate(&sample, "右下角的").is_none());
     }
 }

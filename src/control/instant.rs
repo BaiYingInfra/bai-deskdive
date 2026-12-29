@@ -203,6 +203,41 @@ fn keys(phrase: &str) -> Option<Update> {
     Some(Update::Ready(Action::Key { chord }))
 }
 
+pub(super) fn two_buttons(text: &str) -> Option<(&str, &str)> {
+    let (first, last) = text.trim().strip_prefix('先')?.split_once("然后")?;
+    let a = button_label(first.trim_end_matches(['，', ',']))?;
+    let b = button_label(last)?;
+    (a != b && !a.contains("按钮") && !b.contains("按钮")).then_some((a, last))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SequenceAdvance {
+    Continue,
+    Stop,
+    Normal,
+}
+
+// Once a second local step is pending, never fall back to normal turn
+// handling or the model: either continue locally or fail closed.
+pub(super) fn sequence_advance(
+    pending: bool,
+    instant_turn: bool,
+    incomplete: bool,
+    single_click: bool,
+    running: bool,
+    permitted: bool,
+    executed: bool,
+) -> SequenceAdvance {
+    if !pending {
+        return SequenceAdvance::Normal;
+    }
+    if instant_turn && !incomplete && !single_click && running && permitted && executed {
+        SequenceAdvance::Continue
+    } else {
+        SequenceAdvance::Stop
+    }
+}
+
 pub(super) fn button_label(text: &str) -> Option<&str> {
     let phrase = text.trim().trim_end_matches(['.', '!', '。', '！']);
     let label = phrase
@@ -440,4 +475,47 @@ fn prop_shortcuts_never_execute_a_prefix() {
             chord: vec!["Ctrl".into(), shortcut.into()]
         })));
     }
+}
+
+#[test]
+fn prop_sequence_never_replays_partial_to_model() {
+    for bits in 0..128u32 {
+        let pending = bits & 1 != 0;
+        let instant = bits & 2 != 0;
+        let incomplete = bits & 4 != 0;
+        let single = bits & 8 != 0;
+        let running = bits & 16 != 0;
+        let permitted = bits & 32 != 0;
+        let executed = bits & 64 != 0;
+        let good = instant && !incomplete && !single && running && permitted && executed;
+        let got = sequence_advance(
+            pending, instant, incomplete, single, running, permitted, executed,
+        );
+        if !pending {
+            assert_eq!(got, SequenceAdvance::Normal);
+        } else if good {
+            assert_eq!(got, SequenceAdvance::Continue);
+        } else {
+            assert_eq!(
+                got,
+                SequenceAdvance::Stop,
+                "partial sequence must never fall back: {bits:b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prop_sequence_requires_two_distinct_commands() {
+    for separator in ["，然后", ",然后", "然后"] {
+        for suffix in ["", "。", "！"] {
+            let text = format!("先点击甲按钮{separator}点击乙按钮{suffix}");
+            let (a, b) = two_buttons(&text).unwrap();
+            assert_eq!((a, button_label(b)), ("甲", Some("乙")));
+            for extra in ["然后点击丙按钮", "再点击甲按钮", "并且输入密码"] {
+                assert!(two_buttons(&format!("{text}{extra}")).is_none());
+            }
+        }
+    }
+    assert!(two_buttons("先点击甲按钮然后点击甲按钮").is_none());
 }

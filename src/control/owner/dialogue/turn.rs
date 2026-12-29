@@ -357,8 +357,17 @@ impl Owner {
             .and_then(|mic| mic.preview.take())
             .filter(|_| self.command_origin == Some(CommandOrigin::CommittedSpeech))
             .and_then(|mut rx| rx.try_recv().ok());
+        let continuation = self.turn.as_mut().and_then(|task| task.next_button.take());
+        let multi = !self.config.single_click_per_turn;
         let lookup = match &input {
             BrainInput::Text(text) => instant::button_label(&text.to_ascii_lowercase())
+                .or_else(|| {
+                    if multi {
+                        instant::two_buttons(text).map(|pair| pair.0)
+                    } else {
+                        None
+                    }
+                })
                 .and_then(|label| Some((self.button_reader()?, label.to_owned()))),
             _ => None,
         };
@@ -371,12 +380,19 @@ impl Owner {
                     let (frame, tree) = tokio::join!(work.capture(request), reader.snapshot());
                     let frame = frame?;
                     if let Some(tree) = tree {
-                        if work.desktop.window_identity(&frame).as_ref() == Some(&tree.window) {
+                        if work.desktop.window_identity(&frame).as_ref() == Some(&tree.window)
+                            && continuation.as_ref().is_none_or(|(w, _)| *w == tree.window)
+                        {
                             button = reader.resolve(&label, &frame, early, tree).await?;
                         }
                     }
                 } else if work.desktop.capabilities().capture {
                     work.capture(request).await?;
+                }
+                if continuation.is_some() && button.is_none() {
+                    return Err(ControlError::InvalidRequest(
+                        "Second button unavailable after screen change".into(),
+                    ));
                 }
                 Ok(input)
             }

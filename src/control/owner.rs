@@ -1887,6 +1887,16 @@ impl Owner {
                         && let Some(update) =
                             button.or_else(|| instant::parse_browser(text, active))
                     {
+                        if !self.config.single_click_per_turn
+                            && let Some((_, next)) = instant::two_buttons(text)
+                            && let Some(window) = self
+                                .last
+                                .as_ref()
+                                .and_then(|f| self.desktop.window_identity(f))
+                            && let Some(task) = &mut self.turn
+                        {
+                            task.next_button = Some((window, next.into()));
+                        }
                         self.submit_instant(update, reply).await;
                         return;
                     }
@@ -2765,6 +2775,43 @@ impl Owner {
                     self.flush_dry_run_steps(&result);
                 }
             }
+        }
+        // Bind the second target only after the first click has settled. Never
+        // replay a partly delivered command through the model. Leave the pending
+        // entry for prepare_brain to take so window binding and fail-closed
+        // second-button checks receive `continuation = Some(..)`.
+        let pending_next = self
+            .turn
+            .as_ref()
+            .and_then(|t| t.next_button.as_ref())
+            .map(|(_, next)| next.clone());
+        match instant::sequence_advance(
+            pending_next.is_some(),
+            self.instant_turn,
+            incomplete,
+            self.config.single_click_per_turn,
+            self.status.state == Running,
+            self.permits(&reply.origin),
+            matches!(result, Ok(ResultMsg::Executed { .. })),
+        ) {
+            instant::SequenceAdvance::Continue => {
+                let input = BrainInput::Text(pending_next.unwrap_or_default());
+                self.prepare_brain(input, reply.command_reply.take());
+                return;
+            }
+            instant::SequenceAdvance::Stop => {
+                if let Some(task) = self.turn.as_mut() {
+                    task.next_button = None;
+                }
+                self.respond(
+                    reply,
+                    Err(ControlError::InvalidRequest(
+                        "Second button unavailable after first step outcome changed".into(),
+                    )),
+                );
+                return;
+            }
+            instant::SequenceAdvance::Normal => {}
         }
         self.respond(reply, result);
     }
