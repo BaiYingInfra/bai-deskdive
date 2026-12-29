@@ -395,8 +395,17 @@ pub async fn run(
                 }
                 let reconnect = text == "/reconnect";
                 let resume = text == "/resume";
+                let mute = text == "/mute";
+                let unmute = text == "/unmute";
+                let pause = text == "/pause";
                 let result = if reconnect {
                     control.reconnect_monitor().await
+                } else if mute {
+                    control.set_muted(true).await
+                } else if unmute {
+                    control.set_muted(false).await
+                } else if pause {
+                    control.pause().await
                 } else if resume && interactive {
                     control.resume_local().await
                 } else if resume {
@@ -409,7 +418,7 @@ pub async fn run(
                         if reconnect {
                             stderr.line("Physical input monitor reconnected. Press or move on desktop, then run /resume.");
                         } else {
-                            if !resume {
+                            if !resume && !mute && !unmute && !pause {
                                 pending = request.is_some() || matches!(control.status().await?.state, SessionState::Running | SessionState::Reviewing);
                             }
                             failed = false;
