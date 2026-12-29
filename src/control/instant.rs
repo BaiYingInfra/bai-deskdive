@@ -815,6 +815,13 @@ pub(super) fn control_label(text: &str) -> Option<&str> {
     Some(label)
 }
 
+// This application-specific shortcut is never a general key.
+pub(super) fn new_folder() -> Update {
+    Update::Ready(Action::Key {
+        chord: vec!["Ctrl".into(), "Shift".into(), "n".into()],
+    })
+}
+
 // All other instant keys are browser shortcuts and must re-check browser focus.
 pub(super) fn general_key(update: &Update) -> bool {
     let modifier = crate::desktop::BROWSER_SHORTCUTS.0;

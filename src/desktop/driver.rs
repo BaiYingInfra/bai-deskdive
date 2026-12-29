@@ -956,9 +956,7 @@ fn capture_frame(
     coverage(&after)?;
     let (active_window, identity, geometry) = foreground(after);
     if before != identity || before_geometry != geometry {
-        return Err(DesktopError::Unavailable(
-            "Foreground changed during capture".into(),
-        ));
+        return Err(DesktopError::Unavailable(super::FOREGROUND_CHANGED.into()));
     }
     if frame.dimensions() != output || monitors != driver.monitors()? {
         return Err(DesktopError::Backend("capture geometry".into()));

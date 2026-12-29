@@ -19,6 +19,7 @@ use gate::effect;
 pub(super) mod admission;
 pub(super) mod authority;
 mod dialogue;
+mod office;
 mod preview;
 mod symbol;
 use dialogue::{Destination, Dialogue, Microphone, ToolCall, TurnWork, next_work};
@@ -384,6 +385,11 @@ type MemoryReloadTask = (
 );
 
 enum Completion {
+    Office(
+        ProposalOrigin,
+        Option<Reply<()>>,
+        Result<(office::Plan, Update), ControlError>,
+    ),
     Prompt(
         ProposalOrigin,
         Option<Reply<()>>,
@@ -414,7 +420,8 @@ enum Completion {
 impl Completion {
     fn protected(&self) -> bool {
         let error = match self {
-            Self::Prompt(_, _, Err(error), _, _)
+            Self::Office(_, _, Err(error))
+            | Self::Prompt(_, _, Err(error), _, _)
             | Self::Admitted(_, _, Err(error))
             | Self::Submitted(_, _, Err(error))
             | Self::Observed(_, Err(error), _)
@@ -1918,6 +1925,27 @@ impl Owner {
                 self.finish_step(reply, Ok(result));
                 let _ = self.interrupt(Paused).await;
             }
+            Completion::Office(origin, reply, result) => {
+                if !self.permits(&origin) || self.turn.is_none() {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(ModelError::Cancelled.into()));
+                    }
+                    return;
+                }
+                match result {
+                    Ok((plan, update)) => {
+                        self.turn.as_mut().unwrap().office = Some(plan);
+                        self.submit_instant(update, reply).await;
+                    }
+                    Err(error) => {
+                        self.fail_task(&error, FailureDetail::from_control(&error))
+                            .await;
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err(error));
+                        }
+                    }
+                }
+            }
             Completion::Prompt(origin, reply, result, button, a11y) => {
                 if !self.permits(&origin) {
                     if let Some(reply) = reply {
@@ -2334,6 +2362,11 @@ impl Owner {
             desktop: self.desktop.clone(),
             overlay: self.overlay.clone(),
             capture_request: self.capture_request.clone(),
+            office_target: self
+                .turn
+                .as_ref()
+                .and_then(|t| t.office.as_ref())
+                .and_then(|plan| plan.target.clone()),
             capture_failed: Default::default(),
             client_frame: false,
             last: self.last.clone(),
@@ -2759,6 +2792,11 @@ impl Owner {
                     })
                     | ResultMsg::Block(BlockOutcome::Completed { .. }))
             ) && (self.instant_turn || reply.tool.is_some())
+                && !self
+                    .turn
+                    .as_ref()
+                    .and_then(|t| t.office.as_ref())
+                    .is_some_and(office::Plan::pending)
             {
                 crate::audio::earcon::play_if_enabled(
                     &self.audio,
@@ -2869,8 +2907,13 @@ impl Owner {
             .as_ref()
             .and_then(|t| t.next_button.as_ref())
             .map(|(_, next)| next.clone());
+        let office = self
+            .turn
+            .as_mut()
+            .and_then(|task| task.office.take())
+            .filter(office::Plan::pending);
         match instant::sequence_advance(
-            pending_next.is_some(),
+            pending_next.is_some() || office.is_some(),
             self.instant_turn,
             incomplete,
             self.config.single_click_per_turn,
@@ -2879,11 +2922,25 @@ impl Owner {
             matches!(result, Ok(ResultMsg::Executed { .. })),
         ) {
             instant::SequenceAdvance::Continue => {
+                if let Some(plan) = office {
+                    self.prepare_office(plan, reply.command_reply.take());
+                    return;
+                }
                 let input = BrainInput::Text(pending_next.unwrap_or_default());
                 self.prepare_brain(input, reply.command_reply.take());
                 return;
             }
             instant::SequenceAdvance::Stop => {
+                if office.is_some() {
+                    let stopped = match result {
+                        Ok(ResultMsg::Executed { .. }) => Err(ControlError::InvalidRequest(
+                            "Office sequence interrupted before completion".into(),
+                        )),
+                        other => other,
+                    };
+                    self.respond(reply, stopped);
+                    return;
+                }
                 if let Some(task) = self.turn.as_mut() {
                     task.next_button = None;
                 }
@@ -3124,6 +3181,14 @@ impl Owner {
             task.response.observing = true;
         }
         let instant = self.instant_turn;
+        // A delivered intermediate key only permits another observation. The
+        // final key still carries the usual unverified delivery receipt.
+        let observing_next = instant
+            && self
+                .turn
+                .as_ref()
+                .and_then(|t| t.office.as_ref())
+                .is_some_and(office::Plan::pending);
         let keyboard = matches!(update, Update::Ready(Action::Key { .. } | Action::Text(_)));
         let scope = self.workflow();
         let wants_image = self
@@ -3296,7 +3361,9 @@ impl Owner {
             .await;
             // Include shortcuts that deliberately skip post-action capture.
             let result = match result {
-                Ok(ResultMsg::Executed { receipt, .. }) if keyboard && fixed.is_none() => {
+                Ok(ResultMsg::Executed { receipt, .. })
+                    if keyboard && fixed.is_none() && !observing_next =>
+                {
                     Ok(ResultMsg::AppliedUnverified {
                         receipt,
                         reason: KEY_DELIVERED.into(),

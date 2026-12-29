@@ -63,7 +63,7 @@ fn prop_spoken_control_recognizes_zh_en_stop_and_cancel() {
     }
 }
 
-async fn resolve_app_or_window(
+pub(in crate::control::owner) async fn resolve_app_or_window(
     work: &Work,
     intent: instant::AppOrWindowIntent,
     exact_title: bool,
@@ -430,7 +430,17 @@ impl Owner {
         self.begin_turn();
         // A local dictation contributes its typed action outcome only. The
         // objective is shared with live exchanges and later conversation.
-        let private = self.config.aliases.matches(&text)
+        let office = if instant.is_none()
+            && origin.can_remember()
+            && !self.config.single_click_per_turn
+            && office::available()
+        {
+            office::Plan::parse(&text).filter(|_| self.button_reader().is_some())
+        } else {
+            None
+        };
+        let private = office.is_some()
+            || self.config.aliases.matches(&text)
             || matches!(instant, Some(Update::Ready(Action::Text(_))));
         if !private && let Err(error) = self.context.try_set_objective(self.turn_id, text.clone()) {
             self.speech = mic;
@@ -451,6 +461,10 @@ impl Owner {
         self.speech = mic;
         if self.speech.is_none() {
             self.listen();
+        }
+        if let Some(plan) = office {
+            self.prepare_office(plan, reply);
+            return;
         }
         let Some(update) = instant else {
             self.prepare_brain(BrainInput::Text(text), reply);

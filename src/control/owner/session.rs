@@ -155,6 +155,7 @@ impl ButtonWindow {
 
 pub(super) struct Task {
     pub(super) failed_actions: FailedActions,
+    pub(super) office: Option<office::Plan>,
     pub(super) next_button: Option<(ButtonWindow, String)>,
     pub(super) click: ClickBudget,
     admission: AdmissionStamp,
@@ -1342,7 +1343,7 @@ impl Owner {
                 reply.inline = None;
                 self.finish_step(reply, Err(interrupted));
             }
-            Completion::Prompt(_, reply, _, _, _) => {
+            Completion::Office(_, reply, _) | Completion::Prompt(_, reply, _, _, _) => {
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(interrupted));
                 }
@@ -1417,6 +1418,7 @@ impl Owner {
             self.turn = Some(Task {
                 click: ClickBudget::default(),
                 failed_actions: Default::default(),
+                office: None,
                 next_button: None,
                 admission: self.admission,
                 deadline: deadlines.task_end,

@@ -1,5 +1,6 @@
 //! Linux X11 backend. The capture connection never selects global events.
 //! Each event subscriber has its own XI2 connection and lifetime.
+pub(crate) mod clipboard;
 
 mod capture;
 mod events;

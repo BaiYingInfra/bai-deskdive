@@ -950,6 +950,8 @@ pub struct Receipt {
     pub completed_at: Instant,
 }
 
+pub(crate) const FOREGROUND_CHANGED: &str = "Foreground changed during capture";
+
 #[derive(Debug, Error)]
 pub enum DesktopError {
     #[error("Desktop unavailable: {0}")]

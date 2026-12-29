@@ -67,6 +67,7 @@ pub(super) struct Work {
     pub location: Option<Location>,
     pub overlay: Arc<dyn Overlay>,
     pub capture_request: CaptureRequest,
+    pub office_target: Option<crate::desktop::WindowIdentity>,
     pub capture_failed: std::sync::atomic::AtomicBool,
     /// Client captures return to their own slot and never become Brain feedback.
     pub client_frame: bool,
@@ -988,7 +989,16 @@ impl Work {
             } else {
                 self.capture(self.capture_request.clone()).await?
             };
-            if !instant::general_key(&update) && !instant::is_browser(fresh.active_window.as_ref())
+            let folder = self.office_target.as_ref().is_some_and(|target| {
+                target
+                    .app
+                    .as_deref()
+                    .is_some_and(|app| app.eq_ignore_ascii_case("thunar"))
+                    && update == instant::new_folder()
+            });
+            if !folder
+                && !instant::general_key(&update)
+                && !instant::is_browser(fresh.active_window.as_ref())
             {
                 return Ok(ResultMsg::Failed(
                     "Focused window is no longer a browser".into(),
@@ -998,6 +1008,13 @@ impl Work {
         } else {
             self.before().await?
         };
+        if let Some(target) = &self.office_target
+            && self.desktop.window_identity(&before).as_ref() != Some(target)
+        {
+            return Ok(ResultMsg::Failed(
+                "Office window changed before dispatch".into(),
+            ));
+        }
         let mut id = before.observation_id;
         let started_at = Instant::now();
         let mut predicate = None;
