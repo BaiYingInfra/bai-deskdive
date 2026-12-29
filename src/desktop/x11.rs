@@ -484,7 +484,9 @@ struct WindowQuery<'a> {
 }
 
 #[cfg(any(feature = "tray", feature = "wayland"))]
-pub(super) async fn foreground(excluded_apps: &[String]) -> Option<(WindowIdentity, Rect)> {
+pub(super) async fn foreground(
+    excluded_apps: &[String],
+) -> Option<(WindowIdentity, windows::WindowFrameBounds)> {
     let apps = excluded_apps.to_vec();
     tokio::task::spawn_blocking(move || {
         let (conn, screen) = session::connect_x11().ok()?;
@@ -511,7 +513,13 @@ pub(super) async fn foreground(excluded_apps: &[String]) -> Option<(WindowIdenti
         {
             return None;
         }
-        Some((identity, info.bounds?))
+        let client = info.bounds?;
+        let net_frame = windows.frame_extents(id, b"_NET_FRAME_EXTENTS");
+        let gtk_frame = windows.frame_extents(id, b"_GTK_FRAME_EXTENTS");
+        Some((
+            identity,
+            windows::WindowFrameBounds::from_extents(client, net_frame, gtk_frame),
+        ))
     })
     .await
     .ok()?
@@ -535,8 +543,8 @@ pub(super) async fn check_background_windows(
         };
         let mut matched = vec![false; bounds.len()];
         for id in windows.client_list().ok()?? {
-            let rect = windows.window_bounds(id).ok()?;
-            let Some(index) = bounds.iter().position(|b| *b == rect) else {
+            let frame = windows.window_frame_bounds(id).ok()?;
+            let Some(index) = bounds.iter().position(|b| frame.matches(*b)) else {
                 continue;
             };
             if windows.client_identity(id, None).process_id? != pid {

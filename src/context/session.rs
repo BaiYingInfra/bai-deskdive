@@ -368,8 +368,15 @@ impl SessionContext {
             && app_id.is_some()
         {
             *source = observation;
+            let mut changed = false;
             if fact.fresh != fresh {
                 fact.fresh = fresh;
+                changed = true;
+            }
+            if fact.a11y_controls.take().is_some() {
+                changed = true;
+            }
+            if changed {
                 self.context_revision += 1;
             }
             return;
@@ -381,9 +388,27 @@ impl SessionContext {
                 app_id: app_id.map(str::to_owned),
                 fresh,
                 latest_outcome: None,
+                a11y_controls: None,
             },
         ));
         self.context_revision += 1;
+    }
+
+    pub(crate) fn set_screen_a11y_controls(
+        &mut self,
+        observation_id: u64,
+        controls: Option<String>,
+    ) {
+        if !self.privacy().current() {
+            return;
+        }
+        if let Some((source, fact)) = &mut self.working.screen_truth
+            && source.observation_id.get() == observation_id
+            && fact.a11y_controls != controls
+        {
+            fact.a11y_controls = controls;
+            self.context_revision += 1;
+        }
     }
 
     pub(crate) fn clear_screen(&mut self) {

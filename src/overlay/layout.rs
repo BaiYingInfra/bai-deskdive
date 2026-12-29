@@ -297,6 +297,63 @@ impl PillLayout {
         self.bounds.y = host.y.saturating_add_unsigned(top);
     }
 
+    /// Shift the HUD pill clear of an automated click/target point while staying
+    /// strictly inside `self.host`. Returns `true` when the pill moved.
+    pub(super) fn dodge_target(&mut self, (tx, ty): (i32, i32)) -> bool {
+        let pad = (14. * self.scale).round() as i32;
+        let b = self.bounds;
+        let expanded = Rect {
+            x: b.x.saturating_sub(pad),
+            y: b.y.saturating_sub(pad),
+            width: b.width.saturating_add_signed(pad * 2),
+            height: b.height.saturating_add_signed(pad * 2),
+        };
+        if !expanded.contains(tx, ty) {
+            return false;
+        }
+        let host = self.host;
+        let max_x = host.x.saturating_add_unsigned(host.width.saturating_sub(b.width));
+        let max_y = host.y.saturating_add_unsigned(host.height.saturating_sub(b.height));
+        let host_mid_x = host.x + (host.width as i32) / 2;
+        let right_x = tx.saturating_add(pad).clamp(host.x, max_x);
+        let left_x = tx
+            .saturating_sub(pad)
+            .saturating_sub_unsigned(b.width)
+            .clamp(host.x, max_x);
+        let clears_x = |cand_x: i32| {
+            let right = cand_x.saturating_add_unsigned(b.width);
+            tx < cand_x.saturating_sub(pad) || tx >= right.saturating_add(pad)
+        };
+        let preferred = if tx <= host_mid_x {
+            [right_x, left_x]
+        } else {
+            [left_x, right_x]
+        };
+        for cand_x in preferred {
+            if clears_x(cand_x) {
+                self.bounds.x = cand_x;
+                return self.bounds.x != b.x;
+            }
+        }
+        // Fallback to vertical shift when the display is too narrow horizontally.
+        let below_y = ty.saturating_add(pad).clamp(host.y, max_y);
+        let above_y = ty
+            .saturating_sub(pad)
+            .saturating_sub_unsigned(b.height)
+            .clamp(host.y, max_y);
+        let clears_y = |cand_y: i32| {
+            let bottom = cand_y.saturating_add_unsigned(b.height);
+            ty < cand_y.saturating_sub(pad) || ty >= bottom.saturating_add(pad)
+        };
+        for cand_y in [below_y, above_y] {
+            if clears_y(cand_y) {
+                self.bounds.y = cand_y;
+                return self.bounds.y != b.y;
+            }
+        }
+        false
+    }
+
     /// Grow into the usable space to the left of Stop. Translate the local
     /// controls by exactly the same physical pixels, even at fractional DPI.
     pub(super) fn speech_width(&mut self, fraction: f32) -> bool {
@@ -706,5 +763,36 @@ mod tests {
         assert!(b.x >= host.x && b.x + b.width as i32 <= host.x + host.width as i32);
         assert!(b.y >= layout.bounds.y + layout.bounds.height as i32);
         assert!(b.y + b.height as i32 <= host.y + host.height as i32);
+    }
+
+    #[test]
+    fn prop_hud_dodge_clears_target_and_stays_in_host() {
+        let host = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let s = Scene {
+            pill: PillState::Running,
+            bounds: host,
+            ..scene()
+        };
+        let mut layout = PillLayout::new(&s, host);
+        let orig = layout.bounds;
+        // Far point does not move the pill.
+        assert!(!layout.dodge_target((100, 900)));
+        assert_eq!(layout.bounds, orig);
+        // Point inside the pill center forces a clean dodge inside host bounds.
+        let hit = (
+            orig.x + orig.width as i32 / 2,
+            orig.y + orig.height as i32 / 2,
+        );
+        assert!(layout.dodge_target(hit));
+        assert!(!layout.bounds.contains(hit.0, hit.1));
+        assert!(layout.bounds.x >= host.x);
+        assert!(layout.bounds.x + layout.bounds.width as i32 <= host.x + host.width as i32);
+        assert!(layout.bounds.y >= host.y);
+        assert!(layout.bounds.y + layout.bounds.height as i32 <= host.y + host.height as i32);
     }
 }

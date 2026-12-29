@@ -12,6 +12,7 @@ pub(super) struct Preview {
     tree: SemanticSnapshot,
 }
 
+#[derive(Clone)]
 pub(super) struct Reader {
     provider: Arc<SemanticCoordinator>,
     binding: SurfaceBinding,
@@ -228,6 +229,121 @@ fn grid_button(tree: &SemanticSnapshot, label: &str) -> Option<Rect> {
     rows.get(r)?.get(index)?.bounds
 }
 
+fn is_interactive_role(role: &str) -> bool {
+    matches!(
+        role,
+        "push button"
+            | "button"
+            | "toggle button"
+            | "menu item"
+            | "page tab"
+            | "link"
+            | "check box"
+            | "radio button"
+            | "list item"
+            | "tree item"
+    )
+}
+
+fn short_role(role: &str) -> Option<&'static str> {
+    Some(match role {
+        "push button" | "button" | "toggle button" => "btn",
+        "menu item" => "menu",
+        "page tab" => "tab",
+        "link" => "link",
+        "text" | "entry" | "search box" => "input",
+        "combo box" => "combo",
+        "check box" => "check",
+        "radio button" => "radio",
+        "list item" | "tree item" => "item",
+        _ => return None,
+    })
+}
+
+fn unique_interactive_control(tree: &SemanticSnapshot, label: &str) -> Option<Rect> {
+    if tree.truncated {
+        return None;
+    }
+    let allowed = tree.unprotected_ids();
+    let mut matches = tree.nodes.iter().filter(|n| {
+        is_interactive_role(n.role.as_str())
+            && n.name
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(label))
+    });
+    let node = matches.next()?;
+    if matches.next().is_some() || !allowed.contains(&node.id) {
+        return None;
+    }
+    let b = node.bounds?;
+    (b.width > 0 && b.height > 0).then_some(b)
+}
+
+/// Compact active-window A11y digest with normalized `[x, y]` centers for VLM
+/// grounding. Only includes unprotected visible interactive controls.
+pub(super) fn format_a11y_controls(tree: &SemanticSnapshot, frame: &Observation) -> Option<String> {
+    const MAX_CONTROLS: usize = 36;
+    const MAX_BYTES: usize = 1100;
+    let window = frame.active_window.as_ref()?;
+    if window.id.is_empty() || window.id != tree.window.id {
+        return None;
+    }
+    let allowed = tree.unprotected_ids();
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut seen: Vec<(&'static str, String, i32, i32)> = Vec::new();
+    for node in &tree.nodes {
+        if count >= MAX_CONTROLS || out.len() >= MAX_BYTES {
+            break;
+        }
+        if !allowed.contains(&node.id) {
+            continue;
+        }
+        let Some(role) = short_role(node.role.as_str()) else {
+            continue;
+        };
+        let Some(bounds) = node.bounds else {
+            continue;
+        };
+        if bounds.width < 4 || bounds.height < 4 {
+            continue;
+        }
+        let Some(raw_name) = node.name.as_deref() else {
+            continue;
+        };
+        let clean: String = raw_name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() && *c != '"')
+            .take(32)
+            .collect();
+        if clean.is_empty() {
+            continue;
+        }
+        let Ok(center) = crate::models::motor::center(bounds, frame.bounds) else {
+            continue;
+        };
+        let qx = (center.x * 100.0).round() as i32;
+        let qy = (center.y * 100.0).round() as i32;
+        if seen
+            .iter()
+            .any(|(r, n, x, y)| *r == role && *n == clean && *x == qx && *y == qy)
+        {
+            continue;
+        }
+        let entry = format!("{role}:\"{clean}\"@({:.3},{:.3})", center.x, center.y);
+        let sep = if out.is_empty() { "" } else { "; " };
+        if out.len() + sep.len() + entry.len() > MAX_BYTES {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(&entry);
+        seen.push((role, clean, qx, qy));
+        count += 1;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn locate(tree: &SemanticSnapshot, label: &str) -> Option<Rect> {
     if spatial(label) && named_buttons(tree, label).next().is_none() {
         grid_button(tree, label)
@@ -250,6 +366,45 @@ impl Reader {
             .ok()
             .flatten()
     }
+    pub(super) async fn resolve_control(
+        &self,
+        label: &str,
+        frame: &Observation,
+        early: Option<Preview>,
+        live: SemanticSnapshot,
+    ) -> Option<Update> {
+        let window = frame.active_window.as_ref()?;
+        if live.window.id != window.id || live.window.id.is_empty() {
+            return None;
+        }
+        let bounds = unique_interactive_control(&live, label)?;
+        crate::models::motor::center(bounds, window.bounds?).ok()?;
+        let point = crate::models::motor::center(bounds, frame.bounds).ok()?;
+        let other = match early {
+            Some(p)
+                if p.captured_at.elapsed() < Duration::from_secs(5)
+                    && p.tree.window == live.window
+                    && p.tree.topology_revision == live.topology_revision
+                    && p.frame_hash == xxh3_64(frame.frame.as_raw()) =>
+            {
+                p.tree
+            }
+            _ => self.snapshot().await?,
+        };
+        if other.window != live.window
+            || other.topology_revision != live.topology_revision
+            || unique_interactive_control(&other, label) != Some(bounds)
+        {
+            return None;
+        }
+        tracing::info!(target:"deskdive::control","semantic_control_matched");
+        Some(Update::Ready(Action::Click {
+            target: Target::Point(point),
+            button: crate::desktop::MouseButton::Left,
+            count: 1,
+        }))
+    }
+
     pub(super) async fn resolve(
         &self,
         label: &str,
@@ -429,4 +584,123 @@ fn prop_grid_is_order_independent_and_fails_closed() {
         sample.nodes[1].bounds = sample.nodes[2].bounds;
         assert!(locate(&sample, "右下角的").is_none());
     }
+}
+
+#[test]
+fn prop_interactive_control_requires_unique_unprotected_match() {
+    use semantic::SemanticNode;
+    let b = Rect {
+        x: 100,
+        y: 200,
+        width: 80,
+        height: 30,
+    };
+    let make = |nodes: Vec<SemanticNode>, truncated: bool| SemanticSnapshot {
+        binding: SurfaceBindingRef {
+            surface_id: 1,
+            binding_generation: 1,
+        },
+        sampled_mono_us: 1,
+        topology_revision: 1,
+        window: WindowIdentity {
+            id: "42".into(),
+            app: Some("wechat".into()),
+            process_id: None,
+            lifetime: None,
+        },
+        truncated,
+        nodes,
+    };
+    let send = SemanticNode {
+        id: 1,
+        parent: None,
+        role: "menu item".into(),
+        name: Some("发送".into()),
+        protected: false,
+        bounds: Some(b),
+    };
+    assert_eq!(unique_interactive_control(&make(vec![send.clone()], false), "发送"), Some(b));
+    assert_eq!(unique_interactive_control(&make(vec![send.clone()], true), "发送"), None);
+    let mut protected = send.clone();
+    protected.protected = true;
+    assert_eq!(unique_interactive_control(&make(vec![protected], false), "发送"), None);
+    let mut dup = send.clone();
+    dup.id = 2;
+    assert_eq!(unique_interactive_control(&make(vec![send, dup], false), "发送"), None);
+}
+
+#[test]
+fn prop_a11y_digest_excludes_protected_and_normalizes_coords() {
+    use semantic::SemanticNode;
+    let frame = Observation {
+        observation_id: 7,
+        captured_at: Instant::now(),
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 500,
+        },
+        frame: Arc::new(image::RgbaImage::new(1000, 500)),
+        active_window: Some(crate::desktop::WindowInfo {
+            id: "42".into(),
+            title: "WeChat".into(),
+            app: Some("wechat".into()),
+            editable: None,
+            bounds: Some(Rect {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 500,
+            }),
+        }),
+        pointer: None,
+        monitors: Vec::new(),
+    };
+    let tree = SemanticSnapshot {
+        binding: SurfaceBindingRef {
+            surface_id: 1,
+            binding_generation: 1,
+        },
+        sampled_mono_us: 1,
+        topology_revision: 1,
+        window: WindowIdentity {
+            id: "42".into(),
+            app: Some("wechat".into()),
+            process_id: None,
+            lifetime: None,
+        },
+        truncated: false,
+        nodes: vec![
+            SemanticNode {
+                id: 1,
+                parent: None,
+                role: "push button".into(),
+                name: Some("发送".into()),
+                protected: false,
+                bounds: Some(Rect {
+                    x: 450,
+                    y: 225,
+                    width: 100,
+                    height: 50,
+                }),
+            },
+            SemanticNode {
+                id: 2,
+                parent: None,
+                role: "entry".into(),
+                name: Some("密码".into()),
+                protected: true,
+                bounds: Some(Rect {
+                    x: 100,
+                    y: 100,
+                    width: 200,
+                    height: 30,
+                }),
+            },
+        ],
+    };
+    let digest = format_a11y_controls(&tree, &frame).unwrap();
+    assert!(digest.contains("btn:\"发送\"@(0.500,0.500)"), "{digest}");
+    assert!(!digest.contains("密码"), "protected nodes must never leak: {digest}");
 }

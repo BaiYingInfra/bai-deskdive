@@ -42,6 +42,7 @@ pub struct ScreenTruthFact {
     pub app_id: Option<String>,
     pub fresh: bool,
     pub latest_outcome: Option<TaskOutcome>,
+    pub a11y_controls: Option<String>,
 }
 
 /// Refresh independently of the immutable prefix for a warm exchange.

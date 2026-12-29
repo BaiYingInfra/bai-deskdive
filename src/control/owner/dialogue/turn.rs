@@ -5,6 +5,145 @@ use crate::context::replay::{
     OBJECTIVE_BYTES as MAX_OBJECTIVE_BYTES, OVERFLOW as OBJECTIVE_OVERFLOW,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpokenControlKind {
+    Stop,
+    Cancel,
+}
+
+fn classify_spoken_control(text: &str) -> Option<SpokenControlKind> {
+    match text
+        .trim()
+        .trim_end_matches(['.', '!', '。', '！'])
+        .to_lowercase()
+        .as_str()
+    {
+        "stop"
+        | "emergency stop"
+        | "halt"
+        | "停止"
+        | "停"
+        | "停下"
+        | "停一下"
+        | "住手"
+        | "别动"
+        | "停止操作"
+        | "别操作了"
+        | "立刻停止"
+        | "стоп"
+        | "остановись"
+        | "экстренная остановка" => Some(SpokenControlKind::Stop),
+        "cancel"
+        | "abort"
+        | "never mind"
+        | "nevermind"
+        | "取消"
+        | "取消操作"
+        | "不要了"
+        | "算了"
+        | "别做了"
+        | "放弃"
+        | "отмена"
+        | "отмени"
+        | "отменить" => Some(SpokenControlKind::Cancel),
+        _ => None,
+    }
+}
+
+#[test]
+fn prop_spoken_control_recognizes_zh_en_stop_and_cancel() {
+    for phrase in ["stop", "停", "停下！", "住手。", "别动", "停止操作", "立刻停止"] {
+        assert_eq!(classify_spoken_control(phrase), Some(SpokenControlKind::Stop), "{phrase}");
+    }
+    for phrase in ["cancel", "取消", "取消操作。", "不要了", "算了", "别做了"] {
+        assert_eq!(classify_spoken_control(phrase), Some(SpokenControlKind::Cancel), "{phrase}");
+    }
+    for phrase in ["打开微信", "点击停止按钮", "输入取消两个字", "不要打开微信"] {
+        assert_eq!(classify_spoken_control(phrase), None, "{phrase}");
+    }
+}
+
+async fn resolve_app_or_window(
+    work: &Work,
+    intent: instant::AppOrWindowIntent,
+) -> Result<Option<Update>, ControlError> {
+    use crate::desktop::{FocusMatch, focus::pick_focus_window};
+    let (focus_only, raw_target) = match intent {
+        instant::AppOrWindowIntent::FocusWindow(t) => (true, t),
+        instant::AppOrWindowIntent::OpenApp(t) => (false, t),
+    };
+    let candidates = instant::app_candidates(&raw_target);
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    match work.wait(work.desktop.list_windows()).await {
+        Ok(Some(windows)) => {
+            for cand in &candidates {
+                if let FocusMatch::Unique(chosen) = pick_focus_window(&windows, cand) {
+                    return Ok(Some(Update::SemanticAction {
+                        intent: "focus_window".into(),
+                        target: chosen.id.clone(),
+                        expected_effect: "Focus window".into(),
+                    }));
+                }
+            }
+            if focus_only {
+                return Ok(None);
+            }
+        }
+        Ok(None) => {
+            if focus_only {
+                return Ok(None);
+            }
+        }
+        Err(error) => {
+            if work.ctx.cancellation_token.is_cancelled() {
+                return Err(error);
+            }
+            if focus_only {
+                return Ok(None);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for cand in &candidates {
+            match work
+                .wait(crate::desktop::xdg::resolve_launch_target(cand.clone()))
+                .await
+            {
+                Ok(Some(desktop_id)) => {
+                    return Ok(Some(Update::SemanticAction {
+                        intent: "launch_app".into(),
+                        target: desktop_id,
+                        expected_effect: "Launch application".into(),
+                    }));
+                }
+                Ok(None) => {}
+                Err(error) if work.ctx.cancellation_token.is_cancelled() => return Err(error),
+                Err(_) => {}
+            }
+        }
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        for cand in &candidates {
+            match crate::control::native::resolve_launch(work, cand).await {
+                Ok(identity) => {
+                    return Ok(Some(Update::SemanticAction {
+                        intent: "launch_app".into(),
+                        target: identity,
+                        expected_effect: "Launch application".into(),
+                    }));
+                }
+                Err(error) if work.ctx.cancellation_token.is_cancelled() => return Err(error),
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(None)
+}
+
 impl Owner {
     pub(in crate::control::owner) fn has_work(&self) -> bool {
         self.dialogue.is_some()
@@ -105,10 +244,18 @@ impl Owner {
             }));
             return;
         } else {
+            let recent_scroll = self
+                .last_scroll
+                .filter(|(at, _)| at.elapsed() <= Duration::from_secs(15))
+                .map(|(_, delta)| delta);
             self.desktop
                 .capabilities()
                 .capture
-                .then(|| instant::parse(&text))
+                .then(|| {
+                    instant::parse(&text).or_else(|| {
+                        recent_scroll.and_then(|delta| instant::scroll_followup(&text, delta))
+                    })
+                })
                 .flatten()
         };
         self.admit_command(origin, text, reply, instant).await;
@@ -359,6 +506,7 @@ impl Owner {
             .and_then(|mut rx| rx.try_recv().ok());
         let continuation = self.turn.as_mut().and_then(|task| task.next_button.take());
         let multi = !self.config.single_click_per_turn;
+        let reader = self.button_reader();
         let lookup = match &input {
             BrainInput::Text(text) => instant::button_label(&text.to_ascii_lowercase())
                 .or_else(|| {
@@ -368,11 +516,41 @@ impl Owner {
                         None
                     }
                 })
-                .and_then(|label| Some((self.button_reader()?, label.to_owned()))),
+                .and_then(|label| Some((reader.clone()?, label.to_owned()))),
             _ => None,
         };
+        let control_lookup = if lookup.is_none() && continuation.is_none() {
+            match &input {
+                BrainInput::Text(text) => instant::control_label(text)
+                    .and_then(|label| Some((reader.clone()?, label.to_owned()))),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let can_fast_app = continuation.is_none()
+            && lookup.is_none()
+            && control_lookup.is_none()
+            && self.binding.kind == SurfaceKind::Native
+            && self.config.task_kind == TaskKind::Run
+            && !self.protected_input
+            && self.desktop.capabilities().capture
+            && self.desktop.capabilities().input_injection
+            && !self
+                .desktop
+                .capabilities()
+                .intervention
+                .is_some_and(|i| i.source == crate::desktop::InterventionSource::Fake);
+        let app_intent = match &input {
+            BrainInput::Text(text) if can_fast_app => instant::parse_app_or_window_intent(text, None),
+            _ => None,
+        };
+        let passive_a11y = (lookup.is_none() && control_lookup.is_none() && continuation.is_none())
+            .then_some(reader)
+            .flatten();
         self.job = Some(Box::pin(async move {
             let mut button = None;
+            let mut a11y = None;
             let result = async {
                 work.wait(work.overlay.present_hud(scene, context)).await?;
                 cues.send(HudCueKind::Phase(HudPhase::Thinking));
@@ -383,11 +561,80 @@ impl Owner {
                         if work.desktop.window_identity(&frame).as_ref() == Some(&tree.window)
                             && continuation.as_ref().is_none_or(|(w, _)| *w == tree.window)
                         {
+                            a11y = preview::format_a11y_controls(&tree, &frame);
                             button = reader.resolve(&label, &frame, early, tree).await?;
                         }
                     }
+                } else if let Some((reader, label)) = control_lookup {
+                    let (frame, tree) = tokio::join!(work.capture(request), reader.snapshot());
+                    let frame = frame?;
+                    if let Some(tree) = tree {
+                        a11y = preview::format_a11y_controls(&tree, &frame);
+                        if work.desktop.window_identity(&frame).as_ref() == Some(&tree.window) {
+                            button = reader.resolve_control(&label, &frame, early, tree).await;
+                        }
+                    }
+                } else if let Some(intent) = app_intent {
+                    let needs_active = instant::needs_active_window_for_app_intent(&intent);
+                    let mut captured = None;
+                    let allow = if needs_active {
+                        let frame = work.capture(request.clone()).await?;
+                        let ok = !instant::is_browser(frame.active_window.as_ref());
+                        captured = Some(frame);
+                        ok
+                    } else {
+                        true
+                    };
+                    if allow {
+                        button = resolve_app_or_window(&work, intent).await?;
+                    }
+                    if button.is_none() {
+                        if let Some(frame) = captured {
+                            if let Some(reader) = passive_a11y
+                                && let Ok(Some(tree)) = tokio::time::timeout(
+                                    Duration::from_millis(120),
+                                    reader.snapshot(),
+                                )
+                                .await
+                            {
+                                a11y = preview::format_a11y_controls(&tree, &frame);
+                            }
+                        } else if work.desktop.capabilities().capture {
+                            let (frame, tree) = match passive_a11y {
+                                Some(reader) => {
+                                    let (f, t) = tokio::join!(
+                                        work.capture(request),
+                                        tokio::time::timeout(
+                                            Duration::from_millis(120),
+                                            reader.snapshot(),
+                                        ),
+                                    );
+                                    (f?, t.ok().flatten())
+                                }
+                                None => (work.capture(request).await?, None),
+                            };
+                            if let Some(tree) = tree {
+                                a11y = preview::format_a11y_controls(&tree, &frame);
+                            }
+                        }
+                    }
                 } else if work.desktop.capabilities().capture {
-                    work.capture(request).await?;
+                    let (frame, tree) = match passive_a11y {
+                        Some(reader) => {
+                            let (f, t) = tokio::join!(
+                                work.capture(request),
+                                tokio::time::timeout(
+                                    Duration::from_millis(120),
+                                    reader.snapshot(),
+                                ),
+                            );
+                            (f?, t.ok().flatten())
+                        }
+                        None => (work.capture(request).await?, None),
+                    };
+                    if let Some(tree) = tree {
+                        a11y = preview::format_a11y_controls(&tree, &frame);
+                    }
                 }
                 if continuation.is_some() && button.is_none() {
                     return Err(ControlError::InvalidRequest(
@@ -397,7 +644,7 @@ impl Owner {
                 Ok(input)
             }
             .await;
-            (work, Completion::Prompt(origin, reply, result, button))
+            (work, Completion::Prompt(origin, reply, result, button, a11y))
         }));
     }
 
@@ -688,16 +935,21 @@ impl Owner {
             self.external_result(result, reply.inline.map(|image| *image));
             return;
         }
+        let mut recovery_hint = None;
         if reply.tool.is_some()
             && let Some(task) = &mut self.turn
         {
-            task.failed_actions.finish(matches!(
+            let failed = matches!(
                 &result,
                 Err(_)
                     | Ok(ResultMsg::Failed(_)
                         | ResultMsg::Nack { .. }
                         | ResultMsg::Block(BlockOutcome::Aborted { .. }))
-            ));
+            );
+            task.failed_actions.finish(failed);
+            if failed {
+                recovery_hint = task.failed_actions.recovery_hint();
+            }
         }
         if !reply.local() && (self.instant_turn || reply.tool.is_some()) {
             match &result {
@@ -738,12 +990,21 @@ impl Owner {
             && brain.connected()
         {
             // Even refusal must not implicitly upload the clean source or a local error.
-            let result = match &result {
+            let mut result = match &result {
                 Ok(msg @ ResultMsg::StillExported { .. }) => msg.clone(),
                 _ if reply.still => ResultMsg::Failed(STILL_EXPORT_UNAVAILABLE.into()),
                 Ok(msg) => msg.clone(),
                 Err(error) => ResultMsg::Failed(error.to_string()),
             };
+            if let Some(hint) = recovery_hint {
+                match &mut result {
+                    ResultMsg::Failed(reason) if !reason.contains(hint) => reason.push_str(hint),
+                    ResultMsg::Nack { reason, .. } if !reason.contains(hint) => {
+                        reason.push_str(hint)
+                    }
+                    _ => {}
+                }
+            }
             let frame = self.last.as_ref().filter(|_| {
                 !reply.still
                     && !reply.discovery
@@ -1856,29 +2117,30 @@ impl Owner {
     }
 
     async fn spoken_control(&mut self, text: &str) -> bool {
-        match addressed(&self.config, text)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(text)
-            .trim()
-            .trim_end_matches(['.', '!', '。', '！'])
-            .to_lowercase()
-            .as_str()
-        {
-            "stop"
-            | "emergency stop"
-            | "停止"
-            | "停"
-            | "стоп"
-            | "остановись"
-            | "экстренная остановка" => {
+        match classify_spoken_control(
+            addressed(&self.config, text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(text),
+        ) {
+            Some(SpokenControlKind::Stop) => {
+                crate::audio::earcon::play_if_enabled(
+                    &self.audio,
+                    self.muted,
+                    crate::audio::earcon::Earcon::Stop,
+                );
                 let _ = self.interrupt(Terminated).await;
                 true
             }
-            "cancel" | "取消" | "отмена" | "отмени" | "отменить" => {
+            Some(SpokenControlKind::Cancel) => {
+                crate::audio::earcon::play_if_enabled(
+                    &self.audio,
+                    self.muted,
+                    crate::audio::earcon::Earcon::Stop,
+                );
                 let _ = self.end_task().await;
                 true
             }
-            _ => false,
+            None => false,
         }
     }
 
@@ -1936,12 +2198,17 @@ impl Owner {
                     self.barge_in(text).await;
                     return;
                 }
+                let has_scroll_followup = self
+                    .last_scroll
+                    .filter(|(at, _)| at.elapsed() <= Duration::from_secs(15))
+                    .is_some_and(|(_, delta)| instant::scroll_followup(&text, delta).is_some());
                 if alias
                     || self.shell_selected()
                     || brain::is_disabled(&self.models.brain)
                     || self.status.state == Running
                     || self.job.is_some()
-                    || (self.desktop.capabilities().capture && instant::parse(&text).is_some())
+                    || (self.desktop.capabilities().capture
+                        && (instant::parse(&text).is_some() || has_scroll_followup))
                 {
                     self.route_command(CommandOrigin::CommittedSpeech, text, None, positive)
                         .await;
@@ -1962,6 +2229,11 @@ impl Owner {
                 if let Some(spoken) = spoken {
                     self.voice(|g, r| crate::overlay::VoiceLine::final_command(g, r, &spoken));
                 }
+                crate::audio::earcon::play_if_enabled(
+                    &self.audio,
+                    self.muted,
+                    crate::audio::earcon::Earcon::Ack,
+                );
                 return;
             }
         };

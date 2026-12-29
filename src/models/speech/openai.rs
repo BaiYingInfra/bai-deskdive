@@ -286,6 +286,110 @@ impl VoiceGate {
     }
 }
 
+/// Strip model metadata tags (`<asr_text>`, `<|zh|>`, etc.), non-speech audio
+/// markers (`[BLANK_AUDIO]`, `(laughter)`), and known whisper/ASR silence
+/// hallucinations without altering real commands or numeric brackets.
+fn clean_transcript(raw: &str) -> String {
+    let mut s = raw.to_owned();
+    // Strip SenseVoice / Qwen3-ASR angle-pipe tags `<|...|>` and `<asr_text>` tags.
+    while let Some(start) = s.find("<|") {
+        if let Some(rel_end) = s[start + 2..].find("|>") {
+            s.replace_range(start..start + 2 + rel_end + 2, "");
+        } else {
+            break;
+        }
+    }
+    for tag in ["<asr_text>", "</asr_text>", "<|endoftext|>"] {
+        if s.contains(tag) {
+            s = s.replace(tag, "");
+        }
+    }
+    for marker in [
+        "[BLANK_AUDIO]",
+        "[blank_audio]",
+        "[MUSIC]",
+        "[music]",
+        "[SILENCE]",
+        "[silence]",
+        "[NOISE]",
+        "[noise]",
+        "[APPLAUSE]",
+        "[LAUGHTER]",
+        "(silence)",
+        "(music)",
+        "(laughter)",
+        "(applause)",
+        "[静音]",
+        "[噪音]",
+        "[噪声]",
+        "[音乐]",
+        "[掌声]",
+        "[笑声]",
+        "（静音）",
+        "（噪音）",
+        "（噪声）",
+        "（音乐）",
+        "（掌声）",
+        "（笑声）",
+    ] {
+        if s.contains(marker) {
+            s = s.replace(marker, "");
+        }
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = trimmed
+        .trim_end_matches(['.', '!', '。', '！', '?', '？'])
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "谢谢观看"
+            | "感谢观看"
+            | "感谢收看"
+            | "请不吝点赞"
+            | "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目"
+            | "字幕由社区提供"
+            | "字幕提供"
+            | "thank you for watching"
+            | "thanks for watching"
+            | "subtitles by amara.org"
+            | "amara.org"
+    ) {
+        return String::new();
+    }
+    trimmed.to_owned()
+}
+
+/// Trim excessive leading/trailing silence from live microphone utterances
+/// before local ASR upload, preserving 160 ms plosive margins on both sides.
+fn trim_utterance_silence(samples: &[i16], floor: f32) -> Vec<i16> {
+    const MARGIN_BLOCKS: usize = 8; // 160 ms at 20 ms/block
+    if samples.len() <= BLOCK * (MARGIN_BLOCKS * 2 + 2) {
+        return samples.to_vec();
+    }
+    let threshold = (2.0 * floor).max(MIN_FLOOR * 1.5);
+    let total_blocks = samples.len().div_ceil(BLOCK);
+    let mut first_voiced = None;
+    let mut last_voiced = None;
+    for i in 0..total_blocks {
+        let start = i * BLOCK;
+        let end = (start + BLOCK).min(samples.len());
+        if block_level(&samples[start..end]).0 >= threshold {
+            first_voiced.get_or_insert(i);
+            last_voiced = Some(i);
+        }
+    }
+    let (Some(first), Some(last)) = (first_voiced, last_voiced) else {
+        return samples.to_vec();
+    };
+    let start_sample = first.saturating_sub(MARGIN_BLOCKS) * BLOCK;
+    let end_sample = ((last + 1 + MARGIN_BLOCKS) * BLOCK).min(samples.len());
+    samples[start_sample..end_sample].to_vec()
+}
+
 // Only tune default endpointing for the local BaiStudio recognizer. A
 // hypothesis can adjust a pause, never issue an action or commit a segment.
 fn pause_samples(text: &str) -> usize {
@@ -293,13 +397,111 @@ fn pause_samples(text: &str) -> usize {
         return RATE;
     }
     let text = text.trim().trim_end_matches(['。', '！', '.', '!']);
+    if text.is_empty() {
+        return RATE * 3 / 5;
+    }
+    let lower = text.to_ascii_lowercase();
     let sequence = text.starts_with('先');
-    if (sequence && !text.contains("然后")) || text.ends_with("然后") {
+    if (sequence && !text.contains("然后"))
+        || text.ends_with("然后")
+        || text.ends_with("并且")
+        || text.ends_with("接着")
+        || matches!(
+            lower.as_str(),
+            "帮我"
+                | "请帮我"
+                | "打开"
+                | "切换到"
+                | "切到"
+                | "输入"
+                | "听写"
+                | "打字"
+                | "点击"
+                | "百度搜索"
+                | "谷歌搜索"
+                | "b站搜索"
+                | "知乎搜索"
+                | "github搜索"
+                | "在浏览器搜"
+                | "在浏览器搜索"
+        )
+    {
         return RATE;
     }
     let last = text.rsplit_once("然后").map_or(text, |(_, s)| s);
+    let last_lower = last.to_ascii_lowercase();
     if (last.starts_with("点击") && last.ends_with("按钮"))
         || (last.starts_with('按') && last.ends_with('键'))
+        || matches!(
+            last_lower.as_str(),
+            "stop"
+                | "cancel"
+                | "停"
+                | "停止"
+                | "停下"
+                | "住手"
+                | "别动"
+                | "取消"
+                | "取消操作"
+                | "不要了"
+                | "算了"
+                | "撤销"
+                | "撤回"
+                | "重做"
+                | "复制"
+                | "粘贴"
+                | "剪切"
+                | "保存"
+                | "保存文件"
+                | "保存文档"
+                | "退格"
+                | "全选"
+                | "回车"
+                | "换行"
+                | "向上滚"
+                | "向下滚"
+                | "往上滑"
+                | "往下滑"
+                | "上一页"
+                | "下一页"
+                | "回到顶部"
+                | "滚到底部"
+                | "再来一次"
+                | "再滚一点"
+                | "继续滚"
+                | "刷新"
+                | "刷新页面"
+                | "后退"
+                | "前进"
+                | "新建标签页"
+                | "关闭标签页"
+                | "恢复标签页"
+                | "上一个标签页"
+                | "下一个标签页"
+                | "切换窗口"
+                | "显示桌面"
+                | "放大"
+                | "缩小"
+                | "全屏"
+                | "打开微信"
+                | "打开飞书"
+                | "打开钉钉"
+                | "打开浏览器"
+                | "打开白板"
+                | "打开在线画图"
+                | "打开百度"
+                | "打开知乎"
+                | "打开b站"
+                | "打开github"
+                | "打开codex"
+                | "打开终端"
+                | "打开计算器"
+                | "切换到微信"
+                | "切换到浏览器"
+                | "切换到飞书"
+                | "切换到chrome"
+                | "切换到codex"
+        )
     {
         RATE * 2 / 5
     } else {
@@ -471,8 +673,14 @@ fn segments(
                     if !has_voice {
                         gate.samples.clear();
                     }
+                    let samples = if adaptive && !gate.samples.is_empty() {
+                        let raw = std::mem::take(&mut gate.samples);
+                        trim_utterance_silence(&raw, gate.floor)
+                    } else {
+                        std::mem::take(&mut gate.samples)
+                    };
                     emit(Segment::Upload {
-                        samples: std::mem::take(&mut gate.samples),
+                        samples,
                         finish: true,
                     })
                     .await?;
@@ -545,13 +753,12 @@ impl Transcriber {
                 .billing
                 .route()
                 .is_none_or(|r| matches!(r.tariff, None | Some(crate::models::Tariff::FreeLocal)));
-        let chunks = segments(
-            ctx.clone(),
-            pcm,
-            policy,
-            free,
-            free && self.model == "bai-qwen-qwen3-asr-1-7b-safetensors",
-        );
+        let model_lower = self.model.to_ascii_lowercase();
+        let adaptive_model = model_lower.contains("qwen3-asr")
+            || model_lower.contains("sensevoice")
+            || model_lower.contains("paraformer")
+            || model_lower.contains("whisper");
+        let chunks = segments(ctx.clone(), pcm, policy, free, free && adaptive_model);
         let mut chunks = if controlled {
             continuous(chunks)
         } else {
@@ -586,11 +793,16 @@ impl Transcriber {
                         active = None;
                         // Retry a failed speculative upload only at commit.
                         if let Ok(done) = result {
-                            let mut hypothesis = preview(&prefix);
-                            append_segment(&mut hypothesis, &done);
-                            if let Some(h)=hint.take(){h.store(pause_samples(&hypothesis),Ordering::Relaxed);}
-                            events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
-                            text = Some(done);
+                            let done = clean_transcript(&done);
+                            if !done.is_empty() {
+                                let mut hypothesis = preview(&prefix);
+                                append_segment(&mut hypothesis, &done);
+                                if let Some(h) = hint.take() {
+                                    h.store(pause_samples(&hypothesis), Ordering::Relaxed);
+                                }
+                                events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
+                                text = Some(done);
+                            }
                         }
                         continue;
                     }
@@ -631,7 +843,12 @@ impl Transcriber {
                                 .take()
                                 .unwrap_or_else(|| request(samples, show_preview, epoch));
                             match upload.await {
-                                Ok(done) => append_segment(&mut prefix, &done),
+                                Ok(done) => {
+                                    let done = clean_transcript(&done);
+                                    if !done.is_empty() {
+                                        append_segment(&mut prefix, &done);
+                                    }
+                                }
                                 Err(ModelError::Cancelled) if open_epoch(gate) != Some(epoch) => {
                                     continue;
                                 }
@@ -743,5 +960,43 @@ fn prop_sequence_pause_outlasts_simple_command() {
             assert_eq!(pause_samples(&format!("{full}{suffix}")), RATE * 2 / 5);
         }
         assert_eq!(pause_samples(&format!("请打开文件{suffix}")), RATE * 3 / 5);
+        for fast in ["撤销", "复制", "向下滚", "打开微信", "打开Codex", "停下", "取消"] {
+            assert_eq!(pause_samples(&format!("{fast}{suffix}")), RATE * 2 / 5, "{fast}");
+        }
+        for incomplete in ["帮我", "打开", "百度搜索", "输入"] {
+            assert_eq!(pause_samples(&format!("{incomplete}{suffix}")), RATE, "{incomplete}");
+        }
     }
+}
+
+#[test]
+fn prop_transcript_cleaner_strips_tags_and_hallucinations_without_corrupting_commands() {
+    assert_eq!(clean_transcript("<|zh|><|NEUTRAL|><asr_text>打开微信</asr_text>"), "打开微信");
+    assert_eq!(clean_transcript("  打开 Codex [BLANK_AUDIO] "), "打开 Codex");
+    assert_eq!(clean_transcript("点击第[1]个标签页"), "点击第[1]个标签页");
+    assert_eq!(clean_transcript("输入 arr[0] = 42"), "输入 arr[0] = 42");
+    for hall in [
+        "[BLANK_AUDIO]",
+        "（音乐）",
+        "谢谢观看。",
+        "Thank you for watching!",
+        "字幕由社区提供",
+        "<|zh|><|NOSPEECH|>",
+    ] {
+        assert_eq!(clean_transcript(hall), "", "{hall}");
+    }
+}
+
+#[test]
+fn prop_silence_trimmer_preserves_speech_and_margins() {
+    let mut pcm = vec![0i16; BLOCK * 20];
+    pcm.extend(vec![3000i16; BLOCK * 10]);
+    pcm.extend(vec![0i16; BLOCK * 30]);
+    let trimmed = trim_utterance_silence(&pcm, MIN_FLOOR);
+    // 8 leading margin + 10 speech + 8 trailing margin = 26 blocks
+    assert_eq!(trimmed.len(), BLOCK * 26);
+    assert!(trimmed.iter().any(|&s| s == 3000));
+    // Short buffers pass through unchanged.
+    let short = vec![1000i16; BLOCK * 4];
+    assert_eq!(trim_utterance_silence(&short, MIN_FLOOR), short);
 }

@@ -263,7 +263,7 @@ impl Accessible {
         let (window, native) = x11::foreground(excluded)
             .await
             .ok_or(zbus::Error::InvalidReply)?;
-        if window.process_id != Some(pid) || native != bounds {
+        if window.process_id != Some(pid) || !native.matches(bounds) {
             return Err(zbus::Error::InvalidReply);
         }
         Ok(window)
@@ -809,7 +809,11 @@ impl SemanticProvider for AtSpi {
                     return Err(unavailable());
                 };
                 if window != sample.window
-                    || sample.nodes.first().and_then(|n| n.bounds) != Some(bounds)
+                    || !sample
+                        .nodes
+                        .first()
+                        .and_then(|n| n.bounds)
+                        .is_some_and(|root| bounds.matches(root))
                 {
                     return Err(unavailable());
                 }

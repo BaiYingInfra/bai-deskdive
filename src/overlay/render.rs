@@ -1350,29 +1350,55 @@ impl Renderer {
                 stroke(marks.pixels, &ring, GLASS_GLOW, 2.);
             }
         }
-        // #7DD3FC. Taper by sample order even for a single burst of equal timestamps.
-        for (i, pair) in cues.trail.windows(2).enumerate() {
-            let (x, y) = point(pair[0].0);
-            let (u, v) = point(pair[1].0);
-            let weight = (i + 1) as f32 / (cues.trail.len() - 1) as f32;
-            let mut line = PathBuilder::new();
-            line.move_to(x, y);
-            line.line_to(u, v);
-            if let Some(path) = line.finish() {
-                marks.mark(&path, 3.);
-                stroke(
-                    marks.pixels,
-                    &path,
-                    alpha(GLASS_GLOW, (0.2 + 0.6 * weight) * pair[0].1),
-                    (1. + 4. * weight) * s,
-                );
+        // #7DD3FC. Smooth quadratic-midpoint trail with soft leading glow.
+        if cues.trail.len() >= 2 {
+            let pts: Vec<((f32, f32), f32)> = cues
+                .trail
+                .iter()
+                .map(|&(p, opacity)| (point(p), opacity))
+                .collect();
+            let segs = (pts.len() - 1) as f32;
+            for i in 0..pts.len() - 1 {
+                let p0 = pts[i].0;
+                let p1 = pts[i + 1].0;
+                let start = if i == 0 {
+                    p0
+                } else {
+                    ((pts[i - 1].0.0 + p0.0) * 0.5, (pts[i - 1].0.1 + p0.1) * 0.5)
+                };
+                let end = if i + 2 == pts.len() {
+                    p1
+                } else {
+                    ((p0.0 + p1.0) * 0.5, (p0.1 + p1.1) * 0.5)
+                };
+                let weight = (i + 1) as f32 / segs;
+                let mut curve = PathBuilder::new();
+                curve.move_to(start.0, start.1);
+                if i == 0 || i + 2 == pts.len() {
+                    curve.line_to(end.0, end.1);
+                } else {
+                    curve.quad_to(p0.0, p0.1, end.0, end.1);
+                }
+                if let Some(path) = curve.finish() {
+                    marks.mark(&path, 4.);
+                    stroke(
+                        marks.pixels,
+                        &path,
+                        alpha(GLASS_GLOW, (0.18 + 0.65 * weight) * pts[i].1),
+                        (1.2 + 4.2 * weight) * s,
+                    );
+                }
             }
         }
         if let Some(&(p, opacity)) = cues.trail.last() {
             let (x, y) = point(p);
-            if let Some(dot) = PathBuilder::from_circle(x, y, 3. * s) {
+            if let Some(halo) = PathBuilder::from_circle(x, y, 6.5 * s) {
+                marks.mark(&halo, 2.);
+                fill(marks.pixels, &halo, alpha(GLASS_GLOW, opacity * 0.25));
+            }
+            if let Some(dot) = PathBuilder::from_circle(x, y, 3.2 * s) {
                 marks.mark(&dot, 1.);
-                fill(marks.pixels, &dot, alpha(GLASS_GLOW, opacity));
+                fill(marks.pixels, &dot, alpha(GLASS_LINE, opacity));
             }
         }
         for &(from, to) in &cues.paths {
@@ -1429,7 +1455,18 @@ impl Renderer {
             marks.ring((u, v), 8., 1.);
         }
         if let Some((p, t)) = cues.ripple {
-            marks.ring(point(p), 28. - 20. * (1. - t).powi(3), 1. - t);
+            let t = t.clamp(0., 1.);
+            let center = point(p);
+            let ease = 1. - (1. - t).powi(3);
+            marks.ring(center, 8. + 22. * ease, 1. - t);
+            if t > 0.14 {
+                let t2 = ((t - 0.14) / 0.86).clamp(0., 1.);
+                let ease2 = 1. - (1. - t2).powi(2);
+                if let Some(outer) = PathBuilder::from_circle(center.0, center.1, (10. + 28. * ease2) * s) {
+                    marks.mark(&outer, 2.);
+                    stroke(marks.pixels, &outer, alpha(GLASS_GLOW, (1. - t2) * 0.55), 1.6 * s);
+                }
+            }
         }
         if let Some(text) = &cues.shortcut {
             let mut badge = layout.badge(&mut self.fonts, text);

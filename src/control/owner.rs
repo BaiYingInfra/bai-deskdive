@@ -37,6 +37,48 @@ const KEY_DELIVERED: &str = "No confirmed target change";
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
 
+fn describe_step(update: &Update) -> Option<String> {
+    match update {
+        Update::Ready(Action::Click { count, .. }) => Some(
+            if *count >= 2 {
+                "正在双击目标位置…"
+            } else {
+                "正在点击目标位置…"
+            }
+            .into(),
+        ),
+        Update::Ready(Action::Move { .. }) => Some("正在移动光标…".into()),
+        Update::Ready(Action::Drag { .. }) => Some("正在拖拽目标…".into()),
+        Update::Ready(Action::Scroll { delta, .. }) => Some(
+            if *delta > 0 {
+                "正在向上滚动…"
+            } else {
+                "正在向下滚动…"
+            }
+            .into(),
+        ),
+        Update::Ready(Action::Text(_)) => Some("正在输入文字…".into()),
+        Update::Ready(Action::Key { chord }) if !chord.is_empty() => {
+            Some(format!("正在按下 {}…", chord.join("+")))
+        }
+        Update::Ready(Action::Wait(_)) => Some("正在等待界面响应…".into()),
+        Update::Ready(Action::Inspect { .. }) => Some("正在观察屏幕变化…".into()),
+        Update::Ready(Action::Clear) => Some("正在清除屏幕标注…".into()),
+        Update::SemanticAction { intent, .. } => Some(
+            match intent.to_ascii_lowercase().as_str() {
+                "focus_window" => "正在切换窗口…",
+                "launch_app" => "正在启动应用…",
+                "open_url" => "正在打开网页…",
+                "clipboard_paste" => "正在粘贴内容…",
+                _ => "正在执行系统操作…",
+            }
+            .into(),
+        ),
+        Update::Block(_) => Some("正在执行连续步骤…".into()),
+        _ => None,
+    }
+}
+
 impl block::WorkflowScope {
     fn check_frame(
         &self,
@@ -346,6 +388,7 @@ enum Completion {
         Option<Reply<()>>,
         Result<BrainInput, ControlError>,
         Option<Update>,
+        Option<String>,
     ),
     Admitted(Destination, Update, Result<AdmissionDecision, ControlError>),
     Protected(Destination, WindowIdentity),
@@ -370,7 +413,7 @@ enum Completion {
 impl Completion {
     fn protected(&self) -> bool {
         let error = match self {
-            Self::Prompt(_, _, Err(error), _)
+            Self::Prompt(_, _, Err(error), _, _)
             | Self::Admitted(_, _, Err(error))
             | Self::Submitted(_, _, Err(error))
             | Self::Observed(_, Err(error), _)
@@ -458,6 +501,7 @@ pub(super) struct Owner {
     models: ModelBundle,
     annotations: Option<Arc<AnnotationLayer>>,
     last_escape: Option<InputEvent>,
+    last_scroll: Option<(Instant, i32)>,
     motion: intervention::MotionWindow,
     passive: Option<Sampling>,
     deferred_capture: Option<gate::DeferredCapture>,
@@ -825,6 +869,7 @@ impl Owner {
             models,
             annotations: None,
             last_escape: None,
+            last_scroll: None,
             motion: Default::default(),
             passive: None,
             deferred_capture: None,
@@ -1872,7 +1917,7 @@ impl Owner {
                 self.finish_step(reply, Ok(result));
                 let _ = self.interrupt(Paused).await;
             }
-            Completion::Prompt(origin, reply, result, button) => {
+            Completion::Prompt(origin, reply, result, button, a11y) => {
                 if !self.permits(&origin) {
                     if let Some(reply) = reply {
                         let _ = reply.send(Err(ModelError::Cancelled.into()));
@@ -1900,6 +1945,12 @@ impl Owner {
                         self.submit_instant(update, reply).await;
                         return;
                     }
+                }
+                if result.is_ok()
+                    && let (Some(frame), Some(controls)) = (self.last.as_ref(), a11y)
+                {
+                    self.context
+                        .set_screen_a11y_controls(frame.observation_id, Some(controls));
                 }
                 if let Err(error) = &result {
                     self.fail_task(error, FailureDetail::from_control(error))
@@ -2682,6 +2733,22 @@ impl Owner {
         self.finalize_active_step(&result);
         if self.block.is_none() {
             self.flush_dry_run_steps(&result);
+            if matches!(
+                result,
+                Ok(ResultMsg::Executed { .. }
+                    | ResultMsg::Verified(Evidence {
+                        verdict: Verdict::Confirmed { .. },
+                        ..
+                    })
+                    | ResultMsg::Block(BlockOutcome::Completed { .. }))
+            ) && (self.instant_turn || reply.tool.is_some())
+            {
+                crate::audio::earcon::play_if_enabled(
+                    &self.audio,
+                    self.muted,
+                    crate::audio::earcon::Earcon::Done,
+                );
+            }
         }
         if matches!(
             result,
@@ -3023,6 +3090,16 @@ impl Owner {
                 Some(limit) => limit,
                 None => work.ctx.deadline.max(capture_budget),
             };
+        }
+        if let Update::Ready(Action::Scroll { delta, .. }) = &update
+            && self.config.task_kind == TaskKind::Run
+        {
+            self.last_scroll = Some((Instant::now(), *delta));
+        }
+        if let Some(emit) = &self.runtime.transcript
+            && let Some(step_label) = describe_step(&update)
+        {
+            emit(TranscriptEntry::Step(&step_label));
         }
         if matches!(update, Update::Ready(Action::Inspect { .. }))
             && let Some(task) = &mut self.turn

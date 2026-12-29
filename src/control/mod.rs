@@ -1229,6 +1229,7 @@ enum Request {
 pub enum TranscriptEntry<'a> {
     Partial(&'a str),
     Final(&'a str),
+    Step(&'a str),
     Ignored { reason: &'static str, text: &'a str },
 }
 

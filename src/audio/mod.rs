@@ -32,6 +32,7 @@ pub use linux::LinuxAudio;
 mod native;
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
 mod rate;
+pub mod earcon;
 pub mod tap;
 
 mod mock;

@@ -28,6 +28,9 @@ pub(super) fn parse(text: &str) -> Option<Update> {
     if lower.starts_with("open ") {
         return open_url(text["open ".len()..].trim());
     }
+    if let Some(web) = parse_web_intent(text) {
+        return Some(web);
+    }
 
     let phrase = lower.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
     let phrase = phrase.trim_end_matches(['.', '!', '。', '！']);
@@ -37,6 +40,293 @@ pub(super) fn parse(text: &str) -> Option<Update> {
         _ => return keys(phrase).or_else(|| scroll_delta(phrase).map(Update::instant_scroll)),
     };
     Some(Update::Ready(action))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum AppOrWindowIntent {
+    FocusWindow(String),
+    OpenApp(String),
+}
+
+pub(super) fn parse_app_or_window_intent(
+    text: &str,
+    active_window: Option<&WindowInfo>,
+) -> Option<AppOrWindowIntent> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 36 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if [
+        " and ", " then ", "然后", "接着", "并且", ";", "，", ",", "不要", "别", "吗", "?",
+        "？", "怎么", "什么", "哪个", "我的", "这个", "那个", "一个",
+    ]
+    .iter()
+    .any(|bad| lower.contains(bad))
+    {
+        return None;
+    }
+    let cleaned = trimmed.trim_end_matches(['.', '!', '。', '！']).trim();
+    let (is_focus, raw_target) = if let Some(t) = cleaned
+        .strip_prefix("切换到")
+        .or_else(|| cleaned.strip_prefix("切到"))
+        .or_else(|| cleaned.strip_prefix("回到"))
+        .or_else(|| cleaned.strip_prefix("帮我切换到"))
+        .or_else(|| cleaned.strip_prefix("请切换到"))
+    {
+        (true, t)
+    } else if let Some(t) = cleaned
+        .strip_prefix("帮我打开")
+        .or_else(|| cleaned.strip_prefix("请帮我打开"))
+        .or_else(|| cleaned.strip_prefix("请打开"))
+        .or_else(|| cleaned.strip_prefix("打开"))
+        .or_else(|| cleaned.strip_prefix("启动"))
+        .or_else(|| cleaned.strip_prefix("开启"))
+    {
+        (false, t)
+    } else if lower.starts_with("switch to ") {
+        (true, cleaned.get("switch to ".len()..)?)
+    } else if lower.starts_with("focus ") {
+        (true, cleaned.get("focus ".len()..)?)
+    } else if lower.starts_with("launch ") {
+        (false, cleaned.get("launch ".len()..)?)
+    } else {
+        return None;
+    };
+    let target = raw_target
+        .trim()
+        .trim_end_matches("窗口")
+        .trim_end_matches("应用")
+        .trim_end_matches("软件")
+        .trim();
+    if target.is_empty()
+        || target.chars().count() > 24
+        || target.contains(['/', '\\', '里', '的', '中'])
+        || target.starts_with("http://")
+        || target.starts_with("https://")
+    {
+        return None;
+    }
+    // Never hijack browser-local nouns as OS app launches while a browser is focused.
+    if !is_focus && is_browser(active_window) && is_browser_local_noun(target) {
+        return None;
+    }
+    Some(if is_focus {
+        AppOrWindowIntent::FocusWindow(target.to_owned())
+    } else {
+        AppOrWindowIntent::OpenApp(target.to_owned())
+    })
+}
+
+pub(super) fn is_browser_local_noun(target: &str) -> bool {
+    matches!(
+        target.trim().to_ascii_lowercase().as_str(),
+        "设置"
+            | "历史"
+            | "历史记录"
+            | "下载"
+            | "书签"
+            | "扩展"
+            | "开发者工具"
+            | "settings"
+            | "history"
+            | "downloads"
+            | "bookmarks"
+    )
+}
+
+pub(super) fn needs_active_window_for_app_intent(intent: &AppOrWindowIntent) -> bool {
+    matches!(intent, AppOrWindowIntent::OpenApp(target) if is_browser_local_noun(target))
+}
+
+pub(super) fn app_candidates(query: &str) -> Vec<String> {
+    let q = query.trim();
+    let lower = q.to_ascii_lowercase();
+    let aliases: &[&str] = match lower.as_str() {
+        "codex" | "chatgpt" | "openai" | "codex桌面" | "codex客户端" => {
+            &["chatgpt", "ChatGPT", "codex"]
+        }
+        "浏览器" | "谷歌浏览器" | "谷歌" | "chrome" | "google chrome" => &[
+            "Google-chrome",
+            "google-chrome",
+            "com.google.Chrome",
+            "firefox",
+        ],
+        "火狐" | "火狐浏览器" | "firefox" => &["firefox", "Mozilla Firefox"],
+        "微信" | "wechat" => &["微信", "wechat"],
+        "飞书" | "feishu" | "lark" => &["飞书", "bytedance-feishu", "feishu", "Lark"],
+        "钉钉" | "dingtalk" => &["钉钉", "com.alibabainc.dingtalk", "dingtalk"],
+        "文件管理器" | "文件夹" | "文件" | "主文件夹" | "资源管理器" | "files" | "nautilus" => &[
+            "主文件夹",
+            "org.gnome.Nautilus",
+            "nautilus",
+            "Files",
+            "explorer",
+        ],
+        "终端" | "命令行" | "terminal" => &[
+            "org.gnome.Terminal",
+            "gnome-terminal",
+            "xfce4-terminal",
+            "wt",
+        ],
+        "文本编辑器" | "文档编辑器" | "记事本" | "编辑器" | "text editor" | "notepad" => &[
+            "org.gnome.TextEditor",
+            "sublime_text",
+            "gedit",
+            "notepad",
+        ],
+        "vscode" | "vs code" | "代码编辑器" => &[
+            "Visual Studio Code",
+            "com.microsoft.VSCode",
+            "code",
+        ],
+        "cursor" => &["Cursor", "cursor"],
+        "opencode" => &["opencode-desktop", "ai.opencode.desktop", "OpenCode"],
+        "antigravity" => &["antigravity-app", "Antigravity"],
+        "计算器" | "calculator" => &["org.gnome.Calculator", "gnome-calculator", "Calculator"],
+        "设置" | "系统设置" | "settings" => &["gnome-control-center", "Settings"],
+        "画图" | "绘图" | "画板" => &["gimp", "inkscape", "krita", "pinta", "kolourpaint", "mspaint"],
+        _ => &[],
+    };
+    let mut out = Vec::with_capacity(aliases.len() + 1);
+    for &alias in aliases {
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(alias)) {
+            out.push(alias.to_owned());
+        }
+    }
+    if !q.is_empty() && !out.iter().any(|existing| existing.eq_ignore_ascii_case(q)) {
+        out.push(q.to_owned());
+    }
+    out
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len() * 2);
+    for byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(*byte as char);
+            }
+            b' ' => encoded.push('+'),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                encoded.push('%');
+                encoded.push(HEX[(byte >> 4) as usize] as char);
+                encoded.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
+    }
+    encoded
+}
+
+fn parse_web_intent(text: &str) -> Option<Update> {
+    let cleaned = text.trim().trim_end_matches(['.', '!', '。', '！']).trim();
+    if cleaned.is_empty() || cleaned.chars().count() > 72 {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if ["不要", "别", "吗", "?", "？"].iter().any(|b| lower.contains(b)) {
+        return None;
+    }
+    let exact_site = match lower.as_str() {
+        "打开百度" => Some("https://www.baidu.com"),
+        "打开b站" | "打开哔哩哔哩" | "打开bilibili" => Some("https://www.bilibili.com"),
+        "打开知乎" => Some("https://www.zhihu.com"),
+        "打开github" => Some("https://github.com"),
+        "打开谷歌" | "打开google" => Some("https://www.google.com"),
+        "打开白板" | "打开在线画图" | "打开在线白板" | "打开excalidraw" => {
+            Some("https://excalidraw.com")
+        }
+        _ => None,
+    };
+    if let Some(url) = exact_site {
+        return Some(Update::SemanticAction {
+            intent: "open_url".into(),
+            target: url.into(),
+            expected_effect: "Open website".into(),
+        });
+    }
+    let templates: &[(&[&str], &str)] = &[
+        (
+            &[
+                "在谷歌搜索", "在谷歌搜", "谷歌搜索", "谷歌搜", "用谷歌搜索", "用谷歌搜",
+                "google搜索", "google搜",
+            ],
+            "https://www.google.com/search?q=",
+        ),
+        (
+            &["在b站搜索", "在b站搜", "b站搜索", "b站搜", "哔哩哔哩搜索", "在哔哩哔哩搜索"],
+            "https://search.bilibili.com/all?keyword=",
+        ),
+        (
+            &["在知乎搜索", "在知乎搜", "知乎搜索", "知乎搜"],
+            "https://www.zhihu.com/search?type=content&q=",
+        ),
+        (
+            &["在github搜索", "在github搜", "github搜索", "github搜"],
+            "https://github.com/search?q=",
+        ),
+        (
+            &[
+                "打开浏览器搜索", "打开浏览器搜", "在浏览器搜索", "在浏览器搜", "浏览器搜索",
+                "百度搜索", "百度搜", "用百度搜索", "用百度搜", "帮我搜索", "帮我搜一下",
+                "帮我搜", "搜索一下", "搜一下",
+            ],
+            "https://www.baidu.com/s?wd=",
+        ),
+    ];
+    for &(prefixes, base) in templates {
+        for &prefix in prefixes {
+            if lower.starts_with(prefix) {
+                let query = cleaned.get(prefix.len()..)?.trim();
+                if query.is_empty() || query.chars().count() > 60 {
+                    return None;
+                }
+                let url = format!("{base}{}", percent_encode_query(query));
+                return Some(Update::SemanticAction {
+                    intent: "open_url".into(),
+                    target: url,
+                    expected_effect: "Open web search".into(),
+                });
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn scroll_followup(text: &str, last_delta: i32) -> Option<Update> {
+    if last_delta == 0 {
+        return None;
+    }
+    let phrase = text
+        .trim()
+        .to_ascii_lowercase()
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let phrase = phrase.trim_end_matches(['.', '!', '。', '！']);
+    let delta = match phrase {
+        "再来一次" | "再滚一次" | "继续滚" | "继续滑" | "more" => last_delta,
+        "再滚一点" | "再滑一点" | "a little more" => {
+            let half = last_delta / 2;
+            if half == 0 { last_delta.signum() } else { half }
+        }
+        "再往下滚一点" | "再往下滑一点" => -2,
+        "再往上滚一点" | "再往上滑一点" => 2,
+        _ => return None,
+    };
+    Some(Update::instant_scroll(delta))
+}
+
+pub(super) fn is_browser_candidate(text: &str) -> bool {
+    let fake_browser = WindowInfo {
+        id: String::new(),
+        title: "Browser".into(),
+        app: Some("Firefox".into()),
+        editable: None,
+        bounds: None,
+    };
+    parse_browser(text, Some(&fake_browser)).is_some()
 }
 
 pub(super) fn parse_browser(text: &str, active_window: Option<&WindowInfo>) -> Option<Update> {
@@ -50,14 +340,28 @@ pub(super) fn parse_browser(text: &str, active_window: Option<&WindowInfo>) -> O
         .join(" ");
     let (modifier, back, forward) = crate::desktop::BROWSER_SHORTCUTS;
     let keys: &[&str] = match phrase.trim_end_matches(['.', '!', '。', '！']) {
-        "next tab" | "下一个标签页" => &["Ctrl", "Tab"],
-        "previous tab" | "prev tab" | "上一个标签页" => &["Ctrl", "Shift", "Tab"],
+        "next tab" | "下一个标签页" | "下个标签页" => &["Ctrl", "Tab"],
+        "previous tab" | "prev tab" | "上一个标签页" | "上个标签页" => &["Ctrl", "Shift", "Tab"],
+        "new tab" | "新建标签页" | "新标签页" | "开个新标签" => &[modifier, "t"],
+        "close tab" | "关闭标签页" | "关掉标签页" | "关闭当前标签页" => &[modifier, "w"],
+        "reopen tab" | "恢复标签页" | "重新打开标签页" | "撤销关闭标签页" => {
+            &[modifier, "Shift", "t"]
+        }
+        "address bar" | "地址栏" | "聚焦地址栏" | "跳到地址栏" => &[modifier, "l"],
         "select all" | "全选" => &[modifier, "a"],
         "reload" | "refresh" | "刷新" | "刷新页面" | "重新加载" => &[modifier, "r"],
+        "hard reload" | "hard refresh" | "强制刷新" => &[modifier, "Shift", "r"],
         "back" | "go back" | "后退" | "返回上一页" => &back,
         "forward" | "go forward" | "前进" => &forward,
         "find" | "查找" | "页内查找" => &[modifier, "f"],
-        _ => return None,
+        other => {
+            if let Some(digit) = parse_tab_index(other) {
+                return Some(Update::Ready(Action::Key {
+                    chord: vec![modifier.to_owned(), digit.to_string()],
+                }));
+            }
+            return None;
+        }
     };
     let chord = keys.iter().map(|key| (*key).to_owned()).collect();
     Some(Update::Ready(Action::Key { chord }))
@@ -75,15 +379,86 @@ fn open_url(target: &str) -> Option<Update> {
     })
 }
 
+fn parse_tab_index(phrase: &str) -> Option<u8> {
+    let raw = phrase
+        .strip_prefix("tab ")
+        .or_else(|| {
+            phrase
+                .strip_prefix("切换到第")
+                .or_else(|| phrase.strip_prefix("切到第"))
+                .or_else(|| phrase.strip_prefix("第"))
+                .and_then(|s| s.strip_suffix("个标签页").or_else(|| s.strip_suffix("标签页")))
+        })?
+        .trim();
+    match raw {
+        "1" | "一" => Some(1),
+        "2" | "二" | "两" => Some(2),
+        "3" | "三" => Some(3),
+        "4" | "四" => Some(4),
+        "5" | "五" => Some(5),
+        "6" | "六" => Some(6),
+        "7" | "七" => Some(7),
+        "8" | "八" => Some(8),
+        "9" | "九" => Some(9),
+        _ => None,
+    }
+}
+
+fn parse_small_count(raw: &str, max: usize) -> Option<usize> {
+    let n = match raw.trim() {
+        "一" | "1" => 1,
+        "二" | "两" | "2" => 2,
+        "三" | "3" => 3,
+        "四" | "4" => 4,
+        "五" | "5" => 5,
+        "六" | "6" => 6,
+        "七" | "7" => 7,
+        "八" | "8" => 8,
+        "九" | "9" => 9,
+        "十" | "10" => 10,
+        other => other.parse::<usize>().ok()?,
+    };
+    (1..=max).contains(&n).then_some(n)
+}
+
 fn scroll_delta(phrase: &str) -> Option<i32> {
     // The desktop backends use positive for up (X11 button 4) and negative
     // for down (X11 button 5).
     match phrase {
-        "scroll up" | "向上滚" | "向上滚动" => Some(3),
-        "scroll down" | "向下滚" | "向下滚动" => Some(-3),
-        "page up" => Some(8),
-        "page down" => Some(-8),
+        "scroll up" | "向上滚" | "向上滚动" | "往上滚" | "往上滑" | "向上滑" | "向上滑动" => {
+            Some(3)
+        }
+        "scroll down" | "向下滚" | "向下滚动" | "往下滚" | "往下滑" | "向下滑" | "向下滑动" => {
+            Some(-3)
+        }
+        "page up" | "上一页" | "向上翻页" | "往上翻页" | "多往上滚一点" | "往上多滚一点" => {
+            Some(8)
+        }
+        "page down" | "下一页" | "向下翻页" | "往下翻页" | "多往下滚一点" | "往下多滚一点" => {
+            Some(-8)
+        }
         _ => {
+            for (prefix, sign) in [
+                ("向上滚", 1),
+                ("往上滚", 1),
+                ("向上滑", 1),
+                ("往上滑", 1),
+                ("向下滚", -1),
+                ("往下滚", -1),
+                ("向下滑", -1),
+                ("往下滑", -1),
+            ] {
+                if let Some(rest) = phrase.strip_prefix(prefix)
+                    && let Some(num) = rest
+                        .strip_suffix('次')
+                        .or_else(|| rest.strip_suffix('下'))
+                        .or_else(|| rest.strip_suffix('格'))
+                        .or_else(|| rest.strip_suffix('行'))
+                    && let Some(count) = parse_small_count(num, 20)
+                {
+                    return Some(sign * ((count as i32) * 3).min(20));
+                }
+            }
             let (direction, count) = phrase.strip_prefix("scroll ")?.split_once(' ')?;
             let sign = match direction {
                 "up" => 1,
@@ -162,14 +537,66 @@ pub(super) fn is_browser(window: Option<&WindowInfo>) -> bool {
 /// Only explicit, complete commands. Never split arbitrary speech on conjunctions.
 fn keys(phrase: &str) -> Option<Update> {
     use super::{ActionBlock, ActionBlockStep};
-    let key = match phrase {
-        "press enter" | "press the enter key" | "按回车" | "按下回车键" | "按回车键" => {
-            "Enter"
+    let modifier = crate::desktop::BROWSER_SHORTCUTS.0;
+    let chord: Vec<String> = match phrase {
+        "press enter" | "press the enter key" | "按回车" | "按下回车键" | "按回车键" | "回车"
+        | "换行" => vec!["Enter".into()],
+        "press tab" | "按下制表键" | "按制表键" | "按tab" => vec!["Tab".into()],
+        "press escape" | "press esc" | "按esc" | "按退出键" | "退出全屏" => {
+            vec!["Escape".into()]
         }
-        "press tab" | "按下制表键" => "Tab",
-        "copy" | "复制" => "c",
-        "paste" | "粘贴" => "v",
+        "backspace" | "退格" | "删一个字" | "删掉一个字" => vec!["Backspace".into()],
+        "press delete" | "按删除键" | "删除键" => vec!["Delete".into()],
+        "press space" | "按空格" | "按空格键" | "空格键" => vec!["Space".into()],
+        "copy" | "复制" => vec![modifier.into(), "c".into()],
+        "paste" | "粘贴" => vec![modifier.into(), "v".into()],
+        "cut" | "剪切" => vec![modifier.into(), "x".into()],
+        "undo" | "撤销" | "撤回" => vec![modifier.into(), "z".into()],
+        "redo" | "重做" | "恢复撤销" => vec![modifier.into(), "Shift".into(), "z".into()],
+        "save" | "保存" | "保存文件" | "保存文档" => vec![modifier.into(), "s".into()],
+        "scroll to top" | "回到顶部" | "滚到顶部" | "跳到顶部" => {
+            vec![modifier.into(), "Home".into()]
+        }
+        "scroll to bottom" | "滚到底部" | "到底部" | "跳到底部" => {
+            vec![modifier.into(), "End".into()]
+        }
+        "zoom in" | "放大" | "放大页面" => vec![modifier.into(), "=".into()],
+        "zoom out" | "缩小" | "缩小页面" => vec![modifier.into(), "-".into()],
+        "reset zoom" | "重置缩放" | "恢复缩放" => vec![modifier.into(), "0".into()],
+        "toggle fullscreen" | "全屏" | "切换全屏" => vec!["F11".into()],
+        "switch window" | "切换窗口" | "切回上一个窗口" | "上一个窗口" => {
+            vec!["Alt".into(), "Tab".into()]
+        }
+        "show desktop" | "显示桌面" | "回到桌面" => {
+            if cfg!(target_os = "macos") {
+                vec!["F11".into()]
+            } else {
+                vec!["Super".into(), "d".into()]
+            }
+        }
         _ => {
+            if let Some(num) = phrase
+                .strip_prefix("退格")
+                .and_then(|s| s.strip_suffix('次'))
+                .or_else(|| {
+                    phrase
+                        .strip_prefix("删除")
+                        .or_else(|| phrase.strip_prefix('删'))
+                        .and_then(|s| s.strip_suffix("个字"))
+                })
+                && let Some(count) = parse_small_count(num, ActionBlock::MAX_STEPS)
+            {
+                let step = ActionBlockStep::PressKey {
+                    chord: vec!["Backspace".into()],
+                };
+                return if count == 1 {
+                    Some(Update::Ready(Action::Key {
+                        chord: vec!["Backspace".into()],
+                    }))
+                } else {
+                    Some(Update::Block(ActionBlock::new(vec![step; count]).ok()?))
+                };
+            }
             for (zh, en, key) in [
                 ("左", "left", "Left"),
                 ("右", "right", "Right"),
@@ -184,6 +611,27 @@ fn keys(phrase: &str) -> Option<Update> {
                     };
                     return Some(Update::Block(ActionBlock::new(vec![step; 2]).ok()?));
                 }
+                if let Some(num) = phrase
+                    .strip_prefix('按')
+                    .and_then(|s| s.strip_suffix(&format!("次{zh}方向键")))
+                    .or_else(|| {
+                        phrase
+                            .strip_prefix(&format!("向{zh}移"))
+                            .and_then(|s| s.strip_suffix('格'))
+                    })
+                    && let Some(count) = parse_small_count(num, ActionBlock::MAX_STEPS)
+                {
+                    let step = ActionBlockStep::PressKey {
+                        chord: vec![key.into()],
+                    };
+                    return if count == 1 {
+                        Some(Update::Ready(Action::Key {
+                            chord: vec![key.into()],
+                        }))
+                    } else {
+                        Some(Update::Block(ActionBlock::new(vec![step; count]).ok()?))
+                    };
+                }
                 if phrase == format!("按{zh}方向键")
                     || phrase == format!("press the {en} arrow key")
                 {
@@ -194,11 +642,6 @@ fn keys(phrase: &str) -> Option<Update> {
             }
             return None;
         }
-    };
-    let chord = if matches!(key, "c" | "v") {
-        vec![crate::desktop::BROWSER_SHORTCUTS.0.into(), key.into()]
-    } else {
-        vec![key.into()]
     };
     Some(Update::Ready(Action::Key { chord }))
 }
@@ -258,9 +701,77 @@ pub(super) fn button_label(text: &str) -> Option<&str> {
     .then_some(label)
 }
 
+/// Natural click phrasing without requiring the word "按钮" / "button".
+/// Always fail-open to VLM when AT-SPI has 0 or >1 matches.
+pub(super) fn control_label(text: &str) -> Option<&str> {
+    let phrase = text.trim().trim_end_matches(['.', '!', '。', '！']).trim();
+    if phrase.is_empty() || phrase.chars().count() > 28 {
+        return None;
+    }
+    let lower = phrase.to_ascii_lowercase();
+    if [
+        "然后", "接着", "并且", " and ", " then ", "不要", "别", "吗", "?", "？", ",", "，", ";",
+    ]
+    .iter()
+    .any(|bad| lower.contains(bad))
+    {
+        return None;
+    }
+    let label = if let Some(rest) = phrase
+        .strip_prefix("帮我点击")
+        .or_else(|| phrase.strip_prefix("请点击"))
+        .or_else(|| phrase.strip_prefix("点一下"))
+        .or_else(|| phrase.strip_prefix("点击"))
+        .or_else(|| phrase.strip_prefix("点开"))
+        .or_else(|| phrase.strip_prefix('点'))
+    {
+        rest.trim()
+    } else if lower.starts_with("click ") {
+        phrase.get("click ".len()..)?.trim()
+    } else {
+        return None;
+    };
+    if label.is_empty()
+        || label.chars().count() > 20
+        || label.ends_with("按钮")
+        || label.to_ascii_lowercase().ends_with(" button")
+        || matches!(
+            label,
+            "这里" | "那里" | "它" | "这个" | "那个" | "一下" | "here" | "there" | "it"
+        )
+        || label.contains(['的', '里', '中', '上', '下', '左', '右', '第', '/'])
+        || !label
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '+'))
+    {
+        return None;
+    }
+    Some(label)
+}
+
 // All other instant keys are browser shortcuts and must re-check browser focus.
 pub(super) fn general_key(update: &Update) -> bool {
-    matches!(update,Update::Ready(Action::Key{chord}) if matches!(chord.as_slice(),[key] if matches!(key.as_str(),"Enter"|"Tab"|"Left"|"Right"|"Up"|"Down")) || matches!(chord.as_slice(),[modifier,key] if modifier==crate::desktop::BROWSER_SHORTCUTS.0 && matches!(key.as_str(),"c"|"v")))
+    let modifier = crate::desktop::BROWSER_SHORTCUTS.0;
+    matches!(
+        update,
+        Update::Ready(Action::Key { chord })
+            if matches!(
+                chord.as_slice(),
+                [key] if matches!(
+                    key.as_str(),
+                    "Enter" | "Tab" | "Escape" | "Backspace" | "Delete" | "Space" | "F11"
+                        | "Left" | "Right" | "Up" | "Down"
+                )
+            ) || matches!(
+                chord.as_slice(),
+                [m, key] if (m == modifier && matches!(key.as_str(), "c" | "v" | "x" | "z" | "s" | "Home" | "End" | "=" | "-" | "0"))
+                    || (m == "Alt" && key == "Tab")
+                    || (m == "Super" && key == "d")
+            ) || matches!(
+                chord.as_slice(),
+                [m, shift, key] if m == modifier && shift == "Shift" && key == "z"
+            )
+    )
 }
 
 #[cfg(test)]
@@ -518,4 +1029,165 @@ fn prop_sequence_requires_two_distinct_commands() {
         }
     }
     assert!(two_buttons("先点击甲按钮然后点击甲按钮").is_none());
+}
+
+#[test]
+fn prop_wave1_instant_shortcuts_and_web_search() {
+    let modifier = crate::desktop::BROWSER_SHORTCUTS.0;
+    for (text, expected) in [
+        ("撤销", vec![modifier, "z"]),
+        ("撤回。", vec![modifier, "z"]),
+        ("重做", vec![modifier, "Shift", "z"]),
+        ("复制", vec![modifier, "c"]),
+        ("粘贴", vec![modifier, "v"]),
+        ("剪切", vec![modifier, "x"]),
+        ("保存文档", vec![modifier, "s"]),
+        ("退格", vec!["Backspace"]),
+        ("按空格", vec!["Space"]),
+        ("按Esc", vec!["Escape"]),
+        ("回车", vec!["Enter"]),
+        ("回到顶部", vec![modifier, "Home"]),
+        ("滚到底部", vec![modifier, "End"]),
+        ("放大", vec![modifier, "="]),
+        ("缩小", vec![modifier, "-"]),
+        ("重置缩放", vec![modifier, "0"]),
+        ("全屏", vec!["F11"]),
+        ("切换窗口", vec!["Alt", "Tab"]),
+    ] {
+        let chord: Vec<String> = expected.into_iter().map(Into::into).collect();
+        let update = Update::Ready(Action::Key { chord });
+        assert_eq!(parse(text), Some(update.clone()), "{text}");
+        assert!(general_key(&update), "{text} should be a general key");
+    }
+
+    let Some(Update::Block(bs)) = parse("退格三次") else {
+        panic!("expected 3-step backspace block");
+    };
+    assert_eq!(bs.steps().len(), 3);
+    assert_eq!(parse("退格五次"), None);
+    assert_eq!(parse("向下滚三次"), Some(Update::instant_scroll(-9)));
+    assert_eq!(parse("上一页"), Some(Update::instant_scroll(8)));
+    assert_eq!(parse("下一页"), Some(Update::instant_scroll(-8)));
+
+    assert_eq!(
+        parse("百度搜索 Rust 异步教程"),
+        Some(Update::SemanticAction {
+            intent: "open_url".into(),
+            target: "https://www.baidu.com/s?wd=Rust+%E5%BC%82%E6%AD%A5%E6%95%99%E7%A8%8B".into(),
+            expected_effect: "Open web search".into(),
+        })
+    );
+    assert_eq!(
+        parse("打开白板"),
+        Some(Update::SemanticAction {
+            intent: "open_url".into(),
+            target: "https://excalidraw.com".into(),
+            expected_effect: "Open website".into(),
+        })
+    );
+    assert_eq!(parse("不要百度搜索天气"), None);
+    assert_eq!(parse("百度搜索吗？"), None);
+
+    let chrome = WindowInfo {
+        id: "1".into(),
+        title: "Google Chrome".into(),
+        app: Some("Google-chrome".into()),
+        editable: None,
+        bounds: None,
+    };
+    assert_eq!(
+        parse_browser("新建标签页", Some(&chrome)),
+        Some(Update::Ready(Action::Key {
+            chord: vec![modifier.into(), "t".into()]
+        }))
+    );
+    assert_eq!(
+        parse_browser("第3个标签页", Some(&chrome)),
+        Some(Update::Ready(Action::Key {
+            chord: vec![modifier.into(), "3".into()]
+        }))
+    );
+    assert!(is_browser_candidate("新建标签页"));
+    assert!(is_browser_candidate("第3个标签页"));
+}
+
+#[test]
+fn prop_app_intent_guards_browser_nouns_and_negations() {
+    let chrome = WindowInfo {
+        id: "1".into(),
+        title: "Search - Google Chrome".into(),
+        app: Some("Google-chrome".into()),
+        editable: None,
+        bounds: None,
+    };
+    let editor = WindowInfo {
+        id: "2".into(),
+        title: "notes.txt".into(),
+        app: Some("org.gnome.TextEditor".into()),
+        editable: None,
+        bounds: None,
+    };
+    assert_eq!(
+        parse_app_or_window_intent("打开 Codex", Some(&chrome)),
+        Some(AppOrWindowIntent::OpenApp("Codex".into()))
+    );
+    assert_eq!(
+        parse_app_or_window_intent("切换到微信。", Some(&chrome)),
+        Some(AppOrWindowIntent::FocusWindow("微信".into()))
+    );
+    assert_eq!(
+        parse_app_or_window_intent("Switch to RustGIS", Some(&chrome)),
+        Some(AppOrWindowIntent::FocusWindow("RustGIS".into()))
+    );
+    // Browser-local nouns must NOT hijack OS app launch while browser is focused.
+    for noun in ["打开设置", "打开历史记录", "打开下载", "打开书签"] {
+        assert_eq!(parse_app_or_window_intent(noun, Some(&chrome)), None, "{noun}");
+        assert!(parse_app_or_window_intent(noun, Some(&editor)).is_some(), "{noun}");
+    }
+    for rejected in [
+        "不要打开微信",
+        "别切换到Chrome",
+        "打开我的一个文件夹",
+        "打开微信然后发消息",
+        "打开微信吗？",
+        "打开 https://example.com",
+    ] {
+        assert_eq!(parse_app_or_window_intent(rejected, Some(&editor)), None, "{rejected}");
+    }
+    let codex_cands = app_candidates("Codex");
+    assert!(codex_cands.iter().any(|c| c == "chatgpt"));
+    assert!(codex_cands.iter().any(|c| c == "codex"));
+}
+
+#[test]
+fn prop_scroll_followup_respects_sign_and_bounds() {
+    assert_eq!(scroll_followup("再来一次", 0), None);
+    assert_eq!(scroll_followup("再来一次", -6), Some(Update::instant_scroll(-6)));
+    assert_eq!(scroll_followup("再滚一点", -6), Some(Update::instant_scroll(-3)));
+    assert_eq!(scroll_followup("再滚一点", -1), Some(Update::instant_scroll(-1)));
+    assert_eq!(scroll_followup("再往下滚一点", 3), Some(Update::instant_scroll(-2)));
+    assert_eq!(scroll_followup("再往上滚一点", -3), Some(Update::instant_scroll(2)));
+    assert_eq!(scroll_followup("打开微信", -3), None);
+}
+
+#[test]
+fn prop_control_label_accepts_natural_clicks_and_rejects_ambiguous_phrases() {
+    assert_eq!(control_label("点击发送"), Some("发送"));
+    assert_eq!(control_label("点发送。"), Some("发送"));
+    assert_eq!(control_label("点开设置"), Some("设置"));
+    assert_eq!(control_label("帮我点击确认"), Some("确认"));
+    assert_eq!(control_label("Click Submit"), Some("Submit"));
+    for reject in [
+        "点击发送按钮",
+        "click the submit button",
+        "点击这里",
+        "点左上角",
+        "点第一行第一个",
+        "点击发送然后关闭",
+        "不要点发送",
+        "点击发送吗？",
+        "点击",
+    ] {
+        assert_eq!(control_label(reject), None, "{reject}");
+    }
 }

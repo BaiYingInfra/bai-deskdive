@@ -42,6 +42,8 @@ pub(super) struct Response {
 pub(super) struct FailedActions {
     previous: Option<Update>,
     failures: u8,
+    pending: Option<Update>,
+    recent: VecDeque<Update>,
 }
 
 impl FailedActions {
@@ -50,15 +52,83 @@ impl FailedActions {
             self.previous = Some(update.clone());
             self.failures = 0;
         }
-        self.failures < 3
+        if self.failures >= 3 || self.forms_two_cycle(update) {
+            self.pending = None;
+            return false;
+        }
+        self.pending = Some(update.clone());
+        true
     }
+
+    fn forms_two_cycle(&self, next: &Update) -> bool {
+        // Block alternating A, B, A, B -> A failed loops after two full failed pairs.
+        let len = self.recent.len();
+        if len < 4 {
+            return false;
+        }
+        let a1 = &self.recent[len - 4];
+        let b1 = &self.recent[len - 3];
+        let a2 = &self.recent[len - 2];
+        let b2 = &self.recent[len - 1];
+        a1 != b1 && a1 == a2 && b1 == b2 && a1 == next
+    }
+
     pub(super) fn finish(&mut self, failed: bool) {
+        let finished = self.pending.take();
         if failed {
-            self.failures = self.failures.saturating_add(1)
+            self.failures = self.failures.saturating_add(1);
+            if let Some(update) = finished {
+                if self.recent.len() >= 6 {
+                    self.recent.pop_front();
+                }
+                self.recent.push_back(update);
+            }
         } else {
-            *self = Self::default()
+            *self = Self::default();
         }
     }
+
+    pub(super) fn recovery_hint(&self) -> Option<&'static str> {
+        (self.failures >= 2 || self.recent.len() >= 2).then_some(
+            " (Hint: repeated attempts had no effect; try a different target, keyboard shortcut, or inspect the active window.)",
+        )
+    }
+}
+
+#[test]
+fn prop_failed_action_cycle_blocks_alternating_loop() {
+    let a = Update::Ready(Action::Click {
+        target: Target::Point(NormPoint { x: 0.2, y: 0.2 }),
+        button: crate::desktop::MouseButton::Left,
+        count: 1,
+    });
+    let b = Update::Ready(Action::Click {
+        target: Target::Point(NormPoint { x: 0.8, y: 0.8 }),
+        button: crate::desktop::MouseButton::Left,
+        count: 1,
+    });
+    let mut guard = FailedActions::default();
+    assert!(guard.begin(&a));
+    guard.finish(true);
+    assert!(guard.recovery_hint().is_none());
+    assert!(guard.begin(&b));
+    guard.finish(true);
+    assert!(guard.recovery_hint().is_some());
+    assert!(guard.begin(&a));
+    guard.finish(true);
+    assert!(guard.begin(&b));
+    guard.finish(true);
+    assert!(!guard.begin(&a), "A-B-A-B-A alternating loop must be blocked");
+
+    // Any success resets the failure tracker.
+    guard.finish(false);
+    assert!(guard.begin(&b));
+    guard.finish(true);
+    assert!(guard.begin(&b));
+    guard.finish(true);
+    assert!(guard.begin(&b));
+    guard.finish(true);
+    assert!(!guard.begin(&b), "A-A-A-A identical loop must still be blocked");
 }
 
 pub(super) struct Task {
@@ -548,6 +618,7 @@ impl Owner {
         self.spending_limit_reached();
         self.revoke_visual_history();
         self.deferred_capture = None;
+        self.last_scroll = None;
         self.command_acted = false;
         self.models
             .brain
@@ -1249,7 +1320,7 @@ impl Owner {
                 reply.inline = None;
                 self.finish_step(reply, Err(interrupted));
             }
-            Completion::Prompt(_, reply, _, _) => {
+            Completion::Prompt(_, reply, _, _, _) => {
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(interrupted));
                 }

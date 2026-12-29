@@ -188,6 +188,21 @@ fn read_visible_entry(path: &Path, desktops: &str) -> Option<(Vec<String>, Vec<S
     if let Some(exec) = exec_basename(&values) {
         secondary.push(exec);
     }
+    if let Some(mimes) = values.get("MimeType") {
+        for mime in mimes.split(';') {
+            if let Some(scheme) = mime.trim().strip_prefix("x-scheme-handler/") {
+                let scheme = scheme.trim().to_ascii_lowercase();
+                if !scheme.is_empty()
+                    && !matches!(
+                        scheme.as_str(),
+                        "http" | "https" | "mailto" | "file" | "ftp" | "about" | "unknown"
+                    )
+                {
+                    secondary.push(scheme);
+                }
+            }
+        }
+    }
     Some((primary, secondary))
 }
 
@@ -485,5 +500,21 @@ mod tests {
         assert_eq!(resolve("sharedcmd").unwrap().as_deref(), Some("name-winner"));
         // Ambiguous Exec matches refuse to launch.
         assert!(resolve("dupcmd").is_err());
+    }
+
+    #[test]
+    fn scheme_handler_fallback_resolves_app_schemes_without_hijacking_http() {
+        let (_root, dirs) = entries(
+            &[],
+            &[(
+                "chatgpt",
+                "Name=ChatGPT\nExec=chatgpt %U\nMimeType=x-scheme-handler/codex;x-scheme-handler/http;x-scheme-handler/https;",
+            )],
+        );
+        let resolve = |name| resolve_app_id(name, &dirs, "ubuntu:GNOME");
+        assert_eq!(resolve("codex").unwrap().as_deref(), Some("chatgpt"));
+        assert_eq!(resolve("Codex").unwrap().as_deref(), Some("chatgpt"));
+        assert_eq!(resolve("http").unwrap(), None);
+        assert_eq!(resolve("https").unwrap(), None);
     }
 }

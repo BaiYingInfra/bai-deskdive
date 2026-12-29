@@ -687,6 +687,11 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
                 "latest_outcome": truth.latest_outcome,
             })
         ));
+        if let Some(controls) = &truth.a11y_controls {
+            lines.push(format!(
+                "Active window UI controls (normalized [x,y] in 0..1): {controls}"
+            ));
+        }
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }

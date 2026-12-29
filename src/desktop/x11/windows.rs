@@ -41,6 +41,140 @@ pub(super) fn parse_class(reply: &xproto::GetPropertyReply) -> (Option<String>, 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::desktop) struct WindowFrameBounds {
+    pub client: Rect,
+    pub outer: Option<Rect>,
+    pub visible: Option<Rect>,
+}
+
+impl WindowFrameBounds {
+    pub(in crate::desktop) fn from_extents(
+        client: Rect,
+        net_frame: Option<[u32; 4]>,
+        gtk_frame: Option<[u32; 4]>,
+    ) -> Self {
+        let outer = net_frame.and_then(|[left, right, top, bottom]| {
+            if left == 0 && right == 0 && top == 0 && bottom == 0 {
+                return None;
+            }
+            Some(Rect {
+                x: client.x.checked_sub(i32::try_from(left).ok()?)?,
+                y: client.y.checked_sub(i32::try_from(top).ok()?)?,
+                width: client.width.checked_add(left)?.checked_add(right)?,
+                height: client.height.checked_add(top)?.checked_add(bottom)?,
+            })
+        });
+        let visible = gtk_frame.and_then(|[left, right, top, bottom]| {
+            if left == 0 && right == 0 && top == 0 && bottom == 0 {
+                return None;
+            }
+            let width = client.width.checked_sub(left)?.checked_sub(right)?;
+            let height = client.height.checked_sub(top)?.checked_sub(bottom)?;
+            (width > 0 && height > 0).then(|| Rect {
+                x: client.x.saturating_add_unsigned(left),
+                y: client.y.saturating_add_unsigned(top),
+                width,
+                height,
+            })
+        });
+        Self {
+            client,
+            outer,
+            visible,
+        }
+    }
+
+    pub(in crate::desktop) fn matches(self, bounds: Rect) -> bool {
+        bounds == self.client || self.outer == Some(bounds) || self.visible == Some(bounds)
+    }
+}
+
+impl WindowQuery<'_> {
+    pub(super) fn frame_extents(&self, id: Window, atom_name: &[u8]) -> Option<[u32; 4]> {
+        let atom = self.conn.intern_atom(true, atom_name).ok()?.reply().ok()?.atom;
+        if atom == x11rb::NONE {
+            return None;
+        }
+        let reply = self
+            .conn
+            .get_property(false, id, atom, AtomEnum::CARDINAL, 0, 4)
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.bytes_after != 0 || reply.type_ != u32::from(AtomEnum::CARDINAL) {
+            return None;
+        }
+        let mut values = reply.value32()?;
+        let extents = [values.next()?, values.next()?, values.next()?, values.next()?];
+        if values.next().is_some() || extents.iter().any(|&v| v > 256) {
+            return None;
+        }
+        Some(extents)
+    }
+
+    pub(super) fn window_frame_bounds(&self, id: Window) -> XResult<WindowFrameBounds> {
+        let client = self.window_bounds(id)?;
+        let net_frame = self.frame_extents(id, b"_NET_FRAME_EXTENTS");
+        let gtk_frame = self.frame_extents(id, b"_GTK_FRAME_EXTENTS");
+        Ok(WindowFrameBounds::from_extents(client, net_frame, gtk_frame))
+    }
+}
+
+#[test]
+fn prop_x11_frame_extents_matches_decorated_and_csd_bounds_strictly() {
+    let client = Rect {
+        x: 45,
+        y: 69,
+        width: 520,
+        height: 320,
+    };
+    let decorated = WindowFrameBounds::from_extents(client, Some([5, 5, 29, 5]), None);
+    assert!(decorated.matches(client));
+    assert!(decorated.matches(Rect {
+        x: 40,
+        y: 40,
+        width: 530,
+        height: 354,
+    }));
+    // Even 1px off or an offscreen WM helper must be rejected.
+    assert!(!decorated.matches(Rect {
+        x: 40,
+        y: 41,
+        width: 530,
+        height: 354,
+    }));
+    assert!(!decorated.matches(Rect {
+        x: -1000,
+        y: -1000,
+        width: 5,
+        height: 5,
+    }));
+
+    let csd = WindowFrameBounds::from_extents(
+        Rect {
+            x: 100,
+            y: 100,
+            width: 600,
+            height: 400,
+        },
+        None,
+        Some([26, 26, 23, 29]),
+    );
+    assert!(csd.matches(Rect {
+        x: 126,
+        y: 123,
+        width: 548,
+        height: 348,
+    }));
+    assert!(!csd.matches(Rect {
+        x: 126,
+        y: 123,
+        width: 549,
+        height: 348,
+    }));
+}
+
 impl WindowQuery<'_> {
     pub(super) fn visibility(
         &self,

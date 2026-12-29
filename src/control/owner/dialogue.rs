@@ -704,19 +704,72 @@ fn feedback(item: &BrainInput) -> bool {
 // slice, including repeated spaces, case, punctuation and trailing whitespace.
 fn dictation(text: &str) -> Option<&str> {
     let text = text.trim_start();
-    let (verb, rest) = text.split_once(|c: char| c.is_whitespace() || matches!(c, ':' | '：'))?;
-    if !["type", "dictate", "输入", "听写"]
-        .iter()
-        .any(|v| verb.eq_ignore_ascii_case(v))
+    if let Some((verb, rest)) = text.split_once(|c: char| c.is_whitespace() || matches!(c, ':' | '：'))
+        && ["type", "dictate", "输入", "听写", "打字"]
+            .iter()
+            .any(|v| verb.eq_ignore_ascii_case(v))
     {
-        return None;
+        let rest = if text[verb.len()..].starts_with([':', '：']) {
+            rest.strip_prefix(' ').unwrap_or(rest)
+        } else {
+            rest
+        };
+        return (!rest.is_empty()).then_some(rest);
     }
-    let rest = if text[verb.len()..].starts_with([':', '：']) {
-        rest.strip_prefix(' ').unwrap_or(rest)
-    } else {
-        rest
-    };
-    (!rest.is_empty()).then_some(rest)
+    // Chinese ASR rarely emits whitespace or a colon after "输入"/"打字"/"听写".
+    // Accept direct prefixes while rejecting meta nouns and compound instructions.
+    for prefix in ["帮我输入", "帮我打字", "请帮我输入", "请输入", "输入", "打字", "听写"] {
+        if let Some(raw) = text.strip_prefix(prefix) {
+            let rest = raw
+                .strip_prefix([':', '：'])
+                .map(|s| s.strip_prefix(' ').unwrap_or(s))
+                .unwrap_or_else(|| raw.trim_start_matches(' '));
+            if rest.is_empty() {
+                return None;
+            }
+            if ["法", "框", "源", "设备", "密码", "一下密码", "内容后"]
+                .iter()
+                .any(|meta| rest.starts_with(meta))
+            {
+                return None;
+            }
+            if ["然后点", "然后按", "然后打", "然后发", "接着点", "接着按", "并发送", "再发送"]
+                .iter()
+                .any(|chain| rest.contains(chain))
+            {
+                return None;
+            }
+            let trimmed_end = rest.trim_end_matches(['？', '?']);
+            if rest.chars().count() <= 12 && trimmed_end.ends_with('吗') {
+                return None;
+            }
+            return Some(rest);
+        }
+    }
+    None
+}
+
+#[test]
+fn prop_chinese_dictation_handles_spaceless_and_rejects_meta() {
+    assert_eq!(dictation("type hello world"), Some("hello world"));
+    assert_eq!(dictation("输入：你好世界"), Some("你好世界"));
+    assert_eq!(dictation("输入 你好世界"), Some("你好世界"));
+    assert_eq!(dictation("输入你好世界。"), Some("你好世界。"));
+    assert_eq!(dictation("打字明天下午三点开会"), Some("明天下午三点开会"));
+    assert_eq!(dictation("听写今天的项目进展"), Some("今天的项目进展"));
+    assert_eq!(dictation("帮我输入收到，马上处理"), Some("收到，马上处理"));
+    for reject in [
+        "输入",
+        "输入法怎么切换",
+        "输入框在哪里",
+        "输入密码123",
+        "输入你好然后点击发送",
+        "输入法开了吗？",
+        "type",
+        "打开微信",
+    ] {
+        assert_eq!(dictation(reject), None, "{reject}");
+    }
 }
 
 impl ControlHandle {
@@ -747,25 +800,7 @@ impl ControlHandle {
 // Only these local phrases need foreground evidence before we know whether
 // a Brain is required. The actual shortcut still comes from parse_browser.
 fn browser_candidate(text: &str) -> bool {
-    if text.trim().chars().count() > 80 {
-        return false;
-    }
-    let phrase = text
-        .split_ascii_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    let phrase = phrase.trim_end_matches(['.', '!', '。', '！']);
-    matches!(phrase, "next tab" | "下一个标签页")
-        || matches!(phrase, "previous tab" | "prev tab" | "上一个标签页")
-        || matches!(phrase, "select all" | "全选")
-        || matches!(
-            phrase,
-            "reload" | "refresh" | "刷新" | "刷新页面" | "重新加载"
-        )
-        || matches!(phrase, "back" | "go back" | "后退" | "返回上一页")
-        || matches!(phrase, "forward" | "go forward" | "前进")
-        || matches!(phrase, "find" | "查找" | "页内查找")
+    instant::is_browser_candidate(text)
 }
 
 struct RememberIntent<'a>(&'a str);

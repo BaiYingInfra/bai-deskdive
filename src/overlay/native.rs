@@ -1621,6 +1621,16 @@ impl<S: Surfaces> Hud<S> {
                 layout.speech_width(0.);
             }
             self.chrome.place_pill(layout, &self.options);
+            if *state == PillState::Running && !moving {
+                let dodge_pt = cues
+                    .target
+                    .map(|(t, _)| t.point)
+                    .or_else(|| cues.ripple.map(|(p, _)| p))
+                    .or_else(|| cues.drag.map(|(_, to)| to));
+                if let Some(pt) = dodge_pt {
+                    layout.dodge_target(pt);
+                }
+            }
             if reflow {
                 let fraction = if !has_text {
                     0.

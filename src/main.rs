@@ -337,6 +337,7 @@ async fn launch(
             sink.emit(match entry {
                 TranscriptEntry::Partial(text) => Entry::Partial(text),
                 TranscriptEntry::Final(text) => Entry::Final(text),
+                TranscriptEntry::Step(text) => Entry::Step(text),
                 TranscriptEntry::Ignored { reason, text } => Entry::Ignored { reason, text },
             });
         }));

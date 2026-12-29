@@ -46,6 +46,7 @@ pub mod transcript {
         Notice(&'a str),
         Partial(&'a str),
         Final(&'a str),
+        Step(&'a str),
         Ignored { reason: &'a str, text: &'a str },
     }
 
@@ -112,6 +113,7 @@ pub mod transcript {
                 Entry::Notice(text) => (String::new(), text),
                 Entry::Partial(text) => (String::from("Draft: "), text),
                 Entry::Final(text) => (String::from("Final: "), text),
+                Entry::Step(text) => (String::from("Step: "), text),
                 Entry::Ignored { reason, text } => {
                     let mut line = String::from("Ignored (");
                     append(&mut line, reason, 64);

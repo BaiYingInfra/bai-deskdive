@@ -6523,6 +6523,7 @@ async fn standalone_transcript_distinguishes_ignored_failed_and_retired_speech()
                 let (kind, text) = match entry {
                     TranscriptEntry::Partial(text) => ("draft", text),
                     TranscriptEntry::Final(text) => ("final", text),
+                    TranscriptEntry::Step(_) => return,
                     TranscriptEntry::Ignored { reason, text } => (reason, text),
                 };
                 tx.send((kind, text.to_string())).unwrap();

@@ -416,12 +416,143 @@ impl Drop for TemporaryKeys<'_> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActiveIme {
+    Fcitx5,
+    Ibus(String),
+}
+
+fn parse_fcitx5_active(stdout: &str) -> bool {
+    stdout.trim() == "2"
+}
+
+fn parse_ibus_non_latin(stdout: &str) -> Option<String> {
+    let engine = stdout.trim();
+    if engine.is_empty() || engine.starts_with("xkb:") {
+        None
+    } else {
+        Some(engine.to_owned())
+    }
+}
+
+/// Temporarily switches active Chinese/CJK IME (Fcitx5 or IBus) to plain direct
+/// mode while XTest injects keystrokes, preventing Pinyin pre-edit corruption on
+/// URLs, code, and mixed-language dictation, and always restores on completion/Drop.
+struct PlainImeGuard {
+    active: Option<ActiveIme>,
+}
+
+impl PlainImeGuard {
+    async fn enter() -> Self {
+        if std::env::var("DESKDIVE_DISABLE_IME_GUARD").as_deref() == Ok("1") {
+            return Self { active: None };
+        }
+        let timeout = std::time::Duration::from_millis(80);
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            timeout,
+            tokio::process::Command::new("fcitx5-remote").output(),
+        )
+        .await
+            && out.status.success()
+            && parse_fcitx5_active(&String::from_utf8_lossy(&out.stdout))
+        {
+            let _ = tokio::time::timeout(
+                timeout,
+                tokio::process::Command::new("fcitx5-remote")
+                    .arg("-c")
+                    .status(),
+            )
+            .await;
+            return Self {
+                active: Some(ActiveIme::Fcitx5),
+            };
+        }
+        let ibus_hint = std::env::var("XMODIFIERS")
+            .ok()
+            .is_some_and(|v| v.to_ascii_lowercase().contains("ibus"))
+            || std::env::var_os("IBUS_ADDRESS").is_some();
+        if ibus_hint
+            && let Ok(Ok(out)) = tokio::time::timeout(
+                timeout,
+                tokio::process::Command::new("ibus").arg("engine").output(),
+            )
+            .await
+            && out.status.success()
+            && let Some(engine) = parse_ibus_non_latin(&String::from_utf8_lossy(&out.stdout))
+        {
+            let _ = tokio::time::timeout(
+                timeout,
+                tokio::process::Command::new("ibus")
+                    .args(["engine", "xkb:us::eng"])
+                    .status(),
+            )
+            .await;
+            return Self {
+                active: Some(ActiveIme::Ibus(engine)),
+            };
+        }
+        Self { active: None }
+    }
+
+    async fn restore(mut self) {
+        let Some(ime) = self.active.take() else {
+            return;
+        };
+        let timeout = std::time::Duration::from_millis(80);
+        match ime {
+            ActiveIme::Fcitx5 => {
+                let _ = tokio::time::timeout(
+                    timeout,
+                    tokio::process::Command::new("fcitx5-remote")
+                        .arg("-o")
+                        .status(),
+                )
+                .await;
+            }
+            ActiveIme::Ibus(engine) => {
+                let _ = tokio::time::timeout(
+                    timeout,
+                    tokio::process::Command::new("ibus")
+                        .args(["engine", &engine])
+                        .status(),
+                )
+                .await;
+            }
+        }
+    }
+}
+
+impl Drop for PlainImeGuard {
+    fn drop(&mut self) {
+        let Some(ime) = self.active.take() else {
+            return;
+        };
+        match ime {
+            ActiveIme::Fcitx5 => {
+                let _ = std::process::Command::new("fcitx5-remote")
+                    .arg("-o")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+            ActiveIme::Ibus(engine) => {
+                let _ = std::process::Command::new("ibus")
+                    .args(["engine", &engine])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+        }
+    }
+}
+
 pub(super) async fn type_text(
     desktop: &X11Desktop,
     text: &str,
     edge: &Action<'_, X11Desktop>,
 ) -> Result<(), DesktopError> {
     use crate::control::RefusalCode::{PreflightUnavailable, StaleTarget};
+    let ime_guard = PlainImeGuard::enter().await;
     let conn = &*desktop.conn;
     let client = edge
         .text_window()?
@@ -525,8 +656,15 @@ pub(super) async fn type_text(
         result?;
         tokio::task::yield_now().await;
     }
-    edge.check()?;
-    temporary.finish_batch().await.map_err(backend)
+    let finish = edge.check().and_then(|()| Ok(()));
+    let batch = if finish.is_ok() {
+        temporary.finish_batch().await.map_err(backend)
+    } else {
+        let _ = temporary.finish_batch().await;
+        finish
+    };
+    ime_guard.restore().await;
+    batch
 }
 
 /// Resolve the key right when the editor receives it, including remapped
@@ -650,5 +788,17 @@ mod tests {
         assert!(!base.changed(&state(0, vec![b'a' as u32], true)));
         assert!(base.changed(&state(1, vec![b'a' as u32], false)));
         assert!(base.changed(&state(0, vec![b'b' as u32], false)));
+    }
+
+    #[test]
+    fn ime_guard_parses_fcitx5_and_ibus_states() {
+        assert!(parse_fcitx5_active("2\n"));
+        assert!(!parse_fcitx5_active("1\n"));
+        assert!(!parse_fcitx5_active("0\n"));
+        assert!(!parse_fcitx5_active(""));
+        assert_eq!(parse_ibus_non_latin("rime\n"), Some("rime".into()));
+        assert_eq!(parse_ibus_non_latin("libpinyin"), Some("libpinyin".into()));
+        assert_eq!(parse_ibus_non_latin("xkb:us::eng\n"), None);
+        assert_eq!(parse_ibus_non_latin("  "), None);
     }
 }
