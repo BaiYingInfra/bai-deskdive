@@ -1026,23 +1026,82 @@ impl Driver for X11Desktop {
             .map(Some)
     }
     async fn focus_window_by_id(&self, id: &str) -> Result<bool, DesktopError> {
-        let target = crate::desktop::focus::format_wmctrl_window_id(id);
-        let status = tokio::process::Command::new("wmctrl")
-            .env("DISPLAY", session::x11_display().unwrap_or_default())
-            .args(["-i", "-a", &target])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .status()
+        let target = parse_x11_window_id(id)?;
+        let desktop = self.clone();
+        tokio::task::spawn_blocking(move || desktop.activate_window(target))
             .await
-            .map_err(|err| DesktopError::Unavailable(err.to_string()))?;
-        if !status.success() {
-            return Err(DesktopError::Backend(format!(
-                "focus_window failed: {status}"
-            )));
-        }
+            .map_err(|err| DesktopError::Backend(err.to_string()))?
+            .map_err(backend)?;
         Ok(true)
+    }
+}
+
+fn parse_x11_window_id(id: &str) -> Result<Window, DesktopError> {
+    let trimmed = id.trim();
+    let parsed = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        Window::from_str_radix(hex, 16)
+    } else {
+        trimmed.parse::<Window>()
+    }
+    .map_err(|_| DesktopError::InvalidInput(format!("Invalid X11 window ID: {trimmed}")))?;
+    if parsed == 0 {
+        return Err(DesktopError::InvalidInput("Invalid X11 window ID: 0".into()));
+    }
+    Ok(parsed)
+}
+
+impl X11Desktop {
+    fn activate_window(&self, target: Window) -> XResult<()> {
+        let conn = &*self.conn;
+        let intern = |name: &[u8]| -> XResult<u32> { Ok(conn.intern_atom(true, name)?.reply()?.atom) };
+        let read_u32 = |win: Window, atom: u32| -> XResult<Option<u32>> {
+            if atom == x11rb::NONE {
+                return Ok(None);
+            }
+            let reply = conn
+                .get_property(false, win, atom, AtomEnum::CARDINAL, 0, 1)?
+                .reply()?;
+            if reply.type_ != u32::from(AtomEnum::CARDINAL) || reply.bytes_after != 0 {
+                return Ok(None);
+            }
+            Ok(reply.value32().and_then(|mut values| values.next()))
+        };
+        let mask = xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY;
+        let wm_desktop = intern(b"_NET_WM_DESKTOP")?;
+        let current_desktop = intern(b"_NET_CURRENT_DESKTOP")?;
+        if let (Some(target_ws), Some(active_ws)) =
+            (read_u32(target, wm_desktop)?, read_u32(self.root, current_desktop)?)
+            && target_ws != u32::MAX
+            && target_ws != active_ws
+            && current_desktop != x11rb::NONE
+        {
+            let event = xproto::ClientMessageEvent::new(
+                32,
+                self.root,
+                current_desktop,
+                [target_ws, x11rb::CURRENT_TIME, 0, 0, 0],
+            );
+            conn.send_event(false, self.root, mask, event)?;
+        }
+        let active_window = intern(b"_NET_ACTIVE_WINDOW")?;
+        if active_window != x11rb::NONE {
+            let event = xproto::ClientMessageEvent::new(
+                32,
+                target,
+                active_window,
+                [2u32, x11rb::CURRENT_TIME, 0, 0, 0],
+            );
+            conn.send_event(false, self.root, mask, event)?;
+        }
+        let _ = conn.configure_window(
+            target,
+            &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
+        );
+        conn.flush()?;
+        Ok(())
     }
 }
 
@@ -2522,5 +2581,16 @@ mod tests {
         assert_eq!(active.title, "Home");
         assert_eq!(active.app.as_deref(), Some("org.gnome.Nautilus"));
         Ok(())
+    }
+
+    #[test]
+    fn parse_x11_window_id_accepts_decimal_and_hex_and_rejects_zero() {
+        assert_eq!(parse_x11_window_id("42").unwrap(), 42);
+        assert_eq!(parse_x11_window_id(" 0xaa00012 ").unwrap(), 0xaa00012);
+        assert_eq!(parse_x11_window_id("0X2A").unwrap(), 0x2a);
+        assert!(parse_x11_window_id("0").is_err());
+        assert!(parse_x11_window_id("0x0").is_err());
+        assert!(parse_x11_window_id("").is_err());
+        assert!(parse_x11_window_id("not-an-id").is_err());
     }
 }

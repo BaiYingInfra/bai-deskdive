@@ -381,9 +381,22 @@ impl X11Desktop {
             if managed.is_some_and(|client| client != id) {
                 continue;
             }
-            let (instance, class) = windows.wm_class(id)?;
+            let (instance, mut class) = windows.wm_class(id)?;
             if managed.is_none() && class.is_none() {
-                continue;
+                if let Ok(atom) = self.conn.intern_atom(true, b"_NET_WM_NAME")
+                    && let Ok(reply) = atom.reply()
+                    && reply.atom != x11rb::NONE
+                    && let Ok(prop) =
+                        self.conn
+                            .get_property(false, id, reply.atom, AtomEnum::ANY, 0, 256)
+                    && let Ok(Some(name)) = skip_missing_window(prop.reply())
+                    && decode_text_property(&name)
+                        .is_some_and(|title| title.eq_ignore_ascii_case("gnome-shell"))
+                {
+                    class = Some("gnome-shell".to_owned());
+                } else {
+                    continue;
+                }
             }
             if windows.visibility(
                 id,

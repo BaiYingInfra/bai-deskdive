@@ -666,7 +666,7 @@ impl Work {
                     },
                     _ => {
                         return Err(ControlError::InvalidRequest(
-                            "Unsupported semantic action".into(),
+                            "Unsupported semantic action; use focus_window, launch_app, open_url, or clipboard_paste".into(),
                         ));
                     }
                 }
@@ -1177,7 +1177,7 @@ impl Work {
                         grounded = true;
                         self.drive_fresh(&mut before, goal, pin).await?
                     }
-                    _ => return Ok(ResultMsg::Failed("Unsupported semantic action".into())),
+                    _ => return Ok(ResultMsg::Failed("Unsupported semantic action; use focus_window, launch_app, open_url, or clipboard_paste".into())),
                 }
             }
             Update::Ready(Action::Key { chord }) => {

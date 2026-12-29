@@ -252,6 +252,10 @@ fn show_reply(reply: IpcResponse) -> Result<bool, Error> {
     }
 }
 
+fn host_interactive_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1" || v == "true")
+}
+
 pub async fn run(
     control: &ControlHandle,
     prompt: Option<String>,
@@ -260,6 +264,8 @@ pub async fn run(
 ) -> Result<(), Error> {
     let mut events = control.events().await?;
     let interactive = io::stdin().is_terminal();
+    let keep_alive =
+        interactive || host_interactive_enabled(std::env::var_os("DESKDIVE_HOST_INTERACTIVE").as_deref());
     let mut lines = console()?;
     let initial = control.status().await?;
     let mut eof = false;
@@ -343,7 +349,7 @@ pub async fn run(
                     stdout.flush()?;
                     writing = true;
                 }
-                SessionEvent::Error(reason) if !interactive => {
+                SessionEvent::Error(reason) if !keep_alive => {
                     if let Ok(status) = control.status().await
                         && status.state == SessionState::Paused {
                         show(status.state, status.pause_cause, status.error_pause, locale, stderr);
@@ -351,6 +357,12 @@ pub async fn run(
                     return Err(reason.into());
                 }
                 SessionEvent::Error(reason) => {
+                    if !interactive
+                        && let Ok(status) = control.status().await
+                        && status.state == SessionState::Paused
+                    {
+                        show(status.state, status.pause_cause, status.error_pause, locale, stderr);
+                    }
                     stderr.line(reason);
                     failed = true;
                 }
@@ -424,15 +436,15 @@ pub async fn run(
                             failed = false;
                         }
                     }
-                    Err(ControlError::Blocked(_)) if interactive => {
+                    Err(ControlError::Blocked(_)) if keep_alive => {
                         failed = true;
                         stderr.line("Use /reconnect if the monitor disconnected or /resume after a pause.");
                     }
-                    Err(ControlError::Model(deskdive::models::ModelError::Unavailable(reason))) if interactive => {
+                    Err(ControlError::Model(deskdive::models::ModelError::Unavailable(reason))) if keep_alive => {
                         failed = true;
                         stderr.line(reason);
                     }
-                    Err(ControlError::Desktop(e)) if interactive => {
+                    Err(ControlError::Desktop(e)) if keep_alive => {
                         failed = true;
                         stderr.line(format_args!("{e}. Use /reconnect after restoring physical input."));
                     }
@@ -652,5 +664,21 @@ pub async fn attached(
             }
         }
         show_attached(host, false).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_interactive_enabled;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn host_interactive_flag_only_accepts_explicit_truthy_values() {
+        assert!(host_interactive_enabled(Some(OsStr::new("1"))));
+        assert!(host_interactive_enabled(Some(OsStr::new("true"))));
+        assert!(!host_interactive_enabled(Some(OsStr::new("0"))));
+        assert!(!host_interactive_enabled(Some(OsStr::new("false"))));
+        assert!(!host_interactive_enabled(Some(OsStr::new(""))));
+        assert!(!host_interactive_enabled(None));
     }
 }

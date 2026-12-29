@@ -128,6 +128,8 @@ pub(crate) fn resolve_app_id(
     let wanted = target.to_lowercase();
     let mut seen = BTreeSet::new();
     let mut matched = None;
+    let mut fallback = None;
+    let mut fallback_ambiguous = false;
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
@@ -141,17 +143,123 @@ pub(crate) fn resolve_app_id(
             else {
                 continue;
             };
-            if !seen.insert(id.to_owned())
-                || !names(&path).is_some_and(|names| names.contains(&wanted))
-            {
+            if !seen.insert(id.to_owned()) {
                 continue;
             }
-            if matched.replace(id.to_owned()).is_some() {
-                return Err(DesktopError::InvalidInput("Ambiguous desktop entry".into()));
+            let Some((primary, secondary)) = read_visible_entry(&path, desktops) else {
+                continue;
+            };
+            if primary.contains(&wanted) {
+                if matched.replace(id.to_owned()).is_some() {
+                    return Err(DesktopError::InvalidInput("Ambiguous desktop entry".into()));
+                }
+            } else if !fallback_ambiguous && secondary.contains(&wanted) {
+                if fallback.replace(id.to_owned()).is_some() {
+                    fallback_ambiguous = true;
+                }
             }
         }
     }
-    Ok(matched)
+    if matched.is_some() {
+        return Ok(matched);
+    }
+    if fallback_ambiguous {
+        return Err(DesktopError::InvalidInput("Ambiguous desktop entry".into()));
+    }
+    Ok(fallback)
+}
+
+fn read_visible_entry(path: &Path, desktops: &str) -> Option<(Vec<String>, Vec<String>)> {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let values = parse_desktop_entry_section(&std::fs::read_to_string(path).ok()?)?;
+    visible_app_names(&values, desktops)?;
+    let primary = values
+        .iter()
+        .filter(|(key, _)| *key == "Name" || key.starts_with("Name["))
+        .map(|(_, name)| name.to_lowercase())
+        .collect();
+    let mut secondary: Vec<String> = values
+        .iter()
+        .filter(|(key, _)| *key == "GenericName" || key.starts_with("GenericName["))
+        .map(|(_, name)| name.to_lowercase())
+        .collect();
+    if let Some(exec) = exec_basename(&values) {
+        secondary.push(exec);
+    }
+    Some((primary, secondary))
+}
+
+/// Extract the lowercased executable basename from a desktop entry `Exec`
+/// field, skipping leading `env` and `KEY=VALUE` assignments.
+fn exec_basename(values: &BTreeMap<String, String>) -> Option<String> {
+    let raw = values.get("Exec")?.trim();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut chars = raw.chars().peekable();
+    let mut quote = None;
+    let mut in_token = false;
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if q == '"' && ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                        in_token = true;
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    in_token = true;
+                }
+            },
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    let mut idx = 0;
+    if let Some(first) = tokens.get(idx) {
+        let base = first.rsplit('/').next().unwrap_or(first);
+        if base == "env" {
+            idx += 1;
+            while let Some(tok) = tokens.get(idx) {
+                let is_assign = tok
+                    .split_once('=')
+                    .is_some_and(|(k, _)| !k.is_empty() && !k.contains('/'));
+                if is_assign {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    let cmd = tokens.get(idx)?;
+    let base = cmd.rsplit('/').next().unwrap_or(cmd).trim();
+    (!base.is_empty()).then(|| base.to_lowercase())
 }
 
 /// Lowercased `Name` values (any locale) of an application entry shown on
@@ -345,5 +453,37 @@ mod tests {
         // The user's Hidden entry removes the system entry with the same id.
         assert_eq!(gnome("Masked App"), None);
         assert!(resolve_app_id("masked.desktop", &dirs, "XFCE").is_err());
+    }
+
+    #[test]
+    fn exec_basename_and_generic_name_fallback_respect_priority_and_ambiguity() {
+        let (_root, dirs) = entries(
+            &[],
+            &[
+                (
+                    "org.gnome.Nautilus",
+                    "Name=Files\nGenericName=File Manager\nGenericName[zh_CN]=文件管理器\nExec=env FOO=1 \"/usr/bin/nautilus\" --new-window %U",
+                ),
+                (
+                    "name-winner",
+                    "Name=sharedcmd\nExec=/usr/bin/other-app %U",
+                ),
+                (
+                    "exec-loser",
+                    "Name=Other Display Name\nExec=/usr/bin/sharedcmd",
+                ),
+                ("dup-a", "Name=Dup A\nExec=/usr/bin/dupcmd"),
+                ("dup-b", "Name=Dup B\nExec=/usr/local/bin/dupcmd"),
+            ],
+        );
+        let resolve = |name| resolve_app_id(name, &dirs, "ubuntu:GNOME");
+        assert_eq!(resolve("nautilus").unwrap().as_deref(), Some("org.gnome.Nautilus"));
+        assert_eq!(resolve("NAUTILUS").unwrap().as_deref(), Some("org.gnome.Nautilus"));
+        assert_eq!(resolve("file manager").unwrap().as_deref(), Some("org.gnome.Nautilus"));
+        assert_eq!(resolve("文件管理器").unwrap().as_deref(), Some("org.gnome.Nautilus"));
+        // Exact Name match takes precedence over Exec fallback.
+        assert_eq!(resolve("sharedcmd").unwrap().as_deref(), Some("name-winner"));
+        // Ambiguous Exec matches refuse to launch.
+        assert!(resolve("dupcmd").is_err());
     }
 }
