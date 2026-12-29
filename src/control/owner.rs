@@ -19,6 +19,7 @@ use gate::effect;
 pub(super) mod admission;
 pub(super) mod authority;
 mod dialogue;
+mod preview;
 use dialogue::{Destination, Dialogue, Microphone, ToolCall, TurnWork, next_work};
 pub(super) mod external;
 mod feedback;
@@ -32,6 +33,7 @@ mod shell;
 use feedback::ActionFeedback;
 use session::Step;
 
+const KEY_DELIVERED: &str = "No confirmed target change";
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
 
@@ -343,6 +345,7 @@ enum Completion {
         ProposalOrigin,
         Option<Reply<()>>,
         Result<BrainInput, ControlError>,
+        Option<Update>,
     ),
     Admitted(Destination, Update, Result<AdmissionDecision, ControlError>),
     Protected(Destination, WindowIdentity),
@@ -367,7 +370,7 @@ enum Completion {
 impl Completion {
     fn protected(&self) -> bool {
         let error = match self {
-            Self::Prompt(_, _, Err(error))
+            Self::Prompt(_, _, Err(error), _)
             | Self::Admitted(_, _, Err(error))
             | Self::Submitted(_, _, Err(error))
             | Self::Observed(_, Err(error), _)
@@ -473,6 +476,8 @@ pub(super) struct Owner {
         mpsc::Receiver<crate::config::PromptTarget>,
     ),
     instant_turn: bool,
+    preview_provider:
+        std::sync::OnceLock<Option<Arc<crate::desktop::semantic::SemanticCoordinator>>>,
     command_origin: Option<CommandOrigin>,
     command_acted: bool,
     report: CommandReport,
@@ -835,6 +840,7 @@ impl Owner {
             voice_active: false,
             foreground: mpsc::channel(1),
             instant_turn: false,
+            preview_provider: Default::default(),
             command_origin: None,
             command_acted: false,
             report: CommandReport::new(CommandOutcome::Incomplete),
@@ -1866,7 +1872,7 @@ impl Owner {
                 self.finish_step(reply, Ok(result));
                 let _ = self.interrupt(Paused).await;
             }
-            Completion::Prompt(origin, reply, result) => {
+            Completion::Prompt(origin, reply, result, button) => {
                 if !self.permits(&origin) {
                     if let Some(reply) = reply {
                         let _ = reply.send(Err(ModelError::Cancelled.into()));
@@ -1878,7 +1884,8 @@ impl Owner {
                     let active = self.last.as_ref().and_then(|o| o.active_window.as_ref());
                     if caps.capture
                         && caps.input_injection
-                        && let Some(update) = instant::parse_browser(text, active)
+                        && let Some(update) =
+                            button.or_else(|| instant::parse_browser(text, active))
                     {
                         self.submit_instant(update, reply).await;
                         return;
@@ -2471,8 +2478,14 @@ impl Owner {
             // execution evidence, independent of malformed model arguments.
             task.schema_streak = 0;
         }
+        let local_keys = self.instant_turn
+            && !reply.external
+            && reply.tool.is_none()
+            && matches!(&update, Update::Block(b) if b.steps().iter().all(|step|
+                matches!(step, ActionBlockStep::PressKey { .. })));
         if matches!(update, Update::Block(_))
-            && (self.config.single_click_per_turn || self.config.task_kind == TaskKind::Guide)
+            && (self.config.task_kind == TaskKind::Guide
+                || (self.config.single_click_per_turn && !local_keys))
         {
             self.respond(
                 reply,
@@ -3145,7 +3158,7 @@ impl Owner {
                 Ok(ResultMsg::Executed { receipt, .. }) if keyboard && fixed.is_none() => {
                     Ok(ResultMsg::AppliedUnverified {
                         receipt,
-                        reason: "No confirmed target change".into(),
+                        reason: KEY_DELIVERED.into(),
                     })
                 }
                 other => other,

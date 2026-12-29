@@ -108,6 +108,15 @@ pub(crate) struct SemanticSource {
     coordinator: Arc<SemanticCoordinator>,
 }
 
+pub(crate) fn snapshot_limits() -> SnapshotLimits {
+    SnapshotLimits {
+        nodes: 256,
+        depth: 16,
+        string_bytes: 16 * 1024,
+        timeout: SEMANTIC_SNAPSHOT_TIMEOUT,
+    }
+}
+
 impl SemanticSource {
     pub async fn snapshot(&self) -> Result<SemanticSnapshot, crate::desktop::DesktopError> {
         self.coordinator
@@ -116,12 +125,7 @@ impl SemanticSource {
                 self.access.binding,
                 self.access.topology_revision,
                 &self.access.excluded_apps,
-                SnapshotLimits {
-                    nodes: 256,
-                    depth: 16,
-                    string_bytes: 16 * 1024,
-                    timeout: SEMANTIC_SNAPSHOT_TIMEOUT,
-                },
+                snapshot_limits(),
             )
             .await?
             .ok_or_else(|| {

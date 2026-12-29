@@ -351,17 +351,37 @@ impl Owner {
         let cues = self.feedback();
         self.active_command = None;
         let origin = self.proposal_origin();
+        let early = self
+            .speech
+            .as_mut()
+            .and_then(|mic| mic.preview.take())
+            .filter(|_| self.command_origin == Some(CommandOrigin::CommittedSpeech))
+            .and_then(|mut rx| rx.try_recv().ok());
+        let lookup = match &input {
+            BrainInput::Text(text) => instant::button_label(&text.to_ascii_lowercase())
+                .and_then(|label| Some((self.button_reader()?, label.to_owned()))),
+            _ => None,
+        };
         self.job = Some(Box::pin(async move {
+            let mut button = None;
             let result = async {
                 work.wait(work.overlay.present_hud(scene, context)).await?;
                 cues.send(HudCueKind::Phase(HudPhase::Thinking));
-                if work.desktop.capabilities().capture {
+                if let Some((reader, label)) = lookup {
+                    let (frame, tree) = tokio::join!(work.capture(request), reader.snapshot());
+                    let frame = frame?;
+                    if let Some(tree) = tree {
+                        if work.desktop.window_identity(&frame).as_ref() == Some(&tree.window) {
+                            button = reader.resolve(&label, &frame, early, tree).await?;
+                        }
+                    }
+                } else if work.desktop.capabilities().capture {
                     work.capture(request).await?;
                 }
                 Ok(input)
             }
             .await;
-            (work, Completion::Prompt(origin, reply, result))
+            (work, Completion::Prompt(origin, reply, result, button))
         }));
     }
 
@@ -560,7 +580,9 @@ impl Owner {
     }
 
     fn candidate_speech(&mut self) {
+        let preview = self.speech_preview();
         if let Some(mic) = &mut self.speech {
+            mic.preview = preview;
             mic.started_in = Some(self.status.generation_id);
             if let Some(audio) = &self.audio {
                 audio.duck_playback();
@@ -649,6 +671,17 @@ impl Owner {
             }
             self.external_result(result, reply.inline.map(|image| *image));
             return;
+        }
+        if reply.tool.is_some()
+            && let Some(task) = &mut self.turn
+        {
+            task.failed_actions.finish(matches!(
+                &result,
+                Err(_)
+                    | Ok(ResultMsg::Failed(_)
+                        | ResultMsg::Nack { .. }
+                        | ResultMsg::Block(BlockOutcome::Aborted { .. }))
+            ));
         }
         if !reply.local() && (self.instant_turn || reply.tool.is_some()) {
             match &result {
@@ -743,7 +776,16 @@ impl Owner {
                 caller.send(result.map(|message| (message, reply.post_frame.map(|frame| *frame))));
         } else if reply.command_reply.is_some() || self.instant_turn {
             let outcome = result.and_then(|msg| match msg {
-                ResultMsg::AppliedUnverified { .. } if reply.command_reply.is_some() => Ok(()),
+                // A keyboard shortcut can legitimately leave pixels unchanged.
+                // Keep AppliedUnverified in the report for both typed and spoken input.
+                ResultMsg::AppliedUnverified { ref reason, .. }
+                    if reply.command_reply.is_some()
+                        || (self.instant_turn
+                            && self.command_origin == Some(CommandOrigin::CommittedSpeech)
+                            && reason == KEY_DELIVERED) =>
+                {
+                    Ok(())
+                }
                 ResultMsg::Failed(reason)
                 | ResultMsg::AppliedUnverified { reason, .. }
                 | ResultMsg::Block(BlockOutcome::Aborted { reason, .. }) => {
@@ -1384,6 +1426,13 @@ impl Owner {
         if tool.is_some()
             && let Some(task) = &mut self.turn
         {
+            if !task.failed_actions.begin(&update) {
+                self.brain_error(
+                    ModelError::NoProgress("Repeated failed desktop action".into()).into(),
+                )
+                .await;
+                return;
+            }
             task.response.tool = true;
             task.deadlines.response_end = None;
             let brain = self.dialogue.as_mut().unwrap();
@@ -1672,6 +1721,7 @@ impl Owner {
         self.speech = Some(Microphone {
             _cancel: ctx.cancellation_token.clone().drop_guard(),
             started_in: None,
+            preview: None,
             check: None,
             transcript: self.runtime.transcript.clone(),
 

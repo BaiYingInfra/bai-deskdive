@@ -823,6 +823,7 @@ struct AddressCheck {
 }
 
 pub(super) struct Microphone {
+    preview: Option<oneshot::Receiver<preview::Preview>>,
     // One recognizer may outlive a turn. Never rebind a late ASR final to
     // the generation that replaced its onset.
     started_in: Option<u64>,

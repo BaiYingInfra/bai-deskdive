@@ -412,7 +412,11 @@ impl AtSpi {
         Builder::address(address).build().await
     }
 
-    async fn active_window(&self, identify: bool) -> zbus::Result<(Accessible, WindowIdentity)> {
+    async fn active_window(
+        &self,
+        identify: bool,
+        snapshot_exclusions: Option<&[String]>,
+    ) -> zbus::Result<(Accessible, WindowIdentity)> {
         let registry = Accessible {
             bus: self.connect().await?,
             destination: REGISTRY.into(),
@@ -436,6 +440,19 @@ impl AtSpi {
                     process_id: None,
                     lifetime: None,
                 };
+                if self.x11
+                    && let Some(excluded) = snapshot_exclusions
+                {
+                    if super::app_excluded(excluded, || identity.app.as_deref()) {
+                        return Err(zbus::Error::InvalidReply);
+                    }
+                    // Some window managers advertise their offscreen helper as ACTIVE.
+                    // Only traverse the root with native foreground PID and geometry.
+                    let Ok(native) = window.x11_window(excluded).await else {
+                        continue;
+                    };
+                    return Ok((window, native));
+                }
                 return Ok((window, identity));
             }
         }
@@ -479,7 +496,7 @@ impl AtSpi {
     }
 
     async fn probe(&self) -> zbus::Result<Option<(Option<WindowIdentity>, EntryState)>> {
-        let (root, window) = self.active_window(false).await?;
+        let (root, window) = self.active_window(false, None).await?;
         let mut walk = Walk::new(root.clone(), 256);
         while let Some((node, _, flags)) = walk.next(true).await? {
             let NodeInfo {
@@ -765,16 +782,8 @@ impl SemanticProvider for AtSpi {
                 }
                 // X11 supplies WM_CLASS. Elsewhere the registered app name is
                 // the only identity available before reading window content.
-                let (root, mut window) = self
-                    .active_window(!self.x11 || !excluded_apps.is_empty())
-                    .await?;
-                if self.x11 {
-                    if super::app_excluded(excluded_apps, || window.app.as_deref()) {
-                        return Err(zbus::Error::InvalidReply);
-                    }
-                    window = root.x11_window(excluded_apps).await?;
-                }
-                Ok((root, window))
+                self.active_window(!self.x11 || !excluded_apps.is_empty(), Some(excluded_apps))
+                    .await
             };
             let Ok(Ok((root, window))) = timeout_at(deadline, identify).await else {
                 return Err(unavailable());
@@ -1106,7 +1115,7 @@ mod tests {
                 return;
             };
             state.background.store(true, Relaxed);
-            assert!(provider.active_window(false).await.is_err());
+            assert!(provider.active_window(false, None).await.is_err());
             let coordinator = SemanticCoordinator::new(Arc::new(provider));
             let labels = coordinator.discover_buttons("Editor", &[]).await.unwrap();
             assert_eq!(labels.labels, ["Pause"]);

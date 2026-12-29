@@ -11,6 +11,13 @@ use crate::{
 use super::owner::session::Location;
 use super::*;
 
+fn unchanged_after_click(before: &Observation, after: &Observation) -> bool {
+    before.bounds == after.bounds
+        && before.active_window.as_ref().map(|w| &w.id)
+            == after.active_window.as_ref().map(|w| &w.id)
+        && before.frame == after.frame
+}
+
 pub(super) struct SemanticBinding {
     pub source: crate::host::observation::SemanticSource,
     pub sample: crate::desktop::SemanticSnapshot,
@@ -981,7 +988,8 @@ impl Work {
             } else {
                 self.capture(self.capture_request.clone()).await?
             };
-            if !instant::is_browser(fresh.active_window.as_ref()) {
+            if !instant::general_key(&update) && !instant::is_browser(fresh.active_window.as_ref())
+            {
                 return Ok(ResultMsg::Failed(
                     "Focused window is no longer a browser".into(),
                 ));
@@ -1213,7 +1221,10 @@ impl Work {
             }
             _ => return Ok(ResultMsg::Failed("Unsupported action".into())),
         };
-        if instant || effect.is_empty() || self.options.post_action == PostAction::ClientManaged {
+        if (instant && !click)
+            || effect.is_empty()
+            || self.options.post_action == PostAction::ClientManaged
+        {
             // Owner checks the latest motor sample against the caller's freshness requirements.
             let grounding =
                 grounded.then(|| receipt.started_at.saturating_duration_since(started_at));
@@ -1237,7 +1248,7 @@ impl Work {
                 });
             }
         }
-        if predicate.is_none() && self.verify.local_receipts() {
+        if !instant && predicate.is_none() && self.verify.local_receipts() {
             let change = self
                 .wait(crate::frame::receipt_change(
                     raw_desktop,
@@ -1262,10 +1273,44 @@ impl Work {
                 return Ok(ResultMsg::AppliedUnverified { receipt, reason });
             }
         }
-        let after = match self.after(receipt).await {
+        let mut after = match self.after(receipt).await {
             Ok(frame) => frame,
             Err(failure) => return Ok(failure),
         };
+        // A slow application can still show the pre-click image after 80 ms.
+        // Retry observation once, never the input. Preserve cancellation and deadline.
+        if click
+            && !self.client_frame
+            && !self.options.return_observation
+            && (instant || unchanged_after_click(&before, &after))
+        {
+            tracing::debug!("waiting_for_click_repaint");
+            self.last = None;
+            if let Err(err) = self
+                .wait(async {
+                    tokio::time::sleep_until(receipt.completed_at + Duration::from_millis(180))
+                        .await;
+                    Ok::<_, ModelError>(())
+                })
+                .await
+            {
+                return Ok(ResultMsg::AppliedUnverified {
+                    receipt,
+                    reason: format!("Click delivered. Refresh interrupted: {err}"),
+                });
+            }
+            after = match self.after(receipt).await {
+                Ok(frame) => frame,
+                Err(failure) => return Ok(failure),
+            };
+        }
+        // The command requests delivery of one click, not an inferred application outcome.
+        if instant && click {
+            return Ok(executed(
+                receipt,
+                grounded.then(|| receipt.started_at.saturating_duration_since(started_at)),
+            ));
+        }
         let observation_id = after.observation_id;
         let check = Check {
             target_roi,
@@ -1398,5 +1443,31 @@ mod tests {
                 assert_eq!(progress.dispatch, expected);
             }
         }
+    }
+}
+
+#[test]
+fn prop_repaint_retry_only_for_identical_frames() {
+    use crate::desktop::Rect;
+    let frame = Observation {
+        observation_id: 1,
+        captured_at: Instant::now(),
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        },
+        frame: Arc::new(image::RgbaImage::new(4, 4)),
+        monitors: vec![],
+        active_window: None,
+        pointer: None,
+    };
+    for pixel in 0..64 {
+        let mut next = frame.clone();
+        next.observation_id += 1;
+        assert!(unchanged_after_click(&frame, &next));
+        Arc::make_mut(&mut next.frame).as_mut()[pixel] = 1;
+        assert!(!unchanged_after_click(&frame, &next));
     }
 }

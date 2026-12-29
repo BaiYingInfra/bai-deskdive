@@ -38,7 +38,31 @@ pub(super) struct Response {
 }
 
 // The turn ID remains the task identity on the wire and in the ledger.
+#[derive(Default)]
+pub(super) struct FailedActions {
+    previous: Option<Update>,
+    failures: u8,
+}
+
+impl FailedActions {
+    pub(super) fn begin(&mut self, update: &Update) -> bool {
+        if self.previous.as_ref() != Some(update) {
+            self.previous = Some(update.clone());
+            self.failures = 0;
+        }
+        self.failures < 3
+    }
+    pub(super) fn finish(&mut self, failed: bool) {
+        if failed {
+            self.failures = self.failures.saturating_add(1)
+        } else {
+            *self = Self::default()
+        }
+    }
+}
+
 pub(super) struct Task {
+    pub(super) failed_actions: FailedActions,
     pub(super) click: ClickBudget,
     admission: AdmissionStamp,
     pub(super) still_requested: bool,
@@ -1224,7 +1248,7 @@ impl Owner {
                 reply.inline = None;
                 self.finish_step(reply, Err(interrupted));
             }
-            Completion::Prompt(_, reply, _) => {
+            Completion::Prompt(_, reply, _, _) => {
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(interrupted));
                 }
@@ -1298,6 +1322,7 @@ impl Owner {
             });
             self.turn = Some(Task {
                 click: ClickBudget::default(),
+                failed_actions: Default::default(),
                 admission: self.admission,
                 deadline: deadlines.task_end,
                 deadlines,
@@ -1923,6 +1948,29 @@ fn prop_single_click_per_turn() {
                 item == 0 || (item != 4 && singles == 1),
                 "sequence={sequence} position={pos}"
             );
+        }
+    }
+}
+
+#[test]
+fn prop_failed_action_streak_resets_on_success_or_change() {
+    for mask in 0..256u32 {
+        let mut guard = FailedActions::default();
+        let mut count = 0;
+        let mut last = 0;
+        for pos in 0..4 {
+            let key = (mask >> (pos * 2)) & 1;
+            let failure = (mask >> (pos * 2 + 1)) & 1 == 1;
+            if last != key {
+                count = 0;
+            }
+            let update = Update::Ready(Action::Key {
+                chord: vec![key.to_string()],
+            });
+            assert_eq!(guard.begin(&update), count < 3);
+            guard.finish(failure);
+            count = if failure { count + 1 } else { 0 };
+            last = key;
         }
     }
 }

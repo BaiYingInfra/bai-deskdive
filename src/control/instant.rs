@@ -34,7 +34,7 @@ pub(super) fn parse(text: &str) -> Option<Update> {
     let action = match phrase {
         "clear" | "clear screen" | "clear annotations" | "clear overlay" | "清除标注"
         | "清空标注" => Action::Clear,
-        _ => return Some(Update::instant_scroll(scroll_delta(phrase)?)),
+        _ => return keys(phrase).or_else(|| scroll_delta(phrase).map(Update::instant_scroll)),
     };
     Some(Update::Ready(action))
 }
@@ -79,8 +79,8 @@ fn scroll_delta(phrase: &str) -> Option<i32> {
     // The desktop backends use positive for up (X11 button 4) and negative
     // for down (X11 button 5).
     match phrase {
-        "scroll up" | "向上滚" => Some(3),
-        "scroll down" | "向下滚" => Some(-3),
+        "scroll up" | "向上滚" | "向上滚动" => Some(3),
+        "scroll down" | "向下滚" | "向下滚动" => Some(-3),
         "page up" => Some(8),
         "page down" => Some(-8),
         _ => {
@@ -157,6 +157,75 @@ pub(super) fn is_browser(window: Option<&WindowInfo>) -> bool {
                 || title.ends_with(&format!(" | {browser}"))
                 || title.ends_with(&format!(" ({browser})"))
         })
+}
+
+/// Only explicit, complete commands. Never split arbitrary speech on conjunctions.
+fn keys(phrase: &str) -> Option<Update> {
+    use super::{ActionBlock, ActionBlockStep};
+    let key = match phrase {
+        "press enter" | "press the enter key" | "按回车" | "按下回车键" | "按回车键" => {
+            "Enter"
+        }
+        "press tab" | "按下制表键" => "Tab",
+        "copy" | "复制" => "c",
+        "paste" | "粘贴" => "v",
+        _ => {
+            for (zh, en, key) in [
+                ("左", "left", "Left"),
+                ("右", "right", "Right"),
+                ("上", "up", "Up"),
+                ("下", "down", "Down"),
+            ] {
+                if phrase == format!("按两次{zh}方向键")
+                    || phrase == format!("press the {en} arrow key twice")
+                {
+                    let step = ActionBlockStep::PressKey {
+                        chord: vec![key.into()],
+                    };
+                    return Some(Update::Block(ActionBlock::new(vec![step; 2]).ok()?));
+                }
+                if phrase == format!("按{zh}方向键")
+                    || phrase == format!("press the {en} arrow key")
+                {
+                    return Some(Update::Ready(Action::Key {
+                        chord: vec![key.into()],
+                    }));
+                }
+            }
+            return None;
+        }
+    };
+    let chord = if matches!(key, "c" | "v") {
+        vec![crate::desktop::BROWSER_SHORTCUTS.0.into(), key.into()]
+    } else {
+        vec![key.into()]
+    };
+    Some(Update::Ready(Action::Key { chord }))
+}
+
+pub(super) fn button_label(text: &str) -> Option<&str> {
+    let phrase = text.trim().trim_end_matches(['.', '!', '。', '！']);
+    let label = phrase
+        .strip_prefix("点击")
+        .and_then(|s| s.strip_suffix("按钮"))
+        .or_else(|| {
+            phrase
+                .strip_prefix("click the ")
+                .and_then(|s| s.strip_suffix(" button"))
+        })?
+        .trim();
+    (!label.is_empty()
+        && label.chars().count() <= 32
+        && label.chars().all(|c| c.is_alphanumeric() || c == ' ')
+        && !["然后", "接着", "并且", " and ", " then "]
+            .iter()
+            .any(|p| label.contains(p)))
+    .then_some(label)
+}
+
+// All other instant keys are browser shortcuts and must re-check browser focus.
+pub(super) fn general_key(update: &Update) -> bool {
+    matches!(update,Update::Ready(Action::Key{chord}) if matches!(chord.as_slice(),[key] if matches!(key.as_str(),"Enter"|"Tab"|"Left"|"Right"|"Up"|"Down")) || matches!(chord.as_slice(),[modifier,key] if modifier==crate::desktop::BROWSER_SHORTCUTS.0 && matches!(key.as_str(),"c"|"v")))
 }
 
 #[cfg(test)]
@@ -347,5 +416,28 @@ mod tests {
             assert_eq!(parse_browser(text, Some(&window)), None);
             assert_eq!(parse_browser(text, None), None);
         }
+    }
+}
+
+#[test]
+fn prop_shortcuts_never_execute_a_prefix() {
+    for direction in ["左", "右", "上", "下"] {
+        let text = format!("按两次{direction}方向键");
+        let Some(Update::Block(block)) = parse(&text) else {
+            panic!()
+        };
+        assert_eq!(block.steps().len(), 2);
+        for step in block.steps() {
+            assert!(general_key(&Update::Ready(step.clone().into())));
+        }
+        for suffix in ["然后回车", "，不要按", "并且复制", "三次", " and click"] {
+            assert!(parse(&format!("{text}{suffix}")).is_none());
+            assert!(button_label(&format!("点击查询按钮{suffix}")).is_none());
+        }
+    }
+    for shortcut in ["Tab", "r", "f", "a"] {
+        assert!(!general_key(&Update::Ready(Action::Key {
+            chord: vec!["Ctrl".into(), shortcut.into()]
+        })));
     }
 }
