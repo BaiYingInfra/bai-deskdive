@@ -6,6 +6,14 @@ use crate::desktop::{
 };
 use xxhash_rust::xxh3::xxh3_64;
 
+pub(super) fn single_click(point: crate::desktop::NormPoint) -> Update {
+    Update::Ready(Action::Click {
+        target: Target::Point(point),
+        button: crate::desktop::MouseButton::Left,
+        count: 1,
+    })
+}
+
 pub(super) struct Preview {
     frame_hash: u64,
     captured_at: Instant,
@@ -419,11 +427,7 @@ impl Reader {
             return None;
         }
         tracing::info!(target:"deskdive::control","semantic_control_matched");
-        Some(Update::Ready(Action::Click {
-            target: Target::Point(point),
-            button: crate::desktop::MouseButton::Left,
-            count: 1,
-        }))
+        Some(single_click(point))
     }
 
     pub(super) async fn resolve(
@@ -500,11 +504,7 @@ impl Reader {
             return None;
         }
         tracing::info!(target:"deskdive::control","semantic_button_matched");
-        Some(Update::Ready(Action::Click {
-            target: Target::Point(point),
-            button: crate::desktop::MouseButton::Left,
-            count: 1,
-        }))
+        Some(single_click(point))
     }
 }
 

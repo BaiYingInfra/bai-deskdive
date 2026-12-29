@@ -66,20 +66,27 @@ fn prop_spoken_control_recognizes_zh_en_stop_and_cancel() {
 async fn resolve_app_or_window(
     work: &Work,
     intent: instant::AppOrWindowIntent,
+    exact_title: bool,
 ) -> Result<Option<Update>, ControlError> {
     use crate::desktop::{FocusMatch, focus::pick_focus_window};
     let (focus_only, raw_target) = match intent {
         instant::AppOrWindowIntent::FocusWindow(t) => (true, t),
         instant::AppOrWindowIntent::OpenApp(t) => (false, t),
     };
-    let candidates = instant::app_candidates(&raw_target);
+    let candidates = if exact_title {
+        vec![raw_target.clone()]
+    } else {
+        instant::app_candidates(&raw_target)
+    };
     if candidates.is_empty() {
         return Ok(None);
     }
     match work.wait(work.desktop.list_windows()).await {
         Ok(Some(windows)) => {
             for cand in &candidates {
-                if let FocusMatch::Unique(chosen) = pick_focus_window(&windows, cand) {
+                if let FocusMatch::Unique(chosen) = pick_focus_window(&windows, cand)
+                    && (!exact_title || (!chosen.id.is_empty() && chosen.title == raw_target))
+                {
                     return Ok(Some(Update::SemanticAction {
                         intent: "focus_window".into(),
                         target: chosen.id.clone(),
@@ -551,8 +558,27 @@ impl Owner {
                 .capabilities()
                 .intervention
                 .is_some_and(|i| i.source == crate::desktop::InterventionSource::Fake);
-        let app_intent = match &input {
-            BrainInput::Text(text) if can_fast_app => instant::parse_app_or_window_intent(text, None),
+        let focus_pair = match &input {
+            BrainInput::Text(text) if multi && can_fast_app && reader.is_some() => {
+                instant::focus_then_button(text)
+            }
+            _ => None,
+        };
+        let exact_title = focus_pair.is_some();
+        let app_intent = if let Some((title, _)) = focus_pair {
+            Some(instant::AppOrWindowIntent::FocusWindow(title))
+        } else {
+            match &input {
+                BrainInput::Text(text) if can_fast_app => {
+                    instant::parse_app_or_window_intent(text, None)
+                }
+                _ => None,
+            }
+        };
+        let symbol = match &input {
+            BrainInput::Text(text) if can_fast_app && reader.is_some() => {
+                symbol::Symbol::parse(text)
+            }
             _ => None,
         };
         let passive_a11y = (lookup.is_none() && control_lookup.is_none() && continuation.is_none())
@@ -569,7 +595,9 @@ impl Owner {
                     let frame = frame?;
                     if let Some(tree) = tree {
                         if work.desktop.window_identity(&frame).as_ref() == Some(&tree.window)
-                            && continuation.as_ref().is_none_or(|(w, _)| *w == tree.window)
+                            && continuation.as_ref().is_none_or(|(w, _)| {
+                                w.matches(&tree.window, frame.active_window.as_ref())
+                            })
                         {
                             a11y = preview::format_a11y_controls(&tree, &frame);
                             button = reader
@@ -598,7 +626,12 @@ impl Owner {
                         true
                     };
                     if allow {
-                        button = resolve_app_or_window(&work, intent).await?;
+                        button = resolve_app_or_window(&work, intent, exact_title).await?;
+                    }
+                    if exact_title && button.is_none() {
+                        return Err(ControlError::InvalidRequest(
+                            "A unique destination window is required before clicking".into(),
+                        ));
                     }
                     if button.is_none() {
                         if let Some(frame) = captured {
@@ -634,7 +667,7 @@ impl Owner {
                     let (frame, tree) = match passive_a11y {
                         Some(reader) => {
                             let (f, t) = tokio::join!(
-                                work.capture(request),
+                                work.capture(request.clone()),
                                 tokio::time::timeout(
                                     Duration::from_millis(120),
                                     reader.snapshot(),
@@ -642,8 +675,15 @@ impl Owner {
                             );
                             (f?, t.ok().flatten())
                         }
-                        None => (work.capture(request).await?, None),
+                        None => (work.capture(request.clone()).await?, None),
                     };
+                    if let Some(symbol) = symbol
+                        && !tree.as_ref().is_some_and(|t| {
+                            t.truncated || t.nodes.iter().any(|n| n.protected)
+                        })
+                    {
+                        button = symbol.resolve(&mut work, request, &frame).await?;
+                    }
                     if let Some(tree) = tree {
                         a11y = preview::format_a11y_controls(&tree, &frame);
                     }

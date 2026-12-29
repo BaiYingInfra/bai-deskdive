@@ -131,9 +131,31 @@ fn prop_failed_action_cycle_blocks_alternating_loop() {
     assert!(!guard.begin(&b), "A-A-A-A identical loop must still be blocked");
 }
 
+pub(super) enum ButtonWindow {
+    Original(WindowIdentity),
+    Focused { id: String, title: String },
+}
+
+impl ButtonWindow {
+    pub(super) fn matches(
+        &self,
+        window: &WindowIdentity,
+        active: Option<&crate::desktop::WindowInfo>,
+    ) -> bool {
+        match self {
+            Self::Original(w) => w == window,
+            Self::Focused { id, title } => {
+                !id.is_empty()
+                    && window.id == *id
+                    && active.is_some_and(|w| w.id == *id && w.title == *title)
+            }
+        }
+    }
+}
+
 pub(super) struct Task {
     pub(super) failed_actions: FailedActions,
-    pub(super) next_button: Option<(WindowIdentity, String)>,
+    pub(super) next_button: Option<(ButtonWindow, String)>,
     pub(super) click: ClickBudget,
     admission: AdmissionStamp,
     pub(super) still_requested: bool,
@@ -2045,5 +2067,37 @@ fn prop_failed_action_streak_resets_on_success_or_change() {
             count = if failure { count + 1 } else { 0 };
             last = key;
         }
+    }
+}
+
+#[test]
+fn prop_followup_requires_selected_foreground_window() {
+    let selected = ButtonWindow::Focused {
+        id: "5".into(),
+        title: "项目".into(),
+    };
+    for mask in 0..16 {
+        let w = WindowIdentity {
+            id: if mask & 1 == 0 { "5" } else { "6" }.into(),
+            app: None,
+            process_id: None,
+            lifetime: None,
+        };
+        let active = crate::desktop::WindowInfo {
+            id: if mask & 2 == 0 { "5" } else { "6" }.into(),
+            title: if mask & 4 == 0 {
+                "项目"
+            } else {
+                "项目副本"
+            }
+            .into(),
+            app: None,
+            editable: None,
+            bounds: None,
+        };
+        assert_eq!(
+            selected.matches(&w, (mask & 8 == 0).then_some(&active)),
+            mask == 0
+        );
     }
 }

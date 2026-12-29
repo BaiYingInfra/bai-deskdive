@@ -652,7 +652,7 @@ pub(super) struct ButtonPair<'a> {
     pub return_to: Option<&'a str>,
 }
 
-pub(super) fn two_buttons(text: &str) -> Option<ButtonPair<'_>> {
+fn sequence_parts(text: &str) -> Option<(&str, &str)> {
     let command = text.trim().trim_end_matches(['。', '！', '!', '.']);
     let command = command.strip_prefix('请').unwrap_or(command);
     let command = command.strip_prefix('先').unwrap_or(command);
@@ -661,6 +661,31 @@ pub(super) fn two_buttons(text: &str) -> Option<ButtonPair<'_>> {
         .find_map(|sep| command.split_once(sep))?;
     let first = first.trim_end_matches(['，', ',', ' ']);
     let last = last.trim();
+    Some((first, last))
+}
+
+pub(super) fn focus_then_button(text: &str) -> Option<(String, &str)> {
+    let (first, last) = sequence_parts(text)?;
+    let AppOrWindowIntent::FocusWindow(title) = parse_app_or_window_intent(first, None)? else {
+        return None;
+    };
+    let label = button_label(last).or_else(|| control_label(last))?;
+    valid_sequence_label(label).then_some((title, label))
+}
+
+fn valid_sequence_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.chars().count() <= 32
+        && label.chars().all(|c| c.is_alphanumeric() || c == ' ')
+        && ![
+            "按钮", "然后", "接着", "并且", "再点", "再打", "不要", "别", " and ", " then ",
+        ]
+        .iter()
+        .any(|part| label.contains(part))
+}
+
+pub(super) fn two_buttons(text: &str) -> Option<ButtonPair<'_>> {
+    let (first, last) = sequence_parts(text)?;
     let destination = last
         .strip_prefix("返回到")
         .or_else(|| last.strip_prefix("回到"));
@@ -680,15 +705,7 @@ pub(super) fn two_buttons(text: &str) -> Option<ButtonPair<'_>> {
         )
     };
     for label in [Some(a), Some(b), destination].into_iter().flatten() {
-        if label.is_empty()
-            || label.chars().count() > 32
-            || !label.chars().all(|c| c.is_alphanumeric() || c == ' ')
-            || [
-                "按钮", "然后", "接着", "并且", "再点", "再打", "不要", "别", " and ", " then ",
-            ]
-            .iter()
-            .any(|part| label.contains(part))
-        {
+        if !valid_sequence_label(label) {
             return None;
         }
     }
@@ -1271,5 +1288,26 @@ fn prop_natural_pairs_reject_partial_or_extra_actions() {
         "打开预览，再回到列表吗？",
     ] {
         assert!(two_buttons(command).is_none(), "{command}");
+    }
+}
+
+#[test]
+fn prop_focus_pair_needs_an_explicit_target_and_one_click() {
+    for sep in ["然后", "，再", "接着"] {
+        for prefix in ["先切换到", "请切到", "切换到"] {
+            let text = format!("{prefix}清单{sep}点击预览按钮");
+            assert_eq!(focus_then_button(&text), Some(("清单".into(), "预览")));
+            for suffix in ["然后点保存", "，再点删除", "吗", "并且点击提交"] {
+                assert!(focus_then_button(&format!("{text}{suffix}")).is_none());
+            }
+        }
+    }
+    for s in [
+        "不要切换到清单，然后点预览",
+        "打开清单，然后点预览",
+        "切到清单，然后不要点击预览",
+        "切到清单，然后点这里",
+    ] {
+        assert!(focus_then_button(s).is_none());
     }
 }

@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "deskdive"
-version = "0.5.2-bai.8"
+version = "0.5.2-bai.9"
 dependencies = [
  "base64 0.23.1",
  "bitflags",

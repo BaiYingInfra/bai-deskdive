@@ -20,6 +20,7 @@ pub(super) mod admission;
 pub(super) mod authority;
 mod dialogue;
 mod preview;
+mod symbol;
 use dialogue::{Destination, Dialogue, Microphone, ToolCall, TurnWork, next_work};
 pub(super) mod external;
 mod feedback;
@@ -1940,7 +1941,23 @@ impl Owner {
                                 .and_then(|f| self.desktop.window_identity(f))
                             && let Some(task) = &mut self.turn
                         {
-                            task.next_button = Some((window, format!("点击{}按钮", pair.second)));
+                            task.next_button = Some((
+                                session::ButtonWindow::Original(window),
+                                format!("点击{}按钮", pair.second),
+                            ));
+                        } else if !self.config.single_click_per_turn
+                            && let Update::SemanticAction { intent, target, .. } = &update
+                            && intent == "focus_window"
+                            && let Some((title, label)) = instant::focus_then_button(text)
+                            && let Some(task) = &mut self.turn
+                        {
+                            task.next_button = Some((
+                                session::ButtonWindow::Focused {
+                                    id: target.clone(),
+                                    title,
+                                },
+                                format!("点击{label}按钮"),
+                            ));
                         }
                         self.submit_instant(update, reply).await;
                         return;
