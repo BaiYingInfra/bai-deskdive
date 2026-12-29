@@ -508,15 +508,25 @@ impl Owner {
         let multi = !self.config.single_click_per_turn;
         let reader = self.button_reader();
         let lookup = match &input {
-            BrainInput::Text(text) => instant::button_label(&text.to_ascii_lowercase())
-                .or_else(|| {
-                    if multi {
-                        instant::two_buttons(text).map(|pair| pair.0)
-                    } else {
-                        None
-                    }
+            BrainInput::Text(text) => {
+                let pair = if multi {
+                    instant::two_buttons(text)
+                } else {
+                    None
+                };
+                let lower = text.to_ascii_lowercase();
+                let label = pair
+                    .as_ref()
+                    .map(|p| p.first)
+                    .or_else(|| instant::button_label(&lower));
+                label.and_then(|label| {
+                    Some((
+                        reader.clone()?,
+                        label.to_owned(),
+                        pair.and_then(|p| p.return_to.map(str::to_owned)),
+                    ))
                 })
-                .and_then(|label| Some((reader.clone()?, label.to_owned()))),
+            }
             _ => None,
         };
         let control_lookup = if lookup.is_none() && continuation.is_none() {
@@ -554,7 +564,7 @@ impl Owner {
             let result = async {
                 work.wait(work.overlay.present_hud(scene, context)).await?;
                 cues.send(HudCueKind::Phase(HudPhase::Thinking));
-                if let Some((reader, label)) = lookup {
+                if let Some((reader, label, start_page)) = lookup {
                     let (frame, tree) = tokio::join!(work.capture(request), reader.snapshot());
                     let frame = frame?;
                     if let Some(tree) = tree {
@@ -562,7 +572,9 @@ impl Owner {
                             && continuation.as_ref().is_none_or(|(w, _)| *w == tree.window)
                         {
                             a11y = preview::format_a11y_controls(&tree, &frame);
-                            button = reader.resolve(&label, &frame, early, tree).await?;
+                            button = reader
+                                .resolve(&label, &frame, early, tree, start_page.as_deref())
+                                .await?;
                         }
                     }
                 } else if let Some((reader, label)) = control_lookup {

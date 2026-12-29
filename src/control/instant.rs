@@ -646,11 +646,60 @@ fn keys(phrase: &str) -> Option<Update> {
     Some(Update::Ready(Action::Key { chord }))
 }
 
-pub(super) fn two_buttons(text: &str) -> Option<(&str, &str)> {
-    let (first, last) = text.trim().strip_prefix('先')?.split_once("然后")?;
-    let a = button_label(first.trim_end_matches(['，', ',']))?;
-    let b = button_label(last)?;
-    (a != b && !a.contains("按钮") && !b.contains("按钮")).then_some((a, last))
+pub(super) struct ButtonPair<'a> {
+    pub first: &'a str,
+    pub second: &'a str,
+    pub return_to: Option<&'a str>,
+}
+
+pub(super) fn two_buttons(text: &str) -> Option<ButtonPair<'_>> {
+    let command = text.trim().trim_end_matches(['。', '！', '!', '.']);
+    let command = command.strip_prefix('请').unwrap_or(command);
+    let command = command.strip_prefix('先').unwrap_or(command);
+    let (first, last) = ["然后", "接着", "，再", ",再"]
+        .into_iter()
+        .find_map(|sep| command.split_once(sep))?;
+    let first = first.trim_end_matches(['，', ',', ' ']);
+    let last = last.trim();
+    let destination = last
+        .strip_prefix("返回到")
+        .or_else(|| last.strip_prefix("回到"));
+    let (a, b) = if destination.is_some() {
+        // Only navigate back to an observed starting page. Never infer the
+        // destination from a Back button alone.
+        (
+            first
+                .strip_prefix("打开")
+                .or_else(|| control_label(first))?,
+            "返回",
+        )
+    } else {
+        (
+            button_label(first).or_else(|| control_label(first))?,
+            button_label(last).or_else(|| control_label(last))?,
+        )
+    };
+    for label in [Some(a), Some(b), destination].into_iter().flatten() {
+        if label.is_empty()
+            || label.chars().count() > 32
+            || !label.chars().all(|c| c.is_alphanumeric() || c == ' ')
+            || [
+                "按钮", "然后", "接着", "并且", "再点", "再打", "不要", "别", " and ", " then ",
+            ]
+            .iter()
+            .any(|part| label.contains(part))
+        {
+            return None;
+        }
+    }
+    if a.eq_ignore_ascii_case(b) || destination == Some(a) {
+        return None;
+    }
+    Some(ButtonPair {
+        first: a,
+        second: b,
+        return_to: destination,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1021,8 +1070,8 @@ fn prop_sequence_requires_two_distinct_commands() {
     for separator in ["，然后", ",然后", "然后"] {
         for suffix in ["", "。", "！"] {
             let text = format!("先点击甲按钮{separator}点击乙按钮{suffix}");
-            let (a, b) = two_buttons(&text).unwrap();
-            assert_eq!((a, button_label(b)), ("甲", Some("乙")));
+            let pair = two_buttons(&text).unwrap();
+            assert_eq!((pair.first, pair.second), ("甲", "乙"));
             for extra in ["然后点击丙按钮", "再点击甲按钮", "并且输入密码"] {
                 assert!(two_buttons(&format!("{text}{extra}")).is_none());
             }
@@ -1189,5 +1238,38 @@ fn prop_control_label_accepts_natural_clicks_and_rejects_ambiguous_phrases() {
         "点击",
     ] {
         assert_eq!(control_label(reject), None, "{reject}");
+    }
+}
+
+#[test]
+fn prop_natural_pairs_reject_partial_or_extra_actions() {
+    for prefix in ["", "先", "请先"] {
+        for join in ["然后", "，再", "接着"] {
+            let command = format!("{prefix}点明细{join}点返回");
+            let pair = two_buttons(&command).unwrap();
+            assert_eq!(
+                (pair.first, pair.second, pair.return_to),
+                ("明细", "返回", None)
+            );
+            for suffix in ["，再点退出", "然后点退出", "并且点击删除", "吗"] {
+                assert!(two_buttons(&format!("{command}{suffix}")).is_none());
+            }
+            let trip = format!("{prefix}打开预览{join}回到列表");
+            let pair = two_buttons(&trip).unwrap();
+            assert_eq!(
+                (pair.first, pair.second, pair.return_to),
+                ("预览", "返回", Some("列表"))
+            );
+        }
+    }
+    for command in [
+        "不要打开预览，再回到列表",
+        "点明细，再点明细",
+        "打开列表，再回到列表",
+        "先点明细，再点",
+        "点这里，然后点预览",
+        "打开预览，再回到列表吗？",
+    ] {
+        assert!(two_buttons(command).is_none(), "{command}");
     }
 }

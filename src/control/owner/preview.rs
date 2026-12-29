@@ -79,6 +79,27 @@ impl Owner {
     }
 }
 
+fn at_page(tree: &SemanticSnapshot, page: &str) -> bool {
+    if tree.truncated || named_buttons(tree, "返回").next().is_some() {
+        return false;
+    }
+    let visible = tree.unprotected_ids();
+    tree.nodes
+        .iter()
+        .filter(|n| {
+            n.role == "label"
+                && visible.contains(&n.id)
+                && n.bounds.is_some()
+                && n.name.as_deref().is_some_and(|s| {
+                    s.rsplit(['·', '›', '>'])
+                        .next()
+                        .is_some_and(|tail| tail.trim() == page)
+                })
+        })
+        .count()
+        == 1
+}
+
 fn named_buttons<'a>(
     tree: &'a SemanticSnapshot,
     label: &'a str,
@@ -411,6 +432,7 @@ impl Reader {
         frame: &Observation,
         early: Option<Preview>,
         live: SemanticSnapshot,
+        start_page: Option<&str>,
     ) -> Result<Option<Update>, ControlError> {
         if named_buttons(&live, label).next().is_none()
             && (!spatial(label)
@@ -421,7 +443,7 @@ impl Reader {
         {
             return Ok(None);
         }
-        self.confirm_button(label, frame, early, live)
+        self.confirm_button(label, frame, early, live, start_page)
             .await
             .map(Some)
             .ok_or_else(|| {
@@ -435,10 +457,16 @@ impl Reader {
         frame: &Observation,
         early: Option<Preview>,
         live: SemanticSnapshot,
+        start_page: Option<&str>,
     ) -> Option<Update> {
         let window = frame.active_window.as_ref()?;
         if live.window.id != window.id || live.window.id.is_empty() {
             return None;
+        }
+        if let Some(page) = start_page {
+            if !at_page(&live, page) || unique_button(&live, label).is_none() {
+                return None;
+            }
         }
         let bounds = locate(&live, label)?;
         crate::models::motor::center(bounds, window.bounds?).ok()?;
@@ -465,6 +493,7 @@ impl Reader {
         };
         if other.window != live.window
             || other.topology_revision != live.topology_revision
+            || start_page.is_some_and(|page| !at_page(&other, page))
             || locate(&other, label) != Some(bounds)
             || target_name(&other) != target_name(&live)
         {
@@ -520,6 +549,13 @@ fn prop_exact_button_requires_one_complete_visible_match() {
                 (count == 1 && mask == 0).then_some(bounds)
             );
             assert!(unique_button(&sample, "查").is_none());
+            let mut page = sample;
+            for node in &mut page.nodes {
+                node.role = "label".into();
+                node.name = Some("工作台 · 首页".into());
+            }
+            assert_eq!(at_page(&page, "首页"), count == 1 && mask == 0);
+            assert!(!at_page(&page, "页"));
         }
     }
 }

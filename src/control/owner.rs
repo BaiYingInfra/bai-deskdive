@@ -1933,14 +1933,14 @@ impl Owner {
                             button.or_else(|| instant::parse_browser(text, active))
                     {
                         if !self.config.single_click_per_turn
-                            && let Some((_, next)) = instant::two_buttons(text)
+                            && let Some(pair) = instant::two_buttons(text)
                             && let Some(window) = self
                                 .last
                                 .as_ref()
                                 .and_then(|f| self.desktop.window_identity(f))
                             && let Some(task) = &mut self.turn
                         {
-                            task.next_button = Some((window, next.into()));
+                            task.next_button = Some((window, format!("点击{}按钮", pair.second)));
                         }
                         self.submit_instant(update, reply).await;
                         return;
