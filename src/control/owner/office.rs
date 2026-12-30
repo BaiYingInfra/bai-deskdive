@@ -1,5 +1,7 @@
-//! Short, explicit desktop commands. Only observations may be retried, never an input.
+//! Explicit desktop commands. An edit can repair one verified omission once.
 mod data;
+mod edit;
+mod intent;
 use super::*;
 #[cfg(target_os = "linux")]
 use crate::desktop::x11::clipboard::Watch;
@@ -18,6 +20,8 @@ enum Kind {
     Cell,
     Transfer,
     Sort,
+    Replace { descending: bool },
+    Row(Vec<String>),
     Fill([String; 2]),
 }
 
@@ -25,7 +29,7 @@ pub(super) struct Plan {
     kind: Kind,
     value: String,
     step: u8,
-    output: [String; 2],
+    edit: Option<edit::Edit>,
     pub(super) target: Option<WindowIdentity>,
     title: String,
     before_find: Option<Box<Observation>>,
@@ -145,7 +149,7 @@ impl Plan {
                 return None;
             }
             (Kind::Cell, n)
-        } else if let Some(task) = Kind::data_command(text) {
+        } else if let Some(task) = Kind::data_command(text).or_else(|| intent::parse(text)) {
             task
         } else {
             let name = quoted(
@@ -161,7 +165,7 @@ impl Plan {
             kind,
             value: value.into(),
             step: 0,
-            output: Default::default(),
+            edit: None,
             target: None,
             title: String::new(),
             before_find: None,
@@ -172,8 +176,12 @@ impl Plan {
     }
 
     pub(super) fn pending(&self) -> bool {
+        if let Some(edit) = &self.edit {
+            return !edit.steps.is_empty();
+        }
         self.step
             < match self.kind {
+                Kind::Replace { .. } | Kind::Row(_) => u8::MAX,
                 Kind::Find => 2,
                 Kind::Sort => 4,
                 Kind::Fill(_) => 8,
@@ -217,10 +225,21 @@ impl Plan {
     }
 
     #[cfg(target_os = "linux")]
-    async fn transform(&mut self, work: &Work) -> Result<(), ControlError> {
-        if matches!(self.kind, Kind::Transfer) {
-            return Ok(());
-        }
+    async fn begin_copy(&mut self, work: &Work, w: &WindowIdentity) -> Result<(), ControlError> {
+        let source = w.id.parse().map_err(|_| changed())?;
+        let watch = work
+            .wait(async move {
+                tokio::task::spawn_blocking(move || Watch::start(source))
+                    .await
+                    .map_err(|_| changed())
+            })
+            .await?;
+        self.clipboard = Some(Box::new(watch.ok_or_else(changed)?));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn read_copy(&mut self, work: &Work) -> Result<zeroize::Zeroizing<String>, ControlError> {
         let mut watch = self.clipboard.take().ok_or_else(changed)?;
         let (watch, data) = work
             .wait(async move {
@@ -233,12 +252,57 @@ impl Plan {
             })
             .await?;
         self.clipboard = Some(watch);
-        let data = data.ok_or_else(changed)?;
-        self.output = match &self.kind {
-            Kind::Sort => [ordered_list(&data).ok_or_else(changed)?, String::new()],
+        data.ok_or_else(changed)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn transform(&mut self, work: &Work) -> Result<(), ControlError> {
+        if self.kind == Kind::Transfer {
+            return Ok(());
+        }
+        let data = self.read_copy(work).await?;
+        let values = match &self.kind {
+            Kind::Sort | Kind::Replace { .. } => {
+                let mut items = ordered_list(&data).ok_or_else(changed)?;
+                if matches!(self.kind, Kind::Replace { descending: true }) {
+                    items = items.rsplit(", ").collect::<Vec<_>>().join(", ");
+                }
+                vec![items]
+            }
             Kind::Fill(labels) => extract_fields(&data, labels).ok_or_else(changed)?,
+            Kind::Row(labels) => extract_fields(&data, labels).ok_or_else(changed)?,
             _ => return Err(changed()),
         };
+        self.edit = Some(edit::Edit::new(&self.kind, values));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn resolve_filename(&mut self, work: &Work) -> Result<(), ControlError> {
+        let suffix = match self.kind {
+            Kind::Row(_) => " - Gnumeric",
+            Kind::Replace { .. } => " - Mousepad",
+            _ => return Ok(()),
+        };
+        let windows = work
+            .wait(work.desktop.list_windows())
+            .await?
+            .ok_or_else(changed)?;
+        let mut matches = windows.iter().filter(|win| {
+            win.title
+                .trim_start_matches('*')
+                .strip_suffix(suffix)
+                .is_some_and(|path| path.rsplit('/').next() == Some(self.value.as_str()))
+        });
+        let dest = matches.next().ok_or_else(changed)?;
+        if matches.next().is_some() || dest.title.starts_with('*') || dest.id.is_empty() {
+            return Err(changed());
+        }
+        self.value = dest.title.clone();
+        self.destination = Some(session::ButtonWindow::Focused {
+            id: dest.id.clone(),
+            title: self.value.clone(),
+        });
         Ok(())
     }
 
@@ -358,6 +422,10 @@ impl Plan {
             if !target && !expected_dialog {
                 recovery.last = None;
             }
+            #[cfg(target_os = "linux")]
+            if self.step == 0 && browser {
+                self.resolve_filename(work).await?;
+            }
             let update = match (&self.kind, self.step) {
                 (Kind::Find, 0) if browser => {
                     self.before_find = Some(Box::new(frame.clone()));
@@ -398,7 +466,9 @@ impl Plan {
                     instant::parse("保存")
                 }
                 #[cfg(target_os = "linux")]
-                (Kind::Fill(_), 0) if browser => instant::parse_browser("全选", Some(active)),
+                (Kind::Fill(_) | Kind::Row(_), 0) if browser => {
+                    instant::parse_browser("全选", Some(active))
+                }
                 #[cfg(target_os = "linux")]
                 (_, step) if focus == Some(step + 1) && browser && (step == 0 || unchanged) => {
                     let Update::SemanticAction { target, .. } =
@@ -406,19 +476,15 @@ impl Plan {
                     else {
                         return Err(changed());
                     };
+                    if matches!(&self.destination, Some(session::ButtonWindow::Focused{id,..}) if id!=&target)
+                    {
+                        return Err(changed());
+                    }
                     self.destination = Some(session::ButtonWindow::Focused {
                         id: target,
                         title: self.value.clone(),
                     });
-                    let source = w.id.parse().map_err(|_| changed())?;
-                    let watch = work
-                        .wait(async move {
-                            tokio::task::spawn_blocking(move || Watch::start(source))
-                                .await
-                                .map_err(|_| changed())
-                        })
-                        .await?;
-                    self.clipboard = Some(Box::new(watch.ok_or_else(changed)?));
+                    self.begin_copy(work, &w).await?;
                     instant::parse("复制")
                 }
                 #[cfg(target_os = "linux")]
@@ -439,7 +505,7 @@ impl Plan {
                 _ if self.expects_focus_change() && unchanged => continue,
                 #[cfg(target_os = "linux")]
                 (kind, _) if focus.is_some() && self.expects_focus_change() && target => {
-                    let required = if matches!(kind, Kind::Fill(_)) {
+                    let required = if matches!(kind, Kind::Fill(_) | Kind::Row(_)) {
                         "gnumeric"
                     } else {
                         "mousepad"
@@ -450,30 +516,20 @@ impl Plan {
                     if self.kind == Kind::Transfer {
                         instant::parse("粘贴")
                     } else {
-                        Some(Update::Ready(Action::Text(std::mem::take(
-                            &mut self.output[0],
-                        ))))
+                        self.edit_next(work, &w, false).await?
                     }
                 }
-                (Kind::Sort, 3) | (Kind::Fill(_), 7)
-                    if same && title.strip_prefix('*') == Some(self.value.as_str()) =>
+                #[cfg(target_os = "linux")]
+                _ if self.edit.is_some()
+                    && same
+                    && (title == self.value
+                        || title.strip_prefix('*') == Some(self.value.as_str())) =>
                 {
-                    instant::parse("保存")
-                }
-                (Kind::Sort, 3) | (Kind::Fill(_), 7) if same && title == self.value => continue,
-                (Kind::Fill(_), 4) if same && title == self.value => instant::parse("按制表键"),
-                (Kind::Fill(_), 5)
-                    if same && title.strip_prefix('*') == Some(self.value.as_str()) =>
-                {
-                    Some(Update::Ready(Action::Text(std::mem::take(
-                        &mut self.output[1],
-                    ))))
-                }
-                (Kind::Fill(_), 5) if same && title == self.value => continue,
-                (Kind::Fill(_), 6)
-                    if same && title.strip_prefix('*') == Some(self.value.as_str()) =>
-                {
-                    instant::parse("回车")
+                    let Some(action) = self.edit_next(work, &w, title.starts_with('*')).await?
+                    else {
+                        continue;
+                    };
+                    Some(action)
                 }
                 _ => return Err(changed()),
             };

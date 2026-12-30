@@ -989,14 +989,17 @@ impl Work {
             } else {
                 self.capture(self.capture_request.clone()).await?
             };
-            let folder = self.office_target.as_ref().is_some_and(|target| {
-                target
-                    .app
-                    .as_deref()
-                    .is_some_and(|app| app.eq_ignore_ascii_case("thunar"))
-                    && update == instant::new_folder()
-            });
-            if !folder
+            let scoped = self
+                .office_target
+                .as_ref()
+                .and_then(|t| t.app.as_deref())
+                .is_some_and(|app| match app.to_ascii_lowercase().as_str() {
+                    "thunar" => update == instant::new_folder(),
+                    "mousepad" => update == instant::select_document(),
+                    "gnumeric" => update == instant::extend_row(),
+                    _ => false,
+                });
+            if !scoped
                 && !instant::general_key(&update)
                 && !instant::is_browser(fresh.active_window.as_ref())
             {

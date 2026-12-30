@@ -7,7 +7,7 @@ pub(super) fn integer(n: &str) -> bool {
         && (n.len() == 1 || !n.starts_with('0'))
 }
 
-fn label(name: &str) -> bool {
+pub(super) fn label(name: &str) -> bool {
     !name.is_empty()
         && name.chars().count() <= 48
         && name
@@ -31,8 +31,8 @@ pub(super) fn ordered_list(text: &str) -> Option<String> {
     (result.chars().count() <= 256).then_some(result)
 }
 
-pub(super) fn extract_fields(text: &str, labels: &[String; 2]) -> Option<[String; 2]> {
-    let mut values = [None, None];
+pub(super) fn extract_fields(text: &str, labels: &[String]) -> Option<Vec<String>> {
+    let mut values = vec![None; labels.len()];
     for line in text.lines() {
         let Some((name, value)) = line.split_once([':', '：', '\t']) else {
             continue;
@@ -46,8 +46,7 @@ pub(super) fn extract_fields(text: &str, labels: &[String; 2]) -> Option<[String
         }
         values[i] = Some(value.to_owned());
     }
-    let [a, b] = values;
-    Some([a?, b?])
+    values.into_iter().collect()
 }
 
 impl Kind {
@@ -87,8 +86,8 @@ impl Kind {
 
     pub(super) fn focus_step(&self) -> Option<u8> {
         match self {
-            Self::Sort | Self::Transfer => Some(1),
-            Self::Fill(_) => Some(2),
+            Self::Replace { .. } | Self::Sort | Self::Transfer => Some(1),
+            Self::Fill(_) | Self::Row(_) => Some(2),
             _ => None,
         }
     }
@@ -137,7 +136,7 @@ mod tests {
                 ] {
                     assert_eq!(
                         extract_fields(&page, &labels),
-                        Some([n.to_owned(), "17".into()])
+                        Some(vec![n.to_owned(), "17".into()])
                     );
                     for extra in [&first, &second, "Cost: =2+9", "销量: 0"] {
                         assert_eq!(extract_fields(&format!("{page}\n{extra}"), &labels), None);

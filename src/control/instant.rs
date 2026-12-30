@@ -348,7 +348,7 @@ pub(super) fn parse_browser(text: &str, active_window: Option<&WindowInfo>) -> O
             &[modifier, "Shift", "t"]
         }
         "address bar" | "地址栏" | "聚焦地址栏" | "跳到地址栏" => &[modifier, "l"],
-        "select all" | "全选" => &[modifier, "a"],
+        "select all" | "全选" => return Some(select_document()),
         "reload" | "refresh" | "刷新" | "刷新页面" | "重新加载" => &[modifier, "r"],
         "hard reload" | "hard refresh" | "强制刷新" => &[modifier, "Shift", "r"],
         "back" | "go back" | "后退" | "返回上一页" => &back,
@@ -819,6 +819,18 @@ pub(super) fn control_label(text: &str) -> Option<&str> {
 pub(super) fn new_folder() -> Update {
     Update::Ready(Action::Key {
         chord: vec!["Ctrl".into(), "Shift".into(), "n".into()],
+    })
+}
+
+pub(super) fn select_document() -> Update {
+    Update::Ready(Action::Key {
+        chord: vec![crate::desktop::BROWSER_SHORTCUTS.0.into(), "a".into()],
+    })
+}
+
+pub(super) fn extend_row() -> Update {
+    Update::Ready(Action::Key {
+        chord: vec!["Shift".into(), "Right".into()],
     })
 }
 
