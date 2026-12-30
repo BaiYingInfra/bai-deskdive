@@ -309,17 +309,19 @@ impl VoiceGate {
     }
 
     fn starts(&mut self, block: &[i16], level: f32) -> bool {
-        let spectral_ok = level < 3.0 * self.floor || self.spectral.allows_speech(block);
-        let loud = level >= 3.0 * self.floor && spectral_ok;
+        let raw_loud = level >= 3.0 * self.floor;
+        let spectral_ok = !raw_loud || self.spectral.allows_speech(block);
+        let loud = raw_loud && spectral_ok;
         if (loud && self.pending_samples != 0) || (level == 0.0 && self.isolated_burst()) {
             self.pending_samples = 0;
             return true;
         }
 
         self.pending_samples = if loud { block.len() } else { 0 };
-        // At startup the onset threshold can be below MAX_FLOOR. Let even
-        // an unconfirmed peak in the ambient range inform the next block.
-        if !loud || level <= MAX_FLOOR {
+        // Never feed a high-energy block rejected only by SpectralVad back into
+        // the noise floor; otherwise rejected speech spikes floor to MAX_FLOOR
+        // and swallows the entire utterance.
+        if !raw_loud || level <= MAX_FLOOR {
             // Adapt upward quickly within the ambient cap so a short warm-up noise
             // raises the noise floor before speech starts, while decaying slowly.
             let alpha = if level > self.floor { 0.40 } else { 0.05 };
@@ -1386,4 +1388,40 @@ fn prop_hotword_prompt_is_comma_separated_and_never_corrupts_dictation() {
     assert_eq!(pause_samples_for("帮我把", 0), RATE);
     assert_eq!(pause_samples_for("打开微信（备注", 0), RATE);
     assert_eq!(pause_samples_for("我想查一下今天北京的天气情况", RATE * 4), RATE * 11 / 10);
+}
+
+#[test]
+fn prop_voice_gate_rejected_speech_never_poisons_noise_floor() {
+    let mut gate = VoiceGate::new();
+    gate.spectral = super::vad::SpectralVad::enabled();
+    let initial_floor = gate.floor;
+    // High-energy broadband/hiss frame (rejected by SpectralVad) repeated 20 times.
+    let mut seed = 0x9e37_79b9_u32;
+    let hiss: Vec<i16> = (0..BLOCK)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 16) as i16) / 6
+        })
+        .collect();
+    let hiss_level = block_level(&hiss).0;
+    assert!(hiss_level > MAX_FLOOR, "hiss must exceed MAX_FLOOR, got {hiss_level}");
+    for _ in 0..20 {
+        assert!(!gate.starts(&hiss, hiss_level));
+    }
+    assert_eq!(
+        gate.floor, initial_floor,
+        "rejected high-energy blocks must never raise VoiceGate.floor"
+    );
+    // Subsequent voiced speech must start immediately within two blocks.
+    let vowel: Vec<i16> = (0..BLOCK)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let s = 0.6 * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+                + 0.4 * (2.0 * std::f32::consts::PI * 580.0 * t).sin();
+            (s * 1_500.0) as i16
+        })
+        .collect();
+    let vowel_level = block_level(&vowel).0;
+    assert!(!gate.starts(&vowel, vowel_level));
+    assert!(gate.starts(&vowel, vowel_level), "speech after rejected noise must trigger immediately");
 }

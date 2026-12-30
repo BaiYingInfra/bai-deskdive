@@ -93,10 +93,11 @@ impl SpectralVad {
         }
         let zcr = zc as f32 / (block.len() - 1) as f32;
 
-        // Band probes: low rumble (100 Hz), speech formants/fundamentals (320..2600 Hz),
+        // Band probes: mains hum (50/60 Hz), speech fundamentals & formants
+        // (140..2200 Hz, covering male F0 ~105-150 Hz and close-mic voice),
         // broadband hiss (4800..7000 Hz).
-        let p_low = goertzel_power(block, 100.0);
-        let speech_freqs = [320.0_f32, 520.0, 820.0, 1250.0, 1850.0, 2600.0];
+        let p_low = goertzel_power(block, 55.0) + 0.35 * goertzel_power(block, 60.0);
+        let speech_freqs = [140.0_f32, 220.0, 360.0, 580.0, 920.0, 1450.0, 2200.0];
         let mut p_speech_sum = 0.0_f32;
         let mut p_speech_max = 0.0_f32;
         let mut log_sum = 0.0_f32;
@@ -118,11 +119,17 @@ impl SpectralVad {
         let total = (p_low + p_speech_sum + p_high).max(1e-6);
         let speech_ratio = (p_speech_sum / total).clamp(0.0, 1.0);
 
-        // Reject broadband white/fan noise: uniform energy across high-frequency
-        // probes or high zero-crossing rate combined with wide spectral spread.
-        if (flatness > 0.32 && p_high > p_speech_sum * 0.08)
-            || (p_high > p_speech_sum * 0.25 && speech_ratio < 0.80)
-            || (zcr > 0.40 && speech_ratio < 0.90)
+        // Reject 50/60 Hz mains hum directly (otherwise low-flatness leakage
+        // lifts tonal_score above the enter threshold).
+        if p_low > p_speech_sum * 2.0 {
+            return 0.10;
+        }
+
+        // Reject broadband white/fan noise without dropping Mandarin sibilants
+        // (sh/x/s) or breathy close-mic consonants.
+        if (flatness > 0.28 && p_high > p_speech_sum * 0.08)
+            || (p_high > p_speech_sum * 0.45 && speech_ratio < 0.75)
+            || (zcr > 0.42 && p_high > p_speech_sum * 0.05)
         {
             return 0.12;
         }
@@ -134,16 +141,16 @@ impl SpectralVad {
         prob.clamp(0.0, 1.0)
     }
 
-    /// Hysteresis decision (`enter=0.50`, `exit=0.30`). Fails open when disabled.
+    /// Hysteresis decision (`enter=0.42`, `exit=0.25`). Fails open when disabled.
     pub(crate) fn allows_speech(&mut self, block: &[i16]) -> bool {
         if !self.enabled {
             return true;
         }
         let prob = self.score(block);
         self.active = if self.active {
-            prob >= 0.30
+            prob >= 0.25
         } else {
-            prob >= 0.50
+            prob >= 0.42
         };
         self.active
     }
@@ -303,6 +310,60 @@ mod tests {
         let noise_score = vad.score(&noise);
         assert!(noise_score < 0.35, "white noise must be suppressed, got {noise_score}");
         assert!(!vad.allows_speech(&noise));
+    }
+
+    #[test]
+    fn prop_spectral_vad_accepts_male_fundamental_and_mandarin_sibilants() {
+        let harmonic_block = |parts: &[(f32, f32)], scale: f32| -> Vec<i16> {
+            (0..320)
+                .map(|i| {
+                    let t = i as f32 / SAMPLE_RATE;
+                    let v: f32 = parts
+                        .iter()
+                        .map(|&(f, a)| a * (2.0 * std::f32::consts::PI * f * t).sin())
+                        .sum();
+                    (v * scale).clamp(-32_767.0, 32_767.0) as i16
+                })
+                .collect()
+        };
+
+        for (label, parts) in [
+            (
+                "male_105hz",
+                &[(105.0, 1.0), (210.0, 0.7), (315.0, 0.3), (630.0, 0.2)][..],
+            ),
+            (
+                "male_120hz",
+                &[(120.0, 1.0), (240.0, 0.8), (480.0, 0.35), (720.0, 0.25)][..],
+            ),
+            (
+                "male_145hz",
+                &[(145.0, 1.0), (290.0, 0.75), (580.0, 0.35), (1160.0, 0.2)][..],
+            ),
+            (
+                "mandarin_sh_x",
+                &[(140.0, 0.35), (450.0, 0.3), (2800.0, 0.5), (5000.0, 0.7), (6500.0, 0.5)][..],
+            ),
+        ] {
+            let mut vad = SpectralVad::enabled();
+            let blk = harmonic_block(parts, 4_000.0);
+            let score = vad.score(&blk);
+            assert!(
+                vad.allows_speech(&blk),
+                "{label} must pass spectral VAD (score={score:.3})"
+            );
+        }
+
+        // 50/60 Hz mains hum must still be rejected.
+        for hum_hz in [50.0_f32, 60.0_f32] {
+            let mut vad = SpectralVad::enabled();
+            let hum = sine_block(hum_hz, 4_000.0, 320);
+            let score = vad.score(&hum);
+            assert!(
+                !vad.allows_speech(&hum),
+                "{hum_hz} Hz mains hum must be rejected (score={score:.3})"
+            );
+        }
     }
 
     #[tokio::test]

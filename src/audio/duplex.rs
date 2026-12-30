@@ -84,7 +84,10 @@ impl DuplexAec {
         {
             use sonora::{
                 AudioProcessing, Config, StreamConfig,
-                config::{EchoCanceller, HighPassFilter, NoiseSuppression, NoiseSuppressionLevel},
+                config::{
+                    AdaptiveDigital, EchoCanceller, FixedDigital, GainController2, HighPassFilter,
+                    NoiseSuppression, NoiseSuppressionLevel,
+                },
             };
             let config = Config {
                 high_pass_filter: Some(HighPassFilter {
@@ -92,8 +95,19 @@ impl DuplexAec {
                 }),
                 echo_canceller: Some(EchoCanceller::default()),
                 noise_suppression: Some(NoiseSuppression {
-                    level: NoiseSuppressionLevel::High,
+                    level: NoiseSuppressionLevel::Low,
                     analyze_linear_aec_output_when_available: true,
+                }),
+                gain_controller2: Some(GainController2 {
+                    input_volume_controller: false,
+                    adaptive_digital: Some(AdaptiveDigital {
+                        headroom_db: 5.0,
+                        max_gain_db: 24.0,
+                        initial_gain_db: 12.0,
+                        max_gain_change_db_per_second: 10.0,
+                        max_output_noise_level_dbfs: -40.0,
+                    }),
+                    fixed_digital: FixedDigital::default(),
                 }),
                 ..Default::default()
             };
@@ -347,6 +361,38 @@ mod tests {
         assert!(
             barge_rms >= 1_500.0,
             "near-end barge-in must survive AEC3, got rms={barge_rms:.1}"
+        );
+    }
+
+    #[test]
+    fn prop_duplex_agc2_lifts_quiet_headset_speech() {
+        let mut aec = DuplexAec::with_enabled(true);
+        let mut input = Vec::new();
+        let mut output = Vec::new();
+        let total = RATE_16K * 15 / 10; // 1.5 s quiet speech (peak ~250)
+        for i in (0..total).step_by(320) {
+            let mut blk: Vec<i16> = (i..i + 320)
+                .map(|idx| {
+                    let t = idx as f64 / RATE_16K as f64;
+                    let sig = 0.55 * (2.0 * std::f64::consts::PI * 220.0 * t).sin()
+                        + 0.30 * (2.0 * std::f64::consts::PI * 580.0 * t).sin()
+                        + 0.15 * (2.0 * std::f64::consts::PI * 1160.0 * t).sin();
+                    (sig * 250.0) as i16
+                })
+                .collect();
+            if i >= RATE_16K / 2 {
+                input.extend_from_slice(&blk);
+            }
+            aec.process_capture_16k(&mut blk);
+            if i >= RATE_16K / 2 {
+                output.extend_from_slice(&blk);
+            }
+        }
+        let in_rms = rms(&input);
+        let out_rms = rms(&output);
+        assert!(
+            out_rms >= in_rms * 1.5,
+            "expected AGC2 + Low NS to lift quiet 3.5 mm speech, got in={in_rms:.1} out={out_rms:.1}"
         );
     }
 }

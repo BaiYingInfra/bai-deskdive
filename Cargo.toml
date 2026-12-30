@@ -1,6 +1,6 @@
 [package]
 name = "deskdive"
-version = "0.5.2-bai.16"
+version = "0.5.2-bai.17"
 edition = "2024"
 rust-version = "1.91"
 description = "Native Rust real-time voice and vision desktop control agent"
