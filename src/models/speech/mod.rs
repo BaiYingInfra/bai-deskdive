@@ -1,6 +1,7 @@
 mod eot;
 pub(crate) mod keyword;
 mod openai;
+pub mod vad;
 
 pub use eot::with_eot;
 pub(crate) use keyword::PlaybackEcho;

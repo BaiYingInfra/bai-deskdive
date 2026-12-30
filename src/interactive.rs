@@ -413,8 +413,27 @@ pub async fn run(
                 let unmute = text == "/unmute";
                 let pause = text == "/pause";
                 let retry_speech = text == "/retry-speech";
+                let is_ptt_cmd = matches!(
+                    text,
+                    "/ptt-mode on" | "/ptt-mode off" | "/ptt-down" | "/ptt-up"
+                );
+                let ptt_ctrl = deskdive::models::speech::vad::PttController::global();
                 let result = if reconnect {
                     control.reconnect_monitor().await
+                } else if text == "/ptt-mode on" {
+                    ptt_ctrl.set_enabled(true);
+                    stderr.line("Step: 已切换为按住说话（PTT）模式");
+                    Ok(())
+                } else if text == "/ptt-mode off" {
+                    ptt_ctrl.set_enabled(false);
+                    stderr.line("Step: 已切换为自由对话（VAD）模式");
+                    Ok(())
+                } else if text == "/ptt-down" {
+                    ptt_ctrl.press();
+                    Ok(())
+                } else if text == "/ptt-up" {
+                    ptt_ctrl.release();
+                    Ok(())
                 } else if retry_speech {
                     control.retry_speech().await.map(|ok| {
                         if !ok {
@@ -439,7 +458,9 @@ pub async fn run(
                         if reconnect {
                             stderr.line("Physical input monitor reconnected. Press or move on desktop, then run /resume.");
                         } else {
-                            if !resume && !mute && !unmute && !pause && !retry_speech {
+                            let is_meta =
+                                resume || mute || unmute || pause || retry_speech || is_ptt_cmd;
+                            if !is_meta {
                                 pending = request.is_some() || matches!(control.status().await?.state, SessionState::Running | SessionState::Reviewing);
                             }
                             failed = false;

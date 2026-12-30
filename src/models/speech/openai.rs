@@ -285,6 +285,7 @@ struct VoiceGate {
     in_speech: bool,
     quiet: usize,
     samples: Vec<i16>,
+    spectral: super::vad::SpectralVad,
 }
 
 impl VoiceGate {
@@ -297,6 +298,7 @@ impl VoiceGate {
             in_speech: false,
             quiet: 0,
             samples: Vec::new(),
+            spectral: super::vad::SpectralVad::default(),
         }
     }
 
@@ -307,7 +309,8 @@ impl VoiceGate {
     }
 
     fn starts(&mut self, block: &[i16], level: f32) -> bool {
-        let loud = level >= 3.0 * self.floor;
+        let spectral_ok = level < 3.0 * self.floor || self.spectral.allows_speech(block);
+        let loud = level >= 3.0 * self.floor && spectral_ok;
         if (loud && self.pending_samples != 0) || (level == 0.0 && self.isolated_burst()) {
             self.pending_samples = 0;
             return true;
@@ -768,11 +771,27 @@ fn segments(
         let mut speculative = false;
         let mut rolled = false;
         let mut voiced = 0;
+        let mut ptt_active = false;
         let mut frame = Vec::new().into_iter();
+        let ptt = super::vad::PttController::global();
         loop {
             let mut eof = false;
+            let mut ptt_released = false;
             while block.len() < BLOCK {
                 if let Some(sample) = frame.next() {
+                    if ptt.is_enabled() {
+                        if ptt.is_held() {
+                            ptt_active = true;
+                            block.push(sample);
+                            if gate.samples.len() + block.len() == MAX_SAMPLES {
+                                break;
+                            }
+                        } else if ptt_active {
+                            ptt_released = true;
+                            break;
+                        }
+                        continue;
+                    }
                     block.push(sample);
                     if gate.samples.len() + block.len() == MAX_SAMPLES {
                         break;
@@ -791,7 +810,17 @@ fn segments(
                     {
                         break;
                     }
-                } else if let Some(next) = pcm.next().await {
+                } else if ptt.is_enabled() && ptt_active && !ptt.is_held() {
+                    ptt_released = true;
+                    break;
+                } else if let Some(next) = tokio::select! {
+                    biased;
+                    _ = ptt.notified(), if ptt.is_enabled() && ptt_active => {
+                        ptt_released = true;
+                        break;
+                    }
+                    item = pcm.next() => item,
+                } {
                     let Some(current) = open_epoch(forwarding.as_ref()) else {
                         continue;
                     };
@@ -806,6 +835,7 @@ fn segments(
                         speculative = false;
                         rolled = false;
                         voiced = 0;
+                        ptt_active = false;
                     }
                     tokio::task::consume_budget().await;
                     frame = next.into_iter();
@@ -815,6 +845,32 @@ fn segments(
                 }
             }
             let emit = |segment| events.emit((epoch, segment));
+            if ptt.is_enabled() {
+                if !block.is_empty() {
+                    if !gate.in_speech {
+                        gate.in_speech = true;
+                        emit(Segment::Start).await?;
+                    }
+                    gate.samples.extend_from_slice(&block);
+                    voiced += block.len();
+                    block.clear();
+                }
+                if (ptt_released || eof || gate.samples.len() >= MAX_SAMPLES) && !gate.samples.is_empty() {
+                    let raw = std::mem::take(&mut gate.samples);
+                    gate.in_speech = false;
+                    ptt_active = false;
+                    voiced = 0;
+                    emit(Segment::Upload {
+                        samples: raw,
+                        finish: true,
+                    })
+                    .await?;
+                }
+                if eof {
+                    break;
+                }
+                continue;
+            }
             let (level, padding) = block_level(&block);
             if !gate.in_speech {
                 let pending = gate.pending_samples;

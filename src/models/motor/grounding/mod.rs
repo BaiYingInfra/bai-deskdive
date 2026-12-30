@@ -537,7 +537,9 @@ fn parse(
     configured_space: Option<Space>,
     requested_space: Space,
 ) -> Result<Option<Location>, ModelError> {
-    if reply.get("found") == Some(&Value::Bool(false)) {
+    if reply.get("found") == Some(&Value::Bool(false))
+        || reply.get("not_found") == Some(&Value::Bool(true))
+    {
         return Ok(None);
     }
     let point = reply
@@ -558,6 +560,7 @@ fn parse(
     let raw_bounds = reply
         .get("bounds")
         .or_else(|| reply.get("bbox"))
+        .or_else(|| reply.get("box"))
         .filter(|v| !v.is_null());
     let bounds = raw_bounds
         .map(|v| {
@@ -1060,5 +1063,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prop_deixis_grounding_parses_point_box_and_not_found_refusal() {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 1000,
+        };
+        let pt = parse(
+            &json!({"x": 250, "y": 750}),
+            (1000, 1000),
+            (1000, 1000),
+            screen,
+            Some(Space::Norm1000),
+            Space::Norm1000,
+        )
+        .unwrap()
+        .expect("point should parse");
+        assert!((pt.0.x - 0.25).abs() < 1e-6 && (pt.0.y - 0.75).abs() < 1e-6);
+
+        let bx = parse(
+            &json!({"box": [100, 200, 300, 600]}),
+            (1000, 1000),
+            (1000, 1000),
+            screen,
+            Some(Space::Norm1000),
+            Space::Norm1000,
+        )
+        .unwrap()
+        .expect("Deixis box should parse");
+        assert!((bx.0.x - 0.20).abs() < 1e-3 && (bx.0.y - 0.40).abs() < 1e-3);
+        assert!(bx.1.is_some());
+
+        let refused = parse(
+            &json!({"not_found": true}),
+            (1000, 1000),
+            (1000, 1000),
+            screen,
+            Some(Space::Norm1000),
+            Space::Norm1000,
+        )
+        .unwrap();
+        assert!(refused.is_none(), "not_found:true must return refusal");
     }
 }

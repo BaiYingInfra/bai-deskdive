@@ -572,6 +572,20 @@ impl Owner {
             InputKind::Key { .. } => "keyboard",
         };
         let event_at = event.at;
+        if let InputKind::Key { ref key, pressed } = event.kind
+            && let Some(ptt_key) = std::env::var("DESKDIVE_PTT_KEY").ok().filter(|s| !s.trim().is_empty())
+            && key.eq_ignore_ascii_case(ptt_key.trim())
+        {
+            let ptt = crate::models::speech::vad::PttController::global();
+            if ptt.is_enabled() {
+                if pressed {
+                    ptt.press();
+                } else {
+                    ptt.release();
+                }
+                return;
+            }
+        }
         let takeover = match event.kind {
             _ if event.is_interrupting_escape(true) => {
                 if self

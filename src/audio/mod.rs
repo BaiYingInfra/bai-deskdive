@@ -32,6 +32,7 @@ pub use linux::LinuxAudio;
 mod native;
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
 mod rate;
+pub(crate) mod duplex;
 pub mod earcon;
 pub mod tap;
 
@@ -211,6 +212,7 @@ fn frame_level_percent(samples: &[i16]) -> u8 {
 pub struct AudioSession {
     pub clock: SessionClock,
     echo: PlaybackEcho,
+    duplex: Mutex<duplex::DuplexAec>,
     duck_until_ns: AtomicU64,
     interrupted: Mutex<Option<PlaybackPosition>>,
     tap: Option<Arc<AudioTap>>,
@@ -265,8 +267,11 @@ impl AudioSession {
         &self,
         tx: &CaptureTx,
         interval: AudioInterval,
-        samples: Pcm,
+        mut samples: Pcm,
     ) -> Result<(), mpsc::error::TrySendError<CaptureResult>> {
+        if let Ok(mut aec) = self.duplex.lock() {
+            aec.process_capture_16k(&mut samples);
+        }
         if let Some(sink) = self.level_sink.get() {
             let now_ms = self.clock.now_ns() / 1_000_000;
             let last_ms = self.last_level_ms.load(Ordering::Relaxed);
@@ -298,6 +303,9 @@ impl AudioSession {
         precision: PlaybackPrecision,
         samples: &[i16],
     ) {
+        if let Ok(mut aec) = self.duplex.lock() {
+            aec.feed_playback_24k(samples);
+        }
         if let Some(tx) = self.playback.get() {
             let _ = tx.send(PlaybackTiming {
                 key,

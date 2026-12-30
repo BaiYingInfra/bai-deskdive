@@ -235,6 +235,23 @@ impl Http {
         if !response.status().is_success() {
             return Err(transport::http_error(response).await.error);
         }
+        if is_wav_content_type(response.headers()) {
+            let mut wav_bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+                if chunk.len() > MAX_PCM_BYTES - wav_bytes.len() {
+                    return Err(invalid_pcm());
+                }
+                wav_bytes.extend_from_slice(&chunk);
+            }
+            let pcm = decode_wav_to_24k_mono(&wav_bytes).ok_or_else(invalid_pcm)?;
+            if pcm.is_empty() {
+                return Err(invalid_pcm());
+            }
+            for chunk in pcm.chunks(PACKET_SAMPLES) {
+                emit(chunk.to_vec()).await?;
+            }
+            return Ok(pcm.len());
+        }
         if !compatible_pcm(response.headers(), self.sample_rate)
             || response
                 .content_length()
@@ -303,6 +320,97 @@ fn transport_error(error: reqwest::Error) -> ModelError {
     } else {
         transport::transport_error("Voice synthesis request failed", &error)
     }
+}
+
+fn is_wav_content_type(headers: &HeaderMap) -> bool {
+    let mut types = headers.get_all(CONTENT_TYPE).iter();
+    let Some(mime) = types.next().and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if types.next().is_some() || headers.contains_key(CONTENT_ENCODING) {
+        return false;
+    }
+    let kind = mime.split(';').next().unwrap_or_default().trim();
+    kind.eq_ignore_ascii_case("audio/wav")
+        || kind.eq_ignore_ascii_case("audio/x-wav")
+        || kind.eq_ignore_ascii_case("audio/wave")
+}
+
+/// Parse a RIFF/WAVE 16-bit signed PCM payload (mono or multi-channel, any
+/// sample rate in 8..=96 kHz) and linearly resample to 24 kHz mono.
+fn decode_wav_to_24k_mono(raw: &[u8]) -> Option<Pcm> {
+    if raw.len() < 44 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut offset = 12;
+    let mut fmt_info: Option<(u16, u16, u32, u16)> = None; // (format, channels, rate, bits)
+    let mut data_slice: Option<&[u8]> = None;
+    while offset + 8 <= raw.len() {
+        let id = &raw[offset..offset + 4];
+        let size = u32::from_le_bytes([
+            raw[offset + 4],
+            raw[offset + 5],
+            raw[offset + 6],
+            raw[offset + 7],
+        ]) as usize;
+        offset += 8;
+        if offset + size > raw.len() {
+            return None;
+        }
+        if id == b"fmt " && size >= 16 {
+            let audio_fmt = u16::from_le_bytes([raw[offset], raw[offset + 1]]);
+            let channels = u16::from_le_bytes([raw[offset + 2], raw[offset + 3]]);
+            let sample_rate = u32::from_le_bytes([
+                raw[offset + 4],
+                raw[offset + 5],
+                raw[offset + 6],
+                raw[offset + 7],
+            ]);
+            let bits = u16::from_le_bytes([raw[offset + 14], raw[offset + 15]]);
+            fmt_info = Some((audio_fmt, channels, sample_rate, bits));
+        } else if id == b"data" {
+            data_slice = Some(&raw[offset..offset + size]);
+            break;
+        }
+        offset += size + (size & 1);
+    }
+    let (audio_fmt, channels, src_rate, bits) = fmt_info?;
+    let data = data_slice?;
+    if audio_fmt != 1 || bits != 16 || channels == 0 || !(8_000..=96_000).contains(&src_rate) {
+        return None;
+    }
+    let frame_bytes = usize::from(channels) * 2;
+    if frame_bytes == 0 || data.len() < frame_bytes {
+        return None;
+    }
+    let frames = data.len() / frame_bytes;
+    let mut mono = Vec::with_capacity(frames);
+    for i in 0..frames {
+        let base = i * frame_bytes;
+        let mut acc = 0_i32;
+        for ch in 0..usize::from(channels) {
+            let p = base + ch * 2;
+            acc += i32::from(i16::from_le_bytes([data[p], data[p + 1]]));
+        }
+        mono.push((acc / i32::from(channels)) as i16);
+    }
+    if src_rate == PCM_RATE_HZ {
+        return Some(mono);
+    }
+    let out_len = ((mono.len() as u64) * u64::from(PCM_RATE_HZ) / u64::from(src_rate)) as usize;
+    if out_len == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * f64::from(src_rate) / f64::from(PCM_RATE_HZ);
+        let idx = (pos.floor() as usize).min(mono.len() - 1);
+        let next = (idx + 1).min(mono.len() - 1);
+        let frac = pos - pos.floor();
+        let sample = f64::from(mono[idx]) * (1.0 - frac) + f64::from(mono[next]) * frac;
+        out.push(sample.clamp(-32_767.0, 32_767.0).round() as i16);
+    }
+    Some(out)
 }
 
 fn invalid_pcm() -> ModelError {
@@ -1220,5 +1328,37 @@ mod tests {
         );
         assert_eq!(audio.playback_key(), None);
         assert_eq!(text, REPLY);
+    }
+
+    #[test]
+    fn prop_voice_output_decodes_pcm_and_wav_headers_to_24k() {
+        let mut h = HeaderMap::new();
+        h.insert(CONTENT_TYPE, "audio/wav".parse().unwrap());
+        assert!(is_wav_content_type(&h));
+        h.insert(CONTENT_TYPE, "audio/pcm; rate=24000".parse().unwrap());
+        assert!(!is_wav_content_type(&h));
+
+        // Build a minimal 16 kHz mono 16-bit PCM RIFF/WAVE payload (160 samples = 10 ms).
+        let samples: Vec<i16> = (0..160).map(|i| ((i as f32 * 0.2).sin() * 8000.0) as i16).collect();
+        let data_bytes = (samples.len() * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes()); // chunk size
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&16_000u32.to_le_bytes()); // sample rate
+        wav.extend_from_slice(&(16_000u32 * 2).to_le_bytes()); // byte rate
+        wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for s in &samples {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        let decoded = decode_wav_to_24k_mono(&wav).expect("16 kHz mono WAV must decode to 24 kHz");
+        assert_eq!(decoded.len(), 240, "160 @ 16k -> 240 @ 24k");
+        assert!(decode_wav_to_24k_mono(b"not-a-wav").is_none());
     }
 }
