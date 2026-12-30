@@ -677,6 +677,103 @@ fn push_node(
     ) && state == EntryState::Clear
 }
 
+/// Map UIA control type IDs to canonical locale-independent role names
+/// expected by `preview.rs`, falling back to the localized string otherwise.
+fn canonical_uia_role(control_type_id: i32, localized_fallback: String) -> String {
+    match control_type_id {
+        50000 => "push button".into(),
+        50002 => "check box".into(),
+        50003 => "combo box".into(),
+        50004 => "text".into(),
+        50005 => "link".into(),
+        50007 => "list item".into(),
+        50011 => "menu item".into(),
+        50013 => "radio button".into(),
+        50019 => "page tab".into(),
+        50020 => "label".into(),
+        50021 => "tool bar".into(),
+        50024 => "tree item".into(),
+        50026 => "group".into(),
+        50032 => "window".into(),
+        50033 => "pane".into(),
+        _ => localized_fallback,
+    }
+}
+
+/// Non-text-entry UIA control types for which `UIA_IsPasswordPropertyId`
+/// legitimately returns `NotSupported` (`EntryReason::Unsupported`).
+/// Text-entry (`Edit`, `Document`, `ComboBox`), `Custom`, and unknown types
+/// always fail closed.
+fn is_non_password_uia_control(control_type_id: i32) -> bool {
+    matches!(
+        control_type_id,
+        50000 // Button
+            | 50002 // CheckBox
+            | 50005 // Hyperlink
+            | 50007 // ListItem
+            | 50008 // List
+            | 50009 // Menu
+            | 50010 // MenuBar
+            | 50011 // MenuItem
+            | 50013 // RadioButton
+            | 50018 // Tab
+            | 50019 // TabItem
+            | 50020 // Text
+            | 50021 // ToolBar
+            | 50023 // Tree
+            | 50024 // TreeItem
+            | 50026 // Group
+            | 50032 // Window
+            | 50033 // Pane
+    )
+}
+
+fn classify_snapshot_password(
+    result: Result<bool, EntryReason>,
+    control_type_id: Option<i32>,
+) -> Result<bool, EntryReason> {
+    match result {
+        Err(EntryReason::Unsupported)
+            if control_type_id.is_some_and(is_non_password_uia_control) =>
+        {
+            Ok(false)
+        }
+        other => other,
+    }
+}
+
+#[test]
+fn prop_uia_canonical_role_is_locale_independent_and_preserves_password_fail_closed() {
+    assert_eq!(canonical_uia_role(50000, "按钮".into()), "push button");
+    assert_eq!(canonical_uia_role(50011, "菜单项".into()), "menu item");
+    assert_eq!(canonical_uia_role(50019, "选项卡项".into()), "page tab");
+    assert_eq!(canonical_uia_role(50005, "超链接".into()), "link");
+    assert_eq!(canonical_uia_role(50020, "文本".into()), "label");
+    assert_eq!(canonical_uia_role(50004, "编辑".into()), "text");
+    assert_eq!(canonical_uia_role(50099, "自定义".into()), "自定义");
+
+    for non_pw in [50000, 50002, 50005, 50011, 50019, 50020, 50026, 50032, 50033] {
+        assert_eq!(
+            classify_snapshot_password(Err(EntryReason::Unsupported), Some(non_pw)),
+            Ok(false)
+        );
+        assert_eq!(
+            classify_snapshot_password(Ok(true), Some(non_pw)),
+            Ok(true)
+        );
+        assert_eq!(
+            classify_snapshot_password(Err(EntryReason::AccessDenied), Some(non_pw)),
+            Err(EntryReason::AccessDenied)
+        );
+    }
+    for sensitive_or_unknown in [Some(50004), Some(50030), Some(50003), Some(50025), None] {
+        assert_eq!(
+            classify_snapshot_password(Err(EntryReason::Unsupported), sensitive_or_unknown),
+            Err(EntryReason::Unsupported)
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ButtonPasswordClearance {
     Clear,
@@ -1436,9 +1533,12 @@ mod native {
         // detect an oversized string and truncate it at a UTF-8 boundary.
         let max = builder.limits.string_bytes + 1;
         let text = |s: windows::core::BSTR| String::from_utf16_lossy(&s[..s.len().min(max)]);
-        let role = unsafe { element.CurrentLocalizedControlType() }
+        let localized = unsafe { element.CurrentLocalizedControlType() }
             .map(text)
             .unwrap_or_default();
+        let role = unsafe { element.CurrentControlType() }
+            .ok()
+            .map_or_else(|| localized.clone(), |k| canonical_uia_role(k.0, localized));
         // Some providers put editable text in Name. Skip it for text-entry
         // controls and for controls whose type cannot be established.
         let name = if builder.can_continue()
@@ -1495,9 +1595,13 @@ mod native {
         let mut id = 0;
         while builder.can_continue() {
             id += 1;
-            let password = boolean(uia, &element, UIA_IsPasswordPropertyId, || {
-                builder.can_continue()
-            });
+            let kind = unsafe { element.CurrentControlType() }.ok().map(|k| k.0);
+            let password = classify_snapshot_password(
+                boolean(uia, &element, UIA_IsPasswordPropertyId, || {
+                    builder.can_continue()
+                }),
+                kind,
+            );
             builder.snapshot.truncated |= password.is_err();
             let parent = parents.last().map(|(_, id)| *id);
             if push_node(builder, id, parent, password, |b| describe(&element, b))

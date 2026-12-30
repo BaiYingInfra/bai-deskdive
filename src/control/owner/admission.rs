@@ -22,6 +22,7 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
                 target: Some(target),
             } => is_explicit(target),
             Action::Drag { from, to } => is_explicit(from) || is_explicit(to),
+            Action::Draw { .. } => true,
             Action::Circle { .. }
             | Action::Box { .. }
             | Action::Arrow { .. }

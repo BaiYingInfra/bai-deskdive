@@ -1821,7 +1821,10 @@ impl DesktopBackend for WaylandDesktop {
             // The shared driver checks Click again after hover. Raw presses
             // and drags also require a live sample before a Calm down.
             if pacing == crate::control::ActionPacing::Calm
-                && matches!(primitive, Primitive::Press { .. } | Primitive::Drag { .. })
+                && matches!(
+                    primitive,
+                    Primitive::Press { .. } | Primitive::Drag { .. } | Primitive::Draw { .. }
+                )
                 && input.pointer()?.is_none()
             {
                 return Err(DesktopError::Cancelled);

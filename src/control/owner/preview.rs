@@ -29,7 +29,7 @@ pub(super) struct Reader {
 
 impl Owner {
     pub(super) fn button_reader(&self) -> Option<Reader> {
-        if !cfg!(target_os = "linux")
+        if !cfg!(any(target_os = "linux", target_os = "windows"))
             || self.binding.kind != SurfaceKind::Native
             || self.config.task_kind != TaskKind::Run
             || self.protected_input

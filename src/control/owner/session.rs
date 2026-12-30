@@ -624,13 +624,25 @@ impl Owner {
             && !self.protected_input
             && matches!(self.status.state, Listening | Ready)
             && self.authority.is_active()
-            && let Some(next) = self.pending_followup.take()
         {
-            if let Some(emit) = &self.runtime.transcript {
-                emit(TranscriptEntry::Step("继续执行后续指令…"));
-            }
-            self.command(CommandOrigin::CommittedSpeech, next, None)
+            if let Some(next) = self.pending_followup.take() {
+                if let Some(emit) = &self.runtime.transcript {
+                    emit(TranscriptEntry::Step("继续执行后续指令…"));
+                }
+                self.command(CommandOrigin::CommittedSpeech, next, None)
+                    .await;
+            } else if let Some((lead, goal)) = self.pending_handover_goal.take() {
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                if let Some(emit) = &self.runtime.transcript {
+                    emit(TranscriptEntry::Step("前半步完成，正在交由视觉模型继续…"));
+                }
+                self.command(
+                    CommandOrigin::CommittedSpeech,
+                    format!("已完成「{lead}」，请继续完成：{goal}"),
+                    None,
+                )
                 .await;
+            }
         }
         false
     }
@@ -988,6 +1000,8 @@ impl Owner {
 
     pub(super) async fn pause_for(&mut self, cause: PauseCause) -> Result<(), ControlError> {
         self.pending_followup = None;
+        self.pending_handover_goal = None;
+        self.pending_replay_step = None;
         self.status.pause_cause = Some(cause);
         self.status.error_pause = false;
         self.interrupt(Paused).await
@@ -1022,6 +1036,8 @@ impl Owner {
     ) -> Result<(), ControlError> {
         if matches!(state, Paused | Terminated) {
             self.pending_followup = None;
+            self.pending_handover_goal = None;
+            self.pending_replay_step = None;
         }
         self.pending_finish_summary = None;
         self.release_hold();
@@ -1923,7 +1939,7 @@ impl Step {
         let action = match update {
             Update::Ready(Action::Move { .. }) => A::Move,
             Update::Ready(Action::Click { .. }) => A::Click,
-            Update::Ready(Action::Drag { .. }) => A::Drag,
+            Update::Ready(Action::Drag { .. } | Action::Draw { .. }) => A::Drag,
             Update::Ready(Action::Scroll { .. }) => A::Scroll,
             Update::Ready(Action::Key { .. }) => A::Key,
             Update::Ready(Action::Text(_)) => A::Text,

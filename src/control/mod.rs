@@ -20,7 +20,10 @@ mod lineage;
 mod motion;
 mod native;
 mod owner;
+pub(crate) mod playbooks;
 pub mod policy;
+pub(crate) mod replay;
+pub(crate) mod stroke;
 pub mod validation;
 mod work;
 
@@ -509,6 +512,9 @@ pub enum Action {
         from: Target,
         to: Target,
     },
+    Draw {
+        strokes: Vec<Vec<NormPoint>>,
+    },
     Scroll {
         target: Target,
         delta: i32,
@@ -546,6 +552,7 @@ impl std::fmt::Debug for Action {
             Self::Move { .. } => "Action::Move",
             Self::Click { .. } => "Action::Click",
             Self::Drag { .. } => "Action::Drag",
+            Self::Draw { .. } => "Action::Draw",
             Self::Scroll { .. } => "Action::Scroll",
             Self::Key { .. } => "Action::Key",
             Self::Text { .. } => "Action::Text",

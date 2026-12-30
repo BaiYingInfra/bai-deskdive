@@ -10,6 +10,11 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 mod driver;
+#[cfg(target_os = "linux")]
+pub(crate) mod cdp;
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub(crate) mod cdp;
 pub mod fake;
 pub mod focus;
 mod geometry;
@@ -687,6 +692,10 @@ pub enum Primitive {
     Drag {
         from: NormPoint,
         to: NormPoint,
+        button: MouseButton,
+    },
+    Draw {
+        strokes: Vec<Vec<NormPoint>>,
         button: MouseButton,
     },
     Scroll {

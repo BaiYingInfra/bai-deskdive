@@ -1482,6 +1482,54 @@ impl<D: Driver> Action<'_, D> {
                 }
                 self.release_button(*button, Some(to))?;
             }
+            Primitive::Draw { strokes, button } => {
+                use crate::control::stroke::{MAX_TOTAL_DRAW_SAMPLES, resample_stroke};
+                if strokes.is_empty() {
+                    return Err(DesktopError::InvalidInput("empty draw strokes".into()));
+                }
+                let per_stroke = (MAX_TOTAL_DRAW_SAMPLES / strokes.len()).max(2);
+                for raw in strokes {
+                    let pts = resample_stroke(raw, per_stroke);
+                    if pts.len() < 2 {
+                        continue;
+                    }
+                    let start = target_pixel(pts[0])?;
+                    self.glide_to(id, start, &monitors).await?;
+                    self.preflight().await?;
+                    self.check_pointer(start)?;
+                    self.press(Held::Button(*button), Some(start))?;
+                    let mut failed = None;
+                    for pt in &pts[1..] {
+                        if let Err(err) = self.check() {
+                            failed = Some(err);
+                            break;
+                        }
+                        match target_pixel(*pt) {
+                            Ok(px) => {
+                                if let Err(err) = self.motion(px) {
+                                    failed = Some(err);
+                                    break;
+                                }
+                                let _ = self
+                                    .wait_until(Instant::now() + Duration::from_millis(6))
+                                    .await;
+                            }
+                            Err(err) => {
+                                failed = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    let end = pts.last().and_then(|p| target_pixel(*p).ok());
+                    let _ = self.release_button(*button, if failed.is_none() { end } else { None });
+                    if let Some(err) = failed {
+                        return Err(err);
+                    }
+                    let _ = self
+                        .wait_until(Instant::now() + Duration::from_millis(24))
+                        .await;
+                }
+            }
             Primitive::Scroll { target, delta } => {
                 let target = target_pixel(*target)?;
                 if !sampled {

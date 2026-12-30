@@ -199,7 +199,7 @@ impl ActionFeedback {
             Primitive::Click { .. } | Primitive::Press { .. } | Primitive::Release { .. } => {
                 HudPhase::Clicking
             }
-            Primitive::Drag { .. } => HudPhase::Dragging,
+            Primitive::Drag { .. } | Primitive::Draw { .. } => HudPhase::Dragging,
             Primitive::Scroll { .. } => HudPhase::Scrolling,
             Primitive::Key { .. } | Primitive::Text(_) => HudPhase::Typing,
         };
@@ -216,6 +216,14 @@ impl ActionFeedback {
                 if let (Some(from), Some(to)) = (pixel(*from), pixel(*to)) {
                     self.cues.send(HudCueKind::Drag { from, to });
                     impact = Some(HudCueKind::Target(state.target_at(to)));
+                }
+            }
+            Primitive::Draw { strokes, .. } => {
+                if let (Some(from), Some(to)) = (
+                    strokes.first().and_then(|s| s.first()).and_then(|p| pixel(*p)),
+                    strokes.last().and_then(|s| s.last()).and_then(|p| pixel(*p)),
+                ) {
+                    self.cues.send(HudCueKind::Drag { from, to });
                 }
             }
             Primitive::Move { point } => {
@@ -412,6 +420,7 @@ impl DesktopBackend for ActionFeedback {
                     Primitive::Move { .. }
                         | Primitive::Click { .. }
                         | Primitive::Drag { .. }
+                        | Primitive::Draw { .. }
                         | Primitive::Scroll { .. }
                 );
             let pressed = match primitive {

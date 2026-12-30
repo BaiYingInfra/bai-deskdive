@@ -1310,6 +1310,181 @@ fn prop_natural_pairs_reject_partial_or_extra_actions() {
     }
 }
 
+pub(super) fn is_whiteboard_window(title: &str, app: Option<&str>) -> bool {
+    let haystack = format!("{} {}", title, app.unwrap_or("")).to_ascii_lowercase();
+    ["excalidraw", "白板", "figma", "draw.io", "diagrams.net", "tldraw", "miro"]
+        .iter()
+        .any(|k| haystack.contains(k))
+}
+
+pub(super) fn is_whiteboard_key(update: &Update) -> bool {
+    matches!(
+        update,
+        Update::Ready(Action::Key { chord })
+            if matches!(
+                chord.as_slice(),
+                [k] if matches!(k.as_str(), "r" | "o" | "a" | "l" | "p" | "t" | "e" | "v")
+            )
+    )
+}
+
+pub(super) fn parse_whiteboard(text: &str) -> Option<Update> {
+    let cleaned = text.trim().trim_end_matches(['.', '!', '。', '！']).trim();
+    let key = match cleaned {
+        "画矩形" | "矩形工具" | "画框" | "方框工具" => "r",
+        "画圆" | "画椭圆" | "椭圆工具" | "圆形工具" => "o",
+        "画箭头" | "箭头工具" => "a",
+        "画直线" | "直线工具" => "l",
+        "画笔" | "自由画笔" | "铅笔工具" => "p",
+        "文本工具" | "加文字" | "文字工具" => "t",
+        "橡皮擦" | "橡皮" => "e",
+        "选择工具" | "回到选择" => "v",
+        _ => return None,
+    };
+    Some(Update::Ready(Action::Key {
+        chord: vec![key.into()],
+    }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CompoundLead {
+    OpenApp(String),
+    FocusWindow(String),
+    OpenUrl(String),
+}
+
+/// Split natural compound commands whose leading clause is a deterministic
+/// local step (app launch, window switch, or web search/site open) and whose
+/// tail can be handed off to the VLM after the lead finishes.
+pub(super) fn split_compound_prefix(text: &str) -> Option<(CompoundLead, String)> {
+    let trimmed = text.trim();
+    if trimmed.chars().count() < 6 || trimmed.chars().count() > 160 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if ["不要", "别", "取消", "吗", "?", "？"]
+        .iter()
+        .any(|b| lower.contains(b))
+    {
+        return None;
+    }
+    if ["帮我输入", "请输入", "输入", "打字", "听写"]
+        .iter()
+        .any(|d| trimmed.starts_with(d))
+    {
+        return None;
+    }
+    let (head, tail) = [
+        "，然后", ",然后", "然后", "，接着", ",接着", "接着", "，再", ",再", "，", ",",
+    ]
+    .iter()
+    .find_map(|sep| trimmed.split_once(sep))?;
+    let head = head.trim();
+    let tail = tail.trim();
+    if head.is_empty() || tail.chars().count() < 2 {
+        return None;
+    }
+    if let Some(Update::SemanticAction { intent, target, .. }) = parse_web_intent(head)
+        && intent == "open_url"
+    {
+        return Some((CompoundLead::OpenUrl(target), tail.to_owned()));
+    }
+    match parse_app_or_window_intent(head, None) {
+        Some(AppOrWindowIntent::OpenApp(name)) => {
+            Some((CompoundLead::OpenApp(name), tail.to_owned()))
+        }
+        Some(AppOrWindowIntent::FocusWindow(name)) => {
+            Some((CompoundLead::FocusWindow(name), tail.to_owned()))
+        }
+        None => None,
+    }
+}
+
+/// Recognize voice requests explicitly delegating a task to Codex.
+pub(super) fn parse_codex_handoff(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if ["不要", "别", "取消"].iter().any(|b| lower.contains(b)) {
+        return None;
+    }
+    for prefix in [
+        "让codex帮我",
+        "让 codex 帮我",
+        "叫codex帮我",
+        "叫 codex 帮我",
+        "用codex帮我",
+        "用 codex 帮我",
+        "让codex",
+        "让 codex",
+        "叫codex",
+        "叫 codex",
+        "用codex",
+        "用 codex",
+    ] {
+        if lower.starts_with(prefix) {
+            let rest = trimmed[prefix.len()..].trim();
+            if rest.chars().count() >= 2 {
+                return Some(rest.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn prop_whiteboard_shortcuts_require_whiteboard_focus() {
+    assert!(is_whiteboard_window("Excalidraw - Google Chrome", Some("chrome")));
+    assert!(is_whiteboard_window("在线白板", None));
+    assert!(!is_whiteboard_window("项目笔记 - 文本编辑器", Some("org.gnome.TextEditor")));
+    assert_eq!(
+        parse_whiteboard("画矩形"),
+        Some(Update::Ready(Action::Key {
+            chord: vec!["r".into()]
+        }))
+    );
+    assert_eq!(
+        parse_whiteboard("画圆"),
+        Some(Update::Ready(Action::Key {
+            chord: vec!["o".into()]
+        }))
+    );
+    assert_eq!(parse_whiteboard("打开白板"), None);
+}
+
+#[test]
+fn prop_compound_prefix_splits_safe_leading_step_and_rejects_negations() {
+    assert_eq!(
+        split_compound_prefix("打开微信，给张三发消息说我五分钟后到"),
+        Some((
+            CompoundLead::OpenApp("微信".into()),
+            "给张三发消息说我五分钟后到".into()
+        ))
+    );
+    assert_eq!(
+        split_compound_prefix("打开白板，画一个流程图"),
+        Some((
+            CompoundLead::OpenUrl("https://excalidraw.com".into()),
+            "画一个流程图".into()
+        ))
+    );
+    assert_eq!(
+        split_compound_prefix("切换到微信，然后点击发送"),
+        Some((CompoundLead::FocusWindow("微信".into()), "点击发送".into()))
+    );
+    assert!(split_compound_prefix("百度搜索 Rust 异步教程，然后点第一个")
+        .is_some_and(|(lead, tail)| matches!(lead, CompoundLead::OpenUrl(u) if u.contains("baidu.com")) && tail == "点第一个"));
+    for bad in [
+        "不要打开微信，然后点发送",
+        "输入你好，世界",
+        "打开微信吗，然后呢？",
+        "打开微信，啊",
+    ] {
+        assert_eq!(split_compound_prefix(bad), None, "{bad}");
+    }
+    assert_eq!(parse_codex_handoff("让 Codex 帮我修一下编译报错"), Some("修一下编译报错".into()));
+    assert_eq!(parse_codex_handoff("不要让 Codex 改代码"), None);
+}
+
 #[test]
 fn prop_focus_pair_needs_an_explicit_target_and_one_click() {
     for sep in ["然后", "，再", "接着"] {

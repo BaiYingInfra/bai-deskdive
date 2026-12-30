@@ -51,6 +51,7 @@ fn describe_step(update: &Update) -> Option<String> {
         ),
         Update::Ready(Action::Move { .. }) => Some("正在移动光标…".into()),
         Update::Ready(Action::Drag { .. }) => Some("正在拖拽目标…".into()),
+        Update::Ready(Action::Draw { .. }) => Some("正在绘制图形…".into()),
         Update::Ready(Action::Scroll { delta, .. }) => Some(
             if *delta > 0 {
                 "正在向上滚动…"
@@ -384,6 +385,14 @@ type MemoryReloadTask = (
     tokio::task::JoinHandle<Result<crate::config::MemorySnapshot, ControlError>>,
 );
 
+#[derive(Default)]
+pub(super) struct PromptExtras {
+    pub(super) a11y: Option<String>,
+    pub(super) app_hint: Option<String>,
+    pub(super) cdp_dom: Option<String>,
+    pub(super) handover_goal: Option<(String, String)>,
+}
+
 enum Completion {
     Office(
         ProposalOrigin,
@@ -395,7 +404,7 @@ enum Completion {
         Option<Reply<()>>,
         Result<BrainInput, ControlError>,
         Option<Update>,
-        Option<String>,
+        PromptExtras,
     ),
     Admitted(Destination, Update, Result<AdmissionDecision, ControlError>),
     Protected(Destination, WindowIdentity),
@@ -511,7 +520,11 @@ pub(super) struct Owner {
     last_escape: Option<InputEvent>,
     last_scroll: Option<(Instant, i32)>,
     pending_followup: Option<String>,
+    pending_handover_goal: Option<(String, String)>,
     pending_finish_summary: Option<String>,
+    semantic_replay: replay::SemanticReplayStore,
+    active_replay_key: Option<(String, String)>,
+    pending_replay_step: Option<(String, String, replay::ReplayStep)>,
     last_objective: Option<String>,
     motion: intervention::MotionWindow,
     passive: Option<Sampling>,
@@ -882,7 +895,11 @@ impl Owner {
             last_escape: None,
             last_scroll: None,
             pending_followup: None,
+            pending_handover_goal: None,
             pending_finish_summary: None,
+            semantic_replay: Default::default(),
+            active_replay_key: None,
+            pending_replay_step: None,
             last_objective: None,
             motion: Default::default(),
             passive: None,
@@ -1956,7 +1973,7 @@ impl Owner {
                     }
                 }
             }
-            Completion::Prompt(origin, reply, result, button, a11y) => {
+            Completion::Prompt(origin, reply, result, button, extras) => {
                 if !self.permits(&origin) {
                     if let Some(reply) = reply {
                         let _ = reply.send(Err(ModelError::Cancelled.into()));
@@ -1968,10 +1985,24 @@ impl Owner {
                     let active = self.last.as_ref().and_then(|o| o.active_window.as_ref());
                     if caps.capture
                         && caps.input_injection
-                        && let Some(update) =
-                            button.or_else(|| instant::parse_browser(text, active))
+                        && let Some(update) = button
+                            .or_else(|| instant::parse_browser(text, active))
+                            .or_else(|| {
+                                active
+                                    .filter(|w| {
+                                        instant::is_whiteboard_window(&w.title, w.app.as_deref())
+                                    })
+                                    .and_then(|_| instant::parse_whiteboard(text))
+                            })
                     {
-                        if !self.config.single_click_per_turn
+                        if let Some((lead, goal)) = extras.handover_goal {
+                            self.pending_handover_goal = Some((lead, goal));
+                            if let Some(emit) = &self.runtime.transcript {
+                                emit(TranscriptEntry::Step(
+                                    "先本地执行前半步，随后交由视觉模型继续…",
+                                ));
+                            }
+                        } else if !self.config.single_click_per_turn
                             && let Some(pair) = instant::two_buttons(text)
                             && let Some(window) = self
                                 .last
@@ -2002,10 +2033,20 @@ impl Owner {
                     }
                 }
                 if result.is_ok()
-                    && let (Some(frame), Some(controls)) = (self.last.as_ref(), a11y)
+                    && let Some(frame) = self.last.as_ref()
                 {
-                    self.context
-                        .set_screen_a11y_controls(frame.observation_id, Some(controls));
+                    if let Some(controls) = extras.a11y {
+                        self.context
+                            .set_screen_a11y_controls(frame.observation_id, Some(controls));
+                    }
+                    if let Some(hint) = extras.app_hint {
+                        self.context
+                            .set_screen_app_hint(frame.observation_id, Some(hint));
+                    }
+                    if let Some(dom) = extras.cdp_dom {
+                        self.context
+                            .set_screen_cdp_dom(frame.observation_id, Some(dom));
+                    }
                 }
                 if let Err(error) = &result {
                     self.fail_task(error, FailureDetail::from_control(error))
@@ -3089,6 +3130,23 @@ impl Owner {
         }
         let entering = self.status.state != Running;
         let background = ControlValidation::background_target(&update).is_some();
+        if reply.tool.is_some()
+            && self.active_replay_key.is_none()
+            && self.command_origin.is_some_and(|o| o.can_remember())
+            && !self.protected_input
+            && self.config.task_kind == TaskKind::Run
+            && let Some(step) = replay::ReplayStep::from_update(&update)
+            && let Some(obj) = self.context.objective.as_ref()
+        {
+            let app_key = self
+                .last
+                .as_ref()
+                .and_then(|f| f.active_window.as_ref())
+                .and_then(|w| w.app.as_deref().or(Some(w.title.as_str())))
+                .unwrap_or("")
+                .to_owned();
+            self.pending_replay_step = Some((obj.text.clone(), app_key, step));
+        }
         self.status.state = Running;
         if effect(&update) == Effect::StillExport {
             if !self.still_enabled() || self.dialogue.as_ref().is_none_or(|d| !d.connected()) {

@@ -488,6 +488,16 @@ impl Owner {
             )
         });
         let home = relay.as_ref().map(|(_, dir)| dir.clone());
+        let prompt = if !self.protected_input
+            && self.last.is_some()
+            && (name.to_ascii_lowercase().contains("codex")
+                || instant::parse_codex_handoff(&prompt).is_some())
+        {
+            let task = instant::parse_codex_handoff(&prompt).unwrap_or_else(|| prompt.clone());
+            compose_visual_handoff_prompt(&task, self.last.as_ref(), None, self.protected_input)
+        } else {
+            prompt
+        };
         let run = ShellRun {
             end_turn: Default::default(),
             profile: ShellProfileId(name),
@@ -843,9 +853,98 @@ impl Owner {
     }
 }
 
+fn codex_context_png_path() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+        .join("deskdive-codex-context.png")
+}
+
+pub(super) fn compose_visual_handoff_prompt(
+    prompt: &str,
+    frame: Option<&Observation>,
+    a11y: Option<&str>,
+    protected_input: bool,
+) -> String {
+    if protected_input {
+        return prompt.to_owned();
+    }
+    let mut parts = Vec::new();
+    if let Some(frame) = frame {
+        if let Some(win) = frame.active_window.as_ref() {
+            let app = win.app.as_deref().unwrap_or("");
+            if !app.is_empty() {
+                parts.push(format!("active_app={app}"));
+            }
+            if !win.title.trim().is_empty() {
+                parts.push(format!("active_title=\"{}\"", win.title.trim()));
+            }
+        }
+        if frame.frame.width() > 0 && frame.frame.height() > 0 {
+            let path = codex_context_png_path();
+            if frame.frame.save(&path).is_ok() {
+                parts.push(format!("screenshot={}", path.display()));
+            }
+        }
+    }
+    if let Some(a11y) = a11y.map(str::trim).filter(|s| !s.is_empty()) {
+        let snippet: String = a11y.chars().take(400).collect();
+        parts.push(format!("a11y={snippet}"));
+    }
+    if parts.is_empty() {
+        prompt.to_owned()
+    } else {
+        format!("[Desktop Context] {}\n\n{prompt}", parts.join(" | "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prop_codex_visual_context_excludes_protected_input_and_parses_triggers() {
+        assert_eq!(
+            instant::parse_codex_handoff("让 Codex 帮我排查这个报错"),
+            Some("排查这个报错".into())
+        );
+        assert_eq!(instant::parse_codex_handoff("不要让 Codex 修改"), None);
+        let raw = "fix build failure";
+        let frame = Observation {
+            observation_id: 1,
+            captured_at: Instant::now(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            monitors: Vec::new(),
+            active_window: Some(crate::desktop::WindowInfo {
+                id: "w1".into(),
+                title: "main.rs - VS Code".into(),
+                app: Some("code".into()),
+                bounds: None,
+                editable: None,
+            }),
+            frame: Arc::new(image::RgbaImage::from_pixel(
+                2,
+                2,
+                image::Rgba([10, 20, 30, 255]),
+            )),
+            pointer: None,
+        };
+        assert_eq!(
+            compose_visual_handoff_prompt(raw, Some(&frame), Some("btn:Run"), true),
+            raw
+        );
+        let enriched = compose_visual_handoff_prompt(raw, Some(&frame), Some("btn:Run"), false);
+        assert!(enriched.starts_with("[Desktop Context] "));
+        assert!(enriched.contains("active_app=code"));
+        assert!(enriched.contains("a11y=btn:Run"));
+        assert!(enriched.ends_with(raw));
+    }
 
     fn bound_owner() -> (Owner, oneshot::Sender<ResultRecord>) {
         use crate::models::routing::{RoutingConfig, build_models};

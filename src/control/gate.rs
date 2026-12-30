@@ -108,6 +108,7 @@ pub(super) fn effect(update: &Update) -> Effect {
             Action::Move { .. }
             | Action::Click { .. }
             | Action::Drag { .. }
+            | Action::Draw { .. }
             | Action::Scroll { .. }
             | Action::Key { .. }
             | Action::Text(_) => Effect::DesktopInput,

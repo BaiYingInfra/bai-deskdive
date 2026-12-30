@@ -638,6 +638,28 @@ impl Owner {
             return;
         }
         let Some(update) = instant else {
+            if origin.can_remember()
+                && !self.protected_input
+                && self.config.task_kind == TaskKind::Run
+                && !self.shell_selected()
+            {
+                let app_key = self
+                    .last
+                    .as_ref()
+                    .and_then(|f| f.active_window.as_ref())
+                    .and_then(|w| w.app.as_deref().or(Some(w.title.as_str())))
+                    .unwrap_or("")
+                    .to_owned();
+                if let Some(steps) = self.semantic_replay.lookup(&text, &app_key)
+                    && steps.len() == 1
+                    && let Some(replayed) = steps[0].to_update()
+                    && self.input_error(&replayed, true).is_none()
+                {
+                    self.active_replay_key = Some((text.clone(), app_key));
+                    self.submit_instant(replayed, reply).await;
+                    return;
+                }
+            }
             self.prepare_brain(BrainInput::Text(text), reply);
             return;
         };
@@ -769,12 +791,30 @@ impl Owner {
         let passive_a11y = (lookup.is_none() && control_lookup.is_none() && continuation.is_none())
             .then_some(reader)
             .flatten();
+        let compound_split = if can_fast_app
+            && !exact_title
+            && app_intent.is_none()
+            && symbol.is_none()
+        {
+            match &input {
+                BrainInput::Text(text) => instant::split_compound_prefix(text),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let allow_cdp = !self.protected_input && self.binding.kind == SurfaceKind::Native;
+        let cdp_port = allow_cdp
+            .then(crate::desktop::cdp::configured_port)
+            .flatten();
+        let config_root = crate::config::default_config_dir();
         self.job = Some(Box::pin(async move {
             let mut button = None;
-            let mut a11y = None;
+            let mut extras = PromptExtras::default();
             let result = async {
                 work.wait(work.overlay.present_hud(scene, context)).await?;
                 cues.send(HudCueKind::Phase(HudPhase::Thinking));
+                let mut observed_frame: Option<Observation> = None;
                 if let Some((reader, label, start_page)) = lookup {
                     let (frame, tree) = tokio::join!(work.capture(request), reader.snapshot());
                     let frame = frame?;
@@ -784,21 +824,23 @@ impl Owner {
                                 w.matches(&tree.window, frame.active_window.as_ref())
                             })
                         {
-                            a11y = preview::format_a11y_controls(&tree, &frame);
+                            extras.a11y = preview::format_a11y_controls(&tree, &frame);
                             button = reader
                                 .resolve(&label, &frame, early, tree, start_page.as_deref())
                                 .await?;
                         }
                     }
+                    observed_frame = Some(frame);
                 } else if let Some((reader, label)) = control_lookup {
                     let (frame, tree) = tokio::join!(work.capture(request), reader.snapshot());
                     let frame = frame?;
                     if let Some(tree) = tree {
-                        a11y = preview::format_a11y_controls(&tree, &frame);
+                        extras.a11y = preview::format_a11y_controls(&tree, &frame);
                         if work.desktop.window_identity(&frame).as_ref() == Some(&tree.window) {
                             button = reader.resolve_control(&label, &frame, early, tree).await;
                         }
                     }
+                    observed_frame = Some(frame);
                 } else if let Some(intent) = app_intent {
                     let needs_active = instant::needs_active_window_for_app_intent(&intent);
                     let mut captured = None;
@@ -827,8 +869,9 @@ impl Owner {
                                 )
                                 .await
                             {
-                                a11y = preview::format_a11y_controls(&tree, &frame);
+                                extras.a11y = preview::format_a11y_controls(&tree, &frame);
                             }
+                            observed_frame = Some(frame);
                         } else if work.desktop.capabilities().capture {
                             let (frame, tree) = match passive_a11y {
                                 Some(reader) => {
@@ -844,33 +887,102 @@ impl Owner {
                                 None => (work.capture(request).await?, None),
                             };
                             if let Some(tree) = tree {
-                                a11y = preview::format_a11y_controls(&tree, &frame);
+                                extras.a11y = preview::format_a11y_controls(&tree, &frame);
                             }
+                            observed_frame = Some(frame);
                         }
                     }
                 } else if work.desktop.capabilities().capture {
-                    let (frame, tree) = match passive_a11y {
-                        Some(reader) => {
-                            let (f, t) = tokio::join!(
-                                work.capture(request.clone()),
-                                tokio::time::timeout(
-                                    Duration::from_millis(120),
-                                    reader.snapshot(),
-                                ),
-                            );
-                            (f?, t.ok().flatten())
+                    if let Some((lead, tail)) = compound_split {
+                        let (lead_update, lead_desc) = match lead {
+                            instant::CompoundLead::OpenUrl(url) => (
+                                Some(Update::SemanticAction {
+                                    intent: "open_url".into(),
+                                    target: url.clone(),
+                                    expected_effect: "Open URL".into(),
+                                }),
+                                format!("打开 {url}"),
+                            ),
+                            instant::CompoundLead::OpenApp(name) => (
+                                resolve_app_or_window(
+                                    &work,
+                                    instant::AppOrWindowIntent::OpenApp(name.clone()),
+                                    false,
+                                )
+                                .await?,
+                                format!("打开{name}"),
+                            ),
+                            instant::CompoundLead::FocusWindow(name) => (
+                                resolve_app_or_window(
+                                    &work,
+                                    instant::AppOrWindowIntent::FocusWindow(name.clone()),
+                                    false,
+                                )
+                                .await?,
+                                format!("切换到{name}"),
+                            ),
+                        };
+                        if let Some(step) = lead_update {
+                            button = Some(step);
+                            extras.handover_goal = Some((lead_desc, tail));
                         }
-                        None => (work.capture(request.clone()).await?, None),
-                    };
-                    if let Some(symbol) = symbol
-                        && !tree.as_ref().is_some_and(|t| {
-                            t.truncated || t.nodes.iter().any(|n| n.protected)
-                        })
-                    {
-                        button = symbol.resolve(&mut work, request, &frame).await?;
                     }
-                    if let Some(tree) = tree {
-                        a11y = preview::format_a11y_controls(&tree, &frame);
+                    if button.is_none() {
+                        let (frame, tree) = match passive_a11y {
+                            Some(reader) => {
+                                let (f, t) = tokio::join!(
+                                    work.capture(request.clone()),
+                                    tokio::time::timeout(
+                                        Duration::from_millis(120),
+                                        reader.snapshot(),
+                                    ),
+                                );
+                                (f?, t.ok().flatten())
+                            }
+                            None => (work.capture(request.clone()).await?, None),
+                        };
+                        if let Some(symbol) = symbol
+                            && !tree.as_ref().is_some_and(|t| {
+                                t.truncated || t.nodes.iter().any(|n| n.protected)
+                            })
+                        {
+                            button = symbol.resolve(&mut work, request, &frame).await?;
+                        }
+                        if let Some(tree) = tree {
+                            extras.a11y = preview::format_a11y_controls(&tree, &frame);
+                        }
+                        observed_frame = Some(frame);
+                    }
+                }
+                if button.is_none()
+                    && let Some(frame) = observed_frame.as_ref()
+                {
+                    let app_id = frame.active_window.as_ref().and_then(|w| w.app.as_deref());
+                    let title = frame.active_window.as_ref().map(|w| w.title.as_str());
+                    let mut hint_parts = Vec::new();
+                    if let Some(h) =
+                        playbooks::app_playbook_hint(app_id, title, extras.a11y.is_some())
+                    {
+                        hint_parts.push(h);
+                    }
+                    let app_key = app_id.or(title).unwrap_or("");
+                    if let Some(notes) =
+                        playbooks::load_active_app_notes(config_root.as_deref(), app_key)
+                    {
+                        hint_parts.push(notes);
+                    }
+                    if !hint_parts.is_empty() {
+                        extras.app_hint = Some(hint_parts.join(" "));
+                    }
+                    if let Some(port) = cdp_port
+                        && instant::is_browser(frame.active_window.as_ref())
+                    {
+                        extras.cdp_dom = crate::desktop::cdp::observe_active_tab(
+                            port,
+                            title,
+                            Duration::from_millis(150),
+                        )
+                        .await;
                     }
                 }
                 if continuation.is_some() && button.is_none() {
@@ -881,7 +993,7 @@ impl Owner {
                 Ok(input)
             }
             .await;
-            (work, Completion::Prompt(origin, reply, result, button, a11y))
+            (work, Completion::Prompt(origin, reply, result, button, extras))
         }));
     }
 
@@ -1189,6 +1301,35 @@ impl Owner {
             }
         }
         if !reply.local() && (self.instant_turn || reply.tool.is_some()) {
+            let step_failed = matches!(
+                &result,
+                Err(_)
+                    | Ok(ResultMsg::Failed(_)
+                        | ResultMsg::Nack { .. }
+                        | ResultMsg::AppliedUnverified { .. }
+                        | ResultMsg::Block(BlockOutcome::Aborted { .. }))
+            );
+            if step_failed {
+                self.pending_replay_step = None;
+                if let Some((task_key, app_key)) = self.active_replay_key.take() {
+                    self.semantic_replay.invalidate(&task_key, &app_key);
+                }
+            } else {
+                if self.active_replay_key.is_some() {
+                    self.active_replay_key = None;
+                }
+                if matches!(
+                    &result,
+                    Ok(ResultMsg::Executed { .. }
+                        | ResultMsg::Verified(Evidence {
+                            verdict: Verdict::Confirmed { .. },
+                            ..
+                        }))
+                ) && let Some((task_key, app_key, step)) = self.pending_replay_step.take()
+                {
+                    self.semantic_replay.record(&task_key, &app_key, vec![step]);
+                }
+            }
             match &result {
                 Err(ControlError::Model(ModelError::Cancelled)) => {
                     self.record_outcome(CommandOutcome::Cancelled)

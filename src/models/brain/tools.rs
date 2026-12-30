@@ -125,6 +125,12 @@ pub(super) fn profiled(
             &["from", "to"],
         ),
         function(
+            "draw",
+            "Draw 1 to 32 smooth polylines on a canvas/whiteboard in one turn. Points are normalized [x,y] in [0,1]; closed loops auto-smooth.",
+            json!({"strokes":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"array","minItems":2,"maxItems":128,"items":{"type":"array","items":coordinate,"minItems":2,"maxItems":2}}},"finish_summary":finish_summary}),
+            &["strokes"],
+        ),
+        function(
             "scroll",
             "Scroll in whole mouse-wheel ticks. Positive scrolls up, negative scrolls down. Use 3 ticks for a small scroll or 8 for approximately one page. Use 1 to 20 ticks in either direction. Never use pixel distances. Inspect the updated screenshot before repeating.",
             json!({"target":target,"delta":{"type":"integer","minimum":-20,"maximum":20},"finish_summary":finish_summary}),
@@ -937,6 +943,39 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
             from: target(&args["from"], "from")?,
             to: target(&args["to"], "to")?,
         },
+        "draw" => {
+            let raw_strokes = args["strokes"]
+                .as_array()
+                .ok_or_else(|| invalid("strokes must be a non-empty array of point arrays"))?;
+            let mut strokes = Vec::with_capacity(raw_strokes.len());
+            for raw_stroke in raw_strokes {
+                let raw_pts = raw_stroke
+                    .as_array()
+                    .ok_or_else(|| invalid("each stroke must be an array of points"))?;
+                let mut pts = Vec::with_capacity(raw_pts.len());
+                for p in raw_pts {
+                    let pt = if let Some(pair) = p.as_array() {
+                        if pair.len() != 2 {
+                            return Err(invalid("each stroke point must be [x,y] in [0,1]"));
+                        }
+                        let x = pair[0]
+                            .as_f64()
+                            .filter(|v| (0.0..=1.0).contains(v))
+                            .ok_or_else(|| invalid("stroke x must be a number in [0,1]"))?;
+                        let y = pair[1]
+                            .as_f64()
+                            .filter(|v| (0.0..=1.0).contains(v))
+                            .ok_or_else(|| invalid("stroke y must be a number in [0,1]"))?;
+                        NormPoint { x, y }
+                    } else {
+                        point(p, "strokes")?
+                    };
+                    pts.push(pt);
+                }
+                strokes.push(pts);
+            }
+            Action::Draw { strokes }
+        }
         "scroll" => Action::Scroll {
             target: target(&args["target"], "target")?,
             delta: integer(&args["delta"], "delta must be a signed 32-bit integer")?,
@@ -1400,5 +1439,35 @@ mod tests {
         )
         .expect_err("grounded mode must reject point arrays");
         assert!(err.is_target_mismatch(), "{}", err.error);
+    }
+
+    #[test]
+    fn prop_draw_tool_accepts_schema_array_pairs_and_rejects_out_of_bounds() {
+        let ok_arr = checked(
+            super::super::MotorMode::Direct,
+            "draw",
+            json!({"strokes":[[[0.2,0.2],[0.8,0.2],[0.8,0.8],[0.2,0.2]]]}),
+        )
+        .map_err(|err| err.error)
+        .expect("array pairs matching advertised schema must parse");
+        assert!(matches!(ok_arr, Update::Ready(Action::Draw { ref strokes }) if strokes.len() == 1 && strokes[0].len() == 4));
+
+        let ok_obj = checked(
+            super::super::MotorMode::Direct,
+            "draw",
+            json!({"strokes":[[{"x":0.2,"y":0.2},{"x":0.8,"y":0.8}]]}),
+        )
+        .map_err(|err| err.error)
+        .expect("object points remain accepted as fallback");
+        assert!(matches!(ok_obj, Update::Ready(Action::Draw { ref strokes }) if strokes.len() == 1 && strokes[0].len() == 2));
+
+        for bad in [
+            json!({"strokes":[[[1.2,0.2],[0.8,0.8]]]}),
+            json!({"strokes":[[[0.2],[0.8,0.8]]]}),
+            json!({"strokes":[[[-0.1,0.2],[0.8,0.8]]]}),
+            json!({"strokes":[[["0.2",0.2],[0.8,0.8]]]}),
+        ] {
+            assert!(checked(super::super::MotorMode::Direct, "draw", bad).is_err());
+        }
     }
 }

@@ -687,6 +687,12 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
                 "latest_outcome": truth.latest_outcome,
             })
         ));
+        if let Some(hint) = &truth.app_hint {
+            lines.push(hint.clone());
+        }
+        if let Some(cdp) = &truth.cdp_dom {
+            lines.push(cdp.clone());
+        }
         if let Some(controls) = &truth.a11y_controls {
             lines.push(format!(
                 "Active window UI controls (normalized [x,y] in 0..1): {controls}"

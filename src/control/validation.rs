@@ -164,6 +164,26 @@ impl ControlValidation {
                 check_target("from", from)?;
                 check_target("to", to)
             }
+            Action::Draw { strokes } => {
+                require(
+                    !strokes.is_empty() && strokes.len() <= super::stroke::MAX_DRAW_STROKES,
+                    "draw.strokes must contain 1 to 32 strokes",
+                )?;
+                for stroke in strokes {
+                    require(
+                        stroke.len() >= 2
+                            && stroke.len() <= super::stroke::MAX_RAW_POINTS_PER_STROKE,
+                        "each stroke must contain 2 to 128 points",
+                    )?;
+                    for p in stroke {
+                        require(
+                            (0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y),
+                            "draw points must be normalized in [0,1]",
+                        )?;
+                    }
+                }
+                Ok(())
+            }
             Action::Scroll { target, delta } => {
                 check_target("target", target)?;
                 require(

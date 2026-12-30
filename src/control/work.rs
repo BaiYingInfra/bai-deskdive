@@ -522,6 +522,11 @@ impl Work {
             | Primitive::Click { point, .. }
             | Primitive::Scroll { target: point, .. }
             | Primitive::Drag { from: point, .. } => Some(target(*point)?.point),
+            Primitive::Draw { strokes, .. } => strokes
+                .first()
+                .and_then(|s| s.first())
+                .map(|p| target(*p).map(|t| t.point))
+                .transpose()?,
             Primitive::Press { .. } => {
                 Some(target(press.ok_or(DesktopError::StaleObservation(id))?)?.point)
             }
@@ -543,6 +548,18 @@ impl Work {
                     from: target(*from)?,
                     to: target(*to)?,
                 },
+                Primitive::Draw { strokes, .. } => {
+                    let (Some(first), Some(last)) = (
+                        strokes.first().and_then(|s| s.first()),
+                        strokes.last().and_then(|s| s.last()),
+                    ) else {
+                        return Err(a.refuse(RefusalCode::StaleContext));
+                    };
+                    ResolvedStep::Drag {
+                        from: target(*first)?,
+                        to: target(*last)?,
+                    }
+                }
                 Primitive::Scroll { target: p, delta } => ResolvedStep::Scroll {
                     target: target(*p)?,
                     delta: *delta,
@@ -657,6 +674,14 @@ impl Work {
             | Primitive::Click { point, .. }
             | Primitive::Scroll { target: point, .. } => self.record_pointer(frame, None, point)?,
             Primitive::Drag { from, to, .. } => self.record_pointer(frame, Some(from), to)?,
+            Primitive::Draw { ref strokes, .. } => {
+                if let (Some(first), Some(last)) = (
+                    strokes.first().and_then(|s| s.first()),
+                    strokes.last().and_then(|s| s.last()),
+                ) {
+                    self.record_pointer(frame, Some(*first), *last)?;
+                }
+            }
             _ => {}
         }
         // Even a backend returning immediately must give pending takeover events
@@ -706,6 +731,24 @@ impl Work {
                 from: self.locate(frame, source, from, "drag.from").await?,
                 to: self.locate(frame, source, to, "drag.to").await?,
             },
+            Update::Ready(Action::Draw { strokes }) => {
+                let (Some(first), Some(last)) = (
+                    strokes.first().and_then(|s| s.first()),
+                    strokes.last().and_then(|s| s.last()),
+                ) else {
+                    return Err(ControlError::InvalidRequest("empty draw strokes".into()));
+                };
+                ResolvedStep::Drag {
+                    from: ResolvedTarget {
+                        point: first.to_pixel(frame.bounds)?,
+                        bounds: None,
+                    },
+                    to: ResolvedTarget {
+                        point: last.to_pixel(frame.bounds)?,
+                        bounds: None,
+                    },
+                }
+            }
             Update::Ready(Action::Key { chord }) => ResolvedStep::Key {
                 chord: chord.clone(),
             },
@@ -1055,7 +1098,12 @@ impl Work {
                     "gnumeric" => update == instant::extend_row(),
                     _ => false,
                 });
+            let whiteboard_key = fresh.active_window.as_ref().is_some_and(|w| {
+                instant::is_whiteboard_window(&w.title, w.app.as_deref())
+                    && instant::is_whiteboard_key(&update)
+            });
             if !scoped
+                && !whiteboard_key
                 && !instant::general_key(&update)
                 && !instant::is_browser(fresh.active_window.as_ref())
             {
@@ -1269,6 +1317,20 @@ impl Work {
             }
             Update::Ready(Action::Text(text)) => {
                 (self.apply(&before, Primitive::Text(text)).await?, None)
+            }
+            Update::Ready(Action::Draw { strokes }) => {
+                effect = "The strokes were drawn on the canvas.".into();
+                (
+                    self.apply(
+                        &before,
+                        Primitive::Draw {
+                            strokes,
+                            button: MouseButton::Left,
+                        },
+                    )
+                    .await?,
+                    None,
+                )
             }
             Update::Ready(Action::Scroll {
                 target: Target::Point(target),
@@ -1522,6 +1584,98 @@ mod tests {
                 assert_eq!(progress.dispatch, expected);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn prop_draw_primitive_dispatches_through_work_apply_without_stale_context() {
+        use crate::models::routing::{RoutingConfig, build_models};
+        let desktop = Arc::new(crate::desktop::FakeDesktop::new());
+        let overlay = Arc::new(crate::overlay::FakeOverlay::new());
+        let config = ControlConfig::default();
+        let models = build_models(&RoutingConfig::default()).unwrap();
+        let frame = desktop
+            .observe(CaptureRequest::default())
+            .await
+            .unwrap();
+        let attempt = Arc::new(execution::Attempt::new(
+            StepRef {
+                origin: ProposalOrigin {
+                    session_id: "draw".into(),
+                    epoch: ExecutionEpoch(1),
+                    generation_id: 1,
+                    turn_id: 1,
+                },
+                proposal_id: 1,
+                step_index: 0,
+            },
+            Effect::DesktopInput,
+            EvidenceRefs::default(),
+            Instant::now() + Duration::from_secs(5),
+        ));
+        let binding = desktop.binding();
+        let policy = Arc::new(execution::Policy::new(&config, desktop.as_ref()));
+        let mut work = Work {
+            ctx: Ctx {
+                budget: None,
+                memory: Default::default(),
+                task_kind: TaskKind::Run,
+                command_origin: Some(CommandOrigin::LocalText),
+                session_id: "draw".into(),
+                generation_id: 1,
+                deadline: Instant::now() + Duration::from_secs(5),
+                cancellation_token: CancellationToken::new(),
+            },
+            attempt: Some(attempt),
+            binding,
+            topology: 1,
+            semantic: None,
+            policy,
+            pacing: ActionPacing::Fast,
+            options: SubmitOptions::default(),
+            entry: None,
+            verify: models.verify,
+            motor: models.motor,
+            decider: models.decider,
+            decider_calls_saved: 0,
+            continuous: false,
+            marker: None,
+            location: None,
+            desktop,
+            overlay,
+            capture_request: CaptureRequest::default(),
+            office_target: None,
+            capture_failed: Default::default(),
+            client_frame: false,
+            last: Some(frame.clone()),
+        };
+        let strokes = vec![vec![
+            NormPoint { x: 0.2, y: 0.2 },
+            NormPoint { x: 0.8, y: 0.2 },
+            NormPoint { x: 0.8, y: 0.8 },
+            NormPoint { x: 0.2, y: 0.2 },
+        ]];
+        let resolved = work
+            .resolve(
+                &Update::Ready(Action::Draw {
+                    strokes: strokes.clone(),
+                }),
+                &frame,
+                frame.bounds,
+            )
+            .await
+            .expect("Action::Draw must resolve cleanly");
+        assert!(matches!(resolved.step, ResolvedStep::Drag { .. }));
+        let receipt = work
+            .apply(
+                &frame,
+                Primitive::Draw {
+                    strokes,
+                    button: MouseButton::Left,
+                },
+            )
+            .await
+            .expect("Primitive::Draw must dispatch without StaleContext refusal");
+        assert_eq!(receipt.observation_id, frame.observation_id);
     }
 }
 

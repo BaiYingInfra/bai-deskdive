@@ -379,6 +379,12 @@ impl SessionContext {
             if fact.zoom_roi.take().is_some() {
                 changed = true;
             }
+            if fact.app_hint.take().is_some() {
+                changed = true;
+            }
+            if fact.cdp_dom.take().is_some() {
+                changed = true;
+            }
             if changed {
                 self.context_revision += 1;
             }
@@ -393,9 +399,45 @@ impl SessionContext {
                 latest_outcome: None,
                 a11y_controls: None,
                 zoom_roi: None,
+                app_hint: None,
+                cdp_dom: None,
             },
         ));
         self.context_revision += 1;
+    }
+
+    pub(crate) fn set_screen_app_hint(
+        &mut self,
+        observation_id: u64,
+        app_hint: Option<String>,
+    ) {
+        if !self.privacy().current() {
+            return;
+        }
+        if let Some((source, fact)) = &mut self.working.screen_truth
+            && source.observation_id.get() == observation_id
+            && fact.app_hint != app_hint
+        {
+            fact.app_hint = app_hint;
+            self.context_revision += 1;
+        }
+    }
+
+    pub(crate) fn set_screen_cdp_dom(
+        &mut self,
+        observation_id: u64,
+        cdp_dom: Option<String>,
+    ) {
+        if !self.privacy().current() {
+            return;
+        }
+        if let Some((source, fact)) = &mut self.working.screen_truth
+            && source.observation_id.get() == observation_id
+            && fact.cdp_dom != cdp_dom
+        {
+            fact.cdp_dom = cdp_dom;
+            self.context_revision += 1;
+        }
     }
 
     pub(crate) fn set_screen_zoom(
