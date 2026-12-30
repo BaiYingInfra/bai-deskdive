@@ -21,6 +21,7 @@ pub(super) struct Plan {
     step: u8,
     pub(super) target: Option<WindowIdentity>,
     title: String,
+    before_find: Option<Box<Observation>>,
     destination: Option<session::ButtonWindow>,
     #[cfg(target_os = "linux")]
     clipboard: Option<Box<Watch>>,
@@ -49,6 +50,21 @@ fn same_process_dialog(prev: &WindowIdentity, w: &WindowIdentity) -> bool {
         && prev.process_id == w.process_id
         && prev.lifetime.is_some()
         && prev.lifetime == w.lifetime
+}
+
+// Chrome can drop the first dynamically mapped keysym while the find bar opens.
+// Require a visible response, then recheck it once for non-ASCII input.
+#[derive(Default)]
+struct FindPaint {
+    previous_change: bool,
+}
+
+impl FindPaint {
+    fn ready(&mut self, changed: bool, ascii: bool) -> bool {
+        let ready = changed && (ascii || self.previous_change);
+        self.previous_change = changed;
+        ready
+    }
 }
 
 impl Plan {
@@ -94,6 +110,7 @@ impl Plan {
             step: 0,
             target: None,
             title: String::new(),
+            before_find: None,
             destination: None,
             #[cfg(target_os = "linux")]
             clipboard: None,
@@ -139,6 +156,7 @@ impl Plan {
     }
 
     async fn next(&mut self, work: &mut Work) -> Result<Update, ControlError> {
+        let mut paint = FindPaint::default();
         for attempt in 0..=12 {
             if attempt > 0 {
                 work.wait(async {
@@ -174,8 +192,16 @@ impl Plan {
                         | "brave-browser"
                 );
             let update = match (&self.kind, self.step) {
-                (Kind::Find, 0) if browser => instant::parse_browser("页内查找", Some(active)),
+                (Kind::Find, 0) if browser => {
+                    self.before_find = Some(Box::new(frame.clone()));
+                    instant::parse_browser("页内查找", Some(active))
+                }
                 (Kind::Find, 1) if unchanged => {
+                    let before = self.before_find.as_deref().ok_or_else(changed)?;
+                    if !paint.ready(gate::progressed(before, &frame), self.value.is_ascii()) {
+                        continue;
+                    }
+                    self.before_find = None;
                     Some(Update::Ready(Action::Text(self.value.clone())))
                 }
                 (Kind::Folder, 0)
@@ -287,6 +313,20 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prop_office_find_requires_paint_before_unicode_input() {
+        for pattern in 0..256 {
+            for ascii in [true, false] {
+                let mut paint = FindPaint::default();
+                for i in 0..8 {
+                    let changed = pattern & (1 << i) != 0;
+                    let prior = i > 0 && pattern & (1 << (i - 1)) != 0;
+                    assert_eq!(paint.ready(changed, ascii), changed && (prior || ascii));
+                }
+            }
+        }
+    }
 
     #[test]
     fn prop_office_only_accepts_complete_instructions() {
