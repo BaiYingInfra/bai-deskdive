@@ -1045,6 +1045,42 @@ impl Driver for X11Desktop {
     }
 }
 
+/// A foreign dialog is never an action target. It may go away on its own.
+pub(crate) fn is_dialog(id: &str, parent: Option<&WindowIdentity>) -> Option<bool> {
+    let window = parse_x11_window_id(id).ok()?;
+    let (c, _) = x11rb::connect(None).ok()?;
+    let atom = |name: &[u8]| c.intern_atom(true, name).ok()?.reply().ok().map(|r| r.atom);
+    let prop = atom(b"_NET_WM_WINDOW_TYPE")?;
+    let dialog = atom(b"_NET_WM_WINDOW_TYPE_DIALOG")?;
+    let reply = c
+        .get_property(false, window, prop, AtomEnum::ATOM, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    if dialog == 0 || reply.value32()?.next() != Some(dialog) {
+        return Some(false);
+    }
+    let Some(parent) = parent else {
+        return Some(true);
+    };
+    let property = |key: u32, kind: AtomEnum| {
+        let val = c
+            .get_property(false, window, key, kind, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        if val.bytes_after != 0 || val.type_ != u32::from(kind) {
+            return None;
+        }
+        val.value32()?.next()
+    };
+    Some(
+        property(u32::from(AtomEnum::WM_TRANSIENT_FOR), AtomEnum::WINDOW)?
+            == parse_x11_window_id(&parent.id).ok()?
+            && property(atom(b"_NET_WM_PID")?, AtomEnum::CARDINAL)? == parent.process_id?,
+    )
+}
+
 fn parse_x11_window_id(id: &str) -> Result<Window, DesktopError> {
     let trimmed = id.trim();
     let parsed = if let Some(hex) = trimmed

@@ -1,7 +1,11 @@
 //! Short, explicit desktop commands. Only observations may be retried, never an input.
+mod data;
 use super::*;
 #[cfg(target_os = "linux")]
 use crate::desktop::x11::clipboard::Watch;
+use data::integer;
+#[cfg(target_os = "linux")]
+use data::{extract_fields, ordered_list};
 
 pub(super) fn available() -> bool {
     cfg!(target_os = "linux") && std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s == "x11")
@@ -13,12 +17,15 @@ enum Kind {
     Folder,
     Cell,
     Transfer,
+    Sort,
+    Fill([String; 2]),
 }
 
 pub(super) struct Plan {
     kind: Kind,
     value: String,
     step: u8,
+    output: [String; 2],
     pub(super) target: Option<WindowIdentity>,
     title: String,
     before_find: Option<Box<Observation>>,
@@ -42,6 +49,54 @@ fn quoted(value: &str) -> Option<&str> {
         && !s.contains(['“', '”', '"'])
         && !s.chars().any(char::is_control))
     .then_some(s)
+}
+
+const FOLDER_DIALOGS: [&str; 3] = ["Create New Folder", "新建文件夹", "创建新文件夹"];
+
+#[cfg(target_os = "linux")]
+async fn is_dialog(
+    work: &Work,
+    id: String,
+    parent: Option<WindowIdentity>,
+) -> Result<bool, ControlError> {
+    work.wait(async move {
+        tokio::task::spawn_blocking(move || {
+            crate::desktop::x11::is_dialog(&id, parent.as_ref()) == Some(true)
+        })
+        .await
+        .map_err(|_| changed())
+    })
+    .await
+}
+
+// Observe foreign dialog IDs only. Re-querying their window properties
+// during destruction races the WM and can turn a normal close into a failure.
+#[derive(Default)]
+struct Recovery {
+    dialogs: Vec<String>,
+    last: Option<WindowIdentity>,
+}
+
+impl Recovery {
+    fn observe(&mut self, id: String) {
+        self.dialogs.push(id);
+        self.last = None;
+    }
+    fn interrupted(&self) -> bool {
+        !self.dialogs.is_empty()
+    }
+    fn blocked(&self, id: &str) -> bool {
+        self.dialogs.iter().any(|d| d == id)
+    }
+    fn limit(&self) -> u8 {
+        if self.interrupted() { 32 } else { 12 }
+    }
+    fn confirmed(&mut self, identity: &WindowIdentity) -> bool {
+        if self.blocked(&identity.id) {
+            return false;
+        }
+        self.last.replace(identity.clone()).as_ref() == Some(identity)
+    }
 }
 
 fn same_process_dialog(prev: &WindowIdentity, w: &WindowIdentity) -> bool {
@@ -86,14 +141,12 @@ impl Plan {
             (Kind::Folder, name)
         } else if let Some(t) = text.strip_prefix("在当前单元格输入") {
             let n = t.strip_suffix("并保存")?.trim();
-            if n.is_empty()
-                || n.len() > 15
-                || !n.bytes().all(|b| b.is_ascii_digit())
-                || (n.len() > 1 && n.starts_with('0'))
-            {
+            if !integer(n) {
                 return None;
             }
             (Kind::Cell, n)
+        } else if let Some(task) = Kind::data_command(text) {
+            task
         } else {
             let name = quoted(
                 text.strip_prefix("复制选中文本，切换到")?
@@ -108,6 +161,7 @@ impl Plan {
             kind,
             value: value.into(),
             step: 0,
+            output: Default::default(),
             target: None,
             title: String::new(),
             before_find: None,
@@ -118,13 +172,19 @@ impl Plan {
     }
 
     pub(super) fn pending(&self) -> bool {
-        self.step < if self.kind == Kind::Find { 2 } else { 3 }
+        self.step
+            < match self.kind {
+                Kind::Find => 2,
+                Kind::Sort => 4,
+                Kind::Fill(_) => 8,
+                _ => 3,
+            }
     }
 
-    async fn focus_update(&self, work: &Work) -> Result<Update, ControlError> {
+    async fn focus_update(title: &str, work: &Work) -> Result<Update, ControlError> {
         dialogue::turn::resolve_app_or_window(
             work,
-            instant::AppOrWindowIntent::FocusWindow(self.value.clone()),
+            instant::AppOrWindowIntent::FocusWindow(title.to_owned()),
             true,
         )
         .await?
@@ -132,10 +192,11 @@ impl Plan {
     }
 
     fn expects_focus_change(&self) -> bool {
-        matches!(
-            (&self.kind, self.step),
-            (Kind::Folder, 1) | (Kind::Transfer, 2)
-        )
+        matches!((&self.kind, self.step), (Kind::Folder, 1))
+            || self
+                .kind
+                .focus_step()
+                .is_some_and(|focus| self.step == focus + 1)
     }
 
     #[cfg(target_os = "linux")]
@@ -155,9 +216,37 @@ impl Plan {
         copied.ok_or_else(changed)
     }
 
+    #[cfg(target_os = "linux")]
+    async fn transform(&mut self, work: &Work) -> Result<(), ControlError> {
+        if matches!(self.kind, Kind::Transfer) {
+            return Ok(());
+        }
+        let mut watch = self.clipboard.take().ok_or_else(changed)?;
+        let (watch, data) = work
+            .wait(async move {
+                tokio::task::spawn_blocking(move || {
+                    let data = watch.read_fresh();
+                    (watch, data)
+                })
+                .await
+                .map_err(|_| changed())
+            })
+            .await?;
+        self.clipboard = Some(watch);
+        let data = data.ok_or_else(changed)?;
+        self.output = match &self.kind {
+            Kind::Sort => [ordered_list(&data).ok_or_else(changed)?, String::new()],
+            Kind::Fill(labels) => extract_fields(&data, labels).ok_or_else(changed)?,
+            _ => return Err(changed()),
+        };
+        Ok(())
+    }
+
     async fn next(&mut self, work: &mut Work) -> Result<Update, ControlError> {
         let mut paint = FindPaint::default();
-        for attempt in 0..=12 {
+        let mut recovery = Recovery::default();
+        let mut attempt = 0;
+        while attempt <= recovery.limit() {
             if attempt > 0 {
                 work.wait(async {
                     tokio::time::sleep(Duration::from_millis(45)).await;
@@ -165,6 +254,7 @@ impl Plan {
                 })
                 .await?;
             }
+            attempt += 1;
             let frame = match work.capture(work.capture_request.clone()).await {
                 Err(ControlError::Desktop(DesktopError::Unavailable(msg)))
                     if self.expects_focus_change() && msg == crate::desktop::FOREGROUND_CHANGED =>
@@ -174,6 +264,14 @@ impl Plan {
                 result => result?,
             };
             if self.expects_focus_change() && frame.active_window.is_none() {
+                recovery.last = None;
+                continue;
+            }
+            if frame
+                .active_window
+                .as_ref()
+                .is_some_and(|w| recovery.blocked(&w.id))
+            {
                 continue;
             }
             let active = frame.active_window.as_ref().ok_or_else(changed)?;
@@ -191,6 +289,75 @@ impl Plan {
                         | "firefox"
                         | "brave-browser"
                 );
+            let focus = self.kind.focus_step();
+            let target = self
+                .destination
+                .as_ref()
+                .is_some_and(|d| d.matches(&w, Some(active)));
+            let folder = matches!((&self.kind, self.step), (Kind::Folder, 1));
+            let expected_dialog = folder
+                && app == "thunar"
+                && FOLDER_DIALOGS.contains(&title)
+                && self
+                    .target
+                    .as_ref()
+                    .is_some_and(|prev| same_process_dialog(prev, &w));
+            #[cfg(target_os = "linux")]
+            if self.expects_focus_change() {
+                if expected_dialog {
+                    if (self.destination.is_some() && !target)
+                        || !is_dialog(work, w.id.clone(), self.target.clone()).await?
+                    {
+                        return Err(changed());
+                    }
+                } else if !unchanged && !target {
+                    if !is_dialog(work, w.id.clone(), None).await? {
+                        return Err(changed());
+                    }
+                    recovery.observe(w.id.clone());
+                    continue;
+                }
+                // Some WMs restore the parent, leaving the newly created child
+                // behind it. Refocus once, never repeat the shortcut.
+                if folder && recovery.interrupted() && unchanged && self.destination.is_none() {
+                    let windows = work
+                        .wait(work.desktop.list_windows())
+                        .await?
+                        .ok_or_else(changed)?;
+                    if windows.iter().any(|win| recovery.blocked(&win.id)) {
+                        continue;
+                    }
+                    let mut choices = windows
+                        .iter()
+                        .filter(|win| FOLDER_DIALOGS.contains(&win.title.as_str()));
+                    let Some(child) = choices.next() else {
+                        continue;
+                    };
+                    if choices.next().is_some()
+                        || !is_dialog(work, child.id.clone(), Some(w.clone())).await?
+                    {
+                        return Err(changed());
+                    }
+                    let update = Self::focus_update(&child.title, work).await?;
+                    if !matches!(&update,Update::SemanticAction{target,..} if target==&child.id) {
+                        return Err(changed());
+                    }
+                    self.destination = Some(session::ButtonWindow::Focused {
+                        id: child.id.clone(),
+                        title: child.title.clone(),
+                    });
+                    return Ok(update);
+                }
+            }
+            if (target || expected_dialog)
+                && (recovery.interrupted() || folder)
+                && !recovery.confirmed(&w)
+            {
+                continue;
+            }
+            if !target && !expected_dialog {
+                recovery.last = None;
+            }
             let update = match (&self.kind, self.step) {
                 (Kind::Find, 0) if browser => {
                     self.before_find = Some(Box::new(frame.clone()));
@@ -210,15 +377,7 @@ impl Plan {
                 {
                     Some(instant::new_folder())
                 }
-                (Kind::Folder, 1) if unchanged => continue,
-                (Kind::Folder, 1)
-                    if app == "thunar"
-                        && matches!(title, "Create New Folder" | "新建文件夹" | "创建新文件夹")
-                        && self
-                            .target
-                            .as_ref()
-                            .is_some_and(|prev| same_process_dialog(prev, &w)) =>
-                {
+                (Kind::Folder, 1) if expected_dialog => {
                     Some(Update::Ready(Action::Text(self.value.clone())))
                 }
                 (Kind::Folder, 2) if unchanged => instant::parse("回车"),
@@ -239,8 +398,11 @@ impl Plan {
                     instant::parse("保存")
                 }
                 #[cfg(target_os = "linux")]
-                (Kind::Transfer, 0) if browser => {
-                    let Update::SemanticAction { target, .. } = self.focus_update(work).await?
+                (Kind::Fill(_), 0) if browser => instant::parse_browser("全选", Some(active)),
+                #[cfg(target_os = "linux")]
+                (_, step) if focus == Some(step + 1) && browser && (step == 0 || unchanged) => {
+                    let Update::SemanticAction { target, .. } =
+                        Self::focus_update(&self.value, work).await?
                     else {
                         return Err(changed());
                     };
@@ -260,11 +422,12 @@ impl Plan {
                     instant::parse("复制")
                 }
                 #[cfg(target_os = "linux")]
-                (Kind::Transfer, 1) if unchanged => {
+                (_, step) if focus == Some(step) && unchanged => {
                     if !self.copied(work).await? {
                         continue;
                     }
-                    let focus = self.focus_update(work).await?;
+                    self.transform(work).await?;
+                    let focus = Self::focus_update(&self.value, work).await?;
                     let Some(session::ButtonWindow::Focused { id, .. }) = &self.destination else {
                         return Err(changed());
                     };
@@ -273,19 +436,44 @@ impl Plan {
                     }
                     Some(focus)
                 }
-                (Kind::Transfer, 2) if unchanged => continue,
+                _ if self.expects_focus_change() && unchanged => continue,
                 #[cfg(target_os = "linux")]
-                (Kind::Transfer, 2)
-                    if app == "mousepad"
-                        && self
-                            .destination
-                            .as_ref()
-                            .is_some_and(|d| d.matches(&w, Some(active))) =>
-                {
-                    if !self.copied(work).await? {
+                (kind, _) if focus.is_some() && self.expects_focus_change() && target => {
+                    let required = if matches!(kind, Kind::Fill(_)) {
+                        "gnumeric"
+                    } else {
+                        "mousepad"
+                    };
+                    if app != required || !self.copied(work).await? {
                         return Err(changed());
                     }
-                    instant::parse("粘贴")
+                    if self.kind == Kind::Transfer {
+                        instant::parse("粘贴")
+                    } else {
+                        Some(Update::Ready(Action::Text(std::mem::take(
+                            &mut self.output[0],
+                        ))))
+                    }
+                }
+                (Kind::Sort, 3) | (Kind::Fill(_), 7)
+                    if same && title.strip_prefix('*') == Some(self.value.as_str()) =>
+                {
+                    instant::parse("保存")
+                }
+                (Kind::Sort, 3) | (Kind::Fill(_), 7) if same && title == self.value => continue,
+                (Kind::Fill(_), 4) if same && title == self.value => instant::parse("按制表键"),
+                (Kind::Fill(_), 5)
+                    if same && title.strip_prefix('*') == Some(self.value.as_str()) =>
+                {
+                    Some(Update::Ready(Action::Text(std::mem::take(
+                        &mut self.output[1],
+                    ))))
+                }
+                (Kind::Fill(_), 5) if same && title == self.value => continue,
+                (Kind::Fill(_), 6)
+                    if same && title.strip_prefix('*') == Some(self.value.as_str()) =>
+                {
+                    instant::parse("回车")
                 }
                 _ => return Err(changed()),
             };
@@ -349,6 +537,37 @@ mod tests {
                     assert!(Plan::parse(&format!("{command}{tail}")).is_none());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn prop_office_dialog_never_receives_input_and_resume_needs_stable_identity() {
+        let mut guard = Recovery::default();
+        let target = WindowIdentity {
+            id: "12".into(),
+            app: Some("Thunar".into()),
+            process_id: Some(17),
+            lifetime: Some("327".into()),
+        };
+        assert_eq!(guard.limit(), 12);
+        for id in ["1", "2", "3", "4"] {
+            guard.observe(id.into());
+            assert_eq!(guard.limit(), 32);
+            let popup = WindowIdentity {
+                id: id.into(),
+                ..target.clone()
+            };
+            for _ in 0..40 {
+                assert!(!guard.confirmed(&popup));
+            }
+            assert!(!guard.confirmed(&target));
+            let stale = WindowIdentity {
+                lifetime: Some("333".into()),
+                ..target.clone()
+            };
+            assert!(!guard.confirmed(&stale));
+            assert!(!guard.confirmed(&target));
+            assert!(guard.confirmed(&target));
         }
     }
 

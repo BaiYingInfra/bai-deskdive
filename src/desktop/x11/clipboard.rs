@@ -1,4 +1,4 @@
-//! Watch ownership, never read clipboard contents. A second change invalidates a pending paste.
+//! Track a fresh copy. Only explicit local transformations request its contents.
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -57,6 +57,79 @@ impl Watch {
             base: client.resource_base,
             mask: client.resource_mask,
         })
+    }
+
+    // Only for an explicit copy-and-transform command. The caller consumes the
+    // bytes locally. Never follow INCR or read any pre-existing selection.
+    pub(crate) fn read_fresh(&mut self) -> Option<zeroize::Zeroizing<String>> {
+        use std::time::{Duration, Instant};
+        use x11rb::protocol::xproto::{CreateWindowAux, WindowClass};
+        const MAX_BYTES: u32 = 32768;
+        if !self.copied()? {
+            return None;
+        }
+        let c = &self.conn;
+        let receiver = c.generate_id().ok()?;
+        let root = c.setup().roots.first()?.root;
+        c.create_window(
+            0,
+            receiver,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .ok()?
+        .check()
+        .ok()?;
+        let utf8 = c
+            .intern_atom(false, b"UTF8_STRING")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        c.convert_selection(receiver, self.atom, utf8, utf8, x11rb::CURRENT_TIME)
+            .ok()?
+            .check()
+            .ok()?;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        loop {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            match c.poll_for_event().ok()? {
+                Some(Event::SelectionNotify(ev))
+                    if ev.requestor == receiver
+                        && ev.selection == self.atom
+                        && ev.target == utf8
+                        && ev.property == utf8 =>
+                {
+                    break;
+                }
+                Some(_) => return None,
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        let reply = c
+            .get_property(true, receiver, utf8, utf8, 0, MAX_BYTES / 4)
+            .ok()?
+            .reply()
+            .ok()?;
+        c.destroy_window(receiver).ok()?.check().ok()?;
+        if reply.type_ != utf8
+            || reply.format != 8
+            || reply.bytes_after != 0
+            || reply.value.is_empty()
+        {
+            return None;
+        }
+        let text = zeroize::Zeroizing::new(String::from_utf8(reply.value).ok()?);
+        self.copied()?.then_some(text)
     }
 
     pub(crate) fn copied(&mut self) -> Option<bool> {
