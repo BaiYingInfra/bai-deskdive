@@ -100,6 +100,14 @@ pub trait Speech: Send + Sync {
         false
     }
 
+    /// Supply bounded, comma-separated screen/app hotwords for local ASR biasing.
+    fn set_context_prompt(&self, _prompt: String) {}
+
+    /// Request re-transcription of the most recent failed utterance within 60 s.
+    fn retry_last_failed(&self) -> bool {
+        false
+    }
+
     fn open(&self, ctx: Ctx, pcm: Input<Pcm>) -> Output<SpeechEvent>;
 }
 
@@ -328,6 +336,7 @@ pub enum SpeechEvent {
     Final(String),
     SpeechStarted,
     SpeechEnded,
+    RetryReady,
 }
 
 impl std::fmt::Debug for SpeechEvent {
@@ -339,6 +348,7 @@ impl std::fmt::Debug for SpeechEvent {
             Self::Final { .. } => "SpeechEvent::Final",
             Self::SpeechStarted { .. } => "SpeechEvent::SpeechStarted",
             Self::SpeechEnded { .. } => "SpeechEvent::SpeechEnded",
+            Self::RetryReady => "SpeechEvent::RetryReady",
         })
     }
 }
@@ -465,6 +475,8 @@ pub enum BrainEvent {
         elapsed_ms: u64,
     },
     Interrupted,
+    /// Optional completion summary carried by a single tool call in Run mode.
+    FinishHint(String),
     /// The provider ended one response, independent of the task.
     UtteranceComplete,
     TaskFinish(crate::control::TaskFinish),
@@ -484,6 +496,7 @@ impl std::fmt::Debug for BrainEvent {
             Self::ToolWithdrawn { .. } => "BrainEvent::ToolWithdrawn",
             Self::WaitingOnModel { .. } => "BrainEvent::WaitingOnModel",
             Self::Interrupted { .. } => "BrainEvent::Interrupted",
+            Self::FinishHint(_) => "BrainEvent::FinishHint",
             Self::UtteranceComplete => "BrainEvent::UtteranceComplete",
             Self::TaskFinish(_) => "BrainEvent::TaskFinish",
         })

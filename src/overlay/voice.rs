@@ -69,7 +69,7 @@ impl VoiceLine {
             revision,
             phase,
             text,
-            expires_at: Instant::now() + Duration::from_secs(2),
+            expires_at: Instant::now() + Duration::from_millis(3500),
         }
     }
 

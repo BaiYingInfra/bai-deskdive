@@ -510,6 +510,9 @@ pub(super) struct Owner {
     annotations: Option<Arc<AnnotationLayer>>,
     last_escape: Option<InputEvent>,
     last_scroll: Option<(Instant, i32)>,
+    pending_followup: Option<String>,
+    pending_finish_summary: Option<String>,
+    last_objective: Option<String>,
     motion: intervention::MotionWindow,
     passive: Option<Sampling>,
     deferred_capture: Option<gate::DeferredCapture>,
@@ -878,6 +881,9 @@ impl Owner {
             annotations: None,
             last_escape: None,
             last_scroll: None,
+            pending_followup: None,
+            pending_finish_summary: None,
+            last_objective: None,
             motion: Default::default(),
             passive: None,
             deferred_capture: None,
@@ -1631,6 +1637,10 @@ impl Owner {
                 self.set_muted(muted).await;
                 self.refresh_local_panel();
                 let _ = reply.send(Ok(()));
+            }
+            Control::RetrySpeech(reply) => {
+                let ok = !self.muted && self.models.speech.retry_last_failed();
+                let _ = reply.send(Ok(ok));
             }
             Control::ReloadMemory(reply) => {
                 if !self.config.memory.enabled {
@@ -3179,6 +3189,12 @@ impl Owner {
             && let Some(task) = &mut self.turn
         {
             task.response.observing = true;
+            if let Update::Ready(Action::Inspect {
+                target: Some(Target::Point(pt)),
+            }) = &update
+            {
+                reply.inspect_zoom = Some(*pt);
+            }
         }
         let instant = self.instant_turn;
         // A delivered intermediate key only permits another observation. The

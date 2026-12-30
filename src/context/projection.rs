@@ -43,6 +43,7 @@ pub struct ScreenTruthFact {
     pub fresh: bool,
     pub latest_outcome: Option<TaskOutcome>,
     pub a11y_controls: Option<String>,
+    pub zoom_roi: Option<crate::desktop::Rect>,
 }
 
 /// Refresh independently of the immutable prefix for a warm exchange.

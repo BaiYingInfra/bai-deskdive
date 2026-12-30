@@ -62,6 +62,85 @@ pub async fn jpeg(frame: Arc<RgbaImage>, limit: u32) -> Result<String, ModelErro
         .map(|(data, _)| data)
 }
 
+/// Snap a dimension >= 64 to the nearest multiple of 32 for ViT patch merging.
+pub(in crate::models) fn snap_vit_32(dim: u32) -> u32 {
+    if dim < 64 {
+        return dim.max(32);
+    }
+    ((dim + 16) / 32) * 32
+}
+
+/// Choose a 32px-aligned native-resolution crop inside `bounds` centered near
+/// `point` (`1024×384` for top/bottom chrome, `1280×384` biased 72%-left for
+/// right-edge rows, else `768×512`).
+pub(crate) fn focus_crop_rect(
+    bounds: crate::desktop::Rect,
+    point: NormPoint,
+) -> crate::desktop::Rect {
+    let (target_w, target_h, x_bias_pct) = if point.y < 0.14 || point.y > 0.86 {
+        (snap_vit_32(1024), snap_vit_32(384), 50u32)
+    } else if point.x >= 0.75 {
+        (snap_vit_32(1280), snap_vit_32(384), 72u32)
+    } else {
+        (snap_vit_32(768), snap_vit_32(512), 50u32)
+    };
+    let width = target_w.min(bounds.width).max(1);
+    let height = target_h.min(bounds.height).max(1);
+    let px = (point.x.clamp(0.0, 1.0) * f64::from(bounds.width.saturating_sub(1))).round() as u32;
+    let py = (point.y.clamp(0.0, 1.0) * f64::from(bounds.height.saturating_sub(1))).round() as u32;
+    let left = px
+        .saturating_sub((width * x_bias_pct) / 100)
+        .min(bounds.width - width);
+    let top = py.saturating_sub(height / 2).min(bounds.height - height);
+    crate::desktop::Rect {
+        x: bounds.x.saturating_add_unsigned(left),
+        y: bounds.y.saturating_add_unsigned(top),
+        width,
+        height,
+    }
+}
+
+/// Crop `roi` (in desktop coordinates matching `bounds`) from `frame` and
+/// encode it as a base64 JPEG up to `edge` without upscaling.
+pub(in crate::models) async fn crop_jpeg(
+    frame: Arc<RgbaImage>,
+    bounds: crate::desktop::Rect,
+    roi: crate::desktop::Rect,
+    edge: u32,
+) -> Result<String, ModelError> {
+    if bounds.width == 0 || bounds.height == 0 || roi.width == 0 || roi.height == 0 {
+        return Err(ModelError::Protocol("Invalid zoom region".into()));
+    }
+    let rx = roi
+        .x
+        .checked_sub(bounds.x)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| ModelError::Protocol("Zoom region out of bounds".into()))?;
+    let ry = roi
+        .y
+        .checked_sub(bounds.y)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| ModelError::Protocol("Zoom region out of bounds".into()))?;
+    let scale_x = f64::from(frame.width()) / f64::from(bounds.width);
+    let scale_y = f64::from(frame.height()) / f64::from(bounds.height);
+    let fx = ((f64::from(rx) * scale_x).floor() as u32).min(frame.width().saturating_sub(1));
+    let fy = ((f64::from(ry) * scale_y).floor() as u32).min(frame.height().saturating_sub(1));
+    let fw = ((f64::from(roi.width) * scale_x).ceil() as u32)
+        .max(1)
+        .min(frame.width().saturating_sub(fx));
+    let fh = ((f64::from(roi.height) * scale_y).ceil() as u32)
+        .max(1)
+        .min(frame.height().saturating_sub(fy));
+    let cropped = tokio::task::spawn_blocking(move || {
+        Arc::new(image::imageops::crop_imm(frame.as_ref(), fx, fy, fw, fh).to_image())
+    })
+    .await
+    .map_err(|_| ModelError::Unavailable("Image cropper".into()))?;
+    encode(cropped, (edge, edge), usize::MAX, None, false)
+        .await
+        .map(|(data, _)| data)
+}
+
 // Each three JPEG bytes occupy four bytes of padded Base64.
 pub(in crate::models) const REALTIME_BASE64_LIMIT: usize = 256 * 1024;
 const REALTIME_JPEG_LIMIT: usize = REALTIME_BASE64_LIMIT / 4 * 3;
@@ -409,5 +488,29 @@ mod tests {
 
             assert_eq!(actual, expected, "JPEG mismatch for {w}x{h} limit={limit}");
         }
+    }
+
+    #[test]
+    fn focus_crop_rect_aligns_and_stays_inside_ultrawide_bounds() {
+        use crate::desktop::Rect;
+        assert_eq!(snap_vit_32(32), 32);
+        assert_eq!(snap_vit_32(768), 768);
+        assert_eq!(snap_vit_32(770), 768);
+        assert_eq!(snap_vit_32(790), 800);
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 1080,
+        };
+        let top = focus_crop_rect(bounds, NormPoint { x: 0.5, y: 0.05 });
+        assert_eq!((top.width, top.height), (1024, 384));
+        let right = focus_crop_rect(bounds, NormPoint { x: 0.92, y: 0.5 });
+        assert_eq!((right.width, right.height), (1280, 384));
+        assert!(right.x + right.width as i32 <= 3840);
+        let tx = (0.92 * 3839.0_f64).round() as i32;
+        assert!(tx - right.x >= 700, "right-edge crop should keep left labels");
+        let mid = focus_crop_rect(bounds, NormPoint { x: 0.5, y: 0.5 });
+        assert_eq!((mid.width, mid.height), (768, 512));
     }
 }

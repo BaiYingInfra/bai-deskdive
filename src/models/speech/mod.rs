@@ -79,6 +79,14 @@ impl Speech for Controlled {
         true
     }
 
+    fn set_context_prompt(&self, prompt: String) {
+        self.speech.set_context_prompt(prompt);
+    }
+
+    fn retry_last_failed(&self) -> bool {
+        self.speech.retry_last_failed()
+    }
+
     fn open(&self, ctx: Ctx, pcm: Input<Pcm>) -> Output<SpeechEvent> {
         let _ = POLICY.try_with(|slot| {
             if let Some(policy) = slot.borrow_mut().as_mut() {

@@ -412,8 +412,15 @@ pub async fn run(
                 let mute = text == "/mute";
                 let unmute = text == "/unmute";
                 let pause = text == "/pause";
+                let retry_speech = text == "/retry-speech";
                 let result = if reconnect {
                     control.reconnect_monitor().await
+                } else if retry_speech {
+                    control.retry_speech().await.map(|ok| {
+                        if !ok {
+                            stderr.line("Step: 没有可重试的失败语音（已过期或为空）");
+                        }
+                    })
                 } else if mute {
                     control.set_muted(true).await
                 } else if unmute {
@@ -432,7 +439,7 @@ pub async fn run(
                         if reconnect {
                             stderr.line("Physical input monitor reconnected. Press or move on desktop, then run /resume.");
                         } else {
-                            if !resume && !mute && !unmute && !pause {
+                            if !resume && !mute && !unmute && !pause && !retry_speech {
                                 pending = request.is_some() || matches!(control.status().await?.state, SessionState::Running | SessionState::Reviewing);
                             }
                             failed = false;

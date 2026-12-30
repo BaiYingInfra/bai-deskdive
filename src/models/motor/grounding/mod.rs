@@ -116,9 +116,19 @@ fn refine_region(roi: Rect, point: NormPoint) -> Result<Rect, ModelError> {
             .checked_add_unsigned(offset.saturating_sub(radius).min(extent - side))
             .ok_or_else(invalid)
     };
-    // Keep row labels visible for switches aligned along the right edge.
+    // Keep row labels visible for switches aligned along the right edge, while
+    // capping width at MAX_EDGE so ultrawide displays stay at 1:1 native detail.
     let (x, width) = if point.x >= 0.75 {
-        (roi.x, roi.width)
+        if roi.width <= MAX_EDGE {
+            (roi.x, roi.width)
+        } else {
+            let wide = MAX_EDGE;
+            let offset = (point.x * f64::from(roi.width - 1)).round() as u32;
+            let left = offset
+                .saturating_sub((wide * 72) / 100)
+                .min(roi.width - wide);
+            (roi.x.checked_add_unsigned(left).ok_or_else(invalid)?, wide)
+        }
     } else {
         (start(roi.x, roi.width, point.x)?, side)
     };
@@ -997,6 +1007,58 @@ mod tests {
                 assert_eq!(candidates[0].point, NormPoint { x: 0.5, y: 0.8 });
             }
             other => panic!("expected candidates, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prop_refine_region_bounds_ultrawide_right_edge() {
+        for roi in [
+            Rect {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 1080,
+            },
+            Rect {
+                x: -1920,
+                y: 0,
+                width: 3840,
+                height: 1080,
+            },
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ] {
+            for px in [0.75, 0.82, 0.90, 0.96, 1.0] {
+                for py in [0.05, 0.5, 0.95] {
+                    let point = NormPoint { x: px, y: py };
+                    let strip = refine_region(roi, point).unwrap();
+                    let target_x = roi.x + (px * f64::from(roi.width - 1)).round() as i32;
+                    let target_y = roi.y + (py * f64::from(roi.height - 1)).round() as i32;
+                    assert!(strip.x >= roi.x, "strip.x left of roi");
+                    assert!(strip.y >= roi.y, "strip.y above roi");
+                    assert!(
+                        strip.x + strip.width as i32 <= roi.x + roi.width as i32,
+                        "strip right overflow"
+                    );
+                    assert!(
+                        strip.y + strip.height as i32 <= roi.y + roi.height as i32,
+                        "strip bottom overflow"
+                    );
+                    assert!(strip.width <= MAX_EDGE, "strip width exceeds MAX_EDGE");
+                    assert!(
+                        strip.contains(target_x, target_y),
+                        "strip missing target ({target_x},{target_y}) in {strip:?}"
+                    );
+                    assert!(
+                        target_x - strip.x >= 400,
+                        "insufficient left label context: target_x={target_x} strip={strip:?}"
+                    );
+                }
+            }
         }
     }
 }

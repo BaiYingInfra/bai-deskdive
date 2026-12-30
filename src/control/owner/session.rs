@@ -618,6 +618,20 @@ impl Owner {
         {
             self.report_error(error);
         }
+        if was_running
+            && self.report.outcome == CommandOutcome::Completed
+            && !self.muted
+            && !self.protected_input
+            && matches!(self.status.state, Listening | Ready)
+            && self.authority.is_active()
+            && let Some(next) = self.pending_followup.take()
+        {
+            if let Some(emit) = &self.runtime.transcript {
+                emit(TranscriptEntry::Step("继续执行后续指令…"));
+            }
+            self.command(CommandOrigin::CommittedSpeech, next, None)
+                .await;
+        }
         false
     }
 
@@ -973,6 +987,7 @@ impl Owner {
     }
 
     pub(super) async fn pause_for(&mut self, cause: PauseCause) -> Result<(), ControlError> {
+        self.pending_followup = None;
         self.status.pause_cause = Some(cause);
         self.status.error_pause = false;
         self.interrupt(Paused).await
@@ -1005,6 +1020,10 @@ impl Owner {
         state: SessionState,
         cause: ControlError,
     ) -> Result<(), ControlError> {
+        if matches!(state, Paused | Terminated) {
+            self.pending_followup = None;
+        }
+        self.pending_finish_summary = None;
         self.release_hold();
         self.shell.revoke();
         if self.attempt.as_ref().is_some_and(|a| {

@@ -18,6 +18,62 @@ fn unchanged_after_click(before: &Observation, after: &Observation) -> bool {
         && before.frame == after.frame
 }
 
+/// Fast stride-4 scan checking whether pixels outside a 48 px ripple radius
+/// around `click_point` changed materially (ignoring tiny blinking-caret diffs).
+fn significant_change_outside_ripple(
+    before: &Observation,
+    after: &Observation,
+    click_point: Option<NormPoint>,
+) -> bool {
+    if before.bounds != after.bounds
+        || before.active_window.as_ref().map(|w| &w.id)
+            != after.active_window.as_ref().map(|w| &w.id)
+        || before.frame.dimensions() != after.frame.dimensions()
+    {
+        return true;
+    }
+    let w = before.frame.width();
+    let h = before.frame.height();
+    let center = click_point.map(|p| {
+        (
+            (p.x.clamp(0.0, 1.0) * f64::from(w.saturating_sub(1))).round() as i64,
+            (p.y.clamp(0.0, 1.0) * f64::from(h.saturating_sub(1))).round() as i64,
+        )
+    });
+    let a = before.frame.as_raw();
+    let b = after.frame.as_raw();
+    let mut changed_samples = 0usize;
+    let step = if w * h > 256 * 256 { 4usize } else { 1usize };
+    let min_samples = if step == 1 { 1usize } else { 32usize };
+    let mut y = 0usize;
+    while y < h as usize {
+        let mut x = 0usize;
+        while x < w as usize {
+            if let Some((cx, cy)) = center {
+                let dx = x as i64 - cx;
+                let dy = y as i64 - cy;
+                if dx * dx + dy * dy <= 48 * 48 {
+                    x += step;
+                    continue;
+                }
+            }
+            let idx = (y * w as usize + x) * 4;
+            if a[idx].abs_diff(b[idx]) >= 12
+                || a[idx + 1].abs_diff(b[idx + 1]) >= 12
+                || a[idx + 2].abs_diff(b[idx + 2]) >= 12
+            {
+                changed_samples += 1;
+                if changed_samples >= min_samples {
+                    return true;
+                }
+            }
+            x += step;
+        }
+        y += step;
+    }
+    false
+}
+
 pub(super) struct SemanticBinding {
     pub source: crate::host::observation::SemanticSource,
     pub sample: crate::desktop::SemanticSnapshot,
@@ -1297,12 +1353,15 @@ impl Work {
             Ok(frame) => frame,
             Err(failure) => return Ok(failure),
         };
-        // A slow application can still show the pre-click image after 80 ms.
-        // Retry observation once, never the input. Preserve cancellation and deadline.
+        // A slow application can still show the pre-click image after 80 ms,
+        // or show only a ripple / blinking caret. Retry observation once, never
+        // the input. Preserve cancellation and deadline.
         if click
             && !self.client_frame
             && !self.options.return_observation
-            && (instant || unchanged_after_click(&before, &after))
+            && (instant
+                || unchanged_after_click(&before, &after)
+                || !significant_change_outside_ripple(&before, &after, None))
         {
             tracing::debug!("waiting_for_click_repaint");
             self.last = None;

@@ -174,6 +174,14 @@ fn instruction(phrase: &str) -> bool {
             "停止",
             "复制",
             "粘贴",
+            "不对",
+            "点错了",
+            "改发给",
+            "改成",
+            "换成",
+            "顺便",
+            "待会",
+            "待会儿",
         ]
         .iter()
         .any(|v| phrase.starts_with(v))

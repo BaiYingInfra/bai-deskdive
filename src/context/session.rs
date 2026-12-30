@@ -376,6 +376,9 @@ impl SessionContext {
             if fact.a11y_controls.take().is_some() {
                 changed = true;
             }
+            if fact.zoom_roi.take().is_some() {
+                changed = true;
+            }
             if changed {
                 self.context_revision += 1;
             }
@@ -389,9 +392,27 @@ impl SessionContext {
                 fresh,
                 latest_outcome: None,
                 a11y_controls: None,
+                zoom_roi: None,
             },
         ));
         self.context_revision += 1;
+    }
+
+    pub(crate) fn set_screen_zoom(
+        &mut self,
+        observation_id: u64,
+        zoom_roi: Option<crate::desktop::Rect>,
+    ) {
+        if !self.privacy().current() {
+            return;
+        }
+        if let Some((source, fact)) = &mut self.working.screen_truth
+            && source.observation_id.get() == observation_id
+            && fact.zoom_roi != zoom_roi
+        {
+            fact.zoom_roi = zoom_roi;
+            self.context_revision += 1;
+        }
     }
 
     pub(crate) fn set_screen_a11y_controls(

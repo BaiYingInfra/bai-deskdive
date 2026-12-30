@@ -1516,6 +1516,27 @@ impl<C: Codec> Client<C> {
             history.commit();
             history.epoch.finished(events, finish).await?;
         } else {
+            let finish_hint = (config.tools
+                && history.epoch.mode() == TaskKind::Run
+                && history.pending.len() == 1)
+                .then(|| {
+                    history.pending[0]
+                        .0
+                        .args()
+                        .ok()
+                        .and_then(|a| {
+                            a.get("finish_summary")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                })
+                .flatten();
+            if let Some(summary) = finish_hint {
+                turn.check_response(&history.epoch)?;
+                events.emit(BrainEvent::FinishHint(summary)).await?;
+            }
             for (call, update) in &history.pending {
                 turn.check_response(&history.epoch)?;
                 events
@@ -1760,6 +1781,39 @@ impl<C: Codec> Brain for Client<C> {
                             .http_jpeg(client.config.vision.vision_max_edge, None)
                             .await?,
                     );
+                    if let Some(zoom_roi) = turn
+                        .owner
+                        .as_ref()
+                        .and_then(|(_, s)| s.handover.live.screen_truth.as_ref())
+                        .and_then(|fact| fact.zoom_roi)
+                        && (o.bounds.width > 1280 || o.bounds.height > 860)
+                    {
+                        let x0 = f64::from(zoom_roi.x - o.bounds.x)
+                            / f64::from(o.bounds.width.max(1));
+                        let y0 = f64::from(zoom_roi.y - o.bounds.y)
+                            / f64::from(o.bounds.height.max(1));
+                        let x1 = f64::from(zoom_roi.x - o.bounds.x + zoom_roi.width as i32)
+                            / f64::from(o.bounds.width.max(1));
+                        let y1 = f64::from(zoom_roi.y - o.bounds.y + zoom_roi.height as i32)
+                            / f64::from(o.bounds.height.max(1));
+                        if let Ok(crop) = crate::models::brain::media::crop_jpeg(
+                            o.frame.clone(),
+                            o.bounds,
+                            zoom_roi,
+                            1280,
+                        )
+                        .await
+                        {
+                            turn.image_cost += image_tokens((
+                                zoom_roi.width.min(1280),
+                                zoom_roi.height.min(1280),
+                            ));
+                            turn.live.get_or_insert_default().push_str(&format!(
+                                "\nZoomed native-resolution crop attached (last image) covering normalized screen region [{x0:.4},{y0:.4}] to [{x1:.4},{y1:.4}]. Convert any target inside the crop back to full-screen [0,1] coordinates before clicking."
+                            ));
+                            turn.images.push(crop);
+                        }
+                    }
                 }
                 client
                     .respond(&ctx, &mut history, turn, &item, &events)

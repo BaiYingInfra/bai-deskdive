@@ -880,7 +880,7 @@ async fn private_voice_expires_rejects_retired_content_and_never_uses_editor_tex
     hud.poll().unwrap();
     assert_eq!(hud.displayed.unwrap().stop.unwrap().1, stop);
     assert_eq!(hud.layout.as_ref().unwrap().bounds.width, 448);
-    tokio::time::advance(Duration::from_secs(2) - SPEECH_EXPANSION).await;
+    tokio::time::advance(Duration::from_millis(3500) - SPEECH_EXPANSION).await;
     hud.poll().unwrap();
     assert!(hud.context.voice_line.is_none());
     assert_eq!(hud.pill.as_ref().unwrap().data(), quiet.data());

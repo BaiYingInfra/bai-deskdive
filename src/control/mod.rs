@@ -1198,6 +1198,7 @@ enum Control {
     SetPacing(ActionPacing, Reply<()>),
     SetMotionTrail(bool, Reply<()>),
     SetMuted(bool, Reply<()>),
+    RetrySpeech(Reply<bool>),
     ReloadMemory(Reply<()>),
     Stop(Reply<()>),
     Interrupt(Envelope, Update, Reply<Submission>),
@@ -1661,6 +1662,10 @@ impl ControlHandle {
 
     pub async fn set_muted(&self, muted: bool) -> Result<(), ControlError> {
         ask(&self.controls, |tx| Control::SetMuted(muted, tx)).await
+    }
+
+    pub async fn retry_speech(&self) -> Result<bool, ControlError> {
+        ask(&self.controls, Control::RetrySpeech).await
     }
 
     pub async fn reload_memory(&self) -> Result<(), ControlError> {

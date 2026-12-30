@@ -419,7 +419,23 @@ impl Drop for TemporaryKeys<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveIme {
     Fcitx5,
+    Fcitx4,
     Ibus(String),
+}
+
+fn should_use_clipboard_paste(text: &str) -> bool {
+    std::env::var("DESKDIVE_DISABLE_CLIPBOARD_PASTE").as_deref() != Ok("1")
+        && !text.is_empty()
+        && !text.contains(['\r', '\n'])
+        && (!text.is_ascii() || text.len() > 24)
+}
+
+fn ime_settle_delay() -> std::time::Duration {
+    let ms = std::env::var("DESKDIVE_IME_SETTLE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(180);
+    std::time::Duration::from_millis(ms)
 }
 
 fn parse_fcitx5_active(stdout: &str) -> bool {
@@ -467,6 +483,25 @@ impl PlainImeGuard {
                 active: Some(ActiveIme::Fcitx5),
             };
         }
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            timeout,
+            tokio::process::Command::new("fcitx-remote").output(),
+        )
+        .await
+            && out.status.success()
+            && parse_fcitx5_active(&String::from_utf8_lossy(&out.stdout))
+        {
+            let _ = tokio::time::timeout(
+                timeout,
+                tokio::process::Command::new("fcitx-remote")
+                    .arg("-c")
+                    .status(),
+            )
+            .await;
+            return Self {
+                active: Some(ActiveIme::Fcitx4),
+            };
+        }
         let ibus_hint = std::env::var("XMODIFIERS")
             .ok()
             .is_some_and(|v| v.to_ascii_lowercase().contains("ibus"))
@@ -498,12 +533,25 @@ impl PlainImeGuard {
         let Some(ime) = self.active.take() else {
             return;
         };
+        let settle = ime_settle_delay();
+        if !settle.is_zero() {
+            tokio::time::sleep(settle).await;
+        }
         let timeout = std::time::Duration::from_millis(80);
         match ime {
             ActiveIme::Fcitx5 => {
                 let _ = tokio::time::timeout(
                     timeout,
                     tokio::process::Command::new("fcitx5-remote")
+                        .arg("-o")
+                        .status(),
+                )
+                .await;
+            }
+            ActiveIme::Fcitx4 => {
+                let _ = tokio::time::timeout(
+                    timeout,
+                    tokio::process::Command::new("fcitx-remote")
                         .arg("-o")
                         .status(),
                 )
@@ -535,6 +583,13 @@ impl Drop for PlainImeGuard {
                     .stderr(std::process::Stdio::null())
                     .spawn();
             }
+            ActiveIme::Fcitx4 => {
+                let _ = std::process::Command::new("fcitx-remote")
+                    .arg("-o")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
             ActiveIme::Ibus(engine) => {
                 let _ = std::process::Command::new("ibus")
                     .args(["engine", &engine])
@@ -560,6 +615,56 @@ pub(super) async fn type_text(
         .parse()
         .map_err(|_| DesktopError::Preflight(PreflightUnavailable))?;
     let pinned = edge.target().is_some();
+    if should_use_clipboard_paste(text) {
+        let focus_ok = if pinned {
+            edge.preflight().await
+        } else {
+            match desktop.windows().focus_within(client) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(DesktopError::Preflight(StaleTarget)),
+                Err(_) => Err(DesktopError::Preflight(PreflightUnavailable)),
+            }
+        };
+        if focus_ok.is_ok()
+            && edge.check().is_ok()
+            && let Ok(layout) = Layout::read(conn, desktop.xkb)
+            && let Some((shift_code, _)) = layout.lookup(SHIFT)
+            && let Some((insert_code, _)) = layout.lookup(0xff63)
+        {
+            let text_owned = text.to_owned();
+            let started = tokio::task::spawn_blocking(move || {
+                super::clipboard::PasteSession::start(text_owned)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(session) = started {
+                if edge.check().is_ok()
+                    && desktop.windows().focus_within(client).unwrap_or(false)
+                {
+                    let tap_result = desktop.input().and_then(|worker| {
+                        worker.tap(TEXT_KEY, Some(shift_code), insert_code)
+                    });
+                    if tap_result.is_ok() {
+                        let delivered = tokio::task::spawn_blocking(move || {
+                            session.finish_and_restore(160)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if delivered {
+                            edge.dispatched();
+                            ime_guard.restore().await;
+                            return Ok(());
+                        }
+                    } else {
+                        drop(session);
+                    }
+                } else {
+                    drop(session);
+                }
+            }
+        }
+    }
     let map = Map::read(conn).map_err(backend)?;
     let mut temporary = TemporaryKeys {
         conn,
@@ -726,6 +831,21 @@ mod tests {
             repeat_gap_ms(Some(38), 38),
             REPEAT_GAP_MS.load(Ordering::Relaxed)
         );
+    }
+
+    #[test]
+    fn prop_clipboard_paste_targets_cjk_and_long_single_line_text() {
+        assert!(!should_use_clipboard_paste(""));
+        assert!(!should_use_clipboard_paste("hello"));
+        assert!(!should_use_clipboard_paste("line1\nline2"));
+        assert!(!should_use_clipboard_paste("第一行\n第二行"));
+        assert!(should_use_clipboard_paste("你好"));
+        assert!(should_use_clipboard_paste("今天下午三点在会议室讨论 DeskDive 优化方案"));
+        assert!(should_use_clipboard_paste("https://example.com/very/long/path/query?a=1"));
+        assert!(parse_fcitx5_active("2\n"));
+        assert!(!parse_fcitx5_active("1\n"));
+        assert_eq!(parse_ibus_non_latin("libpinyin\n").as_deref(), Some("libpinyin"));
+        assert_eq!(parse_ibus_non_latin("xkb:us::eng\n"), None);
     }
 
     #[test]

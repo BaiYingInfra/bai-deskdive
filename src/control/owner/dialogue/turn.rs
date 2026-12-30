@@ -50,6 +50,177 @@ fn classify_spoken_control(text: &str) -> Option<SpokenControlKind> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BusyVoiceIntent {
+    MuteNarration,
+    Absorb,
+    Steer(String),
+    FollowUp(String),
+}
+
+fn classify_busy_voice(text: &str) -> Option<BusyVoiceIntent> {
+    let trimmed = text
+        .trim()
+        .trim_end_matches(['.', '!', '。', '！', ',', '，']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "别说了"
+            | "闭嘴"
+            | "不用念了"
+            | "别念了"
+            | "安静"
+            | "stop talking"
+            | "be quiet"
+            | "mute voice"
+    ) {
+        return Some(BusyVoiceIntent::MuteNarration);
+    }
+    if matches!(
+        lower.as_str(),
+        "嗯" | "嗯嗯" | "好的" | "好" | "行" | "不错" | "继续" | "可以" | "ok" | "okay" | "uh huh" | "keep going"
+    ) {
+        return Some(BusyVoiceIntent::Absorb);
+    }
+    for prefix in [
+        "顺便",
+        "待会儿",
+        "待会",
+        "一会儿",
+        "完了之后",
+        "等下再",
+        "等一下再",
+        "完成后再",
+        "and then ",
+        "also ",
+    ] {
+        if let Some(rest) = trimmed
+            .strip_prefix(prefix)
+            .or_else(|| lower.strip_prefix(prefix).map(|r| &trimmed[trimmed.len() - r.len()..]))
+        {
+            let next = rest.trim().trim_start_matches([',', '，']);
+            if !next.is_empty() {
+                return Some(BusyVoiceIntent::FollowUp(next.to_owned()));
+            }
+        }
+    }
+    if [
+        "不对",
+        "点错了",
+        "错了",
+        "不是那个",
+        "改成",
+        "改发给",
+        "换成",
+        "换一个",
+        "点下面",
+        "点上面",
+        "点左边",
+        "点右边",
+        "重来",
+        "no,",
+        "not that",
+        "wrong one",
+        "instead",
+    ]
+    .iter()
+    .any(|cue| trimmed.starts_with(cue) || lower.starts_with(cue) || trimmed.contains(cue))
+    {
+        return Some(BusyVoiceIntent::Steer(trimmed.to_owned()));
+    }
+    None
+}
+
+#[test]
+fn prop_busy_voice_arbitration_classifies_four_modes_and_preserves_domain_stops() {
+    for phrase in ["停止播放音乐", "取消会议", "stop the music", "cancel the meeting"] {
+        assert_eq!(classify_spoken_control(phrase), None, "{phrase}");
+    }
+    for phrase in ["别说了", "不用念了", "stop talking", "be quiet"] {
+        assert_eq!(classify_busy_voice(phrase), Some(BusyVoiceIntent::MuteNarration), "{phrase}");
+    }
+    for phrase in ["嗯", "好的", "继续", "ok", "keep going"] {
+        assert_eq!(classify_busy_voice(phrase), Some(BusyVoiceIntent::Absorb), "{phrase}");
+    }
+    assert_eq!(
+        classify_busy_voice("不对，点下面那个"),
+        Some(BusyVoiceIntent::Steer("不对，点下面那个".into()))
+    );
+    assert_eq!(
+        classify_busy_voice("改发给张三"),
+        Some(BusyVoiceIntent::Steer("改发给张三".into()))
+    );
+    assert_eq!(
+        classify_busy_voice("顺便打开浏览器"),
+        Some(BusyVoiceIntent::FollowUp("打开浏览器".into()))
+    );
+    assert_eq!(
+        classify_busy_voice("待会儿保存文档"),
+        Some(BusyVoiceIntent::FollowUp("保存文档".into()))
+    );
+}
+
+fn finish_summary_completes(
+    task_kind: TaskKind,
+    autonomous: bool,
+    result: &Result<ResultMsg, ControlError>,
+) -> bool {
+    task_kind == TaskKind::Run
+        && autonomous
+        && matches!(
+            result,
+            Ok(ResultMsg::Executed { .. }
+                | ResultMsg::Verified(Evidence {
+                    verdict: Verdict::Confirmed { .. },
+                    ..
+                }))
+        )
+}
+
+#[test]
+fn prop_finish_summary_only_completes_on_confirmed_success() {
+    let receipt = Receipt {
+        observation_id: 1,
+        started_at: Instant::now(),
+        completed_at: Instant::now(),
+    };
+    let ok_exec = Ok(ResultMsg::Executed {
+        receipt,
+        timings: Timings {
+            queued: Duration::ZERO,
+            grounding: None,
+            execution: Duration::ZERO,
+        },
+    });
+    let ok_verified = Ok(ResultMsg::Verified(Evidence {
+        observation_id: 1,
+        verdict: Verdict::Confirmed {
+            reason: "done".into(),
+        },
+        elapsed: Duration::ZERO,
+    }));
+    let planned = Ok(ResultMsg::Planned {
+        observation_id: 1,
+        preview: None,
+    });
+    let unverified = Ok(ResultMsg::AppliedUnverified {
+        receipt,
+        reason: "uncertain".into(),
+    });
+    let failed = Ok(ResultMsg::Failed("boom".into()));
+    assert!(finish_summary_completes(TaskKind::Run, true, &ok_exec));
+    assert!(finish_summary_completes(TaskKind::Run, true, &ok_verified));
+    assert!(!finish_summary_completes(TaskKind::Run, true, &planned));
+    assert!(!finish_summary_completes(TaskKind::Plan, true, &ok_verified));
+    assert!(!finish_summary_completes(TaskKind::Guide, true, &ok_verified));
+    assert!(!finish_summary_completes(TaskKind::Run, false, &ok_verified));
+    assert!(!finish_summary_completes(TaskKind::Run, true, &unverified));
+    assert!(!finish_summary_completes(TaskKind::Run, true, &failed));
+}
+
 #[test]
 fn prop_spoken_control_recognizes_zh_en_stop_and_cancel() {
     for phrase in ["stop", "停", "停下！", "住手。", "别动", "停止操作", "立刻停止"] {
@@ -1052,6 +1223,36 @@ impl Owner {
             timings.queued = reply.queued;
         }
         let autonomous = self.autonomous();
+        let pending_finish = if reply.tool.is_some() {
+            self.pending_finish_summary.take()
+        } else {
+            None
+        };
+        if reply.tool.is_some()
+            && let Some(summary) = pending_finish
+            && finish_summary_completes(self.config.task_kind, autonomous, &result)
+            && self.turn.is_some()
+            && self.dialogue.is_some()
+            && !self.turn.as_ref().unwrap().finished
+        {
+            self.reset_response();
+            let utterance = &mut self.turn.as_mut().unwrap().utterance;
+            if let Some(visible) = utterance
+                .append_visible(&summary, self.config.visible_reply_bytes)
+                .filter(|t| !t.trim().is_empty())
+            {
+                utterance.commit();
+                let _ = self.events.send(SessionEvent::Text(visible));
+            }
+            let task = self.turn.as_mut().unwrap();
+            task.schema_streak = 0;
+            task.utterance.speech_interrupted = false;
+            task.finished = true;
+            task.deadlines.response_end = None;
+            self.record_outcome(CommandOutcome::Completed);
+            self.dialogue.as_mut().unwrap().finishing = 1;
+            return;
+        }
         if let (Some(command_id), Some(brain)) = (reply.tool, &mut self.dialogue)
             && brain.connected()
         {
@@ -1076,6 +1277,13 @@ impl Owner {
                     && !reply.discovery
                     && !matches!(result, ResultMsg::StillExported { .. })
             });
+            if let (Some(frame), Some(pt)) = (frame, reply.inspect_zoom)
+                && (frame.bounds.width > 1280 || frame.bounds.height > 860)
+            {
+                let roi = crate::models::brain::media::focus_crop_rect(frame.bounds, pt);
+                self.context
+                    .set_screen_zoom(frame.observation_id, Some(roi));
+            }
             if let Some(task) = &mut self.turn {
                 task.deadlines.wait_end = None;
                 task.deadlines.action_end = None;
@@ -1492,6 +1700,11 @@ impl Owner {
                 }
                 self.audio_queue.push_back((exchange.stream_turn, pcm));
                 self.start_playback();
+            }
+            BrainEvent::FinishHint(summary) => {
+                if self.permits(&origin) && !summary.trim().is_empty() {
+                    self.pending_finish_summary = Some(summary);
+                }
             }
             BrainEvent::TaskFinish(finish) => {
                 if !self.permits(&origin) || self.turn.as_ref().is_some_and(|task| task.finished) {
@@ -2110,13 +2323,11 @@ impl Owner {
             }
         } else if self.status.state == Listening {
             self.has_partial = true;
-            // A prefix may still become dictation. Only complete, local
-            // scroll and clear phrases are eligible to show as a draft.
-            let command = (!self.config.aliases.matches(&text)
-                && matches!(
-                    instant::parse(&text),
-                    Some(Update::Ready(Action::Clear | Action::Scroll { .. }))
-                ))
+            // Show non-sensitive live captions on the floating Pill while masking
+            // dictation payloads and protected inputs.
+            let command = (!self.protected_input
+                && dictation(&text).is_none()
+                && !text.trim().is_empty())
             .then_some(text.as_str());
             self.voice(|g, r| crate::overlay::VoiceLine::draft(g, r, command));
         }
@@ -2189,6 +2400,7 @@ impl Owner {
                 .unwrap_or(text),
         ) {
             Some(SpokenControlKind::Stop) => {
+                self.pending_followup = None;
                 crate::audio::earcon::play_if_enabled(
                     &self.audio,
                     self.muted,
@@ -2198,6 +2410,7 @@ impl Owner {
                 true
             }
             Some(SpokenControlKind::Cancel) => {
+                self.pending_followup = None;
                 crate::audio::earcon::play_if_enabled(
                     &self.audio,
                     self.muted,
@@ -2255,11 +2468,10 @@ impl Owner {
                 mic.check = None;
                 let show = self.config.voice_transcript
                     && positive
-                    && !alias
-                    && !gate::local_command(&text)
-                    && !browser_candidate(&text)
-                    && !matches!(instant::parse(&text), Some(Update::SemanticAction { .. }));
+                    && !self.protected_input
+                    && dictation(&text).is_none();
                 let spoken = show.then(|| text.clone());
+                self.last_objective = Some(text.clone());
                 if duplex && self.turn.is_some() {
                     self.barge_in(text).await;
                     return;
@@ -2307,8 +2519,14 @@ impl Owner {
             match &event {
                 Some(Ok(SpeechEvent::Partial(text))) => emit(TranscriptEntry::Partial(text)),
                 Some(Ok(SpeechEvent::Final(text))) => emit(TranscriptEntry::Final(text)),
+                Some(Ok(SpeechEvent::RetryReady)) => {
+                    emit(TranscriptEntry::Step("RetryReady: 语音识别暂时失败，60秒内可点击重试"));
+                }
                 _ => {}
             }
+        }
+        if self.protected_input {
+            self.models.speech.set_context_prompt(String::new());
         }
         if (self.status.state == Running
             || self.playback.is_some()
@@ -2333,6 +2551,55 @@ impl Owner {
             }
             Some(Ok(SpeechEvent::Final(text))) => {
                 self.partial(String::new());
+                let command = addressed(&self.config, &text)
+                    .unwrap_or_default()
+                    .to_owned();
+                let busy = self.status.state == Running
+                    || self.turn.is_some()
+                    || self.job.is_some()
+                    || self.playback.is_some()
+                    || self.audio.as_ref().is_some_and(|a| a.is_playing());
+                if busy && let Some(intent) = classify_busy_voice(&command) {
+                    if let Some(mic) = self.speech.as_mut() {
+                        mic.started_in = None;
+                        mic.clear_check("superseded");
+                    }
+                    match intent {
+                        BusyVoiceIntent::MuteNarration => {
+                            self.clear_playback();
+                            if let Some(emit) = &self.runtime.transcript {
+                                emit(TranscriptEntry::Step("已静音播报，当前任务继续执行"));
+                            }
+                            return;
+                        }
+                        BusyVoiceIntent::Absorb => {
+                            return;
+                        }
+                        BusyVoiceIntent::FollowUp(next) => {
+                            self.pending_followup = Some(next);
+                            if let Some(emit) = &self.runtime.transcript {
+                                emit(TranscriptEntry::Step("已记住后续指令，当前完成后继续"));
+                            }
+                            return;
+                        }
+                        BusyVoiceIntent::Steer(correction) => {
+                            let steered = match &self.last_objective {
+                                Some(prev) if !prev.trim().is_empty() => {
+                                    format!("上次要求：{prev}；用户中途纠正：{correction}")
+                                }
+                                _ => correction,
+                            };
+                            if let Some(emit) = &self.runtime.transcript {
+                                emit(TranscriptEntry::Step("收到中途纠正，正在调整操作…"));
+                            }
+                            let _ = self.end_task().await;
+                            self.last_objective = Some(steered.clone());
+                            self.command(CommandOrigin::CommittedSpeech, steered, None)
+                                .await;
+                            return;
+                        }
+                    }
+                }
                 let mic = self.speech.as_mut().unwrap();
                 mic.clear_check("superseded");
                 if mic
@@ -2343,9 +2610,6 @@ impl Owner {
                     mic.ignored("superseded", &text);
                     return;
                 }
-                let command = addressed(&self.config, &text)
-                    .unwrap_or_default()
-                    .to_owned();
                 if RememberIntent::parse(&command).is_some() || dictation(&command).is_some() {
                     self.command(CommandOrigin::CommittedSpeech, command, None)
                         .await;

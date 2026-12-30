@@ -61,6 +61,7 @@ impl Owner {
         let reader = self.button_reader()?;
         let desktop = self.desktop.clone();
         let request = self.config.capture.clone();
+        let speech = self.models.speech.clone();
         let (mut tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             let read = async {
@@ -68,6 +69,14 @@ impl Owner {
                     tokio::join!(desktop.observe_passive(request), reader.snapshot());
                 let frame = frame.ok()?;
                 let tree = tree?;
+                let active_title = frame
+                    .active_window
+                    .as_ref()
+                    .map(|w| w.title.as_str());
+                let hotwords = extract_asr_hotwords(&tree, active_title);
+                if !hotwords.is_empty() {
+                    speech.set_context_prompt(hotwords);
+                }
                 (frame.active_window.as_ref()?.id == tree.window.id).then(|| Preview {
                     captured_at: frame.captured_at,
                     frame_hash: xxh3_64(frame.frame.as_raw()),
@@ -85,6 +94,68 @@ impl Owner {
         });
         Some(rx)
     }
+}
+
+/// Extract comma-separated unprotected visible A11y labels plus core command
+/// vocabulary for local Qwen3-ASR hotword biasing (never uses newlines).
+pub(super) fn extract_asr_hotwords(tree: &SemanticSnapshot, active_title: Option<&str>) -> String {
+    const MAX_WORDS: usize = 48;
+    const MAX_BYTES: usize = 480;
+    let allowed = tree.unprotected_ids();
+    let mut words: Vec<String> = Vec::new();
+    let mut out = String::new();
+    let mut push = |raw: &str| {
+        if words.len() >= MAX_WORDS {
+            return;
+        }
+        let clean: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c, ',' | '，' | '"' | '\n' | '\r'))
+            .take(24)
+            .collect();
+        let clean = clean.trim();
+        if clean.is_empty()
+            || words.iter().any(|w| w.eq_ignore_ascii_case(clean))
+        {
+            return;
+        }
+        let sep = if out.is_empty() { "" } else { ", " };
+        if out.len() + sep.len() + clean.len() > MAX_BYTES {
+            return;
+        }
+        out.push_str(sep);
+        out.push_str(clean);
+        words.push(clean.to_owned());
+    };
+    for core in [
+        "Codex",
+        "微信",
+        "飞书",
+        "白板",
+        "百度搜索",
+        "撤销",
+        "保存文档",
+        "发送",
+        "新建标签页",
+    ] {
+        push(core);
+    }
+    if let Some(title) = active_title {
+        push(title);
+    }
+    for node in &tree.nodes {
+        if !allowed.contains(&node.id) {
+            continue;
+        }
+        if !is_interactive_role(node.role.as_str()) {
+            continue;
+        }
+        if let Some(name) = node.name.as_deref() {
+            push(name);
+        }
+    }
+    out
 }
 
 fn at_page(tree: &SemanticSnapshot, page: &str) -> bool {

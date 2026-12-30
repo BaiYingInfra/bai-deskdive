@@ -38,6 +38,7 @@ pub(super) struct Destination {
     pub discovery: bool,
     pub source: Option<Box<Observation>>,
     pub post_frame: Option<Box<Observation>>,
+    pub inspect_zoom: Option<crate::desktop::NormPoint>,
     pub inline: Option<Box<crate::host::HostObservation>>,
     pub tool: Option<String>,
     pub grant: Option<GrantLease>,
@@ -58,6 +59,7 @@ impl Destination {
             discovery: false,
             source: None,
             post_frame: None,
+            inspect_zoom: None,
             inline: None,
             tool: None,
             grant: None,
@@ -458,6 +460,7 @@ impl Dialogue {
                     ..
                 }
                 | BrainEvent::UtteranceComplete
+                | BrainEvent::FinishHint(_)
                 | BrainEvent::ToolWithdrawn { .. } => {}
                 _ => {
                     // Count empty turns too, keeping the old authority until
@@ -482,6 +485,7 @@ impl Dialogue {
                         BrainEvent::InputTranscript(_) => false,
                         BrainEvent::Audio(_) => has_deferred_audio,
                         BrainEvent::UtteranceComplete
+                        | BrainEvent::FinishHint(_)
                         | BrainEvent::EpochStarted { .. }
                         | BrainEvent::BarrierReady(_)
                         | BrainEvent::FrameDelivery { .. }

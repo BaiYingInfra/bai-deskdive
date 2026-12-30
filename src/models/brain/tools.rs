@@ -45,6 +45,7 @@ pub(super) fn profiled(
         "properties":{"x":coordinate,"y":coordinate},"required":["x","y"]
     });
     let string = json!({"type":"string"});
+    let finish_summary = json!({"type":"string","description":"Optional short summary to finish immediately if this single action completes the task."});
     let guidance = match motor {
         super::MotorMode::Grounded => {
             r#"Provide an object with a short query naming only the visible control label (2-4 words, e.g. Issues tab, without surrounding landmarks). A grounding model locates the target. Use query only, never coordinates."#
@@ -113,7 +114,8 @@ pub(super) fn profiled(
             "click",
             "Move to the target and click once with the left button by default. Check the updated screenshot before repeating a click.",
             json!({"target":target,
-            "button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":u8::MAX}}),
+            "button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":u8::MAX},
+            "finish_summary":finish_summary}),
             &["target"],
         ),
         function(
@@ -125,19 +127,19 @@ pub(super) fn profiled(
         function(
             "scroll",
             "Scroll in whole mouse-wheel ticks. Positive scrolls up, negative scrolls down. Use 3 ticks for a small scroll or 8 for approximately one page. Use 1 to 20 ticks in either direction. Never use pixel distances. Inspect the updated screenshot before repeating.",
-            json!({"target":target,"delta":{"type":"integer","minimum":-20,"maximum":20}}),
+            json!({"target":target,"delta":{"type":"integer","minimum":-20,"maximum":20},"finish_summary":finish_summary}),
             &["target", "delta"],
         ),
         function(
             "key",
             r#"Press a key chord. Supply separate key names, e.g. ["Ctrl","L"]."#,
-            json!({"chord":{"type":"array","items":string}}),
+            json!({"chord":{"type":"array","items":string},"finish_summary":finish_summary}),
             &["chord"],
         ),
-        function("text", "Type text", json!({"text":string}), &["text"]),
+        function("text", "Type text", json!({"text":string,"finish_summary":finish_summary}), &["text"]),
         function(
             "inspect",
-            "Inspect the screen or target",
+            "Inspect the screen or zoom in on a target point at native resolution (useful for small buttons on ultrawide displays).",
             json!({"target":target}),
             &[],
         ),
@@ -209,7 +211,7 @@ pub(super) fn profiled(
                     "scroll":{"type":"object","properties":{"target":target,"delta":{"type":"integer","minimum":-20,"maximum":20}},"required":["target","delta"]},
                     "wait":{"type":"object","properties":{"ms":{"type":"integer","minimum":0}},"required":["ms"]}
                 }}
-            }}),
+            },"finish_summary":finish_summary}),
             &["steps"],
         ),
         function("clear", &drawing("Clear the annotations."), json!({}), &[]),
@@ -223,7 +225,8 @@ pub(super) fn profiled(
                     "description":"Native action intent: focus_window, launch_app, open_url, or clipboard_paste."
                 },
                 "target":{"type":"string","description":"Plain text such as a window title, application name, URL or paste content."},
-                "expected_effect":{"type":"string","description":"Describe the expected change for verification."}
+                "expected_effect":{"type":"string","description":"Describe the expected change for verification."},
+                "finish_summary":finish_summary
             }),
             &["intent", "target", "expected_effect"],
         ),

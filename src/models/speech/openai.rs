@@ -3,13 +3,16 @@
 use std::{
     collections::VecDeque,
     sync::{
-        Arc,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 use futures::{FutureExt, StreamExt, future::BoxFuture};
-use tokio::time::{Duration, Instant, timeout_at};
+use tokio::{
+    sync::Notify,
+    time::{Duration, Instant, timeout_at},
+};
 use uuid::Uuid;
 
 use super::{
@@ -30,6 +33,8 @@ pub(super) const MAX_SAMPLES: usize = RATE * 30;
 const SILENCE: usize = RATE * 2 / 5;
 const PREVIEW_CHARS: usize = 512;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
+const FAILED_RETRY_TTL: Duration = Duration::from_secs(60);
+const MAX_PROMPT_BYTES: usize = 512;
 
 fn stream_rejected(message: &str) -> bool {
     let status = message
@@ -46,6 +51,10 @@ pub(super) struct Transcriber {
     transport: Transport,
     model: String,
     streaming: Arc<AtomicBool>,
+    prompt_supported: Arc<AtomicBool>,
+    context_prompt: Arc<RwLock<(String, Vec<String>)>>,
+    last_failed: Arc<Mutex<Option<(Instant, Pcm)>>>,
+    retry_notify: Arc<Notify>,
 }
 
 impl Transcriber {
@@ -72,8 +81,21 @@ impl Transcriber {
                 .is_some_and(|url| super::loopback(&url)),
             transport,
             streaming: Arc::new(AtomicBool::new(model != "whisper-1")),
+            prompt_supported: Arc::new(AtomicBool::new(true)),
+            context_prompt: Arc::new(RwLock::new((String::new(), Vec::new()))),
+            last_failed: Arc::new(Mutex::new(None)),
+            retry_notify: Arc::new(Notify::new()),
             model,
         })
+    }
+
+    fn current_prompt(&self) -> (Option<String>, Vec<String>) {
+        let guard = self.context_prompt.read().unwrap();
+        let prompt = (self.local
+            && self.prompt_supported.load(Ordering::Relaxed)
+            && !guard.0.is_empty())
+        .then(|| guard.0.clone());
+        (prompt, guard.1.clone())
     }
 
     async fn transcribe(
@@ -86,7 +108,8 @@ impl Transcriber {
     ) -> Result<String, ModelError> {
         let try_stream = self.streaming.load(Ordering::Relaxed);
         let language = super::transcription_language(&self.billing);
-        let send = async |stream| {
+        let (prompt_text, _) = self.current_prompt();
+        let send = async |stream, prompt: Option<&str>| {
             let boundary = Uuid::new_v4().simple().to_string();
             let request = self
                 .transport
@@ -95,7 +118,14 @@ impl Transcriber {
                     "content-type",
                     format!("multipart/form-data; boundary={boundary}"),
                 )
-                .body(multipart(&boundary, &self.model, language, &pcm, stream));
+                .body(multipart(
+                    &boundary,
+                    &self.model,
+                    language,
+                    prompt,
+                    &pcm,
+                    stream,
+                ));
             // Admission can wait behind another paid request. Recheck before
             // each attempt (including retry), but keep reading an admitted
             // response: it may contain a spoken Stop.
@@ -118,17 +148,38 @@ impl Transcriber {
             })
             .await
         };
-        let (mut records, retried_without_streaming) = match send(try_stream).await {
+        let active_prompt = prompt_text.as_deref();
+        let mut retried_without_prompt = false;
+        let (mut records, retried_without_streaming) = match send(try_stream, active_prompt).await {
             Ok(records) => (records, false),
+            Err(ModelError::Http {
+                status: 400 | 422, ..
+            }) if active_prompt.is_some() => {
+                retried_without_prompt = true;
+                match send(try_stream, None).await {
+                    Ok(records) => (records, false),
+                    Err(ModelError::Http {
+                        status: 400 | 422 | 501,
+                        ..
+                    }) if try_stream => (send(false, None).await?, true),
+                    Err(ModelError::Transport(ref msg)) if try_stream && stream_rejected(msg) => {
+                        (send(false, None).await?, true)
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             Err(ModelError::Http {
                 status: 400 | 422 | 501,
                 ..
-            }) if try_stream => (send(false).await?, true),
+            }) if try_stream => (send(false, active_prompt).await?, true),
             Err(ModelError::Transport(ref msg)) if try_stream && stream_rejected(msg) => {
-                (send(false).await?, true)
+                (send(false, active_prompt).await?, true)
             }
             Err(error) => return Err(error),
         };
+        if retried_without_prompt {
+            self.prompt_supported.store(false, Ordering::Relaxed);
+        }
         let mut text = String::new();
         let mut due = None;
         let mut dirty = false;
@@ -299,6 +350,18 @@ fn clean_transcript(raw: &str) -> String {
             break;
         }
     }
+    // Strip Qwen3-ASR `language Chinese<asr_text>...` or `language None<asr_text>...`
+    // prefix before removing bare `<asr_text>` tags so the metadata never leaks.
+    if let Some(pos) = s.find("<asr_text>") {
+        let prefix = s[..pos].trim();
+        if prefix.is_empty()
+            || prefix
+                .get(..9)
+                .is_some_and(|p| p.eq_ignore_ascii_case("language "))
+        {
+            s.drain(..pos + "<asr_text>".len());
+        }
+    }
     for tag in ["<asr_text>", "</asr_text>", "<|endoftext|>"] {
         if s.contains(tag) {
             s = s.replace(tag, "");
@@ -390,10 +453,160 @@ fn trim_utterance_silence(samples: &[i16], floor: f32) -> Vec<i16> {
     samples[start_sample..end_sample].to_vec()
 }
 
+/// Normalize a comma-separated hotword prompt (never allowing newlines, which
+/// cause Qwen3-ASR to translate Chinese speech into English).
+fn sanitize_hotword_prompt(raw: &str) -> (String, Vec<String>) {
+    let mut labels = Vec::new();
+    let mut out = String::new();
+    for part in raw.split([',', '，', '\n', '\r']) {
+        let clean: String = part
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(24)
+            .collect();
+        let clean = clean.trim();
+        if clean.is_empty() || labels.iter().any(|existing: &String| existing.eq_ignore_ascii_case(clean)) {
+            continue;
+        }
+        let sep = if out.is_empty() { "" } else { ", " };
+        if out.len() + sep.len() + clean.len() > MAX_PROMPT_BYTES {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(clean);
+        labels.push(clean.to_owned());
+        if labels.len() >= 48 {
+            break;
+        }
+    }
+    (out, labels)
+}
+
+fn is_dictation_utterance(text: &str) -> bool {
+    let trimmed = text.trim();
+    ["帮我输入", "请帮我输入", "请输入", "输入", "帮我打字", "请帮我打字", "请打字", "打字", "听写", "type ", "dictate "]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix) || trimmed.to_ascii_lowercase().starts_with(prefix))
+}
+
+fn homophone_skeleton(s: &str) -> String {
+    s.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '终' | '重' => 'z',
+            '止' | '置' => 's',
+            '发' => 'f',
+            '松' | '送' => 'o',
+            '设' => 'e',
+            '制' => 's',
+            '非' | '飞' => 'v',
+            '叔' | '书' => 'u',
+            '微' | '卫' => 'w',
+            '心' | '信' => 'x',
+            '车' | '撤' => 'c',
+            '校' | '销' | '消' => 'q',
+            '保' => 'b',
+            '村' | '存' => 'n',
+            '白' => 'a',
+            '版' | '板' => 'd',
+            other => other,
+        })
+        .collect()
+}
+
+/// Apply conservative command-context homophone corrections without ever
+/// altering literal dictation payloads.
+fn snap_asr_homophones(text: &str, screen_labels: &[String]) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_dictation_utterance(trimmed) {
+        return trimmed.to_owned();
+    }
+    let mut s = trimmed.to_owned();
+    for (bad, good) in [
+        ("打开非书", "打开飞书"),
+        ("打开飞叔", "打开飞书"),
+        ("切换到非书", "切换到飞书"),
+        ("切换到飞叔", "切换到飞书"),
+        ("打开微心", "打开微信"),
+        ("打开卫信", "打开微信"),
+        ("切换到微心", "切换到微信"),
+        ("切换到卫信", "切换到微信"),
+        ("打开考德克斯", "打开Codex"),
+        ("打开科德克斯", "打开Codex"),
+        ("打开白版", "打开白板"),
+        ("车校", "撤销"),
+        ("撤消", "撤销"),
+        ("重坐", "重做"),
+        ("保村", "保存"),
+        ("退个", "退格"),
+    ] {
+        if s.contains(bad) {
+            s = s.replace(bad, good);
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower == "打开code x" || lower == "打开 code x" {
+        return "打开Codex".into();
+    }
+    if lower == "打开excalibur" || lower == "打开 excalibur" || lower == "open excalibur" {
+        return "打开Excalidraw".into();
+    }
+    if !screen_labels.is_empty() {
+        for prefix in ["点击", "点开", "点"] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                let raw_label = rest
+                    .trim()
+                    .trim_end_matches(['。', '！', '.', '!'])
+                    .trim_end_matches("按钮")
+                    .trim();
+                if raw_label.is_empty() {
+                    break;
+                }
+                if screen_labels.iter().any(|l| l.eq_ignore_ascii_case(raw_label)) {
+                    break;
+                }
+                let target_key = homophone_skeleton(raw_label);
+                let matches: Vec<&String> = screen_labels
+                    .iter()
+                    .filter(|l| homophone_skeleton(l) == target_key && !l.is_empty())
+                    .collect();
+                if let [unique] = matches.as_slice() {
+                    let suffix = if rest.trim_end_matches(['。', '！', '.', '!']).ends_with("按钮") {
+                        "按钮"
+                    } else {
+                        ""
+                    };
+                    return format!("{prefix}{unique}{suffix}");
+                }
+                break;
+            }
+        }
+    }
+    s
+}
+
 // Only tune default endpointing for the local BaiStudio recognizer. A
 // hypothesis can adjust a pause, never issue an action or commit a segment.
+#[cfg(test)]
 fn pause_samples(text: &str) -> usize {
+    pause_samples_for(text, 0)
+}
+
+fn pause_samples_for(text: &str, voiced_samples: usize) -> usize {
     if text.trim_end().ends_with(['，', ',']) {
+        return RATE;
+    }
+    let unclosed = text.chars().filter(|&c| c == '（').count()
+        > text.chars().filter(|&c| c == '）').count()
+        || text.chars().filter(|&c| c == '《').count()
+            > text.chars().filter(|&c| c == '》').count()
+        || text.chars().filter(|&c| c == '(').count() > text.chars().filter(|&c| c == ')').count()
+        || text.chars().filter(|&c| c == '“').count()
+            > text.chars().filter(|&c| c == '”').count();
+    if unclosed {
         return RATE;
     }
     let text = text.trim().trim_end_matches(['。', '！', '.', '!']);
@@ -406,6 +619,14 @@ fn pause_samples(text: &str) -> usize {
         || text.ends_with("然后")
         || text.ends_with("并且")
         || text.ends_with("接着")
+        || text.ends_with("但是")
+        || text.ends_with("不过")
+        || text.ends_with("而且")
+        || text.ends_with("如果")
+        || text.ends_with("不对")
+        || text.ends_with("改成")
+        || text.ends_with("顺便")
+        || text.ends_with("帮我把")
         || matches!(
             lower.as_str(),
             "帮我"
@@ -504,6 +725,8 @@ fn pause_samples(text: &str) -> usize {
         )
     {
         RATE * 2 / 5
+    } else if voiced_samples >= RATE * 7 / 2 {
+        RATE * 11 / 10
     } else {
         RATE * 3 / 5
     }
@@ -511,7 +734,7 @@ fn pause_samples(text: &str) -> usize {
 
 enum Segment {
     Start,
-    Early(Pcm, Option<Arc<AtomicUsize>>),
+    Early(Pcm, Option<Arc<AtomicUsize>>, usize),
     Retract,
     Upload { samples: Pcm, finish: bool },
 }
@@ -612,7 +835,12 @@ fn segments(
                 }
             }
             gate.samples.extend_from_slice(&block);
-            if level < 2.0 * gate.floor {
+            let hold_threshold = if speculative {
+                1.6 * gate.floor
+            } else {
+                2.0 * gate.floor
+            };
+            if level < hold_threshold {
                 gate.quiet += block.len();
             } else {
                 let previous = voiced;
@@ -702,7 +930,7 @@ fn segments(
                 speculative = true;
                 // A late reply for an earlier pause cannot shorten this one.
                 hint = adaptive.then(|| Arc::new(AtomicUsize::new(silence)));
-                emit(Segment::Early(gate.samples.clone(), hint.clone())).await?;
+                emit(Segment::Early(gate.samples.clone(), hint.clone(), voiced)).await?;
             }
             if eof {
                 break;
@@ -732,11 +960,47 @@ fn continuous(mut segments: Output<(u64, Segment)>) -> Output<(u64, Segment)> {
 }
 
 impl Speech for Transcriber {
+    fn set_context_prompt(&self, prompt: String) {
+        let parsed = sanitize_hotword_prompt(&prompt);
+        *self.context_prompt.write().unwrap() = parsed;
+    }
+
+    fn retry_last_failed(&self) -> bool {
+        let valid = {
+            let mut slot = self.last_failed.lock().unwrap();
+            match slot.as_ref() {
+                Some((failed_at, _)) if failed_at.elapsed() <= FAILED_RETRY_TTL => true,
+                Some(_) => {
+                    *slot = None;
+                    false
+                }
+                None => false,
+            }
+        };
+        if valid {
+            self.retry_notify.notify_one();
+        }
+        valid
+    }
+
     fn open(&self, ctx: Ctx, pcm: Input<Pcm>) -> Output<SpeechEvent> {
         super::capture(ctx, pcm, self.local, |ctx, pcm, policy| {
             self.recognize(ctx, pcm, policy)
         })
     }
+}
+
+fn is_transient_asr_error(error: &ModelError) -> bool {
+    matches!(
+        error,
+        ModelError::DeadlineExceeded
+            | ModelError::Transport(_)
+            | ModelError::Io { .. }
+            | ModelError::Http {
+                status: 429 | 500..=599,
+                ..
+            }
+    )
 }
 
 impl Transcriber {
@@ -779,26 +1043,55 @@ impl Transcriber {
                     .boxed()
             };
             // Dropping this single speculative future cancels its HTTP request.
-            let mut hint: Option<Arc<AtomicUsize>> = None;
+            let mut hint: Option<(Arc<AtomicUsize>, usize)> = None;
             let mut active: Option<BoxFuture<'_, Result<String, ModelError>>> = None;
             let mut text: Option<String> = None;
             let mut prefix = String::new();
             let mut discard = false;
             let mut epoch = 0;
+            let retry_notify = client.retry_notify.clone();
             loop {
                 let chunk = tokio::select! {
                     biased;
+                    _ = retry_notify.notified(), if controlled => {
+                        let pending = {
+                            let mut slot = client.last_failed.lock().unwrap();
+                            slot.take().filter(|(at, _)| at.elapsed() <= FAILED_RETRY_TTL)
+                        };
+                        if let Some((failed_at, saved_pcm)) = pending {
+                            let (_, screen_labels) = client.current_prompt();
+                            match client
+                                .transcribe(&ctx, saved_pcm.clone(), None, controlled, || true)
+                                .await
+                            {
+                                Ok(done) => {
+                                    let done = snap_asr_homophones(&clean_transcript(&done), &screen_labels);
+                                    if !done.is_empty() {
+                                        events.emit(SpeechEvent::Final(done)).await?;
+                                    }
+                                    events.emit(SpeechEvent::SpeechEnded).await?;
+                                }
+                                Err(err) if is_transient_asr_error(&err) => {
+                                    *client.last_failed.lock().unwrap() = Some((failed_at, saved_pcm));
+                                    events.emit(SpeechEvent::RetryReady).await?;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        continue;
+                    }
                     chunk = chunks.next() => chunk,
                     result = async { active.as_mut().unwrap().await }, if active.is_some() => {
                         active = None;
                         // Retry a failed speculative upload only at commit.
                         if let Ok(done) = result {
-                            let done = clean_transcript(&done);
+                            let (_, screen_labels) = client.current_prompt();
+                            let done = snap_asr_homophones(&clean_transcript(&done), &screen_labels);
                             if !done.is_empty() {
                                 let mut hypothesis = preview(&prefix);
                                 append_segment(&mut hypothesis, &done);
-                                if let Some(h) = hint.take() {
-                                    h.store(pause_samples(&hypothesis), Ordering::Relaxed);
+                                if let Some((h, voiced_count)) = hint.take() {
+                                    h.store(pause_samples_for(&hypothesis, voiced_count), Ordering::Relaxed);
                                 }
                                 events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
                                 text = Some(done);
@@ -823,8 +1116,8 @@ impl Transcriber {
                 }
                 match segment {
                     Segment::Start => events.emit(SpeechEvent::SpeechStarted).await?,
-                    Segment::Early(samples, current_hint) => {
-                        hint = current_hint;
+                    Segment::Early(samples, current_hint, voiced_count) => {
+                        hint = current_hint.map(|h| (h, voiced_count));
                         if !discard {
                             active = Some(request(samples, prefix.is_empty(), epoch));
                         }
@@ -835,16 +1128,18 @@ impl Transcriber {
                         events.emit(SpeechEvent::Partial(String::new())).await?;
                     }
                     Segment::Upload { samples, finish } => {
+                        let (_, screen_labels) = client.current_prompt();
                         if let Some(done) = text.take() {
                             append_segment(&mut prefix, &done);
                         } else if !discard && !samples.is_empty() {
+                            let saved_for_retry = controlled.then(|| samples.clone());
                             let show_preview = finish && prefix.is_empty();
                             let upload = active
                                 .take()
                                 .unwrap_or_else(|| request(samples, show_preview, epoch));
                             match upload.await {
                                 Ok(done) => {
-                                    let done = clean_transcript(&done);
+                                    let done = snap_asr_homophones(&clean_transcript(&done), &screen_labels);
                                     if !done.is_empty() {
                                         append_segment(&mut prefix, &done);
                                     }
@@ -852,12 +1147,15 @@ impl Transcriber {
                                 Err(ModelError::Cancelled) if open_epoch(gate) != Some(epoch) => {
                                     continue;
                                 }
-                                Err(ModelError::DeadlineExceeded) if controlled => {
-                                    // A missing segment invalidates the whole command.
-                                    // Keep draining the same mic through its next pause.
+                                Err(ref err) if controlled && is_transient_asr_error(err) => {
                                     tracing::warn!(
-                                        "Speech upload timed out, dropping incomplete utterance"
+                                        "Speech upload transiently failed, buffering utterance for 60s retry"
                                     );
+                                    if let Some(saved_pcm) = saved_for_retry {
+                                        *client.last_failed.lock().unwrap() =
+                                            Some((Instant::now(), saved_pcm));
+                                        events.emit(SpeechEvent::RetryReady).await?;
+                                    }
                                     prefix.clear();
                                     discard = true;
                                 }
@@ -866,6 +1164,7 @@ impl Transcriber {
                         }
                         if finish {
                             if !discard {
+                                *client.last_failed.lock().unwrap() = None;
                                 events
                                     .emit(SpeechEvent::Final(std::mem::take(&mut prefix)))
                                     .await?;
@@ -886,6 +1185,7 @@ fn multipart(
     boundary: &str,
     model: &str,
     language: Option<&str>,
+    prompt: Option<&str>,
     pcm: &[i16],
     stream: bool,
 ) -> Vec<u8> {
@@ -894,6 +1194,9 @@ fn multipart(
     let mut bytes = format!("{}\r\n\r\n{model}\r\n", field("model")).into_bytes();
     if let Some(language) = language {
         bytes.extend(format!("{}\r\n\r\n{language}\r\n", field("language")).bytes());
+    }
+    if let Some(prompt) = prompt.filter(|p| !p.is_empty()) {
+        bytes.extend(format!("{}\r\n\r\n{prompt}\r\n", field("prompt")).bytes());
     }
     if stream {
         bytes.extend(format!("{}\r\n\r\ntrue\r\n", field("stream")).bytes());
@@ -999,4 +1302,32 @@ fn prop_silence_trimmer_preserves_speech_and_margins() {
     // Short buffers pass through unchanged.
     let short = vec![1000i16; BLOCK * 4];
     assert_eq!(trim_utterance_silence(&short, MIN_FLOOR), short);
+}
+
+#[test]
+fn prop_asr_text_language_prefix_is_stripped() {
+    assert_eq!(clean_transcript("language Chinese<asr_text>打开微信"), "打开微信");
+    assert_eq!(clean_transcript("language English<asr_text>click save"), "click save");
+    assert_eq!(clean_transcript("language None<asr_text>"), "");
+    assert_eq!(clean_transcript("  <asr_text>撤销"), "撤销");
+}
+
+#[test]
+fn prop_hotword_prompt_is_comma_separated_and_never_corrupts_dictation() {
+    let (prompt, labels) = sanitize_hotword_prompt("微信\nCodex，发送\r\n微信,  保存文档");
+    assert!(!prompt.contains('\n') && !prompt.contains('\r'));
+    assert_eq!(prompt, "微信, Codex, 发送, 保存文档");
+    assert_eq!(labels.len(), 4);
+    assert_eq!(snap_asr_homophones("输入车校保村非书", &labels), "输入车校保村非书");
+    assert_eq!(snap_asr_homophones("帮我输入打开微心", &labels), "帮我输入打开微心");
+    assert_eq!(snap_asr_homophones("打开非书", &labels), "打开飞书");
+    assert_eq!(snap_asr_homophones("打开 code x", &labels), "打开Codex");
+    assert_eq!(snap_asr_homophones("车校", &labels), "撤销");
+    let screen = vec!["重置".to_owned(), "发送".to_owned()];
+    assert_eq!(snap_asr_homophones("点击终止", &screen), "点击重置");
+    assert_eq!(snap_asr_homophones("点击发松按钮", &screen), "点击发送按钮");
+    // Chinese EOU closure & long-speech adaptation
+    assert_eq!(pause_samples_for("帮我把", 0), RATE);
+    assert_eq!(pause_samples_for("打开微信（备注", 0), RATE);
+    assert_eq!(pause_samples_for("我想查一下今天北京的天气情况", RATE * 4), RATE * 11 / 10);
 }
